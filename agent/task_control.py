@@ -10,7 +10,7 @@ from weakref import WeakSet
 
 from client_config import node_action_params
 from navigation.models import GameWindowClosed, NavigationError
-from game_view import GameFrameSizeError, require_game_frame
+from game_view import GameFrameSizeError, display_profile, require_game_frame
 from message_log import write_message
 from diagnostics import FailureEvidence
 from performance import count
@@ -37,6 +37,7 @@ def active_session():
 class ForegroundSession:
     def __init__(self, context):
         self.context = context
+        self.display_profile = display_profile(context)
         self._controller = None
         self.adapter = None
         self.inputs = WeakSet()
@@ -78,7 +79,7 @@ class ForegroundSession:
         if self._frame_failure:
             raise TaskStopped(self._frame_failure)
         try:
-            require_game_frame(frame)
+            viewport = require_game_frame(frame, self.display_profile)
         except GameFrameSizeError as error:
             self.evidence.save("frame_size", str(error), image=frame, generation=self.generation)
             message = f"任务已停止：{error}"
@@ -100,6 +101,7 @@ class ForegroundSession:
                     traceback.print_exc()
             raise TaskStopped(message) from error
         self.frame_validated = True
+        return viewport
 
     def _focus_lost_mode(self):
         try:

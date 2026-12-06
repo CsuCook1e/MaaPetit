@@ -29,7 +29,7 @@ Powered by [MaaFramework](https://github.com/MaaXYZ/MaaFramework) & [MXU](https:
 
 [已有 Mirror酱 CDK？前往 Mirror酱高速下载 →](https://mirrorchyan.com/zh/projects?rid=MaaPetit&source=maapetit_readme)
 
-首次使用请参阅[快速开始](docs/manual.md#快速开始)，核对游戏 16:9 窗口设置、按键与任务预设。客户端支持 Mirror酱 与 GitHub（含自定义镜像站）在线增量更新。
+首次使用请参阅[快速开始](docs/manual.md#快速开始)，选择 16:9 窗口或 16:10 全屏配置，并核对游戏按键与任务预设。客户端支持 Mirror酱 与 GitHub（含自定义镜像站）在线增量更新。
 
 ## 功能一览
 

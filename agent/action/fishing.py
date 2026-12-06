@@ -35,11 +35,13 @@ from coastal_vision import (
     CoastalAdaptiveTracker,
     CoastalVision,
     aim_and_cast_reticle,
+    detect_runtime_reticle,
     detect_fish_shadows,
     normalize_fish_target_quality,
 )
 from daily.exploration import DialogueDetector
 from daily.runtime import Runtime
+from game_view import DisplayProfile
 from fishing_stats import FishingSessionTracker
 from fishing_vision import (
     BAG_FULL_KEYWORDS,
@@ -136,7 +138,7 @@ class FishingAction(CustomAction):
 
     def run(self, context, argv):
         runtime = Runtime(context)
-        vision = FishingVision()
+        vision = FishingVision(fullscreen=runtime.display_profile == DisplayProfile.FULLSCREEN)
         coastal_vision = CoastalVision()
         adaptive_tracker = CoastalAdaptiveTracker()
         detector = DialogueDetector()
@@ -552,7 +554,7 @@ class FishingAction(CustomAction):
                         now_fn=task_time.monotonic,
                         detect_dialogue=detector.detect,
                         detect_reticle=(
-                            coastal_vision.detect_cast_reticle
+                            (lambda img: detect_runtime_reticle(coastal_vision, runtime, img))
                             if coastal_vision.reticle_ready
                             else None
                         ),

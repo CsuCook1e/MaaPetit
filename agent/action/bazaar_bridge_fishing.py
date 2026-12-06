@@ -49,9 +49,10 @@ from bazaar_fishing_vision import (
 )
 from client_config import parse_custom_param
 from coastal_samples import CoastalSampleCollector, submit_aim_samples
-from coastal_vision import CoastalVision, FishShadow, aim_and_cast_reticle
+from coastal_vision import CoastalVision, FishShadow, aim_and_cast_reticle, detect_runtime_reticle
 from daily.exploration import DialogueDetector
 from daily.runtime import Runtime
+from game_view import DisplayProfile
 from fishing_stats import FishingSessionTracker
 from fishing_vision import (
     BAG_FULL_KEYWORDS,
@@ -1191,7 +1192,7 @@ class BazaarBridgeFishingAction(CustomAction):
                 harvest_counts=harvest_counts,
                 cast_idx=casts + casts_added,
                 detect_reticle=(
-                    getattr(coastal_vision, "detect_cast_reticle", None)
+                    (lambda img: detect_runtime_reticle(coastal_vision, runtime, img))
                     if getattr(coastal_vision, "reticle_ready", False)
                     else None
                 ),
@@ -1410,7 +1411,7 @@ class BazaarBridgeFishingAction(CustomAction):
 
     def run(self, context, argv):
         runtime = Runtime(context)
-        fishing_vision = FishingVision()
+        fishing_vision = FishingVision(fullscreen=runtime.display_profile == DisplayProfile.FULLSCREEN)
         coastal_vision = CoastalVision()
         localizer = BazaarBridgeLocalizer()
         detector = DialogueDetector()

@@ -17,7 +17,7 @@ from maa.custom_action import CustomAction
 
 from client_config import parse_custom_param
 from daily.runtime import Runtime
-from game_view import GameFrameSizeError
+from game_view import GameFrameSizeError, require_game_frame
 from navigation.models import GameWindowClosed
 from registration import agent_action
 from task_control import TaskStopped, active_session, task_time as time
@@ -184,7 +184,9 @@ class StartGameAction(CustomAction):
                                 # if the dialog is already gone, hand off to prepare_game()'s 15s HWND teardown wait.
                                 try:
                                     cap_job = runtime.controller.post_screencap().wait()
-                                    check_frame = runtime.controller.cached_image if getattr(cap_job, "succeeded", True) else None
+                                    raw_frame = runtime.controller.cached_image if cap_job.succeeded else None
+                                    viewport = require_game_frame(raw_frame, runtime.display_profile)
+                                    check_frame = viewport.normalize(raw_frame)
                                 except Exception:
                                     check_frame = None
                                 if (
@@ -194,7 +196,9 @@ class StartGameAction(CustomAction):
                                 ):
                                     retry_btn = runtime.find_text(CONFIRM_KEYWORDS, roi=CENTER_DIALOG_ROI, frame=check_frame) or btn
                                     rx, ry, rw, rh = retry_btn.box
-                                    runtime.controller.post_click(rx + rw // 2, ry + rh // 2).wait()
+                                    runtime.controller.post_click(
+                                        *viewport.to_capture(rx + rw // 2, ry + rh // 2)
+                                    ).wait()
                                     _wait_window_closed_stoppable(runtime, 2.0)
                             self.restart_requested = True
                             context.tasker.post_stop()

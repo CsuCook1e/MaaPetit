@@ -24,7 +24,7 @@ import numpy as np
 
 from client_config import node_action_params
 from daily.runtime import RESOURCE, Runtime
-from game_view import GameFrameSizeError, require_game_frame
+from game_view import DisplayProfile, GameFrameSizeError, require_game_frame
 from navigation.controller import ForegroundInput, scroll_controller, swipe_controller
 from navigation.models import GameWindowClosed
 from scheduling import PeriodicSchedule
@@ -676,6 +676,7 @@ class Exploration(Runtime):
         self._cooking_vision = None
         self._collection_vision = None
         self._tool_tab_tpl: np.ndarray | None = None
+        self._last_frame_size_error: str | None = None
 
     @staticmethod
     def _bubble_text_sig(frame: np.ndarray | None) -> np.ndarray | None:
@@ -797,18 +798,27 @@ class Exploration(Runtime):
             wall_time.sleep(min(0.05, remaining))
 
     def _capture_assist(self):
+        self.frame_viewport = None
         job = self.controller.post_screencap()
         job.wait()
         if not job.succeeded:
             return None
         frame = self.controller.cached_image
-        if frame is None or getattr(frame, "size", 0) == 0:
+        if frame is None or not frame.size:
             return None
         try:
-            require_game_frame(frame)
-        except GameFrameSizeError:
+            viewport = require_game_frame(frame, self.display_profile)
+        except GameFrameSizeError as error:
+            message = str(error)
+            if message != self._last_frame_size_error:
+                self._last_frame_size_error = message
+                self.log(message)
             return None
-        return frame
+        self._last_frame_size_error = None
+        self.frame_viewport = viewport
+        session = active_session()
+        self._viewport_generation = session.generation if session is not None else None
+        return viewport.normalize(frame)
 
     def _advance_dialogue(self, adapter: ForegroundInput, foreground: bool, *, prefer_bg_click: bool = False) -> bool:
         binding = self.game_keys.get("skip")
@@ -816,7 +826,7 @@ class Exploration(Runtime):
             if foreground:
                 return adapter.click_mouse(binding.code, seconds=0.04)
             if binding.code == 0:
-                return adapter.click_window_pos(640, 620, self._assist_pause, seconds=0.06)
+                return self._click_point(adapter, (640, 620), foreground=False, seconds=0.06)
             return False
         # Foreground uses native Maa key input (zero cursor movement).
         if foreground:
@@ -824,21 +834,21 @@ class Exploration(Runtime):
         # Background dialogue: prefer invisible window-scoped key first; fall back to
         # borrowed-cursor click on the dialogue bubble only if the key stops advancing.
         if prefer_bg_click:
-            return adapter.click_window_pos(640, 620, self._assist_pause, seconds=0.06)
+            return self._click_point(adapter, (640, 620), foreground=False, seconds=0.06)
         return adapter.click_window_key(binding.code, self._assist_pause, seconds=0.06)
 
     def _click_choice(self, adapter: ForegroundInput, box: tuple[int, int, int, int], foreground: bool) -> bool:
         x, y, w, h = box
-        cx = max(0, min(1279, x + w // 2))
-        cy = max(0, min(719, y + h // 2))
-        return self._click_point(adapter, (cx, cy), foreground)
+        return self._click_point(adapter, (x + w // 2, y + h // 2), foreground)
 
-    def _click_point(self, adapter: ForegroundInput, point: tuple[int, int], foreground: bool) -> bool:
-        cx = max(0, min(1279, int(point[0])))
-        cy = max(0, min(719, int(point[1])))
+    def _click_point(
+        self, adapter: ForegroundInput, point: tuple[int, int], foreground: bool, *, seconds: float = 0.05,
+    ) -> bool:
+        viewport = self._input_viewport()
+        cx, cy = viewport.to_capture(*point)
         if foreground:
             return bool(self.controller.post_click(cx, cy).wait().succeeded)
-        return adapter.click_window_pos(cx, cy, self._assist_pause, seconds=0.05)
+        return adapter.click_window_pos(cx, cy, self._assist_pause, seconds=seconds, ref_size=viewport.frame_size)
 
     def _press_escape(self, adapter: ForegroundInput, foreground: bool) -> bool:
         if foreground:
@@ -903,10 +913,11 @@ class Exploration(Runtime):
     ) -> bool:
         if self.stopped or not adapter.foreground():
             return False
+        viewport = self._input_viewport()
         ok = swipe_controller(
             self.controller,
-            (x1, y1),
-            (x2, y2),
+            viewport.to_capture(x1, y1),
+            viewport.to_capture(x2, y2),
             duration_ms=max(80, int(duration_ms)),
             end_hold_ms=max(0, int(end_hold_ms)),
             stopped=lambda: self.stopped,
@@ -929,10 +940,11 @@ class Exploration(Runtime):
     ) -> bool:
         if self.stopped or not adapter.foreground():
             return False
+        sx, sy = self._input_viewport().to_capture(x, y)
         ok = scroll_controller(
             self.controller,
-            x,
-            y,
+            sx,
+            sy,
             0,
             int(dy),
             steps=max(1, int(steps)),
@@ -955,19 +967,18 @@ class Exploration(Runtime):
 
     def _run_auto_reel(self, adapter: ForegroundInput, vision):
         """Reel a hooked fish with initial lift hold, red-line pulsing, and background support."""
+        from coastal_vision import CoastalVision, detect_runtime_reticle
         from fishing_vision import run_reel_loop
 
         detect_reticle = None
         if getattr(self, "_coastal_reticle_vision", None) is None:
             try:
-                from coastal_vision import CoastalVision
-
                 cv_inst = CoastalVision()
                 self._coastal_reticle_vision = cv_inst if cv_inst.reticle_ready else False
             except Exception:
                 self._coastal_reticle_vision = False
         if self._coastal_reticle_vision:
-            detect_reticle = self._coastal_reticle_vision.detect_cast_reticle
+            detect_reticle = lambda frame: detect_runtime_reticle(self._coastal_reticle_vision, self, frame)
 
         return run_reel_loop(
             adapter,
@@ -1032,7 +1043,7 @@ class Exploration(Runtime):
                 self._pickup.configure_filter(blacklist=blacklist, extra_whitelist=extra_whitelist)
         if fishing_on:
             from fishing_vision import FishingVision
-            self._fishing_vision = FishingVision()
+            self._fishing_vision = FishingVision(fullscreen=self.display_profile == DisplayProfile.FULLSCREEN)
             if not self._fishing_vision.bite_ready:
                 self.log("缺少咬钩图标模板（resource/image/fishing/bite_icon.png），自动提竿将跳过。")
                 fishing_on = False
@@ -1585,63 +1596,55 @@ class Exploration(Runtime):
                         and can_reel_now
                         and not self.stopped
                     ):
-                        # Only scan for bite icon when actively cast in water:
-                        # 1. Tab tool badge hidden, AND
-                        # 2. Shifted active rod silhouette visible (skips all UI menus in <0.1ms).
-                        tv = _get_tab_visible()
-                        in_water = tv is not True
-                        if in_water and self._fishing_vision.rod_action_ready:
-                            in_water = self._fishing_vision.is_fishing_rod_active(frame)
-                        if in_water:
-                            bite = self._fishing_vision.detect_bite(frame)
-                            if bite is not None and not _check_auto_eat():
-                                fishing_acted = True
-                                reels += 1
-                                result = self._run_auto_reel(adapter, self._fishing_vision)
-                                if result.used_background:
-                                    assist_bg_reels += 1
-                                caught_name = None
-                                if result.outcome in ("caught", "new_catch"):
-                                    try:
-                                        from fishing_vision import recognize_catch_name
+                        bite = self._fishing_vision.detect_assist_bite(frame, tab_visible=_get_tab_visible())
+                        if bite is not None and not _check_auto_eat():
+                            fishing_acted = True
+                            reels += 1
+                            result = self._run_auto_reel(adapter, self._fishing_vision)
+                            if result.used_background:
+                                assist_bg_reels += 1
+                            caught_name = None
+                            if result.outcome in ("caught", "new_catch"):
+                                try:
+                                    from fishing_vision import recognize_catch_name
 
-                                        caught_name = recognize_catch_name(
-                                            self,
-                                            dialogue_frame=result.dialogue_frame,
-                                            toast_frames=result.catch_toast_frames,
-                                            live_fallback=False,
-                                        )
-                                    except Exception:
-                                        caught_name = None
-                                    if assist_fishing_tracker is None:
-                                        from fishing_stats import FishingSessionTracker
+                                    caught_name = recognize_catch_name(
+                                        self,
+                                        dialogue_frame=result.dialogue_frame,
+                                        toast_frames=result.catch_toast_frames,
+                                        live_fallback=False,
+                                    )
+                                except Exception:
+                                    caught_name = None
+                                if assist_fishing_tracker is None:
+                                    from fishing_stats import FishingSessionTracker
 
-                                        assist_fishing_tracker = FishingSessionTracker(
-                                            "assist",
-                                            record_harvest=True,
-                                        )
-                                    assist_fishing_tracker.record_catch(
-                                        caught_name,
-                                        is_new=(result.outcome == "new_catch"),
-                                        red_pauses=result.red_events,
+                                    assist_fishing_tracker = FishingSessionTracker(
+                                        "assist",
+                                        record_harvest=True,
+                                    )
+                                assist_fishing_tracker.record_catch(
+                                    caught_name,
+                                    is_new=(result.outcome == "new_catch"),
+                                    red_pauses=result.red_events,
+                                    casts=reels,
+                                    timeouts=assist_fishing_timeouts,
+                                    meta={"background_reels": assist_bg_reels},
+                                )
+                            elif result.outcome in ("timeout", "focus_lost"):
+                                assist_fishing_timeouts += 1
+                                if assist_fishing_tracker is not None:
+                                    assist_fishing_tracker.sync(
                                         casts=reels,
                                         timeouts=assist_fishing_timeouts,
                                         meta={"background_reels": assist_bg_reels},
                                     )
-                                elif result.outcome in ("timeout", "focus_lost"):
-                                    assist_fishing_timeouts += 1
-                                    if assist_fishing_tracker is not None:
-                                        assist_fishing_tracker.sync(
-                                            casts=reels,
-                                            timeouts=assist_fishing_timeouts,
-                                            meta={"background_reels": assist_bg_reels},
-                                        )
-                                name_tag = f"{caught_name}，" if caught_name else ""
-                                bg_tag = "，后台收线" if result.used_background else ""
-                                self.log(
-                                    f"自动提竿第 {reels} 次完成（{name_tag}状态：{result.outcome}，红线控线 {result.red_events} 次{bg_tag}）。",
-                                    detail=True,
-                                )
+                            name_tag = f"{caught_name}，" if caught_name else ""
+                            bg_tag = "，后台收线" if result.used_background else ""
+                            self.log(
+                                f"自动提竿第 {reels} 次完成（{name_tag}状态：{result.outcome}，红线控线 {result.red_events} 次{bg_tag}）。",
+                                detail=True,
+                            )
                     schedule.checked("fishing", wall_time.monotonic(), acted=fishing_acted)
 
                 if "pickup" in due:

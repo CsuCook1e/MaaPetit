@@ -28,8 +28,8 @@ Welcome to MaaPetit! Daily reward claims, 3D auto-navigation, multi-scenario aut
 ### System Requirements
 
 - **OS**: Windows 10 / 11 (x64)
-- **Game Client**: *Petit Planet* (《星布谷地》) PC client (supports CN and global window detection; note that default OCR templates currently target Simplified Chinese 16:9 UI)
-- **Display Settings**: **16:9 Windowed mode** (`1920×1080` or `1280×720` recommended). Disable HDR and third-party GPU filters or overlay hooks so fish shadows, red dots, and HUD icons stay accurate.
+- **Game Client**: *Petit Planet* (《星布谷地》) PC client (supports CN and global window detection; note that default OCR templates currently target the Simplified Chinese game UI)
+- **Display Settings**: Use **16:9 Windowed** (default, `1920×1080` or `1280×720` recommended) or **16:10 Fullscreen** (for example, `2560×1600`). Disable HDR, GPU filters, and overlays to keep fish shadows, red dots, and HUD icons recognizable.
 - **Permissions**: If the game runs as Administrator, launch `MaaPetit.exe` as Administrator as well.
 
 ### First-Time Setup
@@ -38,7 +38,7 @@ Welcome to MaaPetit! Daily reward claims, 3D auto-navigation, multi-scenario aut
 2. Extract the entire archive into a dedicated folder (do not double-click inside the zip viewer or place it under a protected system directory), then run `MaaPetit.exe`.
 3. Read and confirm the first-run notice to enter the main window.
 4. To switch the UI language, open **Settings → Appearance → Language** in the top-right corner.
-5. If you changed any in-game shortcuts (Phone, Map, Backpack, Interact, or Tool Ring), open **Settings → Task Settings → Game Keybinds & Dialogue Assist** to match them.
+5. Select the profile that matches your game under **Settings → Task Settings → Runtime Behavior → Game Display Profile**. Match any customized in-game shortcuts under **Game Keybinds & Dialogue Assist**.
 6. Check the tasks you want to run, make sure the game is on an interactive screen, and click **Start Tasks** in the bottom-right corner.
 
 ![First-run notice dialog](images/first-run-notice.png)
@@ -230,7 +230,7 @@ Click the gear icon in the top-right corner to open **Settings**:
 - If you rebound in-game keys (especially Interact, Phone, or Tool Ring), sync them under **Settings → Task Settings → Game Keybinds & Dialogue Assist**.
 
 **Q: Coastal Patrol Fishing walks past fish shadows without casting, or casts into empty water frequently.**
-- Ensure the game uses **16:9 Windowed mode** with **HDR, GPU filters (e.g., NVIDIA Game Filter), and overlays disabled**, and zoom the camera out slightly.
+- Match the current game display in **Task Settings → Runtime Behavior → Game Display Profile**. Disable HDR, GPU filters (such as NVIDIA Game Filter), and overlays, then zoom the camera out slightly.
 - Use **Spot Auto-Fishing** for freshwater rivers/ponds and **Bazaar Bridge Fishing** for the Galactic Bazaar canal instead of Coastal Patrol.
 
 **Q: Auto-fishing says food ran out or doesn't eat at 0 stamina.**

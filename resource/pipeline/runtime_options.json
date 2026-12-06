@@ -6,5 +6,13 @@
     "custom_action_param": {
       "mode": "pause"
     }
+  },
+  "MaaPetit_DisplayProfile": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.feature_settings",
+    "custom_action_param": {
+      "profile": "Windowed16x9"
+    }
   }
 }

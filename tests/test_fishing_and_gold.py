@@ -166,7 +166,7 @@ class TestFishingHarvestAndRodEquip(unittest.TestCase):
         if not vision.rod_action_ready:
             self.skipTest("rod action template missing")
 
-        mask = vision._rod_action_mask
+        mask = vision._load_gray("rod_action_icon.png")
         assert mask is not None
         th, tw = mask.shape[:2]
 

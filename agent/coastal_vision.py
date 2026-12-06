@@ -2457,7 +2457,11 @@ class CoastalVision:
             return None
         return np.ascontiguousarray(raw)
 
-    def _load_templates(self) -> None:
+    def _load_templates(self, vertical_scale: float = 1.0) -> None:
+        self._template_vertical_scale = vertical_scale
+        self._last_bobber_scale = None
+        self._bobber_templates.clear()
+        self._bobber_templates_half.clear()
         for name, filename in (
             ("miss", "cast_bobber_miss.png"),
             ("hit", "cast_bobber_hit.png"),
@@ -2468,11 +2472,11 @@ class CoastalVision:
             th, tw = base.shape[:2]
             for scale in _BOBBER_SCALES:
                 sw = max(8, int(round(tw * scale)))
-                sh = max(8, int(round(th * scale)))
-                if abs(scale - 1.0) < 1e-6:
+                sh = max(8, int(round(th * scale * vertical_scale)))
+                if (sw, sh) == (tw, th):
                     scaled = base
                 else:
-                    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+                    interp = cv2.INTER_AREA if sw <= tw and sh <= th else cv2.INTER_CUBIC
                     scaled = cv2.resize(base, (sw, sh), interpolation=interp)
                 scaled_c = np.ascontiguousarray(scaled)
                 self._bobber_templates.append((name, scale, scaled_c))
@@ -2536,7 +2540,9 @@ class CoastalVision:
         rh, rw = hsv_roi.shape[:2]
         lx = cx - ox
         ly = cy - oy
-        ry_center_l = ly + int(round(8.0 * scale))
+        vertical_scale = self._template_vertical_scale
+        y_offset = int(round(8.0 * scale * vertical_scale))
+        ry_center_l = ly + y_offset
         v = hsv_roi[:, :, 2].astype(np.float32)
         s = hsv_roi[:, :, 1].astype(np.float32)
         ring_map = np.clip(v - 0.35 * s, 0.0, 255.0)
@@ -2549,7 +2555,8 @@ class CoastalVision:
         for rx in range(rx_lo, rx_hi, 2):
             x2 = np.clip(np.round(lx + (rx + dr_vec) * cos_row).astype(np.intp), 0, rw - 1)
             xi = np.clip(np.round(lx + rx * 0.72 * _ELLIPSE_COS).astype(np.intp), 0, rw - 1)
-            for aspect in (0.48, 0.56, 0.64, 0.72, 0.80):
+            for base_aspect in (0.48, 0.56, 0.64, 0.72, 0.80):
+                aspect = base_aspect * vertical_scale
                 ry = rx * aspect
                 y2 = np.clip(
                     np.round(ry_center_l + (ry + dr_vec * aspect) * sin_row).astype(np.intp),
@@ -2580,12 +2587,12 @@ class CoastalVision:
             tr = int(best_ring["tr"])
             cov = float(best_ring["cov72"])
             p50 = float(best_ring["p50"])
-            is_hit = (cov >= 0.82 and tr <= 10) or (tr <= 10 and ib >= 170 and p50 >= 65.0)
+            is_hit = (cov >= 0.82 and tr <= 10) or (tr <= 10 and ib >= 170 * vertical_scale and p50 >= 65.0)
             self._last_bobber_scale = scale
             return CastReticle(
                 state="hit" if is_hit else "miss",
                 cx=cx,
-                cy=cy + int(round(8.0 * scale)),
+                cy=cy + y_offset,
                 score=score,
                 coverage=cov,
                 transitions=tr,
@@ -2598,8 +2605,11 @@ class CoastalVision:
         bgr: np.ndarray,
         *,
         hint_xy: tuple[int, int] | None = None,
+        vertical_scale: float = 1.0,
     ) -> CastReticle | None:
-        """Locate the held-LMB fishing cast reticle and classify `"hit"`, `"miss"`, or `"red"`."""
+        """Locate and classify the fishing cast reticle."""
+        if vertical_scale != self._template_vertical_scale:
+            self._load_templates(vertical_scale)
         h, w = bgr.shape[:2]
         hud = build_hud_mask(h, w)
 
@@ -2687,21 +2697,21 @@ class CoastalVision:
             & (hsv[:, :, 2] >= 150)
         ).astype(np.uint8) * 255
         red[hud > 0] = 0
-        if int(cv2.countNonZero(red)) < 180:
+        if int(cv2.countNonZero(red)) < 180 * vertical_scale:
             return None
         dil_r = cv2.dilate(red, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
         num_r, _, stats_r, _ = cv2.connectedComponentsWithStats(dil_r)
         for lbl in range(1, num_r):
             x, y, bw, bh, _ = stats_r[lbl]
-            if not (42 <= bw <= 130 and 32 <= bh <= 115):
+            if not (42 <= bw <= 130 and 32 <= bh / vertical_scale <= 115):
                 continue
-            aspect = bw / max(1, bh)
+            aspect = bw * vertical_scale / max(1, bh)
             if not (0.85 <= aspect <= 1.55):
                 continue
             sub = red[y : y + bh, x : x + bw]
             px = int(cv2.countNonZero(sub))
             fill_ratio = px / float(bw * bh)
-            if not (180 <= px <= 2200 and 0.08 <= fill_ratio <= 0.42):
+            if not (180 * vertical_scale <= px <= 2200 * vertical_scale and 0.08 <= fill_ratio <= 0.42):
                 continue
             rcx = x + bw / 2.0
             rcy = y + bh / 2.0
@@ -2729,6 +2739,20 @@ class CoastalVision:
                     inner_bright=px,
                 )
         return None
+
+
+def detect_runtime_reticle(
+    coastal: CoastalVision, runtime, frame: np.ndarray, *, hint_xy: tuple[int, int] | None = None,
+) -> CastReticle | None:
+    scale = getattr(runtime, "capture_vertical_scale", 1.0)
+    if scale != 1.0:
+        return coastal.detect_cast_reticle(frame, hint_xy=hint_xy, vertical_scale=scale)
+    if hint_xy is not None:
+        try:
+            return coastal.detect_cast_reticle(frame, hint_xy=hint_xy)
+        except TypeError:
+            pass
+    return coastal.detect_cast_reticle(frame)
 
 
 def aim_and_cast_reticle(
@@ -2837,14 +2861,11 @@ def aim_and_cast_reticle(
     first_live_snap = True
     live_fish_synced = False
     last_frame = runtime.capture()
+    vertical_scale = getattr(runtime, "capture_vertical_scale", 1.0)
+    gain_y /= vertical_scale
 
     def _detect_reticle(img: np.ndarray, hint: tuple[int, int] | None = None) -> CastReticle | None:
-        if hint is not None:
-            try:
-                return coastal.detect_cast_reticle(img, hint_xy=hint)
-            except TypeError:
-                pass
-        return coastal.detect_cast_reticle(img)
+        return detect_runtime_reticle(coastal, runtime, img, hint_xy=hint)
 
     set_left_hold(adapter, True, allow_background=False)
     try:
@@ -2929,7 +2950,7 @@ def aim_and_cast_reticle(
                     gain_calibrated = True
                     if tracker is not None:
                         tracker.reticle_gain_x = round(max(0.5, min(10.0, gain_x)), 4)
-                        tracker.reticle_gain_y = round(max(0.5, min(10.0, gain_y)), 4)
+                        tracker.reticle_gain_y = round(max(0.5, min(10.0, gain_y * vertical_scale)), 4)
 
             # Fast real-time solid-ring lock-on BEFORE running fish shadow detection so a
             # confirmed solid ring releases immediately instead of waiting ~200 ms or drifting
@@ -3320,7 +3341,7 @@ def aim_and_cast_reticle(
                     sweep_step += 1
                     scale = max(0.5, min(1.8, gain_x / 3.5))
                     dx = int(max(-520, min(520, round(base_dx * scale))))
-                    dy = int(max(-260, min(260, round(base_dy * scale))))
+                    dy = int(max(-260, min(260, round(base_dy * scale / vertical_scale))))
             else:
                 assert target_x is not None and target_y is not None
                 aim_x = target_x + lead_x
@@ -3464,7 +3485,7 @@ def aim_and_cast_reticle(
                         runtime.sleep(0.07)
                         chk = runtime.capture()
                         last_frame = chk
-                        r_chk = coastal.detect_cast_reticle(chk)
+                        r_chk = _detect_reticle(chk)
                         if _accept_cancel_pull_hit(r_chk):
                             assert r_chk is not None
                             drop_xy = (r_chk.cx, r_chk.cy)
@@ -3505,7 +3526,7 @@ def aim_and_cast_reticle(
                         runtime.sleep(0.065)
                         chk = runtime.capture()
                         last_frame = chk
-                        r_chk = coastal.detect_cast_reticle(chk)
+                        r_chk = _detect_reticle(chk)
                         r_hint = r_chk
                         if _accept_cancel_pull_hit(r_chk):
                             assert r_chk is not None
@@ -3527,7 +3548,7 @@ def aim_and_cast_reticle(
                 # Stationary fallback: if sweep ended on dry land (`red`), nudge back onto water before release.
                 chk = runtime.capture()
                 last_frame = chk
-                r_chk = coastal.detect_cast_reticle(chk)
+                r_chk = _detect_reticle(chk)
                 if r_chk is not None and r_chk.state == "hit":
                     hit_cast = True
                     drop_xy = (r_chk.cx, r_chk.cy)
@@ -3547,7 +3568,7 @@ def aim_and_cast_reticle(
                         runtime.sleep(0.07)
                         chk = runtime.capture()
                         last_frame = chk
-                        r_chk = coastal.detect_cast_reticle(chk)
+                        r_chk = _detect_reticle(chk)
                         if r_chk is None or r_chk.state in ("hit", "miss"):
                             if r_chk is not None:
                                 drop_xy = (r_chk.cx, r_chk.cy)

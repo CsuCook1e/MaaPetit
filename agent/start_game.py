@@ -429,7 +429,14 @@ def prepare_game(timeout, record):
     from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
     from maa.resource import Resource
     from maa.tasker import Tasker
+    from client_config import mxu_config
+    from game_view import DISPLAY_PROFILE_NODE, DisplayProfile
     from registration import local_registration
+
+    config = mxu_config(ROOT) or {}
+    option = (config.get("globalOptionValues") or {}).get("GameDisplayProfile") or {}
+    profile = (DisplayProfile.FULLSCREEN if option.get("caseName") == DisplayProfile.FULLSCREEN
+               else DisplayProfile.WINDOWED)
 
     Library.open(ROOT / "maafw")
     Tasker.set_log_dir(str(ROOT / "logs/startup/framework"))
@@ -486,6 +493,7 @@ def prepare_game(timeout, record):
         save_record(record)
         try:
             result = tasker.post_task("MaaPetit_StartGame", {
+                DISPLAY_PROFILE_NODE: {"custom_action_param": {"profile": profile}},
                 "MaaPetit_StartGame": {"custom_action_param": {
                     "timeout": min(900, int(remaining)), "bootstrap": True,
                     "allow_restart": restarts < 3,

@@ -177,8 +177,11 @@ def agent_recognition(name):
                             argv.image = captured.get()
                         generation = session.generation if session else 0
                         if session and argv.image is not None and argv.image.size:
-                            session.evidence.remember_frame(argv.image, generation)
-                            session.validate_frame(argv.image)
+                            image = session.validate_frame(argv.image).normalize(argv.image)
+                            session.evidence.remember_frame(image, generation)
+                            if image is not argv.image:
+                                argv = copy(argv)
+                                argv.image = image
                         try:
                             result = analyze(self, context, argv)
                         except TaskStopped:

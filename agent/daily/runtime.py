@@ -8,7 +8,7 @@ from typing import Iterable, Sequence
 
 from diagnostics import FailureEvidence
 from game_keys import DEFAULTS, GameKeys, parse_key
-from game_view import require_game_frame
+from game_view import DisplayProfile, GameViewport, REFERENCE_VIEWPORT, display_profile, require_game_frame
 from message_log import write_message
 from navigation.controller import ForegroundInput, scroll_controller, swipe_controller
 from task_control import active_session, task_time
@@ -85,14 +85,15 @@ def _extract_ocr_hits(detail) -> list[OCRHit]:
     return hits
 
 
-def _clamp_point(x: int, y: int) -> tuple[int, int]:
-    return (max(0, min(1279, int(x))), max(0, min(719, int(y))))
-
-
 class Runtime:
+    display_profile = DisplayProfile.WINDOWED
+    frame_viewport: GameViewport | None = None
+    _viewport_generation: int | None = None
+
     def __init__(self, context, *, allow_background: bool = False):
         self.context = context
         session = active_session()
+        self.display_profile = session.display_profile if session else display_profile(context)
         bg_setting = bool(session.background_mode()) if session is not None else False
         self.allow_background = bool(allow_background and bg_setting)
         if session is not None:
@@ -158,28 +159,52 @@ class Runtime:
         if session is not None:
             session._allow_background = self.allow_background
             session.wait(allow_background=self.allow_background)
+        self.frame_viewport = None
         t0 = _wall_time.perf_counter()
         job = self.controller.post_screencap()
         job.wait()
-        frame = self.controller.cached_image
+        frame = self.controller.cached_image if job.succeeded else None
         elapsed_ms = (_wall_time.perf_counter() - t0) * 1000.0
         if session is not None and stop_on_bad_frame:
-            session.validate_frame(frame)
-            session.evidence.remember_frame(frame, session.generation)
+            viewport = session.validate_frame(frame)
         else:
-            require_game_frame(frame)
-            if session is not None:
-                session.evidence.remember_frame(frame, session.generation)
-        fwh = (int(frame.shape[1]), int(frame.shape[0])) if frame is not None and getattr(frame, "ndim", 0) >= 2 else None
-        record_perf_sample("capture", elapsed_ms, frame_wh=fwh)
-        return frame
+            viewport = require_game_frame(frame, self.display_profile)
+        normalized = viewport.normalize(frame)
+        generation = session.generation if session is not None else None
+        if session is not None:
+            session.evidence.remember_frame(normalized, generation)
+        self.frame_viewport = viewport
+        self._viewport_generation = generation
+        record_perf_sample("capture", elapsed_ms, frame_wh=viewport.frame_size)
+        return normalized
+
+    @property
+    def capture_vertical_scale(self) -> float:
+        return self.frame_viewport.vertical_scale if self.frame_viewport is not None else 1.0
+
+    def _input_viewport(self) -> GameViewport:
+        if self.display_profile == DisplayProfile.WINDOWED:
+            return REFERENCE_VIEWPORT
+        session = active_session()
+        if self.frame_viewport is None or (session is not None and self._viewport_generation != session.generation):
+            self.capture()
+        assert self.frame_viewport is not None
+        return self.frame_viewport
+
+    def move(self, x: int, y: int) -> bool:
+        self._foreground_guard(require_foreground=True)
+        cx, cy = self._input_viewport().to_capture(x, y)
+        return bool(self.controller.post_touch_move(cx, cy).wait().succeeded)
 
     def click(self, x: int, y: int, *, post_delay: float = 0.45, hold_alt: bool = False) -> bool:
         self._foreground_guard()
-        cx, cy = _clamp_point(x, y)
+        viewport = self._input_viewport()
+        cx, cy = viewport.to_capture(x, y)
         if self._use_background_input():
             succeeded = bool(
-                self._foreground_input().click_window_pos(cx, cy, with_cursor_pos=True, hold_alt=hold_alt)
+                self._foreground_input().click_window_pos(
+                    cx, cy, with_cursor_pos=True, hold_alt=hold_alt, ref_size=viewport.frame_size,
+                )
             )
         elif (
             hold_alt
@@ -238,8 +263,9 @@ class Runtime:
         post_delay: float = 0.35,
     ) -> bool:
         self._foreground_guard()
-        sx1, sy1 = _clamp_point(x1, y1)
-        sx2, sy2 = _clamp_point(x2, y2)
+        viewport = self._input_viewport()
+        sx1, sy1 = viewport.to_capture(x1, y1)
+        sx2, sy2 = viewport.to_capture(x2, y2)
         if self._use_background_input():
             succeeded = bool(
                 self._foreground_input().swipe_window_pos(
@@ -247,6 +273,7 @@ class Runtime:
                     (sx2, sy2),
                     duration_ms=max(80, int(duration_ms)),
                     end_hold_ms=max(0, int(end_hold_ms)),
+                    ref_size=viewport.frame_size,
                 )
             )
         else:
@@ -284,7 +311,8 @@ class Runtime:
         post_delay: float = 0.25,
     ) -> bool:
         self._foreground_guard()
-        sx, sy = _clamp_point(x, y)
+        viewport = self._input_viewport()
+        sx, sy = viewport.to_capture(x, y)
         if self._use_background_input():
             succeeded = bool(
                 self._foreground_input().scroll_window_pos(
@@ -294,6 +322,7 @@ class Runtime:
                     int(dy),
                     steps=max(1, int(steps)),
                     step_interval=float(step_interval),
+                    ref_size=viewport.frame_size,
                 )
             )
         else:

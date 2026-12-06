@@ -279,10 +279,14 @@ RED_LINE_ROI = (80, 100, 1120, 480)
 BITE_SCALES = (0.72, 0.80, 0.88, 0.96, 1.00, 1.08, 1.18, 1.30)
 BITE_CC_THRESHOLD = 0.78
 BITE_SQ_THRESHOLD = 0.70
+ASSIST_DIM_ROD_BITE_CC_THRESHOLD = 0.90
+ASSIST_DIM_ROD_BITE_SQ_THRESHOLD = 0.92
 
 TOOL_TAB_CC_THRESHOLD = 0.75
 TOOL_TAB_SQ_THRESHOLD = 0.75
 ROD_ACTION_CC_THRESHOLD = 0.62
+FULLSCREEN_ROD_SCALES = (1.0, 0.95, 0.90, 0.85)
+ASSIST_DIM_ROD_MIN_BRIGHTNESS = 170
 WHEEL_ROD_CC_THRESHOLD = 0.62
 VK_TAB = 0x09
 
@@ -428,13 +432,14 @@ class RoundLineLock:
 class FishingVision:
     """Fast local OpenCV detectors for 《星布谷地》 fishing cues (1280x720)."""
 
-    def __init__(self, image_root: Path = RESOURCE / "image" / "fishing"):
+    def __init__(self, image_root: Path = RESOURCE / "image" / "fishing", *, fullscreen: bool = False):
+        self._fullscreen = fullscreen
         self._image_root = image_root
         self._bite_templates: list[tuple[float, np.ndarray]] = []
         self._bite_templates_half: list[tuple[float, np.ndarray]] = []
         self._max_bite_dim: int = 32
         self._tool_tab: np.ndarray | None = None
-        self._rod_action_mask: np.ndarray | None = None
+        self._rod_action_templates: list[np.ndarray] = []
         self._wheel_rod_mask: np.ndarray | None = None
         self._load_templates()
 
@@ -476,7 +481,14 @@ class FishingVision:
             if max_dim > 0:
                 self._max_bite_dim = max_dim
         self._tool_tab = self._load_bgr("tool_tab.png")
-        self._rod_action_mask = self._load_gray("rod_action_icon.png")
+        rod_action = self._load_gray("rod_action_icon.png")
+        if rod_action is not None:
+            scales = FULLSCREEN_ROD_SCALES if self._fullscreen else (1.0,)
+            self._rod_action_templates = [
+                rod_action if scale == 1.0 else
+                cv2.resize(rod_action, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                for scale in scales
+            ]
         self._wheel_rod_mask = self._load_gray("wheel_rod_icon.png")
 
     @property
@@ -489,7 +501,7 @@ class FishingVision:
 
     @property
     def rod_action_ready(self) -> bool:
-        return self._rod_action_mask is not None
+        return bool(self._rod_action_templates)
 
     def _match_bite_in_crop(
         self,
@@ -669,20 +681,26 @@ class FishingVision:
         frame: np.ndarray,
         *,
         roi: tuple[int, int, int, int] = ROD_ACTION_ROI,
+        min_brightness: int = 195,
     ) -> float:
         """Match the skin-independent bottom-right white fishing-rod action silhouette."""
-        if self._rod_action_mask is None:
+        if not self._rod_action_templates:
             return 0.0
         rx, ry, rw, rh = roi
         crop = frame[ry : ry + rh, rx : rx + rw]
-        th, tw = self._rod_action_mask.shape[:2]
-        if crop.shape[0] < th or crop.shape[1] < tw:
+        if not crop.size:
             return 0.0
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        white_mask = ((hsv[:, :, 2] >= 195) & (hsv[:, :, 1] <= 60)).astype(np.uint8) * 255
+        white_mask = ((hsv[:, :, 2] >= min_brightness) & (hsv[:, :, 1] <= 60)).astype(np.uint8) * 255
         if int(np.count_nonzero(white_mask)) < 80:
             return 0.0
-        return float(cv2.matchTemplate(white_mask, self._rod_action_mask, cv2.TM_CCOEFF_NORMED).max())
+        h, w = white_mask.shape
+        return max(
+            (float(cv2.matchTemplate(white_mask, template, cv2.TM_CCOEFF_NORMED).max())
+             for template in self._rod_action_templates
+             if template.shape[0] <= h and template.shape[1] <= w),
+            default=0.0,
+        )
 
     def is_fishing_rod_equipped(self, frame: np.ndarray) -> bool:
         """Return True when the bottom-right HUD shows the fishing rod as the idle active tool."""
@@ -697,6 +715,27 @@ class FishingVision:
         if self.tool_tab_ready and self.is_tool_visible(frame):
             return False
         return self.rod_action_score(frame, roi=ROD_ACTION_ACTIVE_ROI) >= ROD_ACTION_CC_THRESHOLD
+
+    def detect_assist_bite(self, frame: np.ndarray, *, tab_visible: bool | None = None) -> BiteHit | None:
+        """Confirm a resident reel cue, including a dim full-screen fishing HUD."""
+        if tab_visible is None:
+            tab_visible = self.is_tool_visible(frame)
+        if tab_visible:
+            return None
+        if not self.rod_action_ready or self.rod_action_score(frame, roi=ROD_ACTION_ACTIVE_ROI) >= ROD_ACTION_CC_THRESHOLD:
+            return self.detect_bite(frame)
+        if not self._fullscreen or self.is_fishing_rod_equipped(frame):
+            return None
+        dim_score = self.rod_action_score(
+            frame, roi=ROD_ACTION_ACTIVE_ROI, min_brightness=ASSIST_DIM_ROD_MIN_BRIGHTNESS,
+        )
+        if dim_score < ROD_ACTION_CC_THRESHOLD:
+            return None
+        bite = self.detect_bite(frame)
+        if (bite is not None and bite.cc_score >= ASSIST_DIM_ROD_BITE_CC_THRESHOLD
+                and bite.sq_score >= ASSIST_DIM_ROD_BITE_SQ_THRESHOLD):
+            return bite
+        return None
 
     def find_wheel_rod_slot(self, frame: np.ndarray) -> tuple[int, int] | None:
         """Locate the fishing rod icon inside an open Tab radial tool wheel (1280x720)."""
@@ -1686,7 +1725,7 @@ def ensure_fishing_rod_equipped(
                 slot_xy = detected_slot
 
             vx = int(slot_xy[0] - WHEEL_CENTER_XY[0])
-            vy = int(slot_xy[1] - WHEEL_CENTER_XY[1])
+            vy = round((slot_xy[1] - WHEEL_CENTER_XY[1]) / getattr(runtime, "capture_vertical_scale", 1.0))
             relative_camera(runtime.controller, vx, vy)
             runtime.sleep(0.15)
             sel_frame = runtime.capture()
@@ -1696,7 +1735,7 @@ def ensure_fishing_rod_equipped(
                 runtime.sleep(0.12)
                 sel_frame = runtime.capture()
             if not _rod_highlighted(sel_frame, slot_xy):
-                runtime.controller.post_move(int(slot_xy[0]), int(slot_xy[1])).wait()
+                runtime.move(*slot_xy)
                 runtime.sleep(0.14)
         finally:
             if tab_held:

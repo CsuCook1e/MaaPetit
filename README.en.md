@@ -27,11 +27,11 @@ Powered by [MaaFramework](https://github.com/MaaXYZ/MaaFramework) & [MXU](https:
 
 Go to [Releases](https://github.com/architect9331/MaaPetit/releases) and download the **Windows x64 full package** (`MaaPetit-v*-win-x86_64.zip`). Extract the entire archive into a standalone folder without restricted system permissions, then launch `MaaPetit.exe`.
 
-> **Note:** Do **not** extract an incremental `.patch.zip` package directly as a fresh install—always download `MaaPetit-v*-win-x86_64.zip` for first-time setup. To switch the desktop client UI to English, open **Settings (gear icon, top-right) → Appearance → Language → English** (full English UI shipped in `v0.1.11`+; OCR templates currently default to Simplified Chinese 16:9).
+> **Note:** Do **not** extract an incremental `.patch.zip` package directly as a fresh install—always download `MaaPetit-v*-win-x86_64.zip` for first-time setup. To switch the desktop client UI to English, open **Settings (gear icon, top-right) → Appearance → Language → English** (full English UI shipped in `v0.1.11`+; recognition templates currently target the Simplified Chinese game UI).
 
 [Already have a MirrorChyan CDK? Fast download via MirrorChyan →](https://mirrorchyan.com/zh/projects?rid=MaaPetit&source=maapetit_readme)
 
-For first-time setup, see [Quick Start](docs/manual.en.md#quick-start) to verify your 16:9 windowed display settings, keybinds, and task presets. The client supports online incremental updates via MirrorChyan and GitHub (including custom mirrors).
+For first-time setup, see [Quick Start](docs/manual.en.md#quick-start) to select a display profile (16:9 Windowed or 16:10 Fullscreen) and verify keybinds and task presets. The client supports online incremental updates via MirrorChyan and GitHub (including custom mirrors).
 
 ## Features at a Glance
 

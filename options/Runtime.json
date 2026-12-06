@@ -1,13 +1,15 @@
 {
   "global_option": [
-    "FocusLostBehavior"
+    "FocusLostBehavior",
+    "GameDisplayProfile"
   ],
   "setting": [
     {
       "name": "runtime_behavior",
       "label": "$setting.runtime_behavior.label",
       "option": [
-        "FocusLostBehavior"
+        "FocusLostBehavior",
+        "GameDisplayProfile"
       ],
       "default_expand": true
     }
@@ -48,6 +50,36 @@
             "MaaPetit_FocusLost": {
               "custom_action_param": {
                 "mode": "background"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "GameDisplayProfile": {
+      "type": "select",
+      "label": "$option.GameDisplayProfile.label",
+      "description": "$option.GameDisplayProfile.description",
+      "default_case": "Windowed16x9",
+      "cases": [
+        {
+          "name": "Windowed16x9",
+          "label": "$option.GameDisplayProfile.case.Windowed16x9",
+          "pipeline_override": {
+            "MaaPetit_DisplayProfile": {
+              "custom_action_param": {
+                "profile": "Windowed16x9"
+              }
+            }
+          }
+        },
+        {
+          "name": "Fullscreen16x10",
+          "label": "$option.GameDisplayProfile.case.Fullscreen16x10",
+          "pipeline_override": {
+            "MaaPetit_DisplayProfile": {
+              "custom_action_param": {
+                "profile": "Fullscreen16x10"
               }
             }
           }

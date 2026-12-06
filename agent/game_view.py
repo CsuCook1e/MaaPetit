@@ -1,23 +1,95 @@
 """Shared capture geometry for game recognition and input coordinates."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+from enum import StrEnum
+
+import cv2
+import numpy as np
+
+from client_config import node_action_params
 from navigation.models import NavigationError
+
+
+DISPLAY_PROFILE_NODE = "MaaPetit_DisplayProfile"
+REFERENCE_SIZE = (1280, 720)
+
+
+class DisplayProfile(StrEnum):
+    WINDOWED = "Windowed16x9"
+    FULLSCREEN = "Fullscreen16x10"
 
 
 class GameFrameSizeError(NavigationError):
     pass
 
 
-ALLOWED_FRAME_SIZES: set[tuple[int, int]] = {(1280, 720)}
+def display_profile(context) -> DisplayProfile:
+    if not hasattr(context, "get_node_data"):
+        return DisplayProfile.WINDOWED
+    value = node_action_params(context, DISPLAY_PROFILE_NODE).get("profile")
+    return DisplayProfile.FULLSCREEN if value == DisplayProfile.FULLSCREEN else DisplayProfile.WINDOWED
 
 
-def require_game_frame(frame):
+@dataclass(frozen=True)
+class GameViewport:
+    frame_size: tuple[int, int]
+    top: int
+    height: int
+
+    @property
+    def vertical_scale(self) -> float:
+        ref_width, ref_height = REFERENCE_SIZE
+        return ref_height * self.frame_size[0] / (ref_width * self.height)
+
+    def normalize(self, frame: np.ndarray) -> np.ndarray:
+        if self == REFERENCE_VIEWPORT:
+            return frame
+        content = frame[self.top:self.top + self.height]
+        shrink = self.frame_size[0] >= REFERENCE_SIZE[0] and self.height >= REFERENCE_SIZE[1]
+        return cv2.resize(content, REFERENCE_SIZE, interpolation=cv2.INTER_AREA if shrink else cv2.INTER_LINEAR)
+
+    def to_capture(self, x: int, y: int) -> tuple[int, int]:
+        ref_width, ref_height = REFERENCE_SIZE
+        width = self.frame_size[0]
+        x = min(ref_width - 1, max(0, int(x)))
+        y = min(ref_height - 1, max(0, int(y)))
+        return (min(width - 1, round(x * width / ref_width)),
+                self.top + min(self.height - 1, round(y * self.height / ref_height)))
+
+
+REFERENCE_VIEWPORT = GameViewport(REFERENCE_SIZE, 0, REFERENCE_SIZE[1])
+
+
+def _dark_bar(band: np.ndarray) -> bool:
+    height, width = band.shape[:2]
+    sample = band[::max(1, height // 8), ::max(1, width // 48), :3]
+    return np.count_nonzero(np.any(sample > 16, axis=2)) <= sample.shape[0] * sample.shape[1] // 100
+
+
+def require_game_frame(
+    frame: np.ndarray | None, profile: DisplayProfile = DisplayProfile.WINDOWED,
+) -> GameViewport:
     if frame is None or frame.size == 0:
         raise NavigationError("未获取到游戏画面。")
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        raise NavigationError("游戏截图的颜色格式无效。")
     height, width = frame.shape[:2]
-    if (width, height) not in ALLOWED_FRAME_SIZES:
-        ratio_hint = "（检测到 16:10 屏幕/窗口）" if width == 1152 and height == 720 else ""
-        raise GameFrameSizeError(
-            f"当前游戏截图为 {width}×{height}{ratio_hint}，识别与点击需要 1280×720 基准画面。"
-            "请在游戏设置中切换为 16:9 窗口分辨率（推荐 1920×1080 或 1280×720），"
-            "不要最大化拉伸为 16:10，确认窗口保持 16:9 后重新运行。")
+    size = (width, height)
+    if size == REFERENCE_SIZE:
+        return REFERENCE_VIEWPORT
+    is_fullscreen_ratio = width * 10 == height * 16
+    if profile == DisplayProfile.FULLSCREEN and is_fullscreen_ratio:
+        inner_height = round(width * 9 / 16)
+        top = (height - inner_height) // 2
+        bottom = top + inner_height
+        if top >= 2 and bottom + 1 < height and _dark_bar(frame[:top - 1]) and _dark_bar(frame[bottom + 1:]):
+            return GameViewport(size, top, inner_height)
+        return GameViewport(size, 0, height)
+    if is_fullscreen_ratio:
+        hint = "请在 MaaPetit 的设置 → 任务设置 → 运行行为 → 游戏画面配置中选择「16:10 全屏」。"
+    elif profile == DisplayProfile.FULLSCREEN:
+        hint = "请将游戏分辨率设为 16:10（例如 2560×1600）并选择全屏。"
+    else:
+        hint = "请将游戏设为 16:9 窗口模式（推荐 1920×1080 或 1280×720）。"
+    raise GameFrameSizeError(f"当前游戏截图为 {width}×{height}，与所选画面配置不符。{hint}")
