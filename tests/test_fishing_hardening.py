@@ -1,6 +1,7 @@
 """Focused offline regression tests for fishing input, popup, eat, beacon, and aim hardening."""
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -611,6 +612,273 @@ class TestInputEatAndCompetitionHardening(unittest.TestCase):
             self.assertIsNone(action._confirm_other_player_cast(rt, fv, np.zeros((10, 10, 3), dtype=np.uint8), side="near"))
         with patch.object(bf_mod, "detect_bazaar_other_player_cast", side_effect=[a, b_near]):
             self.assertEqual(action._confirm_other_player_cast(rt, fv, np.zeros((10, 10, 3), dtype=np.uint8), side="near"), b_near)
+
+
+class TestFishingStaminaRetry(unittest.TestCase):
+    def test_bazaar_retries_the_interrupted_fish_without_counting_a_miss(self) -> None:
+        first = FishShadow(640.0, 260.0, 500, 40.0, (620, 245, 40, 30), 130.0)
+        moved = FishShadow(665.0, 270.0, 490, 40.0, (645, 255, 40, 30), 140.0)
+        other = FishShadow(720.0, 310.0, 500, 60.0, (700, 295, 40, 30), 170.0, is_gold=True)
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        for failure in ("aim", "confirm", "bite"):
+            with self.subTest(failure=failure):
+                action = bf_mod.BazaarBridgeFishingAction()
+                attempts: list[FishShadow] = []
+                meals: list[bool] = []
+                tired = False
+                dialogue_open = False
+                now = 0.0
+                cast_started = 0.0
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def find_text(keywords, **_kwargs):
+                    toast_up = tired and (failure != "bite" or now - cast_started >= 1.9)
+                    return object() if toast_up and keywords == fv_mod.NO_STAMINA_KEYWORDS else None
+
+                def aim(*_args, initial_target, **_kwargs):
+                    nonlocal tired, cast_started
+                    attempts.append(initial_target)
+                    cast_started = now
+                    tired = len(attempts) == 1
+                    if tired and failure == "aim":
+                        return cv_mod.AimResult("stamina", frame)
+                    return cv_mod.AimResult("hit_cast", frame, (640, 260))
+
+                def eat(*_args, pre_eat_ready_fn, pre_eat_settle_s, **_kwargs):
+                    nonlocal tired, dialogue_open
+                    meals.append(True)
+                    tired = False
+                    self.assertEqual(pre_eat_settle_s, 0.12)
+                    dialogue_open = True
+                    self.assertFalse(pre_eat_ready_fn(frame))
+                    dialogue_open = False
+                    self.assertTrue(pre_eat_ready_fn(frame))
+                    return (True, 1, frame)
+
+                real_finish = action._finish_cast_and_reel
+
+                def finish(*args, **kwargs):
+                    if len(attempts) == 1:
+                        return real_finish(*args, **kwargs)
+                    return ("caught", None)
+
+                def detect(*_args, **_kwargs):
+                    return [other, moved] if meals else [first]
+
+                runtime = _make_stub_runtime(find_text_fn=find_text)
+                runtime.capture = lambda: frame
+                runtime.sleep = sleep
+                adapter = SimpleNamespace(check=lambda: None, release=lambda: None)
+                vision = SimpleNamespace(
+                    tool_tab_ready=True,
+                    is_tool_visible=lambda _frame: not tired or (failure == "bite" and now - cast_started >= 1.9),
+                    detect_bite=lambda _frame: None,
+                )
+                detector = SimpleNamespace(detect=lambda _frame: object() if dialogue_open else None)
+                food = SimpleNamespace(ready=False)
+                reticle = SimpleNamespace(reticle_ready=False)
+                sampler = SimpleNamespace(maybe_capture_lighting_shift=lambda _frame: None,
+                                          submit=lambda *_a, **_kw: None)
+                stats = Counter()
+
+                with (
+                    patch.object(bf_mod, "detect_bazaar_canal_fish", side_effect=detect),
+                    patch.object(bf_mod, "aim_and_cast_reticle", side_effect=aim),
+                    patch.object(bf_mod, "perform_safe_eat", side_effect=eat),
+                    patch.object(
+                        bf_mod, "retract_if_line_still_active", wraps=bf_mod.retract_if_line_still_active,
+                    ) as retract_guard,
+                    patch.object(bf_mod.task_time, "monotonic", side_effect=lambda: now),
+                    patch.object(action, "_finish_cast_and_reel", side_effect=finish),
+                    patch.object(action, "_pitch_to_top_down"),
+                ):
+                    outcome = action._fish_current_spot(
+                        runtime, adapter, reticle, vision, detector, food, sampler,
+                        side="north", spot_label="测试桥角", max_catches=1, catches=0, casts=0,
+                        bite_timeout=10.0, reel_timeout=10.0, auto_eat=True,
+                        record_harvest=False, avoid_competition=False,
+                        harvest_counts=Counter(), stats=stats,
+                    )
+
+                self.assertEqual(attempts, [first, moved])
+                self.assertEqual(meals, [True])
+                retract_guard.assert_called_once_with(
+                    runtime, adapter, vision, frame, retract_fn=bf_mod.retract_cast_and_wait,
+                )
+                self.assertEqual(outcome, ("stop", 1, 1, 1))
+                self.assertEqual(stats["misses"], 0)
+
+    def test_coastal_cast_wait_reports_exhaustion_separately_from_a_miss(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        now = 0.0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def find_text(keywords, **_kwargs):
+            return object() if now >= 1.9 and keywords == fv_mod.NO_STAMINA_KEYWORDS else None
+
+        runtime = _make_stub_runtime(find_text_fn=find_text)
+        runtime.capture = lambda: frame
+        runtime.sleep = sleep
+        vision = SimpleNamespace(
+            tool_tab_ready=True, is_tool_visible=lambda _frame: now >= 1.9, detect_bite=lambda _frame: None,
+        )
+        with patch.object(cf_mod.task_time, "monotonic", side_effect=lambda: now):
+            outcome, interruption = cf_mod.CoastalFishingAction()._finish_cast_and_reel(
+                runtime, SimpleNamespace(), vision, SimpleNamespace(detect=lambda _frame: None),
+                SimpleNamespace(ready=False), bite_timeout=10.0, reel_timeout=10.0,
+                record_harvest=False, harvest_counts=Counter(), cast_idx=1,
+            )
+        self.assertEqual(outcome, "stamina")
+        self.assertIs(interruption, frame)
+
+    def test_reacquiring_a_missing_fish_does_not_fall_back_to_an_unrelated_target(self) -> None:
+        original = FishShadow(640.0, 260.0, 500, 40.0, (620, 245, 40, 30), 130.0)
+        distant = FishShadow(850.0, 300.0, 500, 40.0, (830, 285, 40, 30), 230.0)
+        other_quality = FishShadow(650.0, 265.0, 500, 60.0, (630, 250, 40, 30), 140.0, is_gold=True)
+        runtime = _make_stub_runtime()
+        with patch.object(runtime, "capture", wraps=runtime.capture) as capture:
+            result = cv_mod.reacquire_nearby_fish(runtime, original, lambda _frame: [distant, other_quality])
+        self.assertIsNone(result)
+        self.assertEqual(capture.call_count, 3)
+
+
+class TestFishingRecastAfterRetraction(unittest.TestCase):
+    def test_bazaar_recasts_at_the_moved_fish_before_resuming_patrol(self) -> None:
+        first = FishShadow(495.0, 260.0, 500, 40.0, (475, 245, 40, 30), 180.0)
+        moved = FishShadow(700.0, 300.0, 490, 40.0, (680, 285, 40, 30), 156.0)
+        other = FishShadow(530.0, 270.0, 520, 64.0, (510, 255, 40, 30), 160.0, is_gold=True)
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        for reason in ("escape", "timeout", "repeated_timeout"):
+            with self.subTest(reason=reason):
+                action = bf_mod.BazaarBridgeFishingAction()
+                targets: list[FishShadow] = []
+                events = []
+                cast_active = False
+                retracted = False
+                elapsed = 0.0
+
+                def sleep(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+
+                def aim(*_args, initial_target, **_kwargs):
+                    nonlocal cast_active
+                    self.assertLess(len(targets), 2, "Only one in-place recast is allowed.")
+                    targets.append(initial_target)
+                    events.append("aim")
+                    cast_active = True
+                    return cv_mod.AimResult("hit_cast", frame, (495, 260))
+
+                def retract(*_args, **_kwargs):
+                    nonlocal cast_active, retracted
+                    events.append("retract")
+                    cast_active = False
+                    retracted = True
+                    return True
+
+                def detect(*_args, **_kwargs):
+                    if retracted:
+                        return [other, moved]
+                    return [moved] if cast_active else [first]
+
+                real_finish = action._finish_cast_and_reel
+
+                def finish(*args, **kwargs):
+                    if len(targets) == 1 or reason == "repeated_timeout":
+                        return real_finish(*args, **kwargs)
+                    return ("caught", None)
+
+                def resume_patrol(*_args, **_kwargs):
+                    events.append("pitch")
+                    if reason == "repeated_timeout":
+                        runtime.stopped = True
+
+                runtime = _make_stub_runtime()
+                runtime.capture = lambda: frame
+                runtime.sleep = sleep
+                adapter = SimpleNamespace(check=lambda: None)
+                vision = SimpleNamespace(
+                    tool_tab_ready=True,
+                    is_tool_visible=lambda _image: not cast_active,
+                    detect_bite=lambda _image: None,
+                )
+                sampler = SimpleNamespace(
+                    maybe_capture_lighting_shift=lambda _image: None,
+                    submit=lambda *_a, **_kw: None,
+                )
+                stats = Counter()
+                with (
+                    patch.object(bf_mod.task_time, "monotonic", side_effect=lambda: elapsed),
+                    patch.object(bf_mod, "aim_and_cast_reticle", side_effect=aim),
+                    patch.object(bf_mod, "detect_bazaar_canal_fish", side_effect=detect),
+                    patch.object(bf_mod, "segment_bazaar_canal", return_value=frame[:, :, 0]),
+                    patch.object(bf_mod, "detect_bazaar_bobber",
+                                 return_value=(495, 260) if reason == "escape" else None),
+                    patch.object(bf_mod, "retract_cast_and_wait", side_effect=retract),
+                    patch.object(action, "_finish_cast_and_reel", side_effect=finish),
+                    patch.object(action, "_pitch_to_top_down", side_effect=resume_patrol),
+                ):
+                    outcome = action._fish_current_spot(
+                        runtime, adapter, SimpleNamespace(reticle_ready=False), vision,
+                        SimpleNamespace(detect=lambda _image: None), SimpleNamespace(ready=False), sampler,
+                        side="north", spot_label="测试桥角", max_catches=1, catches=0, casts=0,
+                        bite_timeout=8.0, reel_timeout=15.0, auto_eat=True, record_harvest=False,
+                        avoid_competition=False, harvest_counts=Counter(), stats=stats,
+                    )
+
+                self.assertEqual(targets, [first, moved])
+                self.assertEqual(events[:3], ["aim", "retract", "aim"])
+                if reason == "repeated_timeout":
+                    self.assertEqual(events, ["aim", "retract", "aim", "retract", "pitch"])
+                    self.assertEqual(outcome, ("stopped", 0, 2, 0))
+                    self.assertEqual(stats["misses"], 2)
+                else:
+                    self.assertEqual(outcome, ("stop", 1, 2, 0))
+                    self.assertEqual(stats["escaped"], int(reason == "escape"))
+                    self.assertEqual(stats["misses"], int(reason == "timeout"))
+
+    def test_coastal_timeout_requires_visible_idle_hud_for_a_recast(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        for reverted, idle in ((True, True), (True, False), (False, False)):
+            with self.subTest(reverted=reverted, idle=idle):
+                now = 0.0
+                tool_visible = False
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def retract(*_args, **_kwargs):
+                    nonlocal tool_visible
+                    tool_visible = idle
+                    return reverted
+
+                runtime = _make_stub_runtime()
+                runtime.sleep = sleep
+                runtime.capture = lambda: frame
+                vision = SimpleNamespace(
+                    tool_tab_ready=True, is_tool_visible=lambda _frame: tool_visible, detect_bite=lambda _frame: None,
+                )
+                with (
+                    patch.object(cf_mod.task_time, "monotonic", side_effect=lambda: now),
+                    patch.object(cf_mod, "retract_cast_and_wait", side_effect=retract) as take_in_line,
+                ):
+                    outcome, retry_frame = cf_mod.CoastalFishingAction()._finish_cast_and_reel(
+                        runtime, SimpleNamespace(), vision, SimpleNamespace(detect=lambda _frame: None),
+                        SimpleNamespace(ready=False), bite_timeout=8.0, reel_timeout=15.0,
+                        record_harvest=False, harvest_counts=Counter(), cast_idx=1,
+                    )
+                take_in_line.assert_called_once()
+                self.assertEqual(outcome, "miss")
+                self.assertIs(retry_frame, frame if reverted and idle else None)
 
 
 if __name__ == "__main__":

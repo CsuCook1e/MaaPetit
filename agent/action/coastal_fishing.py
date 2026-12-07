@@ -44,6 +44,8 @@ from coastal_vision import (
     ShoreFeatures,
     aim_and_cast_reticle,
     detect_runtime_reticle,
+    RECAST_SEARCH_RADIUS_PX,
+    reacquire_nearby_fish,
     analyze_coastline,
     coastal_scene_motion,
     detect_fish_shadows,
@@ -426,7 +428,7 @@ class CoastalFishingAction(CustomAction):
             if callable(getattr(runtime, "find_text", None))
             else None
         )
-        ate_ok, _, _ = perform_safe_eat(
+        recovered, eaten, _ = perform_safe_eat(
             runtime,
             food_vision,
             ref_frame,
@@ -436,7 +438,9 @@ class CoastalFishingAction(CustomAction):
             pre_eat_ready_fn=make_pre_eat_ready_fn(fishing_vision, dialogue_detector=dialogue_detector),
             pre_eat_settle_s=0.12 if adapter is not None else 0.0,
         )
-        return (True, ate_ok, next_recoveries)
+        if not recovered and not runtime.stopped:
+            runtime.log("进食后未能确认体力恢复，海岸巡逻钓鱼安全停止。")
+        return (recovered, eaten > 0, next_recoveries)
 
     @staticmethod
     def _dismiss_stuck_map_overlay(runtime: Runtime, frame: np.ndarray | None) -> bool:
@@ -473,6 +477,10 @@ class CoastalFishingAction(CustomAction):
             relative_camera(runtime.controller, 0, dy_step)
             runtime.sleep(0.03)
         runtime.sleep(0.12)
+
+    @staticmethod
+    def _is_reachable_fish(fish: FishShadow) -> bool:
+        return 115.0 <= fish.cy <= 575.0 and fish.dist_to_player <= 535.0
 
     def _verify_fish_multi_angle(
         self,
@@ -527,7 +535,7 @@ class CoastalFishingAction(CustomAction):
                 [
                     f
                     for f in raw_f2
-                    if 115.0 <= f.cy <= 575.0 and f.dist_to_player <= 535.0
+                    if self._is_reachable_fish(f)
                 ],
                 target_quality=target_quality,
             )
@@ -549,22 +557,20 @@ class CoastalFishingAction(CustomAction):
         *,
         bite_timeout: float,
         reel_timeout: float,
-        auto_eat: bool,
         record_harvest: bool,
         harvest_counts: Counter[str],
         cast_idx: int,
         drop_xy: tuple[int, int] | None = None,
         tracker: CoastalAdaptiveTracker | None = None,
         detect_reticle=None,
-    ) -> tuple[str, int]:
+    ) -> tuple[str, np.ndarray | None]:
         """Confirm cast, wait for golden hook bite, reel in, and dismiss catch dialogue.
 
-        Returns `(outcome, eats_added)` where outcome is `"caught" | "miss" | "stop" | "stopped"`.
+        The optional frame shows a stamina interruption or the scene after a completed retraction.
         """
         self._last_catch_info: tuple[str | None, str | None, tuple[int, int, int] | None] = (None, None, None)
         self._last_catch_radiant = False
         self._last_catch_new = False
-        eats_added = 0
         # 1. Confirm cast entered fishing state (bottom-right Tab disappears).
         cast_confirm_deadline = task_time.monotonic() + 2.2
         cast_confirmed = not vision.tool_tab_ready
@@ -581,7 +587,7 @@ class CoastalFishingAction(CustomAction):
                 break
 
         if runtime.stopped:
-            return ("stopped", eats_added)
+            return ("stopped", None)
 
         if not exhausted_toast and not cast_confirmed:
             check_frame = runtime.capture()
@@ -589,22 +595,7 @@ class CoastalFishingAction(CustomAction):
                 exhausted_toast = True
 
         if exhausted_toast:
-            cont, ate_ok, _ = self._try_fallback_eat(
-                runtime,
-                food_vision,
-                check_frame,
-                auto_eat=auto_eat,
-                exhausted_recoveries=0,
-                reason="检测到角色没有力气无法抛竿",
-                fishing_vision=vision,
-                adapter=adapter,
-                dialogue_detector=detector,
-            )
-            if not cont:
-                return ("stop", eats_added)
-            if ate_ok:
-                eats_added += 1
-            return ("miss", eats_added)
+            return ("stamina", check_frame)
 
         if not cast_confirmed:
             if runtime.find_text(REJECT_CAST_KEYWORDS, roi=CENTER_TOAST_ROI, frame=check_frame) is not None:
@@ -612,7 +603,7 @@ class CoastalFishingAction(CustomAction):
             else:
                 runtime.log(f"第 {cast_idx} 次抛竿未确认入水，恢复巡逻。", detail=True)
             runtime.sleep(0.45)
-            return ("miss", eats_added)
+            return ("miss", None)
 
         # 2. Wait for golden hook bite icon (with early retract if target fish clearly swam away).
         bite_deadline = task_time.monotonic() + bite_timeout
@@ -681,34 +672,22 @@ class CoastalFishingAction(CustomAction):
             runtime.sleep(0.06)
 
         if runtime.stopped:
-            return ("stopped", eats_added)
+            return ("stopped", None)
 
         if cast_cancelled:
-            if cancelled_by_stamina:
-                cont, ate_ok, _ = self._try_fallback_eat(
-                    runtime,
-                    food_vision,
-                    frame,
-                    auto_eat=auto_eat,
-                    exhausted_recoveries=0,
-                    reason="检测到角色没有力气导致抛竿中断",
-                    fishing_vision=vision,
-                    adapter=adapter,
-                    dialogue_detector=detector,
-                )
-                if not cont:
-                    return ("stop", eats_added)
-                if ate_ok:
-                    eats_added += 1
-            return ("miss", eats_added)
+            return ("stamina", frame) if cancelled_by_stamina else ("miss", None)
 
         if bite_hit is None and not early_dialogue:
             if escaped_retract:
                 runtime.log(f"第 {cast_idx} 竿落点附近鱼影已游走，提前收竿重寻。", detail=True)
             else:
-                runtime.log(f"第 {cast_idx} 竿等待 {bite_timeout:.0f}s 未咬钩，收竿继续巡逻。", detail=True)
-            retract_cast_and_wait(runtime, adapter, vision)
-            return ("escaped" if escaped_retract else "miss", eats_added)
+                runtime.log(f"第 {cast_idx} 竿等待 {bite_timeout:.0f}s 未咬钩，收竿重寻。", detail=True)
+            outcome = "escaped" if escaped_retract else "miss"
+            if retract_cast_and_wait(runtime, adapter, vision) and not runtime.stopped:
+                idle_frame = runtime.capture()
+                if is_idle_hud(vision, idle_frame):
+                    return (outcome, idle_frame)
+            return (outcome, None)
 
         # 3. Reel in with top-down red-line bounds.
         reel_outcome = "new_catch" if early_dialogue else "timeout"
@@ -740,7 +719,7 @@ class CoastalFishingAction(CustomAction):
             toast_catch_frames = reel_result.catch_toast_frames
 
         if runtime.stopped or reel_outcome == "stopped":
-            return ("stopped", eats_added)
+            return ("stopped", None)
 
         # 4. Dismiss new-catch dialogue & record harvest name.
         if reel_outcome == "new_catch":
@@ -762,7 +741,7 @@ class CoastalFishingAction(CustomAction):
             runtime.log(f"第 {cast_idx} 竿触发新图鉴/渔获气泡{name_tag}{radiant_tag}（红线控线 {red_pauses} 次）。", detail=True)
             for _ in range(8):
                 if runtime.stopped:
-                    return ("stopped", eats_added)
+                    return ("stopped", None)
                 runtime.press_key("skip", post_delay=0.45)
                 after = runtime.capture()
                 if vision.tool_tab_ready and vision.is_tool_visible(after):
@@ -778,7 +757,7 @@ class CoastalFishingAction(CustomAction):
             self._last_catch_info = (caught_name, catch_rarity, catch_badge_bgr)
             self._last_catch_radiant = caught_radiant
             self._last_catch_new = True
-            return ("caught", eats_added)
+            return ("caught", None)
 
         if reel_outcome == "caught":
             catch_rarity, catch_badge_bgr = inspect_catch_toast_rarity(toast_catch_frames)
@@ -801,10 +780,10 @@ class CoastalFishingAction(CustomAction):
             name_tag = f"（{caught_name}）" if caught_name else ""
             radiant_tag = "【焕彩】" if caught_radiant else ""
             runtime.log(f"第 {cast_idx} 竿成功收竿{name_tag}{radiant_tag}（红线控线 {red_pauses} 次）。", detail=True)
-            return ("caught", eats_added)
+            return ("caught", None)
 
         runtime.log(f"第 {cast_idx} 竿收线未完成（{reel_outcome}），恢复巡逻。", detail=True)
-        return ("miss", eats_added)
+        return ("miss", None)
 
     @staticmethod
     def _hold_keys_timed(
@@ -2104,6 +2083,10 @@ class CoastalFishingAction(CustomAction):
                 except Exception:
                     pass
 
+        def retry_candidates(frame):
+            return (fish for fish in detect_fish_shadows(frame, tracker=adaptive_tracker)
+                    if self._is_reachable_fish(fish))
+
         try:
             # Auto-equip fishing rod via Tab tool wheel if holding another tool at startup.
             if not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
@@ -2408,68 +2391,136 @@ class CoastalFishingAction(CustomAction):
                                 f"多视角确认{gold_tag}鱼影（位置 {int(best_fish.cx)},{int(best_fish.cy)}，面积 {best_fish.area_px}），开始闭环瞄准抛竿。",
                                 detail=True,
                             )
-                            aim_res = aim_and_cast_reticle(
-                                runtime,
-                                adapter,
-                                coastal_vision,
-                                fishing_vision,
-                                mode="strict",
-                                initial_target=best_fish,
-                                ocean_side=ocean_side,
-                                target_quality=target_quality,
-                                tracker=adaptive_tracker,
-                            )
+                            exhausted_recoveries = 0
+                            recast_used = False
+                            while True:
+                                aim_res = aim_and_cast_reticle(
+                                    runtime,
+                                    adapter,
+                                    coastal_vision,
+                                    fishing_vision,
+                                    mode="strict",
+                                    initial_target=best_fish,
+                                    ocean_side=ocean_side,
+                                    target_quality=target_quality,
+                                    tracker=adaptive_tracker,
+                                )
+                                if aim_res.status == "stopped" or runtime.stopped:
+                                    return False
+                                if aim_res.status in ("cancelled", "stamina"):
+                                    outcome, recovery_frame = aim_res.status, aim_res.frame
+                                else:
+                                    outcome, recovery_frame = self._finish_cast_and_reel(
+                                        runtime,
+                                        adapter,
+                                        fishing_vision,
+                                        detector,
+                                        food_vision,
+                                        bite_timeout=bite_timeout,
+                                        reel_timeout=reel_timeout,
+                                        record_harvest=record_harvest,
+                                        harvest_counts=harvest_counts,
+                                        cast_idx=casts + 1,
+                                        drop_xy=aim_res.drop_xy,
+                                        tracker=adaptive_tracker,
+                                        detect_reticle=(
+                                            (lambda img: detect_runtime_reticle(coastal_vision, runtime, img))
+                                            if coastal_vision.reticle_ready
+                                            else None
+                                        ),
+                                    )
+                                if outcome == "stamina":
+                                    recovered, ate, exhausted_recoveries = self._try_fallback_eat(
+                                        runtime,
+                                        food_vision,
+                                        recovery_frame,
+                                        auto_eat=auto_eat,
+                                        exhausted_recoveries=exhausted_recoveries,
+                                        reason="抛竿时检测到角色没有力气",
+                                        fishing_vision=fishing_vision,
+                                        adapter=adapter,
+                                        dialogue_detector=detector,
+                                    )
+                                    if runtime.stopped:
+                                        return False
+                                    if not recovered:
+                                        outcome = "stop"
+                                        break
+                                    if ate:
+                                        eats += 1
+                                    runtime.log("体力已恢复，原地重新确认刚才的鱼影。", detail=True)
+                                    refreshed = reacquire_nearby_fish(runtime, best_fish, retry_candidates)
+                                    if refreshed is None:
+                                        outcome = "target_lost"
+                                        break
+                                else:
+                                    if outcome != "cancelled":
+                                        casts += 1
+                                    if outcome == "stopped" or runtime.stopped:
+                                        return False
+                                    aim_extra_meta = {
+                                        "target_quality": target_quality,
+                                        "ocean_side": ocean_side,
+                                        "ocean_mode": adaptive_tracker.last_ocean_mode,
+                                    }
+                                    adapt_note = adaptive_tracker.record_aim_outcome(
+                                        aim_res,
+                                        candidate=best_fish,
+                                        now=task_time.monotonic(),
+                                    )
+                                    if adapt_note:
+                                        runtime.log(adapt_note, detail=True)
+                                    if recast_used or outcome not in ("escaped", "miss") or recovery_frame is None:
+                                        break
+                                    refreshed = reacquire_nearby_fish(
+                                        runtime, best_fish, retry_candidates,
+                                        first_frame=recovery_frame, search_radius_px=RECAST_SEARCH_RADIUS_PX,
+                                    )
+                                    if refreshed is None:
+                                        break
+                                    recast_used = True
+                                    if outcome == "escaped":
+                                        escaped += 1
+                                    else:
+                                        misses += 1
+                                    submit_aim_samples(
+                                        sampler,
+                                        aim_res,
+                                        pre_aim_frame=pre_aim_frame,
+                                        target=best_fish,
+                                        bite_outcome=outcome,
+                                        extra_meta=aim_extra_meta,
+                                    )
+                                    runtime.log(f"第 {casts} 竿收竿后重新找到附近鱼影，原地补抛。", detail=True)
+                                best_fish, pre_aim_frame = refreshed
+
                             last_bag_check_at = 0.0
                             prev_motion_frame = None
                             place_history.clear()
                             place_warned = False
                             stall_ticks = 0
                             lost_coast_ticks = 0
-
-                            if aim_res.status == "stopped" or runtime.stopped:
+                            if outcome == "stopped" or runtime.stopped:
                                 return False
-                            aim_extra_meta = {
-                                "target_quality": target_quality,
-                                "ocean_side": ocean_side,
-                                "ocean_mode": adaptive_tracker.last_ocean_mode,
-                            }
-                            if aim_res.status != "stamina":
-                                adapt_note = adaptive_tracker.record_aim_outcome(
-                                    aim_res,
-                                    candidate=best_fish,
-                                    now=task_time.monotonic(),
-                                )
-                                if adapt_note:
-                                    runtime.log(adapt_note, detail=True)
-                                if aim_res.status != "hit_cast":
-                                    submit_aim_samples(
-                                        sampler,
-                                        aim_res,
-                                        pre_aim_frame=pre_aim_frame,
-                                        target=best_fish,
-                                        extra_meta=aim_extra_meta,
-                                    )
-                            if aim_res.status == "stamina":
+                            if outcome in ("stop", "target_lost"):
                                 if verify_yaw:
                                     relative_camera(runtime.controller, -verify_yaw, 0)
-                                cont, ate_ok, _ = self._try_fallback_eat(
-                                    runtime,
-                                    food_vision,
-                                    aim_res.frame,
-                                    auto_eat=auto_eat,
-                                    exhausted_recoveries=0,
-                                    reason="抛竿时检测到角色没有力气",
-                                    fishing_vision=fishing_vision,
-                                    adapter=adapter,
-                                    dialogue_detector=detector,
-                                )
-                                if not cont:
+                                    runtime.sleep(0.08)
+                                if outcome == "stop":
+                                    stop_reason = "体力不足，未能恢复抛竿"
                                     break
-                                if ate_ok:
-                                    eats += 1
-                                    stall_grace_until = task_time.monotonic() + 3.2
+                                runtime.log("进食后附近未找到原鱼影，继续沿岸搜索。", detail=True)
+                                stall_grace_until = task_time.monotonic() + 2.5
                                 continue
-                            if aim_res.status == "cancelled":
+                            if aim_res.status != "hit_cast":
+                                submit_aim_samples(
+                                    sampler,
+                                    aim_res,
+                                    pre_aim_frame=pre_aim_frame,
+                                    target=best_fish,
+                                    extra_meta=aim_extra_meta,
+                                )
+                            if outcome == "cancelled":
                                 aim_cancels += 1
                                 cancel_reasons[str(aim_res.cancel_reason or "timeout")] += 1
                                 if verify_yaw:
@@ -2482,30 +2533,6 @@ class CoastalFishingAction(CustomAction):
                                 )
                                 continue
 
-                            casts += 1
-                            outcome, eat_inc = self._finish_cast_and_reel(
-                                runtime,
-                                adapter,
-                                fishing_vision,
-                                detector,
-                                food_vision,
-                                bite_timeout=bite_timeout,
-                                reel_timeout=reel_timeout,
-                                auto_eat=auto_eat,
-                                record_harvest=record_harvest,
-                                harvest_counts=harvest_counts,
-                                cast_idx=casts,
-                                drop_xy=aim_res.drop_xy,
-                                tracker=adaptive_tracker,
-                                detect_reticle=(
-                                    (lambda img: detect_runtime_reticle(coastal_vision, runtime, img))
-                                    if coastal_vision.reticle_ready
-                                    else None
-                                ),
-                            )
-                            eats += eat_inc
-                            if outcome == "stopped" or runtime.stopped:
-                                return False
                             c_name, c_rarity, c_badge_bgr = getattr(self, "_last_catch_info", (None, None, None))
                             submit_aim_samples(
                                 sampler,
@@ -2518,8 +2545,6 @@ class CoastalFishingAction(CustomAction):
                                 catch_badge_bgr=c_badge_bgr,
                                 extra_meta=aim_extra_meta,
                             )
-                            if outcome == "stop":
-                                break
                             if outcome == "caught":
                                 catches += 1
                                 if best_fish.is_gold:

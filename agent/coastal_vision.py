@@ -16,6 +16,7 @@ Provides four geometry- and optics-based detectors normalized to 1280x720:
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -109,6 +110,7 @@ ADAPTIVE_FISH_BRANCHES: tuple[str, ...] = (
 
 
 FISH_TARGET_QUALITIES = ("all", "gold_priority", "gold_only")
+RECAST_SEARCH_RADIUS_PX = 260.0
 
 
 def normalize_fish_target_quality(raw: object) -> str:
@@ -136,6 +138,32 @@ def select_fish_shadows(
     gold = [f for f in fishes if f.is_gold]
     normal = [f for f in fishes if not f.is_gold]
     return gold + normal
+
+
+def reacquire_nearby_fish(
+    runtime,
+    target: FishShadow,
+    detect_candidates: Callable[[np.ndarray], Iterable[FishShadow]],
+    *,
+    first_frame: np.ndarray | None = None,
+    search_radius_px: float = 145.0,
+) -> tuple[FishShadow, np.ndarray] | None:
+    """Look for the previous fish in fresh frames from the same spot."""
+    for attempt in range(3):
+        if attempt:
+            runtime.sleep(0.15)
+        if runtime.stopped:
+            return None
+        frame = first_frame if attempt == 0 and first_frame is not None else runtime.capture()
+        matches = (
+            (math.hypot(fish.cx - target.cx, fish.cy - target.cy), fish)
+            for fish in detect_candidates(frame)
+            if fish.is_gold == target.is_gold
+        )
+        nearest = min(matches, key=lambda match: match[0], default=None)
+        if nearest is not None and nearest[0] <= search_radius_px:
+            return nearest[1], frame
+    return None
 
 
 @dataclass(frozen=True)
