@@ -52,6 +52,7 @@ from coastal_pier_pose import (
 )
 from coastal_samples import CoastalSampleCollector, submit_aim_samples
 from coastal_vision import (
+    COASTAL_FISH_MAX_Y,
     COAST_RED_LINE_ROI,
     CoastalAdaptiveTracker,
     CoastalVision,
@@ -820,7 +821,7 @@ class CoastalFishingAction(CustomAction):
 
     @staticmethod
     def _is_reachable_fish(fish: FishShadow) -> bool:
-        return 115.0 <= fish.cy <= 575.0 and fish.dist_to_player <= 535.0
+        return 115.0 <= fish.cy <= COASTAL_FISH_MAX_Y and fish.dist_to_player <= 535.0
 
     def _verify_fish_multi_angle(
         self,
@@ -842,16 +843,12 @@ class CoastalFishingAction(CustomAction):
         # 1. Confirm after walking momentum settles.
         runtime.sleep(0.15)
         frame1 = runtime.capture()
-        raw_f1 = (
-            detect_fish_shadows(frame1, tracker=tracker)
-            if tracker is not None
-            else detect_fish_shadows(frame1)
-        )
+        raw_f1 = detect_fish_shadows(frame1, max_y=COASTAL_FISH_MAX_Y, tracker=tracker)
         f1 = select_fish_shadows(
             [
                 f
                 for f in raw_f1
-                if 125.0 <= f.cy <= 560.0 and f.dist_to_player <= 520.0
+                if 125.0 <= f.cy <= COASTAL_FISH_MAX_Y and f.dist_to_player <= 520.0
             ],
             target_quality=target_quality,
         )
@@ -870,11 +867,7 @@ class CoastalFishingAction(CustomAction):
             if runtime.stopped:
                 return (None, yaw_dx)
             frame2 = runtime.capture()
-            raw_f2 = (
-                detect_fish_shadows(frame2, tracker=tracker)
-                if tracker is not None
-                else detect_fish_shadows(frame2)
-            )
+            raw_f2 = detect_fish_shadows(frame2, max_y=COASTAL_FISH_MAX_Y, tracker=tracker)
             f2 = select_fish_shadows(
                 [
                     f
@@ -1016,10 +1009,8 @@ class CoastalFishingAction(CustomAction):
                     if tracker is not None
                     else segment_open_ocean(frame)
                 )
-                detected_b = (
-                    detect_fish_shadows(frame, ocean_mask=ocean_b, tracker=tracker)
-                    if tracker is not None
-                    else detect_fish_shadows(frame, ocean_mask=ocean_b)
+                detected_b = detect_fish_shadows(
+                    frame, ocean_mask=ocean_b, max_y=COASTAL_FISH_MAX_Y, tracker=tracker,
                 )
                 nearby = [
                     f
@@ -3348,8 +3339,8 @@ class CoastalFishingAction(CustomAction):
                     pass
 
         def retry_candidates(frame):
-            return (fish for fish in detect_fish_shadows(frame, tracker=adaptive_tracker)
-                    if self._is_reachable_fish(fish))
+            fishes = detect_fish_shadows(frame, max_y=COASTAL_FISH_MAX_Y, tracker=adaptive_tracker)
+            return (fish for fish in fishes if self._is_reachable_fish(fish))
 
         def _stop_walking() -> None:
             nonlocal walking
@@ -3649,6 +3640,7 @@ class CoastalFishingAction(CustomAction):
                     detect_fish_shadows(
                         frame,
                         ocean_mask=ocean,
+                        max_y=COASTAL_FISH_MAX_Y,
                         tracker=adaptive_tracker,
                         pier_mask=pier_mask,
                     )
@@ -3659,7 +3651,7 @@ class CoastalFishingAction(CustomAction):
                 castable = [
                     f
                     for f in fishes
-                    if 130.0 <= f.cy <= 565.0 and f.dist_to_player <= 515.0
+                    if 130.0 <= f.cy <= COASTAL_FISH_MAX_Y and f.dist_to_player <= 515.0
                 ]
                 if castable:
                     _sync_sprint(frame, now, want=False)

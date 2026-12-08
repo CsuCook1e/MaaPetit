@@ -126,7 +126,7 @@ ADAPTIVE_FISH_BRANCHES: tuple[str, ...] = (
 
 FISH_TARGET_QUALITIES = ("all", "gold_priority", "gold_only")
 RECAST_SEARCH_RADIUS_PX = 260.0
-_CAST_FISH_MAX_Y = 665
+COASTAL_FISH_MAX_Y = 665
 _CAST_TARGET_SNAP_RADIUS = 150.0
 _CAST_TARGET_HIT_RADIUS = 95.0
 
@@ -3507,7 +3507,13 @@ def aim_and_cast_reticle(
                     edge_dx = target_x - ret.cx
                     edge_dy = target_y - ret.cy
                     edge_dist = math.hypot(edge_dx, edge_dy)
-                    if 14.0 < edge_dist <= 78.0:
+                    lower_left_target = (
+                        track_coastal_target
+                        and target_x < PLAYER_SCREEN_CENTER[0]
+                        and target_y > PLAYER_SCREEN_CENTER[1]
+                    )
+                    nudge_limit = 90.0 if lower_left_target else 78.0
+                    if 14.0 < edge_dist <= nudge_limit:
                         center_nudges_done += 1
                         step_frac = min(45.0, edge_dist * 0.80) / edge_dist
                         cdx = int(max(-240, min(240, round(edge_dx * step_frac * gain_x))))
@@ -3662,7 +3668,7 @@ def aim_and_cast_reticle(
                         frame,
                         ocean_mask=cached_ocean,
                         tracker=tracker,
-                        max_y=_CAST_FISH_MAX_Y if track_coastal_target else 575,
+                        max_y=COASTAL_FISH_MAX_Y if track_coastal_target else 575,
                         exclude_xy=None if track_coastal_target and first_live_snap else ret_exclude,
                     )
                 fishes = select_fish_shadows(all_fishes, quality_policy)

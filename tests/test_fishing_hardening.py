@@ -348,6 +348,29 @@ class TestAimMicroProbeAndCancelPull(unittest.TestCase):
         self.assertGreaterEqual(detect.call_args_list[0].kwargs["max_y"], shifted.cy)
         self.assertIsNone(detect.call_args_list[0].kwargs["exclude_xy"])
 
+    def test_coastal_aim_recenters_a_wide_solid_ring_before_releasing(self) -> None:
+        fish = FishShadow(230, 590, 1300, 92.0, (204, 570, 52, 40), 444, source="ai_fish")
+        rets = iter([
+            CastReticle("miss", 360, 590, 0.9, 0.4, 8, 50),
+            CastReticle("hit", 320, 590, 0.96, 0.96, 0, 120),
+            CastReticle("hit", 278, 590, 0.96, 0.96, 0, 120),
+        ])
+        with (
+            patch("navigation.controller.relative_camera", return_value=True) as move,
+            patch.object(fv_mod, "set_left_hold", return_value=True),
+        ):
+            result = cv_mod.aim_and_cast_reticle(
+                _make_stub_runtime(),
+                SimpleNamespace(release=lambda: None, check=lambda: None),
+                SimpleNamespace(detect_cast_reticle=lambda _f: next(rets, None)),
+                SimpleNamespace(tool_tab_ready=False),
+                mode="strict", initial_target=fish, ocean_side="left",
+                fish_detector=lambda _f: [fish],
+            )
+        self.assertEqual(result.status, "hit_cast")
+        self.assertEqual(result.drop_xy, (278, 590))
+        self.assertLess(move.call_args_list[-1].args[1], 0)
+
     def test_coastal_aim_lost_target_will_not_release_on_distant_solid_ring(self) -> None:
         original = FishShadow(194, 424, 1200, 92.0, (168, 407, 52, 34), 446, source="ai_fish")
         other = FishShadow(640, 329, 1200, 91.0, (614, 311, 52, 38), 91, source="ai_fish")
@@ -952,6 +975,7 @@ class TestManualStopSummary(unittest.TestCase):
         self.summaries: list[str] = []
         adapter = SimpleNamespace(
             bindings={}, capture_requires_foreground=False, check=lambda: None, release=lambda: None,
+            _down=lambda _binding: None, _up=lambda _binding: None,
         )
         self.runtime = _make_stub_runtime()
         self.runtime.display_profile = DisplayProfile.WINDOWED
@@ -1048,6 +1072,39 @@ class TestManualStopSummary(unittest.TestCase):
         self.assertEqual(
             self.summaries, ["海岸巡逻自动钓鱼已停止：共抛竿 2 次，完成收竿 2 次；渔获统计：沙丁鱼 ×2。"]
         )
+
+    def test_coastal_patrol_verifies_lower_fish_before_aiming(self) -> None:
+        lower_fish = FishShadow(194, 610, 1300, 92.0, (168, 590, 52, 40), 485, source="ai_fish")
+        too_far = FishShadow(105, 612, 1500, 94.0, (79, 592, 52, 40), 568, source="ai_fish")
+        sea = np.zeros((720, 1280), dtype=np.uint8)
+        sea[:, :560] = 255
+        action = cf_mod.CoastalFishingAction()
+        action._pitch_to_top_down = lambda *_a, **_kw: None
+        action._finish_cast_and_reel = self._finish_cast
+        detector_calls = 0
+        aimed = []
+
+        def detect(_frame, *, max_y=575, **_kw):
+            nonlocal detector_calls
+            detector_calls += 1
+            if detector_calls > 14:
+                self.fail("Coastal patrol passed the reachable lower fish without casting")
+            return [fish for fish in (too_far, lower_fish) if fish.cy <= max_y]
+
+        def aim(*_a, initial_target, **_kw):
+            aimed.append(initial_target)
+            return cv_mod.AimResult("hit_cast", self.frame, (194, 610))
+
+        self._run_until_stopped(
+            cf_mod, action, {},
+            segment_open_ocean=lambda *_a, **_kw: sea,
+            segment_coastal_scene=lambda *_a, **_kw: (sea, None),
+            detect_ocean_side=lambda *_a, **_kw: "left",
+            detect_fish_shadows=detect,
+            relative_camera=lambda *_a, **_kw: True,
+            aim_and_cast_reticle=aim,
+        )
+        self.assertEqual(set(aimed), {lower_fish})
 
     def test_coastal_patrol_dismisses_friend_summary_popup_even_when_tab_blurred_true(self) -> None:
         fish = FishShadow(640.0, 300.0, 500, 40.0, (620, 285, 40, 30), 150.0)
