@@ -4,11 +4,15 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
+import cv2
+import numpy as np
+
 from _support import ensure_runtime_stubs
 
 ensure_runtime_stubs()
 
 import rhythm_vision as rv  # noqa: E402
+from game_view import DisplayProfile, require_game_frame
 
 
 def _make_samples(
@@ -20,6 +24,65 @@ def _make_samples(
         rv.HostSample(t=t0 + dt, pose=pose, score=score, motion=mot, margin=margin)
         for dt, pose, score, mot, margin in spec
     ]
+
+
+class TestRhythmDisplayProfiles(unittest.TestCase):
+    def test_fullscreen_banner_recognition_and_phase_switches(self) -> None:
+        vision = rv.RhythmVision()
+        for phase, template, roi in (
+            ("LISTEN", vision._listen_tpl, rv.LISTEN_BANNER_ROI),
+            ("PLAY", vision._play_tpl, rv.PLAY_BANNER_ROI),
+        ):
+            bgr, mask = template
+            x, y = roi[:2]
+            h, w = bgr.shape[:2]
+            reference = np.full((720, 1280, 3), 110, dtype=np.uint8)
+            patch = reference[y + 6:y + 6 + h, x + 5:x + 5 + w]
+            np.copyto(patch, bgr, where=(mask > 0))
+            self.assertEqual(vision.detect_banner(reference).phase, phase)
+            for anchor_y in (0, 180, 360):
+                with self.subTest(phase=phase, anchor_y=anchor_y):
+                    frame, scale = self._normalize_fullscreen(reference, anchor_y=anchor_y)
+                    fullscreen = rv.RhythmVision(vertical_scale_fn=lambda: scale)
+                    strict_hit = fullscreen.detect_banner(frame)
+                    self.assertIsNotNone(strict_hit)
+                    self.assertEqual(strict_hit.phase, phase)
+                    self.assertEqual(fullscreen.detect_banner_fast(frame), phase)
+                    self.assertIsNone(fullscreen.detect_banner(np.full_like(frame, 110)))
+
+    def test_host_crop_tolerates_wider_world_projection_and_camera_shift(self) -> None:
+        vision = rv.RhythmVision()
+        x, y, w, h = rv.HOST_POSE_ROI
+        for pose in ("IDLE", "A", "D", "W"):
+            for dx, dy in ((0, 0), (6, -7), (-6, 7)):
+                reference = np.full((720, 1280, 3), 110, dtype=np.uint8)
+                reference[y + dy:y + dy + h, x + dx:x + dx + w] = vision._host_tpls[pose][0]
+                # The stage keeps its vertical field of view; opening a narrower viewport crops its sides.
+                factor = 1600 / 720
+                native = cv2.warpAffine(
+                    reference,
+                    np.float32([[factor, 0, 1280 - 640 * factor], [0, factor, 0]]),
+                    (2560, 1600),
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+                viewport = require_game_frame(native, DisplayProfile.FULLSCREEN)
+                for frame, scale in ((reference, 1.0), (viewport.normalize(native), viewport.vertical_scale)):
+                    with self.subTest(pose=pose, dx=dx, dy=dy, scale=scale):
+                        detector = rv.RhythmVision(vertical_scale_fn=lambda: scale)
+                        observed, confidence = detector.classify_host_crop(detector.extract_host_crop(frame))
+                        self.assertEqual(observed, pose)
+                        self.assertGreater(confidence, 0.90)
+
+    @staticmethod
+    def _normalize_fullscreen(reference: np.ndarray, *, anchor_y: int) -> tuple[np.ndarray, float]:
+        capture = cv2.warpAffine(
+            reference,
+            np.float32([[2, 0, 0], [0, 2, anchor_y * 160 / 720]]),
+            (2560, 1600),
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        viewport = require_game_frame(capture, DisplayProfile.FULLSCREEN)
+        return viewport.normalize(capture), viewport.vertical_scale
 
 
 class TestRhythmNoteParsing(unittest.TestCase):
@@ -304,10 +367,11 @@ class TestRhythmSessionScheduler(unittest.TestCase):
                 return frame["phase"]
 
             def extract_host_crop(self, frame):
-                return frame["crop"]
+                self.sample = frame["crop"]
+                return np.zeros((198, 158, 3), dtype=np.uint8)
 
             def classify_host_crop_detail(self, crop):
-                return crop["pose"], crop["score"], crop["margin"]
+                return self.sample["pose"], self.sample["score"], self.sample["margin"]
 
         # Schedule:
         # LISTEN: 100.00 .. 101.60 (bar = 1.60s), notes W@+0.40s and D@+0.60s

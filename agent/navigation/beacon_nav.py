@@ -670,7 +670,7 @@ class BeaconNavigator:
                 frame = self.runtime.capture()
                 if self.detect_target_interact(frame, target_name):
                     return (True, actual_dir)
-                if _has_jump_prompt(frame):
+                if _has_jump_prompt(frame, vertical_scale=self.runtime.capture_vertical_scale):
                     self._tap_key(adapter, VK_SPACE)
                 now = wall_time.monotonic()
                 if now - prev_side_at >= 0.30:
@@ -750,7 +750,9 @@ class BeaconNavigator:
                     if arrival_check_fn(frame):
                         adapter.release()
                         return True
-                if _has_jump_prompt(frame) and now - last_jump_at >= 0.55:
+                if now - last_jump_at >= 0.55 and _has_jump_prompt(
+                    frame, vertical_scale=self.runtime.capture_vertical_scale
+                ):
                     self._tap_key(adapter, VK_SPACE)
                     last_jump_at = now
 

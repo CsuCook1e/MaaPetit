@@ -238,6 +238,27 @@ class TestSafeEatingAndOvereatRecovery(unittest.TestCase):
         self.assertFalse(st_empty.food_configured)
         self.assertFalse(st_empty.should_eat)
 
+        for offset_y in (-5, 36):
+            with self.subTest(offset_y=offset_y):
+                for configured_food in (True, False):
+                    frame = _make_frame(with_toast=True, configured_food=configured_food)
+                    shifted = cv2.warpAffine(
+                        frame,
+                        np.float32([[1, 0, 0], [0, 0.9, offset_y]]),
+                        (1280, 720),
+                        borderMode=cv2.BORDER_REPLICATE,
+                    )
+                    # The toast and the food slot are anchored to different parts of the HUD.
+                    frame[:240] = shifted[:240]
+                    status = fv.inspect(frame)
+                    self.assertTrue(status.low_stamina_toast)
+                    self.assertEqual(status.should_eat, configured_food)
+
+        unrelated = _make_frame(with_toast=False, configured_food=True)
+        unrelated[148:185, 585:695] = (66, 72, 79)
+        unrelated[197:221, 432:498] = fv._no_stamina_gray[:, :, None]
+        self.assertFalse(fv.inspect(unrelated).should_eat)
+
         # Dark toast pill WITHOUT "没有力气" text (e.g. another toast) -> rejected!
         other_toast = _make_frame(with_toast=False, configured_food=True)
         other_toast[162:208, 410:872] = (66, 72, 79)

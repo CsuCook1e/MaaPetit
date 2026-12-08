@@ -34,6 +34,7 @@ import cv2
 import numpy as np
 
 from daily.runtime import RESOURCE
+from game_view import REFERENCE_SIZE, scale_vertical_roi
 
 
 # Normalized 1280x720 ROIs calibrated from full 《星布谷地》 rhythm-challenge captures.
@@ -41,6 +42,7 @@ LISTEN_BANNER_ROI = (504, 176, 272, 58)
 PLAY_BANNER_ROI = (552, 176, 164, 58)
 BANNER_COLOR_ROI = (500, 180, 280, 56)
 HOST_POSE_ROI = (570, 330, 140, 180)
+HOST_POSE_SEARCH_PAD = 9
 
 # Verified across full 5-minute session capture:
 #   non-gameplay max <= 0.245, active gameplay >= 0.993.
@@ -152,10 +154,18 @@ class RhythmVision:
         "W": ("host_w.png", "host_w_in.png", "host_w_on.png"),
     }
 
-    def __init__(self, image_root: Path = RESOURCE / "image" / "rhythm"):
+    def __init__(
+        self,
+        image_root: Path = RESOURCE / "image" / "rhythm",
+        *,
+        vertical_scale_fn: Callable[[], float] | None = None,
+    ):
         self._image_root = image_root
+        self._vertical_scale = vertical_scale_fn or (lambda: 1.0)
         self._listen_tpl = _load_rgba_template(image_root / "banner_listen.png")
         self._play_tpl = _load_rgba_template(image_root / "banner_play.png")
+        self._banner_scale = 1.0
+        self._scaled_banners = (self._listen_tpl, self._play_tpl)
         self._host_tpls: dict[str, list[np.ndarray]] = {}
         for pose, names in self._HOST_FILES.items():
             loaded: list[np.ndarray] = []
@@ -189,68 +199,98 @@ class RhythmVision:
         crop = frame[ry : ry + rh, rx : rx + rw]
         if crop.shape[0] < tpl_bgr.shape[0] or crop.shape[1] < tpl_bgr.shape[1]:
             return 0.0
-        res = cv2.matchTemplate(crop, tpl_bgr, cv2.TM_CCOEFF_NORMED, mask=tpl_mask)
-        _, max_val, _, _ = cv2.minMaxLoc(res)
-        return float(max_val) if np.isfinite(max_val) else 0.0
+        result = cv2.matchTemplate(crop, tpl_bgr, cv2.TM_CCOEFF_NORMED, mask=tpl_mask)
+        valid = np.where(np.isfinite(result) & (result <= 1.01), result, 0.0)
+        return float(cv2.minMaxLoc(valid)[1])
 
     @staticmethod
-    def detect_banner_fast(frame: np.ndarray | None) -> str | None:
-        """Sub-0.1ms frame-0 phase detector (captures banners even during scale-in animation).
+    def _banner_roi(roi: tuple[int, int, int, int], scale: float) -> tuple[int, int, int, int]:
+        # The banner is above the stage center. Cover both the top- and center-anchored positions.
+        x, top_y, w, top_h = scale_vertical_roi(roi, scale, anchor_y=0, pad_y=3)
+        _, center_y, _, center_h = scale_vertical_roi(roi, scale, anchor_y=360, pad_y=3)
+        y = min(top_y, center_y)
+        return (x, y, w, max(top_y + top_h, center_y + center_h) - y)
 
-        Used ONLY after strict `detect_banner()` has confirmed an active rhythm session,
-        or as a fast pre-filter before running the masked template match.
-        """
+    @staticmethod
+    def _scale_banner(
+        template: tuple[np.ndarray, np.ndarray] | None, scale: float,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        if template is None or scale == 1.0:
+            return template
+        bgr, mask = template
+        h, w = bgr.shape[:2]
+        size = (w, max(1, round(h * scale)))
+        return (
+            cv2.resize(bgr, size, interpolation=cv2.INTER_LINEAR),
+            cv2.resize(mask, size, interpolation=cv2.INTER_NEAREST),
+        )
+
+    def detect_banner_fast(self, frame: np.ndarray | None) -> str | None:
+        """Read the phase color after session entry or before strict template matching."""
         if frame is None or frame.ndim != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280:
             return None
-        bx, by, bw, bh = BANNER_COLOR_ROI
+        scale = self._vertical_scale()
+        bx, by, bw, bh = self._banner_roi(BANNER_COLOR_ROI, scale)
         crop = frame[by : by + bh, bx : bx + bw]
         b = crop[:, :, 0]
         g = crop[:, :, 1]
         r = crop[:, :, 2]
         yellow = int(((r > 210) & (g > 180) & (b < 125)).sum())
-        if yellow >= PLAY_BANNER_YELLOW_MIN:
+        if yellow >= PLAY_BANNER_YELLOW_MIN * scale:
             return "PLAY"
         white = int(((r > 220) & (g > 220) & (b > 220)).sum())
-        if white >= LISTEN_BANNER_WHITE_MIN:
+        if white >= LISTEN_BANNER_WHITE_MIN * scale:
             return "LISTEN"
         return None
 
     def detect_banner(self, frame: np.ndarray | None) -> BannerHit | None:
-        """Strict zero-false-positive detector for active rhythm-challenge banners."""
+        """Confirm a rhythm-challenge banner with the phase's masked template."""
         fast = self.detect_banner_fast(frame)
         if fast is None:
             return None
+        scale = self._vertical_scale()
+        if scale != self._banner_scale:
+            self._scaled_banners = (
+                self._scale_banner(self._listen_tpl, scale),
+                self._scale_banner(self._play_tpl, scale),
+            )
+            self._banner_scale = scale
+        listen, play = self._scaled_banners
+        candidates = (("LISTEN", LISTEN_BANNER_ROI, listen), ("PLAY", PLAY_BANNER_ROI, play))
         if fast == "PLAY":
-            play_score = self._match_masked_roi(frame, PLAY_BANNER_ROI, self._play_tpl)
-            if play_score >= BANNER_MATCH_THRESHOLD:
-                return BannerHit("PLAY", play_score)
-            listen_score = self._match_masked_roi(frame, LISTEN_BANNER_ROI, self._listen_tpl)
-            if listen_score >= BANNER_MATCH_THRESHOLD:
-                return BannerHit("LISTEN", listen_score)
-            return None
-        listen_score = self._match_masked_roi(frame, LISTEN_BANNER_ROI, self._listen_tpl)
-        if listen_score >= BANNER_MATCH_THRESHOLD:
-            return BannerHit("LISTEN", listen_score)
-        play_score = self._match_masked_roi(frame, PLAY_BANNER_ROI, self._play_tpl)
-        if play_score >= BANNER_MATCH_THRESHOLD:
-            return BannerHit("PLAY", play_score)
+            candidates = candidates[::-1]
+        for phase, roi, template in candidates:
+            score = self._match_masked_roi(frame, self._banner_roi(roi, scale), template)
+            if score >= BANNER_MATCH_THRESHOLD:
+                return BannerHit(phase, score)
         return None
 
     def extract_host_crop(self, frame: np.ndarray | None) -> np.ndarray | None:
         if frame is None or frame.ndim != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280:
             return None
-        hx, hy, hw, hh = HOST_POSE_ROI
-        return np.ascontiguousarray(frame[hy : hy + hh, hx : hx + hw])
+        x, y, w, h = HOST_POSE_ROI
+        pad = HOST_POSE_SEARCH_PAD
+        center_x = REFERENCE_SIZE[0] // 2
+        # The stage camera preserves its vertical field of view. Normalizing 16:10 stretches
+        # the character horizontally about the screen center while keeping its height.
+        scale = self._vertical_scale()
+        left = round(center_x + (x - pad - center_x) / scale)
+        right = round(center_x + (x + w + pad - center_x) / scale)
+        crop = frame[y - pad:y + h + pad, left:right]
+        if crop.shape[1] != w + 2 * pad:
+            return cv2.resize(crop, (w + 2 * pad, h + 2 * pad), interpolation=cv2.INTER_LINEAR)
+        return np.ascontiguousarray(crop)
 
     def classify_host_crop_detail(self, crop: np.ndarray) -> tuple[str, float, float]:
-        """Classify host 阿莱's pose from a 140x180 crop into `(pose, best_score, margin)`."""
+        """Search the padded host crop and return `(pose, best_score, margin)`."""
         best_pose = "IDLE"
         best_score = -1.0
         second_score = -1.0
         for pose, tpls in self._host_tpls.items():
             pose_best = -1.0
             for tpl in tpls:
-                val = float(cv2.matchTemplate(crop, tpl, cv2.TM_CCOEFF_NORMED)[0, 0])
+                scores = cv2.matchTemplate(crop, tpl, cv2.TM_CCOEFF_NORMED)
+                val = float(cv2.minMaxLoc(scores)[1])
                 if np.isfinite(val) and val > pose_best:
                     pose_best = val
             if pose_best > best_score:
@@ -625,8 +665,10 @@ def run_rhythm_session(
         if crop is None:
             return
         pose, score, margin = vision.classify_host_crop_detail(crop)
-        motion = _compute_fps_invariant_motion(crop_history, ts, crop)
-        crop_history.append((ts, crop))
+        pad = HOST_POSE_SEARCH_PAD
+        motion_crop = crop[pad:-pad, pad:-pad]
+        motion = _compute_fps_invariant_motion(crop_history, ts, motion_crop)
+        crop_history.append((ts, motion_crop))
         listen_samples.append(
             HostSample(t=ts, pose=pose, score=score, motion=motion, margin=margin)
         )

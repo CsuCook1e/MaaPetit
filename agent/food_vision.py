@@ -37,8 +37,10 @@ FOOD_SLOT_ROI = (1066, 554, 52, 46)
 # Calibrated from real 1280x720 《星布谷地》 low-stamina tool toast screenshot
 # ("没有力气时无法使用工具，试试摇树或烹饪，获得并食用食物。" pill at (410, 162, 462, 46),
 # leading "没有力气" glyphs at (432, 173, 66, 24)).
-LOW_STAMINA_STRIP_ROI = (585, 168, 110, 34)
-LOW_STAMINA_TOAST_ROI = (380, 148, 520, 74)
+# The toast can shift vertically when the game uses the full 16:10 viewport.
+# Keep both crops on the same rows so text must line up with the center of the pill.
+LOW_STAMINA_TOAST_ROI = (380, 136, 520, 108)
+LOW_STAMINA_STRIP_ROI = (585, LOW_STAMINA_TOAST_ROI[1], 110, LOW_STAMINA_TOAST_ROI[3])
 # Calibrated from real 1280x720 《星布谷地》 overeat prompt screenshot:
 # - Cream dialogue bubble: "现在似乎还不是很饿，需要吃饭吗？" at (537, 574, 194, 58)
 # - Right-side choice capsules: "继续食用" (862, 354, 125, 46) & "取消" (862, 410, 88, 47)
@@ -468,41 +470,43 @@ class FoodVision:
         return self._no_stamina_gray is not None
 
     def _match_low_stamina_toast(self, frame: np.ndarray) -> float:
-        """Return grayscale NCC (>= LOW_STAMINA_TOAST_CC_THRESHOLD) on the top-center `"没有力气..."` toast.
-
-        Fast-rejects non-toast frames in <0.05ms by checking whether the horizontal center of
-        the top toast band contains a dark charcoal pill before running grayscale template match.
-        """
-        if self._no_stamina_gray is None:
+        """Match the stamina text and confirm the charcoal pill at the same height."""
+        reference = self._no_stamina_gray
+        if reference is None:
             return 0.0
+
         sx, sy, sw, sh = LOW_STAMINA_STRIP_ROI
-        strip = frame[sy : sy + sh, sx : sx + sw]
+        strip = frame[sy:sy + sh, sx:sx + sw]
         b = strip[:, :, 0].astype(np.int16)
         g = strip[:, :, 1].astype(np.int16)
         r = strip[:, :, 2].astype(np.int16)
         dark = (b < 118) & (g < 118) & (r < 122) & (np.abs(r - b) < 35)
-        if float(dark.mean()) < 0.45:
+        if float(dark.mean()) < 0.16:
             return 0.0
 
         rx, ry, rw, rh = LOW_STAMINA_TOAST_ROI
-        crop_gray = cv2.cvtColor(frame[ry : ry + rh, rx : rx + rw], cv2.COLOR_BGR2GRAY)
-        th, tw = self._no_stamina_gray.shape[:2]
-        if crop_gray.shape[0] < th or crop_gray.shape[1] < tw:
-            return 0.0
-        res = cv2.matchTemplate(crop_gray, self._no_stamina_gray, cv2.TM_CCOEFF_NORMED)
-        res = np.where(np.isfinite(res) & (res <= 1.01), res, 0.0)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        score = float(max_val)
-        if score < LOW_STAMINA_TOAST_CC_THRESHOLD:
-            return score
-        lx, ly = int(max_loc[0]), int(max_loc[1])
-        patch = crop_gray[ly : ly + th, lx : lx + tw]
-        margin = np.concatenate([patch[:3, :].ravel(), patch[-3:, :].ravel()])
-        if float(np.median(margin)) > 115.0:
-            return 0.0
-        if float(np.percentile(patch, 96) - np.percentile(patch, 15)) < 65.0:
-            return 0.0
-        return score
+        crop_gray = cv2.cvtColor(frame[ry:ry + rh, rx:rx + rw], cv2.COLOR_BGR2GRAY)
+        height, width = reference.shape
+        compact = cv2.resize(reference, (width, round(height * 0.90)), interpolation=cv2.INTER_LINEAR)
+        best = 0.0
+        for template in (reference, compact):
+            th, tw = template.shape
+            result = cv2.matchTemplate(crop_gray, template, cv2.TM_CCOEFF_NORMED)
+            valid = np.where(np.isfinite(result) & (result <= 1.01), result, 0.0)
+            _, score, _, (lx, ly) = cv2.minMaxLoc(valid)
+            if score < LOW_STAMINA_TOAST_CC_THRESHOLD:
+                best = max(best, score)
+                continue
+            if float(dark[ly:ly + th].mean()) < 0.45:
+                continue
+            patch = crop_gray[ly:ly + th, lx:lx + tw]
+            margin = np.concatenate([patch[:3, :].ravel(), patch[-3:, :].ravel()])
+            if float(np.median(margin)) > 115.0:
+                continue
+            if float(np.percentile(patch, 96) - np.percentile(patch, 15)) < 65.0:
+                continue
+            best = max(best, score)
+        return best
 
     def _match_hunger_zero(self, frame: np.ndarray) -> float:
         """Return correlation score (>= ZERO_MASK_CC_THRESHOLD) if hunger displays orange `0`, else 0.0."""
