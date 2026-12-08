@@ -4,15 +4,9 @@ Kept in a registration-free module so both stationary fishing (`action/fishing.p
 and resident exploration assist (`daily/exploration.py`) can share it without
 re-importing `@agent_action`.
 
-Calibrated from 1280x720 《星布谷地》 screenshots:
-- Bottom-right `[Z]` food button:
-  - `[Z]` keycap pill at `FOOD_Z_ROI = (1072, 588, 42, 34)`
-  - Hunger value `"0"` (bright orange, single hollow digit) at `HUNGER_ZERO_ROI = (1006, 560, 38, 32)`
-  - Center icon at `FOOD_SLOT_ROI = (1066, 554, 52, 46)`:
-    - Unconfigured slot shows the white crossed spoon-and-fork placeholder (`food_empty.png`)
-      -> `food_configured = False`, pressing `Z` does nothing so we must NOT press it.
-    - Configured slot shows the equipped dish icon + count -> `food_configured = True`,
-      pressing `Z` eats one item and restores hunger.
+At the 1280x720 reference size the food HUD sits in the lower right. Its position
+and scale vary with the equipped tool, the planting HUD, and the display aspect
+ratio. Find the [Z] keycap first, then check the adjacent gauge and food slot.
 """
 from __future__ import annotations
 
@@ -34,6 +28,8 @@ VK_ESCAPE = 27
 FOOD_Z_ROI = (1072, 588, 42, 34)
 HUNGER_ZERO_ROI = (1006, 560, 38, 32)
 FOOD_SLOT_ROI = (1066, 554, 52, 46)
+_FOOD_KEY_SEARCH_ROI = (1048, 575, 110, 87)
+_FOOD_KEY_SCALE_Y = (0.90, 1.06)
 # Calibrated from real 1280x720 《星布谷地》 low-stamina tool toast screenshot
 # ("没有力气时无法使用工具，试试摇树或烹饪，获得并食用食物。" pill at (410, 162, 462, 46),
 # leading "没有力气" glyphs at (432, 173, 66, 24)).
@@ -444,6 +440,24 @@ class FoodVision:
         self._empty_gray = self._load_gray("food_empty.png")
         self._zero_mask = self._load_gray("food_zero_mask.png")
         self._no_stamina_gray = self._load_gray("food_no_stamina.png")
+        self._z_templates = self._scaled_hud_templates(self._z_tpl)
+        self._empty_templates = self._scaled_hud_templates(self._empty_gray)
+        if self._zero_mask is not None:
+            x, y, w, h = cv2.boundingRect(self._zero_mask)
+            self._zero_shape = self._zero_mask[y:y + h, x:x + w]
+        else:
+            self._zero_shape = None
+
+    @staticmethod
+    def _scaled_hud_templates(image: np.ndarray | None) -> tuple[np.ndarray, ...]:
+        if image is None:
+            return ()
+        h, w = image.shape[:2]
+        scaled = tuple(
+            cv2.resize(image, (w, max(1, round(h * scale))), interpolation=cv2.INTER_LINEAR)
+            for scale in _FOOD_KEY_SCALE_Y
+        )
+        return (image, *scaled)
 
     def _load_bgr(self, filename: str) -> np.ndarray | None:
         path = self._image_root / filename
@@ -461,7 +475,7 @@ class FoodVision:
 
     @property
     def ready(self) -> bool:
-        return self._z_tpl is not None and self._empty_gray is not None and self._zero_mask is not None
+        return bool(self._z_templates and self._empty_templates and self._zero_shape is not None and self._zero_shape.size)
 
     @property
     def toast_ready(self) -> bool:
@@ -504,119 +518,96 @@ class FoodVision:
             return 0.0
         return score
 
-    def _match_hunger_zero(self, frame: np.ndarray) -> float:
-        """Return correlation score (>= ZERO_MASK_CC_THRESHOLD) if hunger displays orange `0`, else 0.0."""
-        if self._zero_mask is None:
+    def _match_hunger_zero(self, frame: np.ndarray, key_xy: tuple[int, int] | None) -> float:
+        """Require a single hollow zero in the short band to the left of the food key."""
+        template = self._zero_shape
+        if template is None or not template.size:
             return 0.0
-        rx, ry, rw, rh = HUNGER_ZERO_ROI
-        roi = frame[ry : ry + rh, rx : rx + rw]
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        orange = (
-            (hsv[:, :, 0] >= 4)
-            & (hsv[:, :, 0] <= 22)
-            & (hsv[:, :, 1] >= 135)
-            & (hsv[:, :, 2] >= 135)
-        )
-        px_count = int(np.count_nonzero(orange))
-        # Single orange "0" at 1280x720 has ~85 pixels; fast-reject everything else in <0.03ms.
-        if px_count < 45 or px_count > 135:
+
+        if key_xy is None:
+            x, y, w, h = HUNGER_ZERO_ROI
+        else:
+            kx, ky = key_xy
+            x, y, w, h = kx - 87, ky - 51, 48, 39
+        hsv = cv2.cvtColor(frame[y:y + h, x:x + w], cv2.COLOR_BGR2HSV)
+        orange = cv2.inRange(hsv, (4, 135, 135), (22, 255, 255))
+        if cv2.countNonZero(orange) < 45:
             return 0.0
-        ys, xs = np.nonzero(orange)
-        x0, x1 = int(xs.min()), int(xs.max())
-        y0, y1 = int(ys.min()), int(ys.max())
-        bw, bh = x1 - x0 + 1, y1 - y0 + 1
-        # Reject multi-digit numbers (e.g. "10" / "20" have width >= 18px) or random blobs.
-        if not (7 <= bw <= 16 and 11 <= bh <= 21):
-            return 0.0
-        # Confirm hollow center of "0".
-        cx0 = x0 + max(1, bw // 3)
-        cx1 = x1 - max(1, bw // 3) + 1
-        cy0 = y0 + max(2, bh // 3)
-        cy1 = y1 - max(2, bh // 3) + 1
-        if cx1 > cx0 and cy1 > cy0 and float(np.mean(orange[cy0:cy1, cx0:cx1])) > 0.35:
-            return 0.0
-        mask_u8 = orange.astype(np.uint8) * 255
-        if mask_u8.shape[0] < self._zero_mask.shape[0] or mask_u8.shape[1] < self._zero_mask.shape[1]:
-            return 0.0
-        res = cv2.matchTemplate(mask_u8, self._zero_mask, cv2.TM_CCOEFF_NORMED)
-        res = np.where(np.isfinite(res) & (res <= 1.01), res, 0.0)
-        return float(cv2.minMaxLoc(res)[1])
+
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(orange)
+        best = 0.0
+        for idx, (sx, sy, sw, sh, area) in enumerate(stats[1:], start=1):
+            if not (45 <= area <= 135 and 7 <= sw <= 16 and 11 <= sh <= 21):
+                continue
+            # Reject the zero in a multi-digit number. Ignore orange objects elsewhere in the ROI.
+            row = orange[sy:sy + sh]
+            if cv2.countNonZero(row[:, max(0, sx - 7):sx]) + cv2.countNonZero(row[:, sx + sw:sx + sw + 7]) > 8:
+                continue
+            glyph = labels[sy:sy + sh, sx:sx + sw] == idx
+            if float(np.mean(glyph[sh // 3:2 * sh // 3, sw // 3:2 * sw // 3])) > 0.35:
+                continue
+            normalized = cv2.resize(glyph.astype(np.uint8) * 255, template.shape[::-1], interpolation=cv2.INTER_LINEAR)
+            score = float(cv2.matchTemplate(normalized, template, cv2.TM_CCOEFF_NORMED)[0, 0])
+            best = max(best, score)
+        return best
+
+    def _locate_z_keycap(self, frame: np.ndarray) -> tuple[int, int] | None:
+        x, y, w, h = _FOOD_KEY_SEARCH_ROI
+        crop = frame[y:y + h, x:x + w]
+        for template in self._z_templates:
+            th, tw = template.shape[:2]
+            if crop.shape[0] < th or crop.shape[1] < tw:
+                continue
+            corr = cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED)
+            _, cc, _, (px, py) = cv2.minMaxLoc(corr)
+            if cc < Z_KEY_CC_THRESHOLD:
+                continue
+            patch = crop[py:py + th, px:px + tw]
+            similarity = 1.0 - float(cv2.matchTemplate(patch, template, cv2.TM_SQDIFF_NORMED)[0, 0])
+            if similarity >= Z_KEY_SQ_THRESHOLD:
+                return (x + px + tw // 2, y + py + th // 2)
+        return None
 
     def is_hud_visible(self, frame: np.ndarray | None) -> bool:
-        """Return True if the bottom-right `[Z]` quick-eat keycap HUD is visible."""
-        if frame is None or frame.ndim != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280:
-            return False
-        return self._has_z_keycap(frame)
+        """Return True if the bottom-right [Z] quick-eat keycap is visible."""
+        return (
+            frame is not None
+            and frame.ndim == 3
+            and frame.shape[0] >= 720
+            and frame.shape[1] >= 1280
+            and self._locate_z_keycap(frame) is not None
+        )
 
-    def _has_z_keycap(self, frame: np.ndarray) -> bool:
-        if self._z_tpl is None:
-            return False
-        rx, ry, rw, rh = FOOD_Z_ROI
-        crop = frame[ry : ry + rh, rx : rx + rw]
-        th, tw = self._z_tpl.shape[:2]
-        if crop.shape[0] < th or crop.shape[1] < tw:
-            return False
-        cc_map = cv2.matchTemplate(crop, self._z_tpl, cv2.TM_CCOEFF_NORMED)
-        _, cc_val, _, cc_loc = cv2.minMaxLoc(cc_map)
-        if float(cc_val) < Z_KEY_CC_THRESHOLD:
-            return False
-        lx, ly = int(cc_loc[0]), int(cc_loc[1])
-        patch = crop[ly : ly + th, lx : lx + tw]
-        sq_score = 1.0 - float(cv2.matchTemplate(patch, self._z_tpl, cv2.TM_SQDIFF_NORMED)[0, 0])
-        return sq_score >= Z_KEY_SQ_THRESHOLD
-
-    def _empty_slot_score(self, frame: np.ndarray) -> float:
-        """Grayscale NCC against the crossed spoon-and-fork placeholder (invariant to translucent bg tint)."""
-        if self._empty_gray is None:
-            return 0.0
-        rx, ry, rw, rh = FOOD_SLOT_ROI
-        crop_gray = cv2.cvtColor(frame[ry : ry + rh, rx : rx + rw], cv2.COLOR_BGR2GRAY)
-        th, tw = self._empty_gray.shape[:2]
-        if crop_gray.shape[0] < th or crop_gray.shape[1] < tw:
-            return 0.0
-        res = cv2.matchTemplate(crop_gray, self._empty_gray, cv2.TM_CCOEFF_NORMED)
-        res = np.where(np.isfinite(res) & (res <= 1.01), res, 0.0)
-        return float(cv2.minMaxLoc(res)[1])
+    def _empty_slot_score(self, frame: np.ndarray, key_xy: tuple[int, int]) -> float:
+        """Grayscale NCC against the crossed spoon-and-fork placeholder above the key."""
+        x, y = key_xy
+        crop = cv2.cvtColor(frame[y - 54:y - 4, x - 33:x + 33], cv2.COLOR_BGR2GRAY)
+        best = 0.0
+        for template in self._empty_templates:
+            th, tw = template.shape[:2]
+            if crop.shape[0] < th or crop.shape[1] < tw:
+                continue
+            result = cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED)
+            valid = np.where(np.isfinite(result) & (result <= 1.01), result, 0.0)
+            best = max(best, float(cv2.minMaxLoc(valid)[1]))
+        return best
 
     def inspect(self, frame: np.ndarray | None) -> FoodStatus:
-        """Inspect whether hunger is 0 or a low-stamina toast is shown and `[Z]` has food equipped."""
+        """Detect the visible food slot and whether the gauge or toast requires eating."""
         if frame is None or frame.ndim != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280 or not self.ready:
             return FoodStatus(False, False, False)
 
-        # Stage 1 (dual-track):
-        # - Track 1 (<0.03ms): bright orange "0" hunger gauge.
-        # - Track 2 (<0.05ms reject): top-center "没有力气..." toast for non-zero low stamina
-        #   (e.g. watering multiple tiles with 3 stamina left).
-        zero_score = self._match_hunger_zero(frame)
+        key = self._locate_z_keycap(frame)
+        zero_score = self._match_hunger_zero(frame, key)
         hunger_zero = zero_score >= ZERO_MASK_CC_THRESHOLD
-        toast_score = 0.0
-        low_stamina_toast = False
-        if not hunger_zero:
-            toast_score = self._match_low_stamina_toast(frame)
-            low_stamina_toast = toast_score >= LOW_STAMINA_TOAST_CC_THRESHOLD
-        if not hunger_zero and not low_stamina_toast:
-            return FoodStatus(False, False, False, zero_score=zero_score, toast_score=toast_score)
-
-        # Stage 2: confirm opaque `[Z]` keycap is visible right next to the hunger gauge.
-        if not self._has_z_keycap(frame):
-            return FoodStatus(
-                False,
-                hunger_zero,
-                False,
-                zero_score=zero_score,
-                low_stamina_toast=low_stamina_toast,
-                toast_score=toast_score,
-            )
-
-        # Stage 3: distinguish configured food icon vs unconfigured crossed spoon-and-fork placeholder.
-        empty_score = self._empty_slot_score(frame)
-        configured = empty_score < EMPTY_SLOT_GRAY_CC_THRESHOLD
+        toast_score = 0.0 if hunger_zero else self._match_low_stamina_toast(frame)
+        empty_score = self._empty_slot_score(frame, key) if key is not None else 0.0
         return FoodStatus(
-            hud_visible=True,
+            hud_visible=key is not None,
             hunger_zero=hunger_zero,
-            food_configured=configured,
+            food_configured=key is not None and empty_score < EMPTY_SLOT_GRAY_CC_THRESHOLD,
             zero_score=zero_score,
             empty_score=empty_score,
-            low_stamina_toast=low_stamina_toast,
+            low_stamina_toast=toast_score >= LOW_STAMINA_TOAST_CC_THRESHOLD,
             toast_score=toast_score,
         )

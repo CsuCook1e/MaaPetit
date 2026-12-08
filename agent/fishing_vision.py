@@ -681,6 +681,38 @@ class RoundLineLock:
         return self.region
 
 
+def tool_tab_match_scores(frame: np.ndarray, template: np.ndarray) -> tuple[float, float]:
+    """Match the idle Tab badge, allowing the equipped tool to change above the keycap."""
+    def scores(crop: np.ndarray, tpl: np.ndarray) -> tuple[float, float]:
+        th, tw = tpl.shape[:2]
+        if crop.shape[0] < th or crop.shape[1] < tw:
+            return (0.0, 0.0)
+        corr = cv2.matchTemplate(crop, tpl, cv2.TM_CCOEFF_NORMED)
+        _, cc, _, (x, y) = cv2.minMaxLoc(corr)
+        patch = crop[y:y + th, x:x + tw]
+        sq = 1.0 - float(cv2.matchTemplate(patch, tpl, cv2.TM_SQDIFF_NORMED)[0, 0])
+        return float(cc), sq
+
+    x, y, w, h = TOOL_TAB_ROI
+    full_scores = scores(frame[y:y + h, x:x + w], template)
+    if full_scores[0] >= TOOL_TAB_CC_THRESHOLD and full_scores[1] >= TOOL_TAB_SQ_THRESHOLD:
+        return full_scores
+
+    # The top of tool_tab.png includes the rim of the fishing tool. Compare only
+    # the bottom keycap so a watering bucket or a differently sized tool can match.
+    key_cap = template[12:]
+    kh, kw = key_cap.shape[:2]
+    if kh == 0:
+        return full_scores
+    crop = frame[y:660, x:]
+    for scale in (1.0, 0.90, 1.10):
+        tpl = key_cap if scale == 1.0 else cv2.resize(key_cap, (kw, round(kh * scale)))
+        cc, sq = scores(crop, tpl)
+        if cc >= 0.82 and sq >= 0.85:
+            return cc, sq
+    return full_scores
+
+
 class FishingVision:
     """Fast local OpenCV detectors for 《星布谷地》 fishing cues (1280x720)."""
 
@@ -902,18 +934,7 @@ class FishingVision:
     def tool_tab_scores(self, frame: np.ndarray) -> tuple[float, float]:
         if self._tool_tab is None:
             return (0.0, 0.0)
-        rx, ry, rw, rh = TOOL_TAB_ROI
-        crop = frame[ry : ry + rh, rx : rx + rw]
-        th, tw = self._tool_tab.shape[:2]
-        if crop.shape[0] < th or crop.shape[1] < tw:
-            return (0.0, 0.0)
-        cc_map = cv2.matchTemplate(crop, self._tool_tab, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(cc_map)
-        cc_score = float(max_val)
-        lx, ly = int(max_loc[0]), int(max_loc[1])
-        patch = crop[ly : ly + th, lx : lx + tw]
-        sq_score = 1.0 - float(cv2.matchTemplate(patch, self._tool_tab, cv2.TM_SQDIFF_NORMED)[0, 0])
-        return (cc_score, sq_score)
+        return tool_tab_match_scores(frame, self._tool_tab)
 
     def is_tool_visible(self, frame: np.ndarray, runtime=None, *, allow_ocr: bool = False) -> bool:
         """Return True when the bottom-right `Tab` tool indicator is visible (idle / not fishing)."""

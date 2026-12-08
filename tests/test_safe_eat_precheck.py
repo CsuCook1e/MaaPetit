@@ -449,6 +449,52 @@ class TestExplorationAutoEatGuard(unittest.TestCase):
         with patch.object(fv_mod, "is_map_overlay_frame", return_value=False), patch.object(fv_mod, "detect_incoming_call_popup", return_value=(1120, 134)):
             self.assertFalse(exp._is_auto_eat_hud_clear(blank, tab_visible=True))
 
+    def test_tab_keycap_under_larger_equipped_tool_still_counts_as_idle(self) -> None:
+        cv2 = fv_mod.cv2
+        if not hasattr(cv2, "resize"):
+            self.skipTest("requires real OpenCV runtime")
+        vision = fv_mod.FishingVision()
+        template = vision._tool_tab
+        self.assertIsNotNone(template)
+        for scale, y in ((1.0, 604), (0.9, 624)):
+            with self.subTest(scale=scale):
+                frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+                key = cv2.resize(template[12:], (template.shape[1], round((template.shape[0] - 12) * scale)))
+                h, w = key.shape[:2]
+                frame[y - 12:y, 1207:1258] = (178, 186, 192)
+                frame[y:y + h, 1217:1217 + w] = key
+                self.assertTrue(vision.is_tool_visible(frame))
+                with patch.object(fv_mod, "is_map_overlay_frame", return_value=True):
+                    exp = object.__new__(exp_mod.Exploration)
+                    exp._fishing_vision = vision
+                    self.assertTrue(exp._is_tab_hud_visible(frame))
+                    self.assertFalse(exp._is_auto_eat_hud_clear(frame, tab_visible=True))
+                frame[y:y + h, 1217:1217 + w] = 0
+                self.assertFalse(vision.is_tool_visible(frame))
+
+    def test_unrelated_hud_block_after_z_does_not_confirm_eating(self) -> None:
+        keys_z, _ = self._run_assist_case(
+            tab_fn=lambda t: t < 0.9 or t >= 2.1,
+            stop_at=3.8,
+        )
+        self.assertGreaterEqual(len(keys_z), 2, keys_z)
+        self.assertGreaterEqual(keys_z[1], 2.1)
+        self.assertLess(keys_z[1], 3.8)
+
+    def test_low_stamina_toast_fade_does_not_confirm_eating(self) -> None:
+        def food_fn(t, _pressed):
+            return FoodStatus(
+                hud_visible=True,
+                hunger_zero=False,
+                food_configured=True,
+                low_stamina_toast=t < 0.9 or t >= 1.7,
+            )
+
+        keys_z, _ = self._run_assist_case(tab_fn=lambda _t: True, stop_at=3.1, food_fn=food_fn)
+        self.assertGreaterEqual(len(keys_z), 2, keys_z)
+        self.assertGreaterEqual(keys_z[1], 1.7)
+        self.assertLess(keys_z[1] - keys_z[0], 3.0)
+
     def test_rejected_z_retries_shortly_without_long_cooldown_and_confirmed_eat_keeps_4_2s_guard(self) -> None:
         # 模拟前 2 次按 Z 被游戏以「当前状态无法打开界面」拒键（HUD 与饥饿 0 纹丝不动），
         # 第 3 次按 Z 真正进入进食动画（HUD 隐藏 2.0s，随后饥饿值恢复）。

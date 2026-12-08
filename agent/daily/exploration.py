@@ -1099,18 +1099,10 @@ class Exploration(Runtime):
         tpl = self._tool_tab_tpl
         if tpl is None:
             return None
-        crop = frame[570:630, 1175:1265]
-        th, tw = tpl.shape[:2]
-        if crop.shape[0] < th or crop.shape[1] < tw:
-            return None
-        cc_map = cv2.matchTemplate(crop, tpl, cv2.TM_CCOEFF_NORMED)
-        _, cc_val, _, cc_loc = cv2.minMaxLoc(cc_map)
-        if float(cc_val) < 0.75:
-            return False
-        lx, ly = int(cc_loc[0]), int(cc_loc[1])
-        patch = crop[ly : ly + th, lx : lx + tw]
-        sq_score = 1.0 - float(cv2.matchTemplate(patch, tpl, cv2.TM_SQDIFF_NORMED)[0, 0])
-        return sq_score >= 0.75
+        from fishing_vision import TOOL_TAB_CC_THRESHOLD, TOOL_TAB_SQ_THRESHOLD, tool_tab_match_scores
+
+        cc, sq = tool_tab_match_scores(frame, tpl)
+        return cc >= TOOL_TAB_CC_THRESHOLD and sq >= TOOL_TAB_SQ_THRESHOLD
 
     def _is_auto_eat_hud_clear(self, frame: np.ndarray | None, *, tab_visible: bool | None) -> bool:
         """确认常驻自动吃食物按 Z 前既未在使用工具（含抛竿），也未打开大地图/来电/菜单等界面。"""
@@ -1139,7 +1131,10 @@ class Exploration(Runtime):
             or detect_friend_summary_popup(frame) is not None
         ):
             return False
-        return True
+        detector = getattr(self, "_detector", None)
+        return not (
+            detector is not None and detector.ready and detector.detect(frame, include_waiting=True) is not None
+        )
 
     def _assist_click(self, adapter: ForegroundInput, x: int, y: int, post_delay: float = 0.65) -> bool:
         if self.stopped or not adapter.foreground():
@@ -1516,6 +1511,7 @@ class Exploration(Runtime):
         last_eat_at = 0.0
         eat_confirmed_at = 0.0
         eat_pending_verify = False
+        eat_started_from_zero = False
         eat_cooldown_until = 0.0
         last_dialogue_seen_at = 0.0
         dialogue_burst_active = False
@@ -1551,7 +1547,7 @@ class Exploration(Runtime):
             nonlocal advances, choice_blocks, pickups, reels, eats, jumps, catches, bugs, rhythm_runs, cooking_clicks
             nonlocal assist_bg_reels, assist_fishing_timeouts, assist_fishing_tracker
             nonlocal footprints_claims, encyclopedia_claims
-            nonlocal eat_stall_streak, eat_pending_verify
+            nonlocal eat_stall_streak, eat_pending_verify, eat_started_from_zero
             nonlocal last_eat_at, eat_confirmed_at, eat_cooldown_until, last_dialogue_seen_at
             nonlocal dialogue_burst_active, dialogue_miss_since
             nonlocal last_teardrop_sig, last_teardrop_at, typing_acted_sig, typing_acted_at
@@ -1898,7 +1894,7 @@ class Exploration(Runtime):
                 )
 
                 def _check_auto_eat(*, force_schedule_mark: bool = False) -> bool:
-                    nonlocal eats, eat_stall_streak, eat_pending_verify
+                    nonlocal eats, eat_stall_streak, eat_pending_verify, eat_started_from_zero
                     nonlocal last_eat_at, eat_confirmed_at, eat_cooldown_until
                     nonlocal eat_checked_this_frame, eat_blocks_stamina_tools
                     if self._food_vision is None or eat_checked_this_frame:
@@ -1932,22 +1928,14 @@ class Exploration(Runtime):
                             eat_cooldown_until = eat_confirmed_at + self.AUTO_EAT_COOLDOWN
                             schedule.cooldowns["auto_eat"] = self.AUTO_EAT_COOLDOWN
                             eat_blocks_stamina_tools = True
-                        elif in_dialogue_guard:
-                            if eat_pending_verify:
-                                # 刚按 Z 后切入对话或提示界面，说明该次 Z 已生效。
-                                eat_pending_verify = False
-                                eat_confirmed_at = last_eat_at
-                                eat_stall_streak = 0
-                                eat_cooldown_until = last_eat_at + self.AUTO_EAT_COOLDOWN
-                                schedule.cooldowns["auto_eat"] = self.AUTO_EAT_COOLDOWN
-                        else:
+                        elif not in_dialogue_guard:
                             food_st = self._food_vision.inspect(frame)
                             hud_clear = self._is_auto_eat_hud_clear(frame, tab_visible=_get_tab_visible())
-                            if eat_pending_verify:
-                                # 非阻塞验效：HUD 隐藏或饥饿已恢复说明进入进食动画，施加完整 4.2s 防过饱冷却；
-                                # 超过确认窗口后 HUD 仍清晰且仍需进食，说明被动作后摇/「当前状态无法打开界面」拒键，
-                                # 立即解除阻塞并改走短重试，连续多次无效再逐级退避。
-                                if (not food_st.should_eat) or (not food_st.hud_visible) or (not hud_clear):
+                            if eat_pending_verify and hud_clear:
+                                # 等恢复可操作后再验效，工具动作或其他界面遮挡不能证明已经进食。
+                                food_hud_changed = not food_st.hud_visible or not food_st.food_configured
+                                hunger_recovered = eat_started_from_zero and not food_st.hunger_zero
+                                if food_hud_changed or hunger_recovered:
                                     eat_pending_verify = False
                                     eat_confirmed_at = last_eat_at
                                     eat_stall_streak = 0
@@ -1982,6 +1970,7 @@ class Exploration(Runtime):
                                         eats += 1
                                         last_eat_at = wall_time.monotonic()
                                         eat_pending_verify = True
+                                        eat_started_from_zero = food_st.hunger_zero
                                         eat_cooldown_until = last_eat_at + self.AUTO_EAT_RETRY_COOLDOWN
                                         schedule.cooldowns["auto_eat"] = self.AUTO_EAT_INTERVAL
                                         eat_blocks_stamina_tools = True
@@ -1997,7 +1986,7 @@ class Exploration(Runtime):
                                             )
                                 elif eat_stall_streak < self.AUTO_EAT_BACKOFF_STREAK and in_eat_anim:
                                     eat_blocks_stamina_tools = True
-                            elif not in_eat_anim:
+                            elif hud_clear and not in_eat_anim:
                                 eat_stall_streak = 0
                                 schedule.cooldowns["auto_eat"] = self.AUTO_EAT_COOLDOWN
                     if force_schedule_mark or eat_acted:
