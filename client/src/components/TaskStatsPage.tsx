@@ -324,14 +324,10 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                   <span className={clsx('font-medium', FISH_RARITY_META.purple.textClass)}>
                     紫色 {raritySummary.purpleCount.toLocaleString('zh-CN')}
                   </span>
-                  {totalRadiant > 0 && (
-                    <>
-                      <span>·</span>
-                      <span className="font-medium text-fuchsia-700 dark:text-fuchsia-300">
-                        焕彩 {totalRadiant.toLocaleString('zh-CN')}
-                      </span>
-                    </>
-                  )}
+                  <span>·</span>
+                  <span className="font-medium text-fuchsia-700 dark:text-fuchsia-300">
+                    焕彩 {totalRadiant.toLocaleString('zh-CN')}
+                  </span>
                   {totalGold > 0 && (
                     <>
                       <span>·</span>

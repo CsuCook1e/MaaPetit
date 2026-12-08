@@ -112,9 +112,8 @@ class CatchOcrResult:
 
 def is_radiant_catch_text(texts: Iterable[str]) -> bool:
     """Return True when catch OCR lines indicate a radiant (`焕彩`) individual."""
-    joined = "".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
-    if not joined:
-        return False
+    joined = "".join(t for t in texts if isinstance(t, str))
+    joined = "".join(joined.split()).replace("煥", "焕").replace("發", "发")
     return any(kw in joined for kw in _RADIANT_KEYWORDS)
 
 
@@ -393,6 +392,23 @@ def filter_catch_ocr_hits(
     return [text for _, text in accepted]
 
 
+def _read_catch_dialogue(runtime, frame: np.ndarray | None) -> CatchOcrResult:
+    if frame is None:
+        return CatchOcrResult()
+    roi = scale_bottom_anchored_roi(
+        DIALOGUE_TEXT_ROI,
+        getattr(runtime, "capture_vertical_scale", 1.0),
+        pad_y=4,
+    )
+    texts = filter_catch_ocr_hits(
+        runtime.ocr(roi=roi, frame=frame),
+        roi=roi,
+        min_score=DIALOGUE_CATCH_MIN_OCR_SCORE,
+        single_line=False,
+    )
+    return extract_catch_info(texts, dialogue_only=True)
+
+
 def recognize_catch_info(
     runtime,
     *,
@@ -401,25 +417,10 @@ def recognize_catch_info(
     live_fallback: bool = True,
 ) -> CatchOcrResult:
     """Recognize fish name & radiant (`焕彩`) flag from new-catch dialogue or buffered toast frames."""
-    is_radiant = False
-
-    if dialogue_frame is not None:
-        dialogue_roi = scale_bottom_anchored_roi(
-            DIALOGUE_TEXT_ROI,
-            getattr(runtime, "capture_vertical_scale", 1.0),
-            pad_y=4,
-        )
-        d_hits = runtime.ocr(roi=dialogue_roi, frame=dialogue_frame)
-        d_texts = filter_catch_ocr_hits(
-            d_hits,
-            roi=dialogue_roi,
-            min_score=DIALOGUE_CATCH_MIN_OCR_SCORE,
-            single_line=False,
-        )
-        info = extract_catch_info(d_texts, dialogue_only=True)
-        is_radiant = is_radiant or info.is_radiant
-        if info.name:
-            return CatchOcrResult(name=info.name, is_radiant=is_radiant)
+    info = _read_catch_dialogue(runtime, dialogue_frame)
+    if info.name:
+        return info
+    is_radiant = info.is_radiant
 
     for frame in toast_frames:
         if frame is None:
@@ -466,6 +467,60 @@ def recognize_catch_info(
             if info.name:
                 return CatchOcrResult(name=info.name, is_radiant=is_radiant)
     return CatchOcrResult(name=None, is_radiant=is_radiant)
+
+
+def finish_catch_dialogue(
+    runtime,
+    vision: FishingVision,
+    detect_dialogue,
+    *,
+    dialogue_frame: np.ndarray | None = None,
+    toast_frames: Sequence[np.ndarray] = (),
+    harvest_counts: Counter[str] | None = None,
+) -> CatchOcrResult:
+    """Read every catch page before dismissing it and accumulate a single catch result."""
+    frame = dialogue_frame if dialogue_frame is not None else runtime.capture()
+    hit = detect_dialogue(frame) if frame is not None else None
+    name = None
+    radiant = False
+    for _ in range(8):
+        if runtime.stopped:
+            break
+        # Wait briefly for the last words to render. In particular, 焕彩 is near the end.
+        for _ in range(4):
+            if getattr(hit, "kind", None) != "typing" or runtime.stopped:
+                break
+            runtime.sleep(0.18)
+            newer = runtime.capture()
+            if newer is not None:
+                frame, hit = newer, detect_dialogue(newer)
+        if runtime.stopped:
+            break
+        info = _read_catch_dialogue(runtime, frame)
+        name = name or info.name
+        radiant |= info.is_radiant
+
+        runtime.press_key("skip", post_delay=0.45)
+        if runtime.stopped:
+            break
+        frame = runtime.capture()
+        hit = detect_dialogue(frame) if frame is not None else None
+        if hit is None and not is_idle_hud(vision, frame):
+            runtime.sleep(0.35)
+            frame = runtime.capture()
+            hit = detect_dialogue(frame) if frame is not None else None
+        if hit is None:
+            break
+
+    if harvest_counts is None:
+        return CatchOcrResult(is_radiant=radiant)
+    if name is None and not runtime.stopped:
+        fallback = recognize_catch_info(runtime, toast_frames=toast_frames)
+        name = fallback.name
+        radiant |= fallback.is_radiant
+    if name:
+        harvest_counts[name] += 1
+    return CatchOcrResult(name=name, is_radiant=radiant)
 
 
 def recognize_catch_name(

@@ -620,14 +620,10 @@ export function FishingReportPanel({
               <span className={clsx('font-medium', FISH_RARITY_META.purple.textClass)}>
                 紫色 {monthTotals.purpleQuality.toLocaleString('zh-CN')}
               </span>
-              {monthTotals.radiant > 0 && (
-                <>
-                  <span>·</span>
-                  <span className="font-medium text-fuchsia-700 dark:text-fuchsia-300">
-                    焕彩 {monthTotals.radiant}
-                  </span>
-                </>
-              )}
+              <span>·</span>
+              <span className="font-medium text-fuchsia-700 dark:text-fuchsia-300">
+                焕彩 {monthTotals.radiant.toLocaleString('zh-CN')}
+              </span>
               {monthTotals.gold > 0 && (
                 <>
                   <span>·</span>

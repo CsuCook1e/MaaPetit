@@ -320,6 +320,56 @@ class TestAimMicroProbeAndCancelPull(unittest.TestCase):
         self.assertEqual(res.red_xy, (1020, 620))
         self.assertTrue(all(abs(dy) <= 260 for _, dy in moves))
 
+    def test_coastal_aim_tracks_shifted_original_below_patrol_search_band(self) -> None:
+        original = FishShadow(194, 455, 1200, 92.0, (168, 436, 52, 38), 447, source="ai_fish")
+        shifted = FishShadow(230, 590, 1300, 92.0, (204, 570, 52, 40), 444, source="ai_fish")
+        other = FishShadow(640, 329, 1200, 91.0, (614, 311, 52, 38), 91, source="ai_fish")
+        rets = iter([
+            CastReticle("miss", 640, 335, 0.9, 0.4, 8, 50),
+            CastReticle("hit", 238, 593, 0.96, 0.96, 0, 120),
+        ])
+        with (
+            patch("navigation.controller.relative_camera", return_value=True) as move,
+            patch.object(fv_mod, "set_left_hold", return_value=True),
+            patch.object(cv_mod, "segment_open_ocean", return_value=np.full((720, 1280), 255, np.uint8)),
+            patch.object(cv_mod, "detect_fish_shadows", return_value=[other, shifted]) as detect,
+        ):
+            result = cv_mod.aim_and_cast_reticle(
+                _make_stub_runtime(),
+                SimpleNamespace(release=lambda: None, check=lambda: None),
+                SimpleNamespace(detect_cast_reticle=lambda _f: next(rets, None)),
+                SimpleNamespace(tool_tab_ready=False),
+                mode="strict", initial_target=original, ocean_side="left",
+            )
+        self.assertEqual(result.status, "hit_cast")
+        self.assertEqual(result.target_box, shifted.box)
+        self.assertLess(move.call_args_list[0].args[1], 0)
+        self.assertGreater(move.call_args_list[0].args[2], 0)
+        self.assertGreaterEqual(detect.call_args_list[0].kwargs["max_y"], shifted.cy)
+        self.assertIsNone(detect.call_args_list[0].kwargs["exclude_xy"])
+
+    def test_coastal_aim_lost_target_will_not_release_on_distant_solid_ring(self) -> None:
+        original = FishShadow(194, 424, 1200, 92.0, (168, 407, 52, 34), 446, source="ai_fish")
+        other = FishShadow(640, 329, 1200, 91.0, (614, 311, 52, 38), 91, source="ai_fish")
+        solid = CastReticle("hit", 640, 330, 0.96, 0.96, 0, 120)
+        rets = iter([solid] * 4 + [CastReticle("red", 880, 580, 0.95, 0.72, 0, 110)])
+        with (
+            patch("navigation.controller.relative_camera", return_value=True) as move,
+            patch.object(fv_mod, "set_left_hold", return_value=True),
+        ):
+            result = cv_mod.aim_and_cast_reticle(
+                _make_stub_runtime(),
+                SimpleNamespace(release=lambda: None, check=lambda: None),
+                SimpleNamespace(detect_cast_reticle=lambda _f: next(rets, None)),
+                SimpleNamespace(tool_tab_ready=False),
+                mode="strict", initial_target=original, ocean_side="left",
+                fish_detector=lambda _f: [other],
+            )
+        self.assertEqual(result.status, "cancelled")
+        self.assertEqual(result.cancel_reason, "target_lost")
+        self.assertEqual(result.red_xy, (880, 580))
+        self.assertTrue(all(call.args[1] >= 0 for call in move.call_args_list))
+
     def test_accept_cancel_pull_hit_policies(self) -> None:
         fish = FishShadow(400.0, 300.0, area_px=200, peak_contrast=35.0, box=(385, 290, 30, 20), dist_to_player=220.0, is_gold=False, source="night_rim")
         hex_misses = [

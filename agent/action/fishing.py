@@ -73,6 +73,7 @@ from fishing_vision import (
     is_line_snap_after_reel,
     make_idle_hud_ready_fn,
     make_pre_eat_ready_fn,
+    finish_catch_dialogue,
     recognize_catch_info,
     recognize_catch_name,
     retract_cast_and_wait,
@@ -740,43 +741,24 @@ class FishingAction(CustomAction):
                     new_catches += 1
                     if cast_is_gold:
                         gold_catches += 1
-                    caught_radiant = False
-                    if record_harvest:
-                        catch_info = self._record_catch_info(
-                            runtime,
-                            harvest_counts,
-                            dialogue_frame=dialogue_catch_frame,
-                            toast_frames=toast_catch_frames,
-                            live_fallback=False,
-                        )
-                        caught_name = catch_info.name
-                        caught_radiant = catch_info.is_radiant
+                    catch_info = finish_catch_dialogue(
+                        runtime,
+                        vision,
+                        detector.detect,
+                        dialogue_frame=dialogue_catch_frame,
+                        toast_frames=toast_catch_frames,
+                        harvest_counts=harvest_counts if record_harvest else None,
+                    )
+                    if runtime.stopped:
+                        stop_reason = "手动停止"
+                        return False
+                    caught_name, caught_radiant = catch_info.name, catch_info.is_radiant
                     name_tag = f"「{caught_name}」" if caught_name else ""
                     radiant_tag = "【焕彩】" if caught_radiant else ""
                     runtime.log(
                         f"第 {idx} 竿触发新图鉴/渔获气泡{name_tag}{radiant_tag}（红线控线 {red_pauses} 次），自动关闭气泡。",
                         detail=True,
                     )
-                    for _ in range(8):
-                        if runtime.stopped:
-                            stop_reason = "手动停止"
-                            return False
-                        runtime.press_key("skip", post_delay=0.45)
-                        after = runtime.capture()
-                        if vision.tool_tab_ready and vision.is_tool_visible(after):
-                            break
-                        if detector.detect(after) is None:
-                            runtime.sleep(0.35)
-                            if detector.detect(runtime.capture()) is None:
-                                break
-                    if record_harvest and caught_name is None:
-                        fallback_info = self._record_catch_info(
-                            runtime,
-                            harvest_counts,
-                            live_fallback=True,
-                        )
-                        caught_name = fallback_info.name
-                        caught_radiant = caught_radiant or fallback_info.is_radiant
                     _flush_cast_samples(
                         "caught",
                         catch_name=caught_name,

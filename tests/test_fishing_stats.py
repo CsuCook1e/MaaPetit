@@ -1,10 +1,12 @@
 """Offline regression tests for catch-name OCR filtering and the fishing stats ledger."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -43,6 +45,76 @@ class _FakeRuntime:
     def capture(self):
         self.capture_calls += 1
         return self.live_frame
+
+
+class CatchDialogueTests(unittest.TestCase):
+    def test_radiant_is_read_on_later_pages_and_one_fish_is_recorded(self) -> None:
+        first, second, third, idle = [object() for _ in range(4)]
+        text_by_frame = {
+            first: ["钓到了尾巴亮黄色的蓝唐王鱼。"],
+            second: ["更好的生态让生物焕发了新光彩！"],
+            third: ["钓到了尾巴亮黄色的蓝唐王鱼的焕彩个体。"],
+        }
+
+        for record_names in (True, False):
+            with self.subTest(record_names=record_names):
+                captured = iter((second, third, idle))
+                reads = []
+                skips = []
+
+                def ocr(*, roi, frame):
+                    self.assertGreaterEqual(roi[1], fv_mod.DIALOGUE_TEXT_ROI[1])
+                    reads.append(frame)
+                    return [_FakeHit(txt, (440, 598, 380, 28), 0.99) for txt in text_by_frame[frame]]
+
+                runtime = SimpleNamespace(
+                    stopped=False,
+                    capture_vertical_scale=0.9,
+                    ocr=ocr,
+                    sleep=lambda _s: None,
+                    capture=lambda: next(captured),
+                    press_key=lambda key, **_kw: skips.append(key),
+                )
+                vision = SimpleNamespace(tool_tab_ready=True, is_tool_visible=lambda frame: frame is idle)
+                detect_dialogue = lambda frame: SimpleNamespace(kind="teardrop") if frame in text_by_frame else None
+                counts = Counter()
+                info = fv_mod.finish_catch_dialogue(
+                    runtime, vision, detect_dialogue,
+                    dialogue_frame=first, harvest_counts=counts if record_names else None,
+                )
+                self.assertTrue(info.is_radiant)
+                self.assertEqual(info.name, "蓝唐王鱼" if record_names else None)
+                self.assertEqual(counts, {"蓝唐王鱼": 1} if record_names else {})
+                self.assertEqual(reads, [first, second, third])
+                self.assertEqual(skips, ["skip"] * 3)
+
+    def test_waits_for_typing_before_advancing_the_first_page(self) -> None:
+        first, complete, idle = [object() for _ in range(3)]
+        captured = iter((complete, idle))
+        events = []
+        def capture():
+            frame = next(captured)
+            events.append("frame")
+            return frame
+
+        def ocr(*, roi, frame):
+            events.append("read")
+            self.assertIs(frame, complete)
+            return [_FakeHit("焕 彩 个体", (470, 598, 210, 28), 0.96)]
+
+        runtime = SimpleNamespace(
+            stopped=False, ocr=ocr, sleep=lambda _s: events.append("wait"), capture=capture,
+            press_key=lambda *_a, **_kw: events.append("skip"),
+        )
+        vision = SimpleNamespace(tool_tab_ready=True, is_tool_visible=lambda frame: frame is idle)
+        def detect_dialogue(frame):
+            if frame is idle:
+                return None
+            return SimpleNamespace(kind="typing" if frame is first else "teardrop")
+
+        info = fv_mod.finish_catch_dialogue(runtime, vision, detect_dialogue, dialogue_frame=first)
+        self.assertTrue(info.is_radiant)
+        self.assertEqual(events, ["wait", "frame", "read", "skip", "frame"])
 
 
 class CatchOcrFilteringTests(unittest.TestCase):

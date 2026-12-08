@@ -1,6 +1,7 @@
 """Offline regression tests for AI fish detector, coastal ocean/pier segmentation, and pier bypass."""
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -36,6 +37,41 @@ class _FakeNet:
 
 
 class TestCoastalAIHelpers(unittest.TestCase):
+    def test_fish_detection_keeps_water_between_actual_quest_glyphs(self) -> None:
+        if not hasattr(cv_mod.cv2, "rectangle"):
+            self.skipTest("requires real OpenCV runtime")
+        frame = np.full((720, 1280, 3), (100, 75, 30), dtype=np.uint8)
+        ocean = np.full((720, 1280), 255, dtype=np.uint8)
+        cv_mod.cv2.rectangle(frame, (122, 216), (137, 235), (145, 209, 239), -1)
+        detector = ai_mod.FishDetectorAI.__new__(ai_mod.FishDetectorAI)
+        detector.input_w, detector.input_h = 640, 384
+        detector._lock = threading.Lock()
+        detector._net = _FakeNet([
+            (125.0, 112.0, 20.0, 12.0, 0.94, 0.01),  # aquatic shadow at (250, 200)
+            (515.0, 112.0, 20.0, 12.0, 0.94, 0.01),  # mirror control
+            (65.0, 124.0, 16.0, 10.0, 0.94, 0.01),  # overlapping the quest text
+        ])
+        with patch.object(cv_mod, "get_fish_detector", return_value=detector):
+            found = cv_mod.detect_fish_shadows(frame, ocean_mask=ocean)
+        self.assertEqual({(fish.cx, fish.cy) for fish in found}, {(250.0, 200.0), (1030.0, 200.0)})
+
+    def test_red_reticle_survives_outside_tool_buttons_on_both_shores(self) -> None:
+        if not hasattr(cv_mod.cv2, "ellipse"):
+            self.skipTest("requires real OpenCV runtime")
+        vision = cv_mod.CoastalVision()
+        for scale in (0.9, 1.0):
+            for x in (220, 1060):
+                with self.subTest(scale=scale, x=x):
+                    frame = np.full((720, 1280, 3), (78, 105, 134), dtype=np.uint8)
+                    color = (25, 15, 242)
+                    cv_mod.cv2.ellipse(frame, (x, 630), (44, round(36 * scale)), 0, 0, 360, color, 5)
+                    cv_mod.cv2.line(frame, (x - 5, 626), (x + 5, 634), color, 2)
+                    cv_mod.cv2.line(frame, (x + 5, 626), (x - 5, 634), color, 2)
+                    reticle = vision.detect_cast_reticle(frame, vertical_scale=scale)
+                    self.assertIsNotNone(reticle)
+                    self.assertEqual(reticle.state, "red")
+                    self.assertAlmostEqual(reticle.cx, x, delta=4)
+
     def test_fish_detector_unmaps_letterbox_respects_exclude_hud_pier_and_water_gate(self) -> None:
         if not hasattr(cv_mod.cv2, "cvtColor"):
             self.skipTest("requires real OpenCV runtime")

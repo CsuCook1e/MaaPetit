@@ -126,6 +126,9 @@ ADAPTIVE_FISH_BRANCHES: tuple[str, ...] = (
 
 FISH_TARGET_QUALITIES = ("all", "gold_priority", "gold_only")
 RECAST_SEARCH_RADIUS_PX = 260.0
+_CAST_FISH_MAX_Y = 665
+_CAST_TARGET_SNAP_RADIUS = 150.0
+_CAST_TARGET_HIT_RADIUS = 95.0
 
 
 def normalize_fish_target_quality(raw: object) -> str:
@@ -155,6 +158,25 @@ def select_fish_shadows(
     return gold + normal
 
 
+def match_fish_shadow(
+    fishes: Iterable[FishShadow],
+    xy: tuple[float, float],
+    *,
+    max_distance: float,
+    is_gold: bool | None = None,
+) -> FishShadow | None:
+    """Find the closest compatible shadow within the expected screen displacement."""
+    best = None
+    best_distance = max_distance
+    for fish in fishes:
+        if is_gold is not None and fish.is_gold != is_gold:
+            continue
+        distance = math.hypot(fish.cx - xy[0], fish.cy - xy[1])
+        if distance <= max_distance and (best is None or distance < best_distance):
+            best, best_distance = fish, distance
+    return best
+
+
 def reacquire_nearby_fish(
     runtime,
     target: FishShadow,
@@ -170,14 +192,12 @@ def reacquire_nearby_fish(
         if runtime.stopped:
             return None
         frame = first_frame if attempt == 0 and first_frame is not None else runtime.capture()
-        matches = (
-            (math.hypot(fish.cx - target.cx, fish.cy - target.cy), fish)
-            for fish in detect_candidates(frame)
-            if fish.is_gold == target.is_gold
+        nearest = match_fish_shadow(
+            detect_candidates(frame), (target.cx, target.cy),
+            max_distance=search_radius_px, is_gold=target.is_gold,
         )
-        nearest = min(matches, key=lambda match: match[0], default=None)
-        if nearest is not None and nearest[0] <= search_radius_px:
-            return nearest[1], frame
+        if nearest is not None:
+            return nearest, frame
     return None
 
 
@@ -209,7 +229,7 @@ class AimResult:
     status: str  # "hit_cast" | "fallback_cast" | "cancelled" | "stamina" | "stopped"
     frame: object
     drop_xy: tuple[int, int] | None = None
-    cancel_reason: str | None = None  # "on_target_miss" | "out_of_range" | "no_reticle" | "other_player_cast" | "timeout"
+    cancel_reason: str | None = None  # e.g. "on_target_miss", "out_of_range", "no_reticle", "target_lost"
     target_source: str | None = None
     rejected_sources: tuple[str, ...] = ()
     aim_frame: object = None
@@ -549,6 +569,27 @@ def build_hud_mask(h: int, w: int) -> np.ndarray:
     hud[272:318, :245] = 255
     hud[615:, :215] = 255
     hud[520:, 960:] = 255
+    return hud
+
+
+def _cast_hud_mask(h: int, w: int) -> np.ndarray:
+    """Mask the opaque controls without cutting into water beside them."""
+    hud = np.zeros((h, w), dtype=np.uint8)
+    hud[:90, :] = 255
+    hud[633:, :192] = 255  # Q / C / Enter
+    hud[515:, 1150:] = 255  # Tab / equipped tool and actions
+    return hud
+
+
+def _fish_hud_mask(bgr: np.ndarray) -> np.ndarray:
+    hud = _cast_hud_mask(*bgr.shape[:2])
+    quest = bgr[90:318, :420]
+    if quest.size:
+        # The tracker is drawn over the scene. Mask its warm glyphs and their outlines.
+        hsv = cv2.cvtColor(quest, cv2.COLOR_BGR2HSV)
+        glyphs = cv2.inRange(hsv, (13, 30, 155), (45, 255, 255))
+        glyphs[182:, 245:] = 0
+        hud[90:318, :420] = cv2.dilate(glyphs, np.ones((5, 7), dtype=np.uint8))
     return hud
 
 
@@ -1827,10 +1868,10 @@ def detect_fish_shadows(
         if pier_mask is None:
             pier_mask = seg_pier
 
+    hud = _fish_hud_mask(bgr)
     if use_ai:
         fish_ai = get_fish_detector()
         if fish_ai is not None:
-            hud_ai = build_hud_mask(h, w)
             # Gate detections tightly to segmented open ocean (22px nearshore buffer covers
             # 100% of real shallow-edge fish while rejecting wet-sand beach creatures such as
             # sea urchins, starfish, shells, crabs, and inland traps).
@@ -1845,7 +1886,7 @@ def detect_fish_shadows(
                 conf_gold=conf_gold,
                 min_y=65,
                 max_y=max_y,
-                hud_mask=hud_ai,
+                hud_mask=hud,
                 exclude_xy=exclude_xy,
                 water_mask=ocean_gate,
                 max_water_dist_px=22.0,
@@ -1890,7 +1931,6 @@ def detect_fish_shadows(
     s_gold = tracker.branch_scale("gold") if tracker is not None else 1.0
     s_dusk = tracker.branch_scale("dusk_chroma") if tracker is not None else 1.0
     s_rim = tracker.branch_scale("night_rim") if tracker is not None else 1.0
-    hud = build_hud_mask(h, w)
     if exclude_xy is not None:
         # Mask the active cast reticle & its outer glow halo during aiming so the bright
         # aiming ring on dark night water is never self-detected as a moving fish shadow.
@@ -3005,7 +3045,7 @@ class CoastalVision:
         if vertical_scale != self._template_vertical_scale:
             self._load_templates(vertical_scale)
         h, w = bgr.shape[:2]
-        hud = build_hud_mask(h, w)
+        hud = _cast_hud_mask(h, w)
 
         # Fast path A: when previous reticle position is known, only run HSV + highpass +
         # scale-prioritized template match inside a local 360x280 crop (~5 ms vs ~225 ms!).
@@ -3229,6 +3269,10 @@ def detect_runtime_reticle(
     return coastal.detect_cast_reticle(frame)
 
 
+def _fish_tracking_radius(dt: float) -> float:
+    return max(75.0, min(145.0, 55.0 + 180.0 * max(0.0, dt)))
+
+
 def aim_and_cast_reticle(
     runtime,
     adapter,
@@ -3264,11 +3308,15 @@ def aim_and_cast_reticle(
       castable water watching for solid `hit` on every frame. If no fish is in range after the
       sweep, returns off dry land (`red`) onto valid water before releasing as a safe fallback.
     """
-    from fishing_vision import CENTER_TOAST_ROI, NO_STAMINA_KEYWORDS, retract_cast_and_wait, set_left_hold
+    from fishing_vision import (
+        CENTER_TOAST_ROI, NO_STAMINA_KEYWORDS, is_idle_hud, retract_cast_and_wait,
+        retract_if_line_still_active, set_left_hold,
+    )
     from navigation.controller import relative_camera
     from task_control import task_time
 
     strict = mode == "strict"
+    track_coastal_target = strict and ocean_side in ("left", "right") and initial_target is not None
     quality_policy = normalize_fish_target_quality(target_quality)
     adapter.release()
     adapter.check()
@@ -3334,6 +3382,7 @@ def aim_and_cast_reticle(
     # `initial_target` is in pre-aim coordinates until re-anchored on the locked aiming camera.
     first_live_snap = True
     live_fish_synced = False
+    target_misses = 0
     last_frame = runtime.capture()
     vertical_scale = getattr(runtime, "capture_vertical_scale", 1.0)
     gain_y /= vertical_scale
@@ -3433,10 +3482,10 @@ def aim_and_cast_reticle(
             hit_allowed = True
             if (
                 strict
-                and quality_policy == "gold_only"
+                and (track_coastal_target or quality_policy == "gold_only")
                 and target_x is not None
                 and target_y is not None
-                and math.hypot(ret.cx - target_x, ret.cy - target_y) > 95.0
+                and math.hypot(ret.cx - target_x, ret.cy - target_y) > _CAST_TARGET_HIT_RADIUS
             ):
                 hit_allowed = False
 
@@ -3475,7 +3524,10 @@ def aim_and_cast_reticle(
                                 int(round(ret.cy + cdy / max(gain_y, 1.0))),
                             )
                             post_ret = _detect_reticle(post, post_hint)
-                            if post_ret is not None and post_ret.state == "hit":
+                            if post_ret is not None and post_ret.state == "hit" and (
+                                not track_coastal_target
+                                or math.hypot(post_ret.cx - target_x, post_ret.cy - target_y) <= edge_dist
+                            ):
                                 drop_xy = (post_ret.cx, post_ret.cy)
                                 hit_ring_diag = (post_ret.coverage, post_ret.transitions, post_ret.inner_bright)
                                 last_aim_frame = post
@@ -3491,7 +3543,10 @@ def aim_and_cast_reticle(
                             back = runtime.capture()
                             last_frame = back
                             back_ret = _detect_reticle(back, (ret.cx, ret.cy))
-                            if back_ret is not None and back_ret.state == "hit":
+                            if back_ret is not None and back_ret.state == "hit" and (
+                                not track_coastal_target
+                                or math.hypot(back_ret.cx - ret.cx, back_ret.cy - ret.cy) <= 40.0
+                            ):
                                 drop_xy = (back_ret.cx, back_ret.cy)
                                 hit_ring_diag = (back_ret.coverage, back_ret.transitions, back_ret.inner_bright)
                                 last_aim_frame = back
@@ -3603,24 +3658,44 @@ def aim_and_cast_reticle(
                             if tracker is not None
                             else segment_open_ocean(frame)
                         )
-                    if tracker is not None:
-                        all_fishes = detect_fish_shadows(
-                            frame,
-                            ocean_mask=cached_ocean,
-                            tracker=tracker,
-                            exclude_xy=ret_exclude,
-                        )
-                    else:
-                        all_fishes = detect_fish_shadows(
-                            frame,
-                            ocean_mask=cached_ocean,
-                            exclude_xy=ret_exclude,
-                        )
+                    all_fishes = detect_fish_shadows(
+                        frame,
+                        ocean_mask=cached_ocean,
+                        tracker=tracker,
+                        max_y=_CAST_FISH_MAX_Y if track_coastal_target else 575,
+                        exclude_xy=None if track_coastal_target and first_live_snap else ret_exclude,
+                    )
                 fishes = select_fish_shadows(all_fishes, quality_policy)
+                if track_coastal_target:
+                    assert target_x is not None and target_y is not None
+                    xy = (target_x, target_y)
+                    dt_f = now_t - last_fish_at
+                    radius = _CAST_TARGET_SNAP_RADIUS if first_live_snap else _fish_tracking_radius(dt_f)
+                    matched = match_fish_shadow(fishes, xy, max_distance=radius, is_gold=target_is_gold)
+                    # The ring exclusion can hide a tracked fish beneath the bobber.
+                    # Keep its last position nearby so the controller can finish the micro-sweep.
+                    under_ring = ret_exclude is not None and (
+                        ((target_x - ret.cx) / 78.0) ** 2 + ((target_y - ret.cy) / 54.0) ** 2 <= 1.0
+                    )
+                    if matched is None and target_is_gold and not first_live_snap:
+                        # The gold outline can flicker. Keep a close match without changing its grade.
+                        matched = match_fish_shadow(all_fishes, xy, max_distance=55.0)
+                    fishes = [matched] if matched is not None else []
+                    if matched is not None or (live_fish_synced and under_ring):
+                        target_misses = 0
+                    else:
+                        target_misses += 1
+                        if target_misses >= 3:
+                            cancel_reason = "target_lost"
+                            runtime.log("瞄准时失去原鱼影，取消本次抛竿。", detail=True)
+                            break
+                        prev_ret, prev_move = ret, None
+                        runtime.sleep(0.08)
+                        continue
                 if fishes:
                     if first_live_snap:
-                        # Holding LMB pans/zooms the aiming camera, so re-anchor onto the closest
-                        # live fish to the reticle on the first locked-camera detection.
+                        # The coastal path has already matched the live detection to the
+                        # pre-aim target. Stationary fishing can pick a fish near the ring.
                         first_live_snap = False
                         picked = min(
                             fishes,
@@ -3658,7 +3733,7 @@ def aim_and_cast_reticle(
                                 key=lambda f: math.hypot(f.cx - target_x, f.cy - target_y),
                             )
                             dt_f = now_t - last_fish_at
-                            max_jump = max(75.0, min(145.0, 55.0 + 180.0 * max(0.0, dt_f)))
+                            max_jump = _fish_tracking_radius(dt_f)
                             if math.hypot(nearest.cx - target_x, nearest.cy - target_y) <= max_jump:
                                 if 0.04 <= dt_f <= 0.60:
                                     inst_vx = (nearest.cx - target_x) / dt_f
@@ -3926,6 +4001,7 @@ def aim_and_cast_reticle(
                     nonlocal target_source
                     if (
                         abort_triggered
+                        or cancel_reason == "target_lost"
                         or r_cand is None
                         or r_cand.state != "hit"
                         or quality_policy == "gold_only"
@@ -3937,7 +4013,9 @@ def aim_and_cast_reticle(
                         and math.hypot(r_cand.cx - target_x, r_cand.cy - target_y) <= 110.0
                     )
                     if (
-                        cancel_reason in ("out_of_range", "on_target_miss") or target_is_gold
+                        track_coastal_target
+                        or cancel_reason in ("out_of_range", "on_target_miss")
+                        or target_is_gold
                     ) and not near_target:
                         return False
                     if cancel_reason == "on_target_miss":
@@ -3959,7 +4037,7 @@ def aim_and_cast_reticle(
                         runtime.sleep(0.07)
                         chk = runtime.capture()
                         last_frame = chk
-                        r_chk = _detect_reticle(chk)
+                        r_chk = last_ret = _detect_reticle(chk)
                         if _accept_cancel_pull_hit(r_chk):
                             assert r_chk is not None
                             drop_xy = (r_chk.cx, r_chk.cy)
@@ -3978,29 +4056,29 @@ def aim_and_cast_reticle(
                             break
                 else:
                     land_dir = 1 if ocean_side == "left" else -1
-                    land_tx = 640 + land_dir * 420
-                    land_ty = 630
-                    # Use `prev_ret` only as initial direction hint; never trust a potentially stale
-                    # `prev_ret.state == "red"` from before dropped frames to skip dragging.
-                    r_hint = prev_ret
-                    for _ in range(7):
+                    # Choose mirrored points on the inland half, clear of the tool and chat HUD.
+                    land_tx = 640 + land_dir * 240
+                    r_hint = last_ret
+                    for attempt in range(7):
+                        land_ty = 570 if attempt < 4 else 630
                         if runtime.stopped:
                             return AimResult("stopped", last_frame, drop_xy)
                         if r_hint is not None:
                             ex_l = land_tx - r_hint.cx
                             ey_l = land_ty - r_hint.cy
-                            drag_dx = int(max(-560, min(560, round(ex_l * gain_x * 1.15))))
-                            drag_dy = int(max(-360, min(480, round(ey_l * gain_y * 1.15))))
-                            if abs(drag_dx) < 120 and abs(drag_dy) < 80:
-                                drag_dx, drag_dy = land_dir * 420, 240
+                            drag_dx = int(max(-480, min(480, round(ex_l * gain_x))))
+                            drag_dy = int(max(-260, min(260, round(ey_l * gain_y))))
+                            if abs(drag_dx) < 35 and abs(drag_dy) < 35:
+                                # The near waypoint was still wet. Continue downward in the same lane.
+                                drag_dx, drag_dy = 0, 150
                         else:
-                            drag_dx, drag_dy = land_dir * 420, 240
+                            drag_dx, drag_dy = land_dir * 260, 180
                         for cdx, cdy in _split_reticle_move(drag_dx, drag_dy, max_dy_chunk=260):
                             relative_camera(runtime.controller, cdx, cdy)
                         runtime.sleep(0.065)
                         chk = runtime.capture()
                         last_frame = chk
-                        r_chk = _detect_reticle(chk)
+                        r_chk = last_ret = _detect_reticle(chk)
                         r_hint = r_chk
                         if _accept_cancel_pull_hit(r_chk):
                             assert r_chk is not None
@@ -4069,18 +4147,25 @@ def aim_and_cast_reticle(
         settle_wait = 0.55 if cancelled_on_red else 1.05
         settle_deadline = task_time.monotonic() + settle_wait
         chk = last_frame
-        tab_restored = not fishing_vision.tool_tab_ready
         while task_time.monotonic() < settle_deadline and not runtime.stopped:
             runtime.sleep(0.15)
             chk = runtime.capture()
-            if fishing_vision.tool_tab_ready and fishing_vision.is_tool_visible(chk):
-                tab_restored = True
+            if is_idle_hud(fishing_vision, chk):
                 break
         if runtime.stopped:
             return AimResult("stopped", chk, drop_xy)
-        if not tab_restored and fishing_vision.tool_tab_ready:
-            retract_cast_and_wait(runtime, adapter, fishing_vision, timeout_s=2.6, retries=2)
-            chk = runtime.capture()
+        if not cancelled_on_red:
+            if getattr(fishing_vision, "rod_action_ready", False):
+                chk = retract_if_line_still_active(runtime, adapter, fishing_vision, chk)
+            elif (
+                last_ret is not None
+                and last_ret.state in ("hit", "miss")
+                and fishing_vision.tool_tab_ready
+                and not is_idle_hud(fishing_vision, chk)
+            ):
+                # With only the Tab template, require a visible water ring just before release.
+                retract_cast_and_wait(runtime, adapter, fishing_vision, timeout_s=2.6, retries=2)
+                chk = runtime.capture()
         final_ring_diag = hit_ring_diag or (best_ring_diag if best_ring_diag[0] > 0.0 else None)
         return AimResult(
             "cancelled",
