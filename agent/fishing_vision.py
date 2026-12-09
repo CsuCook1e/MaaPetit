@@ -633,7 +633,8 @@ TOOL_TAB_CC_THRESHOLD = 0.75
 TOOL_TAB_SQ_THRESHOLD = 0.75
 ROD_ACTION_CC_THRESHOLD = 0.62
 FULLSCREEN_ROD_SCALES = (1.0, 0.95, 0.90, 0.85)
-ASSIST_DIM_ROD_MIN_BRIGHTNESS = 170
+DIM_ROD_MIN_BRIGHTNESS = 170
+DIM_ROD_CC_THRESHOLD = 0.80
 WHEEL_ROD_CC_THRESHOLD = 0.62
 VK_TAB = 0x09
 
@@ -1073,7 +1074,14 @@ class FishingVision:
 
     def is_fishing_rod_equipped(self, frame: np.ndarray) -> bool:
         """Return True when the bottom-right HUD shows the fishing rod as the idle active tool."""
-        return self.rod_action_score(frame) >= ROD_ACTION_CC_THRESHOLD
+        if self.rod_action_score(frame) >= ROD_ACTION_CC_THRESHOLD:
+            return True
+        # A dim idle HUD can lose every pixel at the normal brightness cutoff.
+        # Require the Tab badge and a stronger silhouette match for this fallback.
+        return (
+            self.is_tool_visible(frame)
+            and self.rod_action_score(frame, min_brightness=DIM_ROD_MIN_BRIGHTNESS) >= DIM_ROD_CC_THRESHOLD
+        )
 
     def is_fishing_rod_active(self, frame: np.ndarray) -> bool:
         """Return True when the rod icon is in its shifted active slot (aiming or cast in water).
@@ -1083,7 +1091,14 @@ class FishingVision:
         """
         if self.tool_tab_ready and self.is_tool_visible(frame):
             return False
-        return self.rod_action_score(frame, roi=ROD_ACTION_ACTIVE_ROI) >= ROD_ACTION_CC_THRESHOLD
+        if self.rod_action_score(frame, roi=ROD_ACTION_ACTIVE_ROI) >= ROD_ACTION_CC_THRESHOLD:
+            return True
+        return (
+            self.tool_tab_ready
+            and self.rod_action_score(
+                frame, roi=ROD_ACTION_ACTIVE_ROI, min_brightness=DIM_ROD_MIN_BRIGHTNESS,
+            ) >= DIM_ROD_CC_THRESHOLD
+        )
 
     def detect_assist_bite(self, frame: np.ndarray, *, tab_visible: bool | None = None) -> BiteHit | None:
         """Confirm a resident reel cue, including a dim full-screen fishing HUD."""
@@ -1096,7 +1111,7 @@ class FishingVision:
         if not self._fullscreen or self.is_fishing_rod_equipped(frame):
             return None
         dim_score = self.rod_action_score(
-            frame, roi=ROD_ACTION_ACTIVE_ROI, min_brightness=ASSIST_DIM_ROD_MIN_BRIGHTNESS,
+            frame, roi=ROD_ACTION_ACTIVE_ROI, min_brightness=DIM_ROD_MIN_BRIGHTNESS,
         )
         if dim_score < ROD_ACTION_CC_THRESHOLD:
             return None
