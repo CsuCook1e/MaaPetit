@@ -205,6 +205,59 @@ class TestFishingHarvestAndRodEquip(unittest.TestCase):
         self.assertTrue(vision.is_fishing_rod_equipped(shifted))
         self.assertFalse(vision.is_fishing_rod_active(shifted))
 
+    def test_dim_idle_rod_is_recognized_without_opening_the_wheel(self) -> None:
+        if not hasattr(cv_mod.cv2, "cvtColor"):
+            self.skipTest("requires real OpenCV runtime")
+        vision = fv_mod.FishingVision()
+        mask = vision._load_gray("rod_action_icon.png")
+        tab = vision._tool_tab
+        if mask is None or tab is None:
+            self.skipTest("rod action and Tab templates required")
+
+        bare = np.full((720, 1280, 3), (36, 59, 51), dtype=np.uint8)
+        h, w = mask.shape
+        bare[648:648 + h, 1133:1133 + w][mask > 0] = (165, 173, 179)
+        self.assertLess(vision.rod_action_score(bare), fv_mod.ROD_ACTION_CC_THRESHOLD)
+        self.assertFalse(vision.is_fishing_rod_equipped(bare))
+
+        idle = bare.copy()
+        th, tw = tab.shape[:2]
+        idle[561:561 + th, 1193:1193 + tw] = tab
+        self.assertTrue(vision.is_tool_visible(idle))
+        self.assertTrue(vision.is_fishing_rod_equipped(idle))
+
+        controller = _FakeController()
+        adapter = _FakeAdapter(controller)
+        runtime = SimpleNamespace(stopped=False, controller=controller)
+        self.assertTrue(fv_mod.ensure_fishing_rod_equipped(runtime, adapter, vision, frame=idle))
+        self.assertEqual(controller.downs, [])
+
+        idle[648:648 + h, 1133:1133 + w] = (36, 59, 51)
+        self.assertFalse(vision.is_fishing_rod_equipped(idle))
+
+    def test_dim_active_rod_is_recognized_in_shifted_slot_when_tab_is_hidden(self) -> None:
+        if not hasattr(cv_mod.cv2, "cvtColor"):
+            self.skipTest("requires real OpenCV runtime")
+        vision = fv_mod.FishingVision()
+        mask = vision._load_gray("rod_action_icon.png")
+        tab = vision._tool_tab
+        if mask is None or tab is None:
+            self.skipTest("rod action and Tab templates required")
+
+        frame = np.full((720, 1280, 3), (36, 59, 51), dtype=np.uint8)
+        h, w = mask.shape
+        frame[648:648 + h, 1203:1203 + w][mask > 0] = (165, 173, 179)
+        self.assertLess(
+            vision.rod_action_score(frame, roi=fv_mod.ROD_ACTION_ACTIVE_ROI),
+            fv_mod.ROD_ACTION_CC_THRESHOLD,
+        )
+        self.assertTrue(vision.is_fishing_rod_active(frame))
+        self.assertFalse(vision.is_fishing_rod_equipped(frame))
+
+        th, tw = tab.shape[:2]
+        frame[561:561 + th, 1193:1193 + tw] = tab
+        self.assertFalse(vision.is_fishing_rod_active(frame))
+
     def test_ensure_fishing_rod_equipped_recovers_from_active_cast_without_tab(self) -> None:
         ctrl = _FakeController()
         adapter = _FakeAdapter(ctrl)
