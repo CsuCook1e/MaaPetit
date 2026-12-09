@@ -1,11 +1,13 @@
 """Regression tests for English fishing OCR and the existing catch ledger."""
 from __future__ import annotations
 
+from collections import Counter
 import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 try:
     from tests._support import ensure_runtime_stubs
@@ -13,6 +15,7 @@ except ImportError:
     from _support import ensure_runtime_stubs
 
 ensure_runtime_stubs()
+from action import bazaar_bridge_fishing as bazaar  # noqa: E402
 from daily.runtime import OCRHit, Runtime  # noqa: E402
 import fish_rarity as catalog  # noqa: E402
 import fishing_stats as stats  # noqa: E402
@@ -131,6 +134,30 @@ class EnglishFishingStatusTests(unittest.TestCase):
                 rt.find_text = lambda *args, **kwargs: Runtime.find_text(rt, *args, **kwargs)
                 self.assertEqual(vision.is_line_snap_after_reel(rt, toast_detected=False), expected)
                 self.assertFalse(vision.is_line_snap_after_reel(rt, toast_detected=True))
+
+    def test_bazaar_accounts_for_a_snap_after_reeling(self) -> None:
+        frame = object()
+        hit = OCRHit("The fishing line has snapped!", (280, 118, 460, 28))
+        rt = SimpleNamespace(
+            stopped=False, capture=lambda: frame, log=lambda *_a, **_kw: None,
+            sleep=lambda _seconds: None, ocr=lambda **_kw: [hit],
+        )
+        rt.find_text = lambda *args, **kwargs: Runtime.find_text(rt, *args, **kwargs)
+        fishing_vision = SimpleNamespace(
+            tool_tab_ready=True,
+            is_tool_visible=lambda _frame: False,
+            detect_bite=lambda _frame: SimpleNamespace(scale=1.0),
+        )
+        for toast_detected, expected in ((False, "escaped"), (True, "caught")):
+            with self.subTest(toast_detected=toast_detected):
+                reel = vision.ReelResult("caught", 0, False, toast_detected=toast_detected)
+                with patch.object(bazaar, "run_reel_loop", return_value=reel):
+                    outcome, _ = bazaar.BazaarBridgeFishingAction()._finish_cast_and_reel(
+                        rt, SimpleNamespace(), fishing_vision, SimpleNamespace(detect=lambda _f: None),
+                        SimpleNamespace(), active_side="left", bite_timeout=5.0, reel_timeout=5.0,
+                        record_harvest=False, harvest_counts=Counter(), cast_idx=1,
+                    )
+                self.assertEqual(outcome, expected)
 
     def test_reward_overlay_requires_a_title_and_an_explicit_prompt(self) -> None:
         classify = vision._matches_blocking_overlay_texts
