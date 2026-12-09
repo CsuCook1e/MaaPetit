@@ -473,7 +473,8 @@ export function UpdateSection() {
 
       <div className="bg-bg-secondary rounded-xl p-4 border border-border space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-border">
-          <label className="flex items-center gap-3 cursor-pointer">
+          {/* 将隐藏复选框定位在标签内，避免聚焦时滚动设置页外层。 */}
+          <label className="relative flex items-center gap-3 cursor-pointer">
             <input type="checkbox" role="switch" className="peer sr-only" checked={mirrorChyanSettings.autoUpdate !== false}
               onChange={event => setMirrorChyanAutoUpdate(event.target.checked)} aria-label={t('silentUpdate.autoUpdate')} />
             <SwitchTrack checked={mirrorChyanSettings.autoUpdate !== false} />
