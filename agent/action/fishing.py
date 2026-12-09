@@ -167,7 +167,7 @@ class FishingAction(CustomAction):
             return (False, False, exhausted_recoveries)
         next_recoveries = exhausted_recoveries + 1
         toast_chk = (
-            (lambda f: runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=f) is not None)
+            (lambda f: runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=f, ignore_case=True) is not None)
             if callable(getattr(runtime, "find_text", None))
             else None
         )
@@ -284,7 +284,7 @@ class FishingAction(CustomAction):
                     break
 
                 pre_frame = runtime.capture()
-                if runtime.find_text(BAG_FULL_KEYWORDS, roi=CENTER_TOAST_ROI, frame=pre_frame) is not None:
+                if runtime.find_text(BAG_FULL_KEYWORDS, roi=CENTER_TOAST_ROI, frame=pre_frame, ignore_case=True) is not None:
                     stop_reason = "背包已满或钓具异常"
                     runtime.log("检测到背包已满或钓具状态提示，自动钓鱼安全停止。")
                     break
@@ -418,7 +418,7 @@ class FishingAction(CustomAction):
                     runtime.log(f"已满足自定义停止条件（{reached_reason}），定点自动钓鱼安全收尾。")
                     break
                 if already_cast:
-                    if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=pre_frame) is not None:
+                    if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=pre_frame, ignore_case=True) is not None:
                         cont, ate_ok, exhausted_recoveries = self._try_fallback_eat(
                             runtime,
                             food_vision,
@@ -539,7 +539,7 @@ class FishingAction(CustomAction):
                         check_frame = runtime.capture()
                         if vision.tool_tab_ready and not vision.is_tool_visible(check_frame):
                             # On 0 hunger, Tab briefly hides during the exhausted shake while a center toast pops up.
-                            if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=check_frame) is not None:
+                            if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=check_frame, ignore_case=True) is not None:
                                 exhausted_toast = True
                             else:
                                 cast_confirmed = True
@@ -550,7 +550,7 @@ class FishingAction(CustomAction):
 
                     if not exhausted_toast and not cast_confirmed:
                         check_frame = runtime.capture()
-                        if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=check_frame) is not None:
+                        if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=check_frame, ignore_case=True) is not None:
                             exhausted_toast = True
 
                     if exhausted_toast:
@@ -573,7 +573,7 @@ class FishingAction(CustomAction):
                         continue
 
                     if not cast_confirmed:
-                        if runtime.find_text(REJECT_CAST_KEYWORDS, roi=CENTER_TOAST_ROI, frame=check_frame) is not None:
+                        if runtime.find_text(REJECT_CAST_KEYWORDS, roi=CENTER_TOAST_ROI, frame=check_frame, ignore_case=True) is not None:
                             runtime.log("当前位置离水面太远或无法抛竿，请靠近水边面向水面后再试。")
                             break
                         _flush_cast_samples("cast_unconfirmed")
@@ -631,7 +631,7 @@ class FishingAction(CustomAction):
                                 cast_cancelled = True
                                 if (
                                     self._is_zero_hunger(food_vision, frame)
-                                    or runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame) is not None
+                                    or runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True) is not None
                                 ):
                                     cancelled_by_stamina = True
                                 break

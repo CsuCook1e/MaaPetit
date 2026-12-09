@@ -16,14 +16,34 @@ import cv2
 import numpy as np
 
 from daily.runtime import RESOURCE
-from fish_rarity import ALL_KNOWN_FISH_NAMES, normalize_fish_lookup_name
+from fish_rarity import (
+    ALL_KNOWN_FISH_NAMES,
+    ENGLISH_FISH_ALIASES,
+    normalize_english_ocr_text,
+    normalize_fish_lookup_name,
+)
 from game_view import scale_bottom_anchored_roi
 
 
-BAG_FULL_KEYWORDS = ("背包已满", "背包空间不足", "背包满了", "鱼竿损坏", "工具耐久", "鱼饵不足", "没有鱼饵")
-NO_STAMINA_KEYWORDS = ("没有力气", "无法使用工具", "食用食物", "体力不足", "饱食度不足")
-REJECT_CAST_KEYWORDS = ("离水面近一点", "无法钓鱼", "不可钓鱼", "不能钓鱼", "太远")
-LINE_SNAP_KEYWORDS = ("鱼线断了", "鱼线崩断", "断线", "鱼跑了", "逃走了", "脱钩")
+BAG_FULL_KEYWORDS = (
+    "背包已满", "背包空间不足", "背包满了", "鱼竿损坏", "工具耐久", "鱼饵不足", "没有鱼饵",
+    "backpack is full", "inventory is full", "bag is full", "not enough space in your backpack",
+    "fishing rod is broken", "out of bait",
+)
+NO_STAMINA_KEYWORDS = (
+    "没有力气", "无法使用工具", "食用食物", "体力不足", "饱食度不足",
+    "out of strength", "not enough strength",
+)
+REJECT_CAST_KEYWORDS = (
+    "离水面近一点", "无法钓鱼", "不可钓鱼", "不能钓鱼", "太远",
+    "bobber is out of position",
+)
+# The red-line warning says "about to snap". Match completed actions only.
+LINE_SNAP_KEYWORDS = (
+    "鱼线断了", "鱼线崩断", "断线", "鱼跑了", "逃走了", "脱钩",
+    "line has snapped", "line snapped", "line has broken", "line broke",
+    "fish got away", "fish escaped", "fish has escaped",
+)
 BLOCKING_OVERLAY_PROMPT_KEYWORDS = (
     "点击任意处领取奖励",
     "点击任意位置领取奖励",
@@ -69,9 +89,10 @@ FRIEND_SUMMARY_CLOSE_ROI = (1024, 78, 72, 130)
 FRIEND_SUMMARY_CLOSE_POINT = (1062, 123)
 # Left-side item gain toast (1280x720 verified on real catch recordings):
 # Circular fish icon sits at x=22..62, y=390..432; bold white fish name starts at x≈69, y≈400.
-CATCH_TOAST_ROI = (64, 386, 236, 52)
-# Wider stacked-toast fallback when another gain banner pushes the fish row upward.
-CATCH_TOAST_STACK_ROI = (64, 326, 236, 128)
+# Long English names extend farther right than the original Chinese crop.
+CATCH_TOAST_ROI = (64, 386, 450, 52)
+# Stacked-toast fallback when another gain banner pushes the fish row upward.
+CATCH_TOAST_STACK_ROI = (64, 326, 450, 128)
 # Cream dialogue text body for first-time / special catch announcements.
 DIALOGUE_TEXT_ROI = (370, 540, 530, 128)
 CATCH_TOAST_MIN_OCR_SCORE = 0.72
@@ -89,6 +110,24 @@ _DIALOGUE_TAIL_NAME_RE = re.compile(
 _NON_NAME_CHARS_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9·•\-]")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _RADIANT_KEYWORDS = ("焕彩个体", "焕发了新光彩", "焕彩")
+_ENGLISH_NAMES_PATTERN = "|".join(
+    re.escape(name) for name in sorted(ENGLISH_FISH_ALIASES, key=len, reverse=True)
+)
+_ENGLISH_CATCH_NAME_RE = re.compile(
+    r"\b(?:my first|caught a radiant variant of|i(?:ve)? (?:just )?caught|"
+    r"(?:what a catch|a catch|got you)(?: its)?|its (?:my|the) \d+(?:st|nd|rd|th)) "
+    r"(?:(?:a|an|the|\d+) )?(?:rare )?"
+    rf"(?P<name>{_ENGLISH_NAMES_PATTERN})\b"
+)
+_ENGLISH_RADIANT_CATCH_RE = re.compile(r"\b(?:radiant variant|new radiant glow)\b")
+_ENGLISH_GAIN_PREFIX_RE = re.compile(r"^(?:obtained|received)\s*:?\s+", re.IGNORECASE)
+_ENGLISH_RADIANT_LABEL_RE = re.compile(r"\s*[\[(（]\s*radiant\s*[\])）]\s*$", re.IGNORECASE)
+_ENGLISH_OVERLAY_PROMPT_RE = re.compile(r"\b(?:click|tap) anywhere to (?:close|continue|claim|collect)\b")
+_ENGLISH_OVERLAY_FORBID_RE = re.compile(
+    r"\b(?:buy|purchase|renew|pay|payment|top up|subscribe|log out|logout|sign out|"
+    r"(?:exit|quit)(?: the)? game)\b"
+)
+_ENGLISH_REWARD_TITLES = ("items obtained", "obtained items", "rewards obtained", "rewards received")
 _HARVEST_IGNORE_SUBSTRINGS = (
     "点击",
     "继续",
@@ -142,9 +181,13 @@ class CatchOcrResult:
 
 def is_radiant_catch_text(texts: Iterable[str]) -> bool:
     """Return True when catch OCR lines indicate a radiant (`焕彩`) individual."""
-    joined = "".join(t for t in texts if isinstance(t, str))
-    joined = "".join(joined.split()).replace("煥", "焕").replace("發", "发")
-    return any(kw in joined for kw in _RADIANT_KEYWORDS)
+    lines = [t for t in texts if isinstance(t, str)]
+    joined = "".join("".join(lines).split()).replace("煥", "焕").replace("發", "发")
+    if any(kw in joined for kw in _RADIANT_KEYWORDS):
+        return True
+    if _ENGLISH_RADIANT_CATCH_RE.search(normalize_english_ocr_text(" ".join(lines))):
+        return True
+    return any(_ENGLISH_RADIANT_LABEL_RE.search(_TRAILING_QTY_RE.sub("", line)) for line in lines)
 
 
 def _match_known_fish_in_text(text: str, *, prefer_rightmost: bool = True) -> str | None:
@@ -180,6 +223,10 @@ def extract_catch_info(texts: Iterable[str], *, dialogue_only: bool = False) -> 
     core = _RADIANT_SUFFIX_RE.sub("", joined)
 
     if dialogue_only:
+        english_match = _ENGLISH_CATCH_NAME_RE.search(normalize_english_ocr_text(joined_spaced))
+        if english_match:
+            return CatchOcrResult(ENGLISH_FISH_ALIASES[english_match["name"]], is_radiant)
+
         # 1. Exact catalog match on real 《星布谷地》 catch dialogues (handles descriptive modifiers
         #    like "第一次钓到了和海里的鲷鱼有点像的罗非鱼" and "……草鱼的焕彩个体").
         has_catch_cue = any(
@@ -220,30 +267,31 @@ def extract_catch_info(texts: Iterable[str], *, dialogue_only: bool = False) -> 
                     return CatchOcrResult(name=cleaned, is_radiant=is_radiant)
         return CatchOcrResult(name=None, is_radiant=is_radiant)
 
-    # Non-dialogue (left-side gain toast): bracket -> exact/alias known fish -> cleaned text.
+    # Match known fish across all toast lines before considering unknown Chinese names.
+    cleaned_lines: list[tuple[str, str]] = []
+    for raw in lines:
+        cleaned = _RADIANT_SUFFIX_RE.sub("", raw)
+        cleaned = _LEADING_PREFIX_RE.sub("", cleaned)
+        cleaned = _TRAILING_QTY_RE.sub("", cleaned)
+        cleaned = _ENGLISH_RADIANT_LABEL_RE.sub("", cleaned)
+        cleaned = _ENGLISH_GAIN_PREFIX_RE.sub("", cleaned)
+        name = normalize_fish_lookup_name(cleaned)
+        if name in ALL_KNOWN_FISH_NAMES:
+            return CatchOcrResult(name=name, is_radiant=is_radiant)
+
+        compact = _NON_NAME_CHARS_RE.sub("", cleaned)
+        if compact and _CJK_RE.search(compact):
+            name = normalize_fish_lookup_name(compact)
+            if name in ALL_KNOWN_FISH_NAMES:
+                return CatchOcrResult(name=name, is_radiant=is_radiant)
+            cleaned_lines.append((raw, compact))
+
     bracket_match = _BRACKET_NAME_RE.search(joined_spaced)
     if bracket_match:
         candidate = _NON_NAME_CHARS_RE.sub("", bracket_match.group(1))
         if 2 <= len(candidate) <= 10 and _CJK_RE.search(candidate):
             if not any(bad in candidate for bad in _HARVEST_IGNORE_SUBSTRINGS):
                 return CatchOcrResult(name=candidate, is_radiant=is_radiant)
-
-    cleaned_lines: list[tuple[str, str]] = []
-    for raw in lines:
-        cleaned = _RADIANT_SUFFIX_RE.sub("", raw)
-        cleaned = _LEADING_PREFIX_RE.sub("", cleaned)
-        cleaned = _TRAILING_QTY_RE.sub("", cleaned)
-        cleaned = _NON_NAME_CHARS_RE.sub("", cleaned)
-        if not cleaned:
-            continue
-        cleaned_lines.append((raw, cleaned))
-
-    # Prefer any known catalog fish across all lines before falling back to arbitrary text
-    # (prevents left-side quest/building tracker text above a stacked catch toast from winning).
-    for _raw, cleaned in cleaned_lines:
-        norm = normalize_fish_lookup_name(cleaned)
-        if norm in ALL_KNOWN_FISH_NAMES:
-            return CatchOcrResult(name=norm, is_radiant=is_radiant)
 
     for raw, cleaned in cleaned_lines:
         if "%" in raw or "％" in raw or any(ch.isdigit() for ch in cleaned):
@@ -411,7 +459,7 @@ def filter_catch_ocr_hits(
 ) -> list[str]:
     """Filter OCR hits by confidence and text-box geometry, rejecting full-ROI fallback noise."""
     _, _, rw, rh = roi
-    accepted: list[tuple[float, str]] = []
+    accepted: list[tuple[tuple[float, int], str]] = []
     for hit in hits:
         text = getattr(hit, "text", None)
         if not isinstance(text, str) or not text.strip():
@@ -420,15 +468,18 @@ def filter_catch_ocr_hits(
         if score < min_score:
             continue
         box = getattr(hit, "box", None)
+        bx, by = 0, 0
         if isinstance(box, (tuple, list)) and len(box) == 4:
-            bw, bh = int(box[2]), int(box[3])
+            bx, by, bw, bh = map(int, box)
             # MaaFramework PaddleOCR returns box == full ROI when text detection finds nothing.
             if abs(bw - rw) <= 4 and abs(bh - rh) <= 4 and bh >= 44:
                 continue
             if single_line and (bh < 10 or bh > 46):
                 continue
-        accepted.append((score, text.strip()))
-    accepted.sort(key=lambda item: item[0], reverse=True)
+        # Dialogue may wrap a species name across lines. Keep the screen reading order.
+        order = (-score, 0) if single_line else (by, bx)
+        accepted.append((order, text.strip()))
+    accepted.sort(key=lambda item: item[0])
     return [text for _, text in accepted]
 
 
@@ -1959,7 +2010,7 @@ def is_line_snap_after_reel(runtime, *, toast_detected: bool) -> bool:
     if toast_detected or not callable(getattr(runtime, "find_text", None)):
         return False
     snap_frame = runtime.capture()
-    return runtime.find_text(LINE_SNAP_KEYWORDS, roi=CENTER_TOAST_ROI, frame=snap_frame) is not None
+    return runtime.find_text(LINE_SNAP_KEYWORDS, roi=CENTER_TOAST_ROI, frame=snap_frame, ignore_case=True) is not None
 
 
 def _resolve_tool_ring_vk(runtime) -> int:
@@ -2216,6 +2267,14 @@ def _matches_blocking_overlay_texts(texts: Iterable[str]) -> str | None:
     if any(kw in joined for kw in BLOCKING_OVERLAY_PROMPT_KEYWORDS) or any(
         kw in joined for kw in ("获得物品", "恭喜获得")
     ):
+        return "reward_overlay"
+    english_lines = [normalize_english_ocr_text(line) for line in lines]
+    english = " ".join(english_lines)
+    if _ENGLISH_OVERLAY_FORBID_RE.search(english) or not _ENGLISH_OVERLAY_PROMPT_RE.search(english):
+        return None
+    if "planet nurturing pass" in english and "daily reward" in english:
+        return "monthly_card"
+    if any(title in english_lines for title in _ENGLISH_REWARD_TITLES):
         return "reward_overlay"
     return None
 
