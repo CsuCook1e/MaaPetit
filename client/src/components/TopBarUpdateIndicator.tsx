@@ -3,7 +3,7 @@ import { AlertTriangle, ArrowDownToLine, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useAppStore } from '@/stores/appStore';
 import { isTauri } from '@/utils/paths';
-import { applyUpdateAndRestart, hasActionableUpdateAttention } from '@/services/silentUpdater';
+import { hasActionableUpdateAttention } from '@/services/silentUpdater';
 import type { DownloadStatus, InstallStatus, UpdateInfo } from '@/stores/types';
 
 const Panel = lazy(async () => ({ default: (await import('./UpdatePanel')).UpdatePanel }));
@@ -20,27 +20,9 @@ export function updateIndicatorState(
   if (install === 'installing' || install === 'completed') return 'applying';
   if (install === 'failed' || download === 'failed') return 'failed';
   if (download === 'completed') return 'ready';
-  if (
-    download === 'idle'
-    && install === 'idle'
-    && hasActionableUpdateAttention(updateInfo)
-  ) {
-    return 'attention';
-  }
-  return download === 'downloading' ? 'downloading' : 'hidden';
-}
-
-export function handleUpdateIndicatorAction(
-  state: ReturnType<typeof updateIndicatorState>,
-  openPanel: () => void,
-  applyUpdate: () => void,
-): void {
-  if (state === 'ready') {
-    applyUpdate();
-    return;
-  }
-
-  openPanel();
+  if (download === 'downloading') return 'downloading';
+  if (hasActionableUpdateAttention(updateInfo)) return 'attention';
+  return updateInfo?.hasUpdate ? 'available' : 'hidden';
 }
 
 export function TopBarUpdateIndicator({ placement }: { placement: 'titlebar' | 'tabbar' }) {
@@ -62,10 +44,6 @@ export function TopBarUpdateIndicator({ placement }: { placement: 'titlebar' | '
     percent,
   });
   const togglePanel = () => setOpen(value => !value);
-  const applyUpdate = () => {
-    setOpen(false);
-    void applyUpdateAndRestart();
-  };
 
   return (
     <>
@@ -80,7 +58,7 @@ export function TopBarUpdateIndicator({ placement }: { placement: 'titlebar' | '
         title={label}
         aria-label={label}
         aria-expanded={open}
-        onClick={() => handleUpdateIndicatorAction(state, togglePanel, applyUpdate)}
+        onClick={togglePanel}
       >
         {state === 'attention' || state === 'failed' ? (
           <AlertTriangle

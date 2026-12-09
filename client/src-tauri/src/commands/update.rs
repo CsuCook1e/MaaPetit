@@ -3,10 +3,101 @@
 //! 提供解压、增量/全量更新、文件移动等功能
 
 use log::{info, warn};
+use std::sync::{Arc, Mutex};
+use tauri::State;
 
 use super::file_ops::get_exe_dir;
 use super::project_patch::checked_join;
-use super::types::ChangesJson;
+use super::types::{ChangesJson, MaaState};
+
+/// Serializes update installation with task submission, including Agent startup.
+#[derive(Default)]
+pub(super) struct UpdateActivity {
+    starting_tasks: usize,
+    installing: bool,
+}
+
+pub(super) struct TaskStartGuard<'a>(&'a Mutex<UpdateActivity>);
+
+impl Drop for TaskStartGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut activity) = self.0.lock() {
+            activity.starting_tasks -= 1;
+        }
+    }
+}
+
+pub(super) fn reserve_task_start(state: &MaaState) -> Result<TaskStartGuard<'_>, String> {
+    let mut activity = state.update_activity.lock().map_err(|e| e.to_string())?;
+    if activity.installing {
+        return Err("An update is being installed. Wait until it finishes before starting a task.".into());
+    }
+    activity.starting_tasks += 1;
+    Ok(TaskStartGuard(&state.update_activity))
+}
+
+fn has_running_tasks(state: &MaaState) -> Result<bool, String> {
+    let instances = state.instances.lock().map_err(|e| e.to_string())?;
+    Ok(instances
+        .values()
+        .any(|instance| instance.tasker.as_ref().is_some_and(|tasker| tasker.running())))
+}
+
+fn try_begin_update_install(state: &MaaState) -> Result<bool, String> {
+    let mut activity = state.update_activity.lock().map_err(|e| e.to_string())?;
+    if activity.installing || activity.starting_tasks > 0 || has_running_tasks(state)? {
+        return Ok(false);
+    }
+    activity.installing = true;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn begin_update_install(state: State<'_, Arc<MaaState>>) -> Result<bool, String> {
+    try_begin_update_install(&state)
+}
+
+#[tauri::command]
+pub fn end_update_install(state: State<'_, Arc<MaaState>>) -> Result<(), String> {
+    state.update_activity.lock().map_err(|e| e.to_string())?.installing = false;
+    Ok(())
+}
+
+pub(super) fn verify_update_restart(state: &MaaState) -> Result<(), String> {
+    let activity = state.update_activity.lock().map_err(|e| e.to_string())?;
+    if !activity.installing {
+        return Err("The update installation is no longer reserved.".to_string());
+    }
+    if activity.starting_tasks > 0 || has_running_tasks(state)? {
+        return Err("Wait for running tasks to finish before restarting for an update.".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod update_activity_tests {
+    use super::*;
+
+    #[test]
+    fn update_install_and_task_start_are_mutually_exclusive() {
+        let state = MaaState::default();
+        let first = reserve_task_start(&state).unwrap();
+        let second = reserve_task_start(&state).unwrap();
+        assert!(!try_begin_update_install(&state).unwrap());
+        drop(first);
+        assert!(!try_begin_update_install(&state).unwrap());
+        drop(second);
+
+        assert!(try_begin_update_install(&state).unwrap());
+        assert!(!try_begin_update_install(&state).unwrap());
+        assert!(reserve_task_start(&state).is_err());
+        verify_update_restart(&state).unwrap();
+
+        state.update_activity.lock().unwrap().installing = false;
+        assert!(verify_update_restart(&state).is_err());
+        reserve_task_start(&state).unwrap();
+    }
+}
 
 /// 解压压缩文件到指定目录，支持 zip 和 tar.gz/tgz 格式
 #[tauri::command]

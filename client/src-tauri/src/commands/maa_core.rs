@@ -2053,6 +2053,7 @@ pub fn run_task_impl(
     pipeline_override: &str,
     selected_task_id: Option<&str>,
 ) -> Result<i64, String> {
+    let _task_start = super::update::reserve_task_start(state)?;
     // 提前声明在锁守卫之前，确保即使重建过程中提前 `?` 返回也在释放 instances 锁后 drop。
     let mut stale_tasker: Option<crate::hdr::BoundTasker> = None;
     let task_id = {

@@ -319,6 +319,8 @@ pub fn run() {
             commands::credential::credential_status,
             commands::mirrorchyan::check_mirrorchyan_update,
             // 更新安装命令
+            commands::update::begin_update_install,
+            commands::update::end_update_install,
             commands::update::extract_zip,
             commands::update::check_changes_json,
             commands::update::apply_incremental_update,

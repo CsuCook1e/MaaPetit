@@ -281,14 +281,9 @@ export function UpdateSection() {
 
       if (result) {
         setUpdateInfo(result);
-        if (result.hasUpdate && result.downloadUrl && result.downloadSource === 'mirrorchyan') {
-          addDebugLog(`已切换到 Mirror酱 下载: ${result.versionName}`);
+        if (result.hasUpdate && result.downloadUrl && isDownloadingFromGitHub
+          && result.versionName === updateInfo?.versionName) {
           await startDownload(result);
-        } else if (result.hasUpdate && result.downloadUrl) {
-          addDebugLog(`CDK 无效或不匹配，继续使用 ${result.downloadSource} 下载`);
-          await startDownload(result);
-        } else {
-          addDebugLog('无法获取 Mirror酱 下载链接，请检查 CDK');
         }
       }
     } catch (err) {
@@ -468,7 +463,6 @@ export function UpdateSection() {
             addDebugLog(
               `下载来源: ${result.downloadSource === 'github' ? 'GitHub' : 'Mirror酱 CDN'}`,
             );
-            startDownload(result);
           } else {
             addDebugLog('无可用下载链接');
           }
@@ -507,16 +501,15 @@ export function UpdateSection() {
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-border">
           {/* 将隐藏复选框定位在标签内，避免聚焦时滚动设置页外层。 */}
           <label className="relative flex items-center gap-3 cursor-pointer">
-            <input type="checkbox" role="switch" className="peer sr-only" checked={mirrorChyanSettings.autoUpdate !== false}
+            <input type="checkbox" role="switch" className="peer sr-only" checked={mirrorChyanSettings.autoUpdate === true}
               onChange={event => setMirrorChyanAutoUpdate(event.target.checked)} aria-label={t('silentUpdate.autoUpdate')} />
-            <SwitchTrack checked={mirrorChyanSettings.autoUpdate !== false} />
+            <SwitchTrack checked={mirrorChyanSettings.autoUpdate === true} />
             <span><span className="block text-sm font-medium text-text-primary">{t('silentUpdate.autoUpdate')}</span>
               <span className="block text-xs text-text-muted mt-1">{t('silentUpdate.autoUpdateHint')}</span></span>
           </label>
           <label className="flex items-center gap-2 text-xs text-text-secondary">{t('silentUpdate.interval')}
             <select value={normalizeAutoUpdateInterval(mirrorChyanSettings.autoCheckIntervalMinutes)}
               onChange={event => setMirrorChyanAutoCheckInterval(Number(event.target.value))}
-              disabled={mirrorChyanSettings.autoUpdate === false}
               className="bg-bg-tertiary border border-border rounded-lg px-2 py-2 text-text-primary disabled:opacity-50">
               {AUTO_UPDATE_INTERVALS.map(minutes => <option key={minutes} value={minutes}>{t('silentUpdate.minutes', { count: minutes })}</option>)}
             </select>
@@ -955,7 +948,7 @@ export function UpdateSection() {
                   )}
 
                   {/* 没有下载链接的提示 */}
-                  {!updateInfo.downloadUrl && !updateInfo.errorCode && (
+                  {!updateInfo.downloadUrl && !updateInfo.errorCode && downloadStatus !== 'completed' && (
                     <div
                       className={clsx(
                         'flex items-start gap-2 text-xs',
@@ -976,14 +969,15 @@ export function UpdateSection() {
                     </div>
                   )}
 
-                  {/* 下载进度 */}
-                  {updateInfo.downloadUrl && downloadStatus !== 'idle' && (
+                  {/* 更新包操作与进度 */}
+                  {(updateInfo.downloadUrl || downloadStatus === 'completed') && (
                     <DownloadProgressBar
                       downloadStatus={downloadStatus}
                       downloadProgress={downloadProgress}
                       downloadError={downloadError}
                       fileSize={updateInfo.fileSize}
                       downloadSource={updateInfo.downloadSource}
+                      onDownloadClick={updateCheckLoading ? undefined : () => void startDownload()}
                       onInstallClick={handleInstallNow}
                       showActions={installStatus !== 'failed'}
                       onRetryClick={() => {
@@ -993,14 +987,6 @@ export function UpdateSection() {
                       progressBgClass="bg-bg-secondary"
                       onSlowDownloadHintClick={handleScrollToCdkInput}
                     />
-                  )}
-
-                  {/* 等待下载 */}
-                  {updateInfo.downloadUrl && downloadStatus === 'idle' && (
-                    <div className="flex items-center gap-2 text-xs text-text-muted">
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                      <span>{t('mirrorChyan.preparingDownload')}</span>
-                    </div>
                   )}
                 </div>
               )}

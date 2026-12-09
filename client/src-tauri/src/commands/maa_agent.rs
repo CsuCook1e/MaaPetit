@@ -951,6 +951,7 @@ pub async fn start_tasks_impl(
     reset_state: bool,
     controller_info: Option<ControllerInfo>,
 ) -> Result<Vec<i64>, String> {
+    let _task_start = super::update::reserve_task_start(maa_state)?;
     info!("start_tasks_impl called");
 
     info!("instance_id: {}", instance_id);

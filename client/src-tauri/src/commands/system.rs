@@ -206,7 +206,14 @@ pub fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
 
 /// 优雅重启应用：先清理 Agent 子进程并等待 Web 服务器关闭监听套接字，再拉起新进程。
 #[tauri::command]
-pub fn restart_app(app_handle: tauri::AppHandle) {
+pub fn restart_app(
+    app_handle: tauri::AppHandle,
+    state: State<'_, Arc<MaaState>>,
+    after_update: Option<bool>,
+) -> Result<(), String> {
+    if after_update == Some(true) {
+        super::update::verify_update_restart(&state)?;
+    }
     info!("restart_app: shutting down services before relaunch");
     cleanup_before_exit(&app_handle);
     app_handle.restart();

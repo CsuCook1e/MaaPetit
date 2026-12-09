@@ -366,7 +366,7 @@ let legacyCredentialFields: Record<string, unknown> = {};
 function persistableMirrorChyanSettings(settings: MirrorChyanSettings): MirrorChyanSettings {
   const persisted: Record<string, unknown> = {
     channel: settings.channel,
-    autoUpdate: settings.autoUpdate !== false,
+    autoUpdate: settings.autoUpdate === true,
     autoCheckIntervalMinutes: normalizeAutoUpdateInterval(settings.autoCheckIntervalMinutes),
     cdkConfigured: settings.cdkConfigured,
     cdkLast4: settings.cdkLast4,
@@ -1607,7 +1607,7 @@ export const useAppStore = create<AppState>()(
             }
             delete safe[key];
           }
-          return { ...defaultMirrorChyanSettings, ...safe, autoUpdate: safe.autoUpdate !== false,
+          return { ...defaultMirrorChyanSettings, ...safe, autoUpdate: safe.autoUpdate === true,
             autoCheckIntervalMinutes: normalizeAutoUpdateInterval(safe.autoCheckIntervalMinutes as number | undefined) } as typeof defaultMirrorChyanSettings;
         })(),
         proxySettings: config.settings.proxy,

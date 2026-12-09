@@ -50,7 +50,7 @@ Configure client shortcuts under **Settings -> Hotkeys**:
 
 ## Online Incremental Updates & Proxy
 
-Open **Settings -> Update** to check for releases on the `Stable` or `Beta` channel:
+Open **Settings → Update** to check for releases. Click the top-bar notification to review and download a stable release. **Automatically download beta updates** is off by default. Install a downloaded update manually after active tasks finish.
 
 - **MirrorChyan CDN**: Enter an optional **MirrorChyan CDK** to download small incremental `.patch.zip` updates over MirrorChyan's accelerated CDN.
 - **GitHub & Custom Mirrors**: Without a CDK, free updates automatically race built-in mirror routes against direct GitHub downloads and pick the fastest link. You can also list your own prefixes under **Custom GitHub Mirrors (Optional)** (and optionally enable **Skip speed test and use custom mirrors only**). Official SHA-256 hash verification applies to every download regardless of route.

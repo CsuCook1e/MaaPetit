@@ -447,22 +447,19 @@ function App() {
       || !isTauri()
       || import.meta.env.DEV
       || isDebugVersion(projectInterface?.version)
-      || settings.autoUpdate === false
     ) {
       return;
     }
 
     return scheduleAutoUpdateChecks(
-      () => useAppStore.getState().mirrorChyanSettings.autoUpdate === false
-        ? Promise.resolve()
-        : checkForSilentUpdate(),
+      checkForSilentUpdate,
       settings.autoCheckIntervalMinutes ?? 30,
     );
   }, [
     updateStartupReady,
     loadingState,
     projectInterface?.version,
-    mirrorChyanSettings.autoUpdate,
+    mirrorChyanSettings.channel,
     mirrorChyanSettings.autoCheckIntervalMinutes,
   ]);
 

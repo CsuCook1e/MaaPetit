@@ -1,16 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { openPathMock, invokeMock, backupConfigMock } = vi.hoisted(() => ({
+const { openPathMock, invokeMock, backupConfigMock, relaunchMock } = vi.hoisted(() => ({
   openPathMock: vi.fn(),
   invokeMock: vi.fn(),
   backupConfigMock: vi.fn(),
+  relaunchMock: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openPath: openPathMock, openUrl: vi.fn() }));
 vi.mock('@/services/configService', () => ({ backupConfigBeforeUpdate: backupConfigMock }));
 
-import { installUpdate } from '@/services/updateService';
+vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: relaunchMock }));
+vi.mock('@/stores/appStore.ts', () => ({ flushSaveConfigAsync: vi.fn() }));
+
+import { installUpdate, restartApp } from '@/services/updateService';
 
 describe('installUpdate concurrency', () => {
   beforeEach(() => {
@@ -40,4 +44,13 @@ describe('installUpdate concurrency', () => {
     resolveOpen?.();
     await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
   });
+});
+
+it('does not bypass a rejected update restart with an unguarded relaunch', async () => {
+  invokeMock.mockRejectedValueOnce(new Error('A task is still running'));
+
+  await expect(restartApp({ afterUpdate: true })).rejects.toThrow('A task is still running');
+
+  expect(invokeMock).toHaveBeenLastCalledWith('restart_app', { afterUpdate: true });
+  expect(relaunchMock).not.toHaveBeenCalled();
 });

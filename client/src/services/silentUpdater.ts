@@ -1,10 +1,12 @@
+import { invoke } from '@tauri-apps/api/core';
+import semver from 'semver';
 import { toast } from 'sonner';
 import i18n from '@/i18n';
 import { useAppStore } from '@/stores/appStore';
 import type { DownloadStatus, InstallStatus, UpdateInfo } from '@/stores/types';
 import { normalizeAutoUpdateInterval } from '@/types/config';
 import { isTauri } from '@/utils/paths';
-import { explorationOwnsWindow } from './explorationService';
+import { dailyWindowReserved, explorationOwnsWindow } from './explorationService';
 import { fishingBusy } from './fishingService';
 import { proxySettingsForUpdateDownload } from './proxyService';
 import {
@@ -48,7 +50,7 @@ export function updateStatusTranslationKey(
   if (hasActionableUpdateAttention(updateInfo)) {
     return 'silentUpdate.attention';
   }
-  return 'silentUpdate.listening';
+  return updateInfo?.hasUpdate ? 'silentUpdate.available' : 'silentUpdate.listening';
 }
 
 /** One transport/controller shared by startup, the title bar and settings. */
@@ -101,14 +103,13 @@ export async function startUpdateDownload(info: UpdateInfo | null = useAppStore.
   }
 }
 
-export async function checkForSilentUpdate(force = false): Promise<void> {
+export async function checkForSilentUpdate(manual = false): Promise<void> {
   const state = useAppStore.getState(), project = state.projectInterface;
   if (
     !isTauri()
     || import.meta.env.DEV
     || isDebugVersion(project?.version)
     || !project?.version
-    || (!force && state.mirrorChyanSettings.autoUpdate === false)
     || !(project.github || project.mirrorchyan_rid)
     || state.updateCheckLoading
     || ['downloading', 'completed'].includes(state.downloadStatus)
@@ -116,16 +117,17 @@ export async function checkForSilentUpdate(force = false): Promise<void> {
   ) {
     return;
   }
-  if (!force && Date.now() - lastBackgroundCheck < 60_000) {
+  if (!manual && Date.now() - lastBackgroundCheck < 60_000) {
     return;
   }
+  const { channel } = state.mirrorChyanSettings;
   lastBackgroundCheck = Date.now();
   state.setUpdateCheckLoading(true);
   try {
     const result = await checkAndPrepareDownload({
       resourceId: project.mirrorchyan_rid || '',
       currentVersion: project.version,
-      channel: state.mirrorChyanSettings.channel,
+      channel,
       userAgent: 'MaaPetit',
       githubUrl: project.github,
       proxyUrl: state.proxySettings?.url,
@@ -134,14 +136,22 @@ export async function checkForSilentUpdate(force = false): Promise<void> {
     const current = useAppStore.getState();
     if (
       !result
-      || (!force && current.mirrorChyanSettings.autoUpdate === false)
+      || current.mirrorChyanSettings.channel !== channel
       || ['downloading', 'completed'].includes(current.downloadStatus)
       || applying
     ) {
       return;
     }
     current.setUpdateInfo(result);
-    if ((force || current.mirrorChyanSettings.autoUpdate !== false) && result.hasUpdate && result.downloadUrl) {
+    if (
+      !manual
+      && channel === 'beta'
+      && current.mirrorChyanSettings.autoUpdate === true
+      && result.hasUpdate
+      && result.downloadUrl
+      && semver.prerelease(result.versionName)
+      && !isDebugVersion(result.versionName)
+    ) {
       await startUpdateDownload(result);
     }
   } catch { /* background failures are visible in settings, never as an unsolicited popup */ }
@@ -168,16 +178,23 @@ export async function applyUpdateAndRestart(): Promise<void> {
   ) {
     return;
   }
-  if (state.instances.some(instance => instance.isRunning) || explorationOwnsWindow() || fishingBusy()) {
+  if (state.instances.some(instance => instance.isRunning)
+    || dailyWindowReserved() || explorationOwnsWindow() || fishingBusy()) {
     toast.warning(i18n.t('silentUpdate.busy'));
     return;
   }
   applying = true;
-  state.setInstallError(null);
-  state.setInstallStatus('installing');
-  state.setShowUpdateDialog(false);
-  state.setInstallFallbackDir(null);
+  let reserved = false;
   try {
+    reserved = await invoke<boolean>('begin_update_install');
+    if (!reserved) {
+      toast.warning(i18n.t('silentUpdate.busy'));
+      return;
+    }
+    state.setInstallError(null);
+    state.setInstallStatus('installing');
+    state.setShowUpdateDialog(false);
+    state.setInstallFallbackDir(null);
     const info = state.updateInfo;
     const success = await installUpdate({
       zipPath: state.downloadSavePath,
@@ -204,7 +221,7 @@ export async function applyUpdateAndRestart(): Promise<void> {
       state.resetDownloadState();
       state.setInstallStatus('idle');
     } else {
-      await restartApp();
+      await restartApp({ afterUpdate: true });
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -213,6 +230,7 @@ export async function applyUpdateAndRestart(): Promise<void> {
     toast.error(message);
     state.setInstallFallbackDir(error instanceof FallbackUpdateError ? error.fallbackDir : null);
   } finally {
+    if (reserved) await invoke('end_update_install').catch(() => {});
     applying = false;
   }
 }

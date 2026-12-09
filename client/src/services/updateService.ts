@@ -1542,7 +1542,7 @@ export function clearPendingUpdateInfo(): void {
  * 先等待配置落盘，再交由后端优雅停服、清理 Agent 子进程并重启，
  * 避免旧进程尚未释放端口或残留子进程导致新进程端口顺延。
  */
-export async function restartApp(): Promise<void> {
+export async function restartApp({ afterUpdate = false } = {}): Promise<void> {
   try {
     const { flushSaveConfigAsync } = await import('@/stores/appStore.ts');
     await flushSaveConfigAsync();
@@ -1552,8 +1552,9 @@ export async function restartApp(): Promise<void> {
 
   try {
     const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('restart_app');
+    await invoke('restart_app', { afterUpdate });
   } catch (error) {
+    if (afterUpdate) throw error;
     log.warn('restart_app 命令调用失败，回退 relaunch:', error);
     try {
       const { relaunch } = await import('@tauri-apps/plugin-process');

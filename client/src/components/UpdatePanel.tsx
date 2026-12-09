@@ -82,7 +82,7 @@ export function UpdatePanel({
       ? t('mirrorChyan.githubRateLimited')
       : updateInfo?.githubError?.code === 'unauthorized'
         ? t('mirrorChyan.githubTokenInvalid')
-        : updateInfo?.hasUpdate && !updateInfo.downloadUrl
+        : updateInfo?.hasUpdate && !updateInfo.downloadUrl && downloadStatus !== 'completed'
           ? t('mirrorChyan.noDownloadUrl')
           : '';
   const attention = Boolean(attentionReason);
@@ -170,13 +170,14 @@ export function UpdatePanel({
             </p>
           )}
 
-          {updateInfo?.downloadUrl && downloadStatus !== 'idle' && installStatus !== 'failed' && (
+          {updateInfo && (updateInfo.downloadUrl || downloadStatus === 'completed') && installStatus !== 'failed' && (
             <DownloadProgressBar
               downloadStatus={downloadStatus}
               downloadProgress={downloadProgress}
               downloadError={downloadError}
               fileSize={updateInfo.fileSize}
               downloadSource={updateInfo.downloadSource}
+              onDownloadClick={updateCheckLoading ? undefined : () => void startUpdateDownload()}
               onInstallClick={() => {
                 onClose();
                 void applyUpdateAndRestart();
