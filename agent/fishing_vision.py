@@ -27,22 +27,51 @@ LINE_SNAP_KEYWORDS = ("鱼线断了", "鱼线崩断", "断线", "鱼跑了", "�
 BLOCKING_OVERLAY_PROMPT_KEYWORDS = (
     "点击任意处领取奖励",
     "点击任意位置领取奖励",
+    "点击任意区域领取奖励",
+    "点击空白处领取奖励",
+    "点击屏幕领取奖励",
     "点击任意处领取",
+    "点击任意位置领取",
+    "点击任意区域领取",
+    "点击空白处领取",
     "点击屏幕领取",
+    "点击领取奖励",
+    "领取今日奖励",
     "点击屏幕继续",
     "点击空白处继续",
     "点击任意位置继续",
     "点击任意处继续",
+    "点击任意区域继续",
     "点击继续",
+)
+BLOCKING_MONTHLY_CARD_CLAIM_KEYWORDS = (
+    "种星月卡每日福利",
+    "月卡每日福利",
+    "每日月卡福利",
+    "每日福利领取",
+    "点击任意处领取奖励",
+    "点击任意位置领取奖励",
+    "点击任意区域领取奖励",
+    "点击空白处领取奖励",
+    "点击屏幕领取奖励",
+    "点击任意处领取",
+    "点击任意位置领取",
+    "点击任意区域领取",
+    "点击空白处领取",
+    "点击屏幕领取",
+    "点击领取奖励",
+    "领取今日奖励",
 )
 BLOCKING_OVERLAY_TITLE_KEYWORDS = (
     "种星月卡每日福利",
     "种星月卡",
+    "月卡每日福利",
     "每日福利",
     "获得物品",
     "恭喜获得",
 )
-BLOCKING_OVERLAY_FORBID_KEYWORDS = ("购买", "续费", "充值", "前往", "退出游戏", "确定退出")
+BLOCKING_PURCHASE_FORBID_KEYWORDS = ("购买", "充值", "支付")
+BLOCKING_OVERLAY_FORBID_KEYWORDS = ("购买", "续费", "充值", "支付", "前往", "退出游戏", "确定退出")
 BLOCKING_EXIT_FORBID_KEYWORDS = ("退出游戏", "确定退出")
 FRIEND_SUMMARY_KEYWORDS = ("好友互动总结", "难忘的互动记录", "更多卫星待解锁")
 PHONE_MENU_APP_KEYWORDS = (
@@ -61,9 +90,10 @@ PHONE_MENU_APP_KEYWORDS = (
 QUICK_FOOD_PANEL_KEYWORDS = ("力气耗尽时可依次食用",)
 
 CENTER_TOAST_ROI = (260, 110, 760, 250)
-BLOCKING_PROMPT_ROI = (360, 620, 560, 95)
-BLOCKING_MODAL_ROI = (200, 90, 800, 470)
+BLOCKING_PROMPT_ROI = (300, 540, 680, 175)
+BLOCKING_MODAL_ROI = (200, 90, 880, 480)
 BLOCKING_DISMISS_POINT = (640, 675)
+BLOCKING_DISMISS_ALT_POINTS = ((640, 590), (640, 675))
 FRIEND_SUMMARY_TITLE_ROI = (190, 80, 450, 155)
 FRIEND_SUMMARY_CLOSE_ROI = (1024, 78, 72, 130)
 FRIEND_SUMMARY_CLOSE_POINT = (1062, 123)
@@ -636,7 +666,8 @@ TOOL_TAB_CC_THRESHOLD = 0.75
 TOOL_TAB_SQ_THRESHOLD = 0.75
 ROD_ACTION_CC_THRESHOLD = 0.62
 FULLSCREEN_ROD_SCALES = (1.0, 0.95, 0.90, 0.85)
-ASSIST_DIM_ROD_MIN_BRIGHTNESS = 170
+DIM_ROD_MIN_BRIGHTNESS = 170
+DIM_ROD_CC_THRESHOLD = 0.80
 WHEEL_ROD_CC_THRESHOLD = 0.62
 VK_TAB = 0x09
 
@@ -1076,7 +1107,14 @@ class FishingVision:
 
     def is_fishing_rod_equipped(self, frame: np.ndarray) -> bool:
         """Return True when the bottom-right HUD shows the fishing rod as the idle active tool."""
-        return self.rod_action_score(frame) >= ROD_ACTION_CC_THRESHOLD
+        if self.rod_action_score(frame) >= ROD_ACTION_CC_THRESHOLD:
+            return True
+        # A dim idle HUD can lose every pixel at the normal brightness cutoff.
+        # Require the Tab badge and a stronger silhouette match for this fallback.
+        return (
+            self.is_tool_visible(frame)
+            and self.rod_action_score(frame, min_brightness=DIM_ROD_MIN_BRIGHTNESS) >= DIM_ROD_CC_THRESHOLD
+        )
 
     def is_fishing_rod_active(self, frame: np.ndarray) -> bool:
         """Return True when the rod icon is in its shifted active slot (aiming or cast in water).
@@ -1086,7 +1124,14 @@ class FishingVision:
         """
         if self.tool_tab_ready and self.is_tool_visible(frame):
             return False
-        return self.rod_action_score(frame, roi=ROD_ACTION_ACTIVE_ROI) >= ROD_ACTION_CC_THRESHOLD
+        if self.rod_action_score(frame, roi=ROD_ACTION_ACTIVE_ROI) >= ROD_ACTION_CC_THRESHOLD:
+            return True
+        return (
+            self.tool_tab_ready
+            and self.rod_action_score(
+                frame, roi=ROD_ACTION_ACTIVE_ROI, min_brightness=DIM_ROD_MIN_BRIGHTNESS,
+            ) >= DIM_ROD_CC_THRESHOLD
+        )
 
     def detect_assist_bite(self, frame: np.ndarray, *, tab_visible: bool | None = None) -> BiteHit | None:
         """Confirm a resident reel cue, including a dim full-screen fishing HUD."""
@@ -1099,7 +1144,7 @@ class FishingVision:
         if not self._fullscreen or self.is_fishing_rod_equipped(frame):
             return None
         dim_score = self.rod_action_score(
-            frame, roi=ROD_ACTION_ACTIVE_ROI, min_brightness=ASSIST_DIM_ROD_MIN_BRIGHTNESS,
+            frame, roi=ROD_ACTION_ACTIVE_ROI, min_brightness=DIM_ROD_MIN_BRIGHTNESS,
         )
         if dim_score < ROD_ACTION_CC_THRESHOLD:
             return None
@@ -1618,6 +1663,7 @@ def run_reel_loop(
     heartbeat_hold_s: float = HDR_HEARTBEAT_HOLD_S,
     heartbeat_release_s: float = HDR_HEARTBEAT_RELEASE_S,
     dismiss_blocking_popup=None,
+    check_network_disconnect=None,
 ) -> ReelResult:
     """Shared reeling state machine for all fishing modes and resident assist.
 
@@ -1669,6 +1715,8 @@ def run_reel_loop(
     red_events = 0
     last_red_seen_at = -1e9
     last_popup_check_at = -1e9
+    last_net_check_at = -1e9
+    hidden_hud_popup_streak = 0
     used_background = False
     hold_started_at: float | None = None
     outcome = "timeout"
@@ -1762,6 +1810,21 @@ def run_reel_loop(
             return False
         chk = capture_frame()
         if chk is not None:
+            if check_network_disconnect is not None and isinstance(chk, np.ndarray):
+                from network_recovery import detect_center_prompt_modal
+
+                if detect_center_prompt_modal(chk):
+                    net_state = check_network_disconnect(chk)
+                    net_status = getattr(net_state, "status", net_state)
+                    if net_status == "recovered":
+                        outcome = "network_recovered"
+                        return False
+                    if net_status in ("failed", "disabled", "too_many_disconnects", "reconnect_timeout", "manual_login_required"):
+                        outcome = "network_failed"
+                        return False
+                    if net_status == "stopped":
+                        outcome = "stopped"
+                        return False
             _observe_toast(chk, now_fn())
             if detect_dialogue is not None and detect_dialogue(chk) is not None:
                 outcome = "new_catch"
@@ -1805,9 +1868,54 @@ def run_reel_loop(
                 dialogue_frame = frame
                 break
 
+            # Priority 1.5: Network disconnect modal guard (must run before idle-HUD check because
+            # the blurred Tab icon behind the modal can still satisfy `_is_idle_hud`).
+            center_modal_hint = False
+            if check_network_disconnect is not None and (now - last_net_check_at) >= 1.0:
+                last_net_check_at = now
+                from network_recovery import detect_center_prompt_modal
+
+                center_modal_hint = bool(
+                    isinstance(frame, np.ndarray) and detect_center_prompt_modal(frame)
+                )
+                if center_modal_hint or not isinstance(frame, np.ndarray):
+                    _hold(False)
+                    net_state = check_network_disconnect(frame)
+                    net_status = getattr(net_state, "status", net_state)
+                    if net_status == "recovered":
+                        outcome = "network_recovered"
+                        break
+                    if net_status in ("failed", "disabled", "too_many_disconnects", "reconnect_timeout", "manual_login_required"):
+                        outcome = "network_failed"
+                        break
+                    if net_status == "stopped":
+                        outcome = "stopped"
+                        break
+
             # Priority 2: Bottom-right idle HUD (Tab or idle rod icon) returned -> catch/retract completed.
-            if hud_checkable and elapsed >= 0.80:
+            if hud_checkable and elapsed >= 0.80 and not center_modal_hint:
                 if _is_idle_hud(vision, frame):
+                    # Guard against a freshly opened network disconnect modal whose blurred
+                    # background Tab icon still satisfies `_is_idle_hud` between 1.0s throttles.
+                    if check_network_disconnect is not None and isinstance(frame, np.ndarray):
+                        from network_recovery import detect_center_prompt_modal
+
+                        if detect_center_prompt_modal(frame):
+                            _hold(False)
+                            last_net_check_at = now
+                            net_state = check_network_disconnect(frame)
+                            net_status = getattr(net_state, "status", net_state)
+                            if net_status == "recovered":
+                                outcome = "network_recovered"
+                                break
+                            if net_status in ("failed", "disabled", "too_many_disconnects", "reconnect_timeout", "manual_login_required"):
+                                outcome = "network_failed"
+                                break
+                            if net_status == "stopped":
+                                outcome = "stopped"
+                                break
+                            tab_visible_streak = 0
+                            continue
                     tab_visible_streak += 1
                     if tab_visible_streak >= 2:
                         _hold(False)
@@ -1816,17 +1924,33 @@ def run_reel_loop(
                 else:
                     tab_visible_streak = 0
 
-            # Priority 2.5: Social overlays can obscure the water and bottom-right HUD.
+            # Priority 2.5: Blocking modal (social overlay or 06:00 monthly card) occluding the water & HUD.
             if (
                 dismiss_blocking_popup is not None
                 and elapsed >= 0.60
                 and (now - last_popup_check_at) >= 1.0
             ):
                 last_popup_check_at = now
-                if has_fishing_social_popup(frame):
+                friend_modal = has_fishing_social_popup(frame)
+                rod_occluded = False
+                if (
+                    not friend_modal
+                    and elapsed >= 4.0
+                    and not red_active
+                    and not toast_scored
+                    and getattr(vision, "rod_action_ready", False)
+                    and not _is_idle_hud(vision, frame)
+                    and not is_cast_line_active(vision, frame)
+                ):
+                    hidden_hud_popup_streak += 1
+                    rod_occluded = hidden_hud_popup_streak >= 2
+                else:
+                    hidden_hud_popup_streak = 0
+                if friend_modal or rod_occluded:
                     _hold(False)
                     if dismiss_blocking_popup(frame):
                         tab_visible_streak = 0
+                        hidden_hud_popup_streak = 0
                         red_active = False
                         red_clear_streak = 0
                         line_lock.reset()
@@ -2212,9 +2336,15 @@ def _matches_blocking_overlay_texts(texts: Iterable[str]) -> str | None:
         return "phone_menu"
     if any(kw in joined for kw in QUICK_FOOD_PANEL_KEYWORDS):
         return "quick_food_panel"
+    if any(bad in joined for bad in BLOCKING_PURCHASE_FORBID_KEYWORDS):
+        return None
+    # Explicit daily-claim cues (e.g. 种星月卡每日福利 / 点击空白处领取奖励) stay claimable
+    # even when a low-days renewal reminder ("续费"/"前往") also appears on the card.
+    if any(kw in joined for kw in BLOCKING_MONTHLY_CARD_CLAIM_KEYWORDS):
+        return "monthly_card"
     if any(bad in joined for bad in BLOCKING_OVERLAY_FORBID_KEYWORDS):
         return None
-    if any(kw in joined for kw in ("种星月卡每日福利", "种星月卡", "点击任意处领取奖励", "点击任意位置领取奖励", "点击任意处领取", "点击屏幕领取")):
+    if any(kw in joined for kw in ("种星月卡", "每日福利")):
         return "monthly_card"
     if any(kw in joined for kw in BLOCKING_OVERLAY_PROMPT_KEYWORDS) or any(
         kw in joined for kw in ("获得物品", "恭喜获得")
@@ -2273,6 +2403,38 @@ def _dismiss_friendship_completion(runtime, *, max_attempts: int) -> tuple[bool,
     return False, latest
 
 
+def _click_blocking_point(runtime, xy: tuple[int, int], *, post_delay: float = 0.75, hold_alt: bool = False) -> None:
+    """Click a safe overlay dismiss coordinate, gracefully falling back if test stubs omit `hold_alt`."""
+    if hold_alt:
+        try:
+            runtime.click(xy[0], xy[1], post_delay=post_delay, hold_alt=True)
+            return
+        except TypeError:
+            pass
+    runtime.click(xy[0], xy[1], post_delay=post_delay)
+
+
+def _find_safe_prompt_click_xy(hits: Sequence[object]) -> tuple[int, int] | None:
+    """Return the center of a safe claim/continue prompt hit inside `BLOCKING_PROMPT_ROI`, if any."""
+    px0, py0, pw, ph = BLOCKING_PROMPT_ROI
+    for hit in hits:
+        text = str(getattr(hit, "text", "") or "").strip()
+        box = getattr(hit, "box", None)
+        if not text or not box or len(box) != 4:
+            continue
+        if any(bad in text for bad in BLOCKING_OVERLAY_FORBID_KEYWORDS):
+            continue
+        if not any(kw in text for kw in BLOCKING_OVERLAY_PROMPT_KEYWORDS):
+            continue
+        bx, by, bw, bh = (int(v) for v in box)
+        if bw <= 0 or bh <= 0:
+            continue
+        cx, cy = bx + bw // 2, by + bh // 2
+        if px0 <= cx <= (px0 + pw) and py0 <= cy <= (py0 + ph):
+            return (cx, cy)
+    return None
+
+
 def _default_friend_summary_close_xy(runtime) -> tuple[int, int]:
     """Compute fallback 1280x720 close-button coordinates scaled for 16:9 / 16:10 viewports."""
     raw_scale = getattr(runtime, "capture_vertical_scale", 1.0)
@@ -2286,7 +2448,7 @@ def dismiss_fishing_blocking_popup(
     runtime,
     frame: np.ndarray | None = None,
     *,
-    max_steps: int = 4,
+    max_steps: int = 6,
 ) -> tuple[bool, np.ndarray | None]:
     """Safely claim/dismiss daily-reset monthly card, item-reward, friend-summary, overeat, phone-menu, or quick-food popups.
 
@@ -2296,11 +2458,13 @@ def dismiss_fishing_blocking_popup(
     from food_vision import VK_ESCAPE, dismiss_overeat_confirm
 
     curr = runtime.capture() if frame is None else frame
-    if curr is None:
+    if curr is None or not callable(getattr(runtime, "ocr", None)):
         return (False, curr)
 
     dismissed_any = False
     friend_summary_attempts = 0
+    prev_overlay_kind: str | None = None
+    same_overlay_attempts = 0
     steps = max(1, int(max_steps))
     for step in range(steps):
         if getattr(runtime, "stopped", False) or curr is None:
@@ -2314,10 +2478,13 @@ def dismiss_fishing_blocking_popup(
             if not closed:
                 break
             dismissed_any = True
+            prev_overlay_kind = None
+            same_overlay_attempts = 0
             continue
 
         visual_close_xy = detect_friend_summary_popup(curr) if isinstance(curr, np.ndarray) else None
         kind: str | None = None
+        prompt_click_xy: tuple[int, int] | None = None
         if visual_close_xy is not None:
             title_hits = runtime.ocr(roi=FRIEND_SUMMARY_TITLE_ROI, frame=curr)
             title_texts = [getattr(h, "text", "") for h in title_hits]
@@ -2325,29 +2492,30 @@ def dismiss_fishing_blocking_popup(
         if kind is None:
             if dismiss_overeat_confirm(runtime, curr):
                 dismissed_any = True
+                prev_overlay_kind = None
+                same_overlay_attempts = 0
                 curr = runtime.capture()
                 continue
             prompt_hits = runtime.ocr(roi=BLOCKING_PROMPT_ROI, frame=curr)
             prompt_texts = [getattr(h, "text", "") for h in prompt_hits]
-            kind = _matches_blocking_overlay_texts(prompt_texts)
+            modal_hits = runtime.ocr(roi=BLOCKING_MODAL_ROI, frame=curr)
+            modal_texts = [getattr(h, "text", "") for h in modal_hits]
+            kind = _matches_blocking_overlay_texts((*prompt_texts, *modal_texts))
+            prompt_click_xy = _find_safe_prompt_click_xy(prompt_hits)
             if kind == "phone_menu":
-                kind = None
-            if kind is None:
-                modal_hits = runtime.ocr(roi=BLOCKING_MODAL_ROI, frame=curr)
-                modal_texts = [getattr(h, "text", "") for h in modal_hits]
-                kind = _matches_blocking_overlay_texts((*prompt_texts, *modal_texts))
-                if kind == "phone_menu":
-                    left_joined = "".join(
-                        getattr(h, "text", "")
-                        for h in modal_hits
-                        if getattr(h, "box", None) is None or h.box[0] < 560
-                    )
-                    if sum(1 for kw in PHONE_MENU_APP_KEYWORDS if kw in left_joined) < 2:
-                        kind = None
+                left_joined = "".join(
+                    getattr(h, "text", "")
+                    for h in modal_hits
+                    if getattr(h, "box", None) is None or h.box[0] < 560
+                )
+                if sum(1 for kw in PHONE_MENU_APP_KEYWORDS if kw in left_joined) < 2:
+                    kind = None
         if kind is None:
             break
 
         if kind in ("phone_menu", "quick_food_panel"):
+            prev_overlay_kind = None
+            same_overlay_attempts = 0
             press_fn = getattr(runtime, "press_key", None)
             if callable(press_fn):
                 press_fn(VK_ESCAPE, post_delay=0.60)
@@ -2365,6 +2533,8 @@ def dismiss_fishing_blocking_popup(
             continue
 
         if kind == "friend_summary":
+            prev_overlay_kind = None
+            same_overlay_attempts = 0
             close_xy = visual_close_xy
             if close_xy is None and isinstance(curr, np.ndarray):
                 close_xy = locate_friend_summary_close_button(curr)
@@ -2393,7 +2563,22 @@ def dismiss_fishing_blocking_popup(
             curr = runtime.capture()
             continue
 
-        runtime.click(*BLOCKING_DISMISS_POINT, post_delay=0.75)
+        if kind == prev_overlay_kind:
+            same_overlay_attempts += 1
+        else:
+            prev_overlay_kind = kind
+            same_overlay_attempts = 0
+
+        if same_overlay_attempts == 0:
+            _click_blocking_point(runtime, BLOCKING_DISMISS_POINT, post_delay=0.75, hold_alt=False)
+        elif same_overlay_attempts == 1:
+            # First click didn't dismiss (e.g. locked cursor or non-clickable margin): unlock with Alt and click prompt/lower-center.
+            target_xy = prompt_click_xy if prompt_click_xy is not None else BLOCKING_DISMISS_ALT_POINTS[0]
+            _click_blocking_point(runtime, target_xy, post_delay=0.75, hold_alt=True)
+        else:
+            alt_idx = min(same_overlay_attempts - 1, len(BLOCKING_DISMISS_ALT_POINTS) - 1)
+            _click_blocking_point(runtime, BLOCKING_DISMISS_ALT_POINTS[alt_idx], post_delay=0.75, hold_alt=True)
+
         dismissed_any = True
         label = "种星月卡每日福利弹窗" if kind == "monthly_card" else "获得物品/提示弹窗"
         runtime.log(f"检测到{label}遮挡画面，已自动点击领取/关闭并继续挂机。", detail=True)
