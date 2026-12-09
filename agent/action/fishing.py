@@ -63,8 +63,8 @@ from fishing_vision import (
     MAX_EAT_ATTEMPTS,
     NO_STAMINA_KEYWORDS,
     REJECT_CAST_KEYWORDS,
-    detect_friend_summary_popup,
     dismiss_fishing_blocking_popup,
+    has_fishing_social_popup,
     ensure_fishing_rod_equipped,
     extract_catch_name,
     format_harvest_summary,
@@ -305,7 +305,7 @@ class FishingAction(CustomAction):
                         and not vision.is_tool_visible(pre_frame)
                         and not vision.is_fishing_rod_active(pre_frame)
                     )
-                    or detect_friend_summary_popup(pre_frame) is not None
+                    or has_fishing_social_popup(pre_frame)
                 ):
                     cleared, refreshed = dismiss_fishing_blocking_popup(runtime, pre_frame)
                     if cleared and refreshed is not None:
@@ -615,7 +615,7 @@ class FishingAction(CustomAction):
 
                     if (now_b - last_popup_check_at) >= 1.2:
                         last_popup_check_at = now_b
-                        if detect_friend_summary_popup(frame) is not None:
+                        if has_fishing_social_popup(frame):
                             cleared, after_pop = dismiss_fishing_blocking_popup(runtime, frame)
                             if cleared:
                                 tab_return_streak = 0

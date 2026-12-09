@@ -96,9 +96,9 @@ from fishing_vision import (
     MAX_EAT_ATTEMPTS,
     NO_STAMINA_KEYWORDS,
     REJECT_CAST_KEYWORDS,
-    detect_friend_summary_popup,
     detect_incoming_call_popup,
     dismiss_fishing_blocking_popup,
+    has_fishing_social_popup,
     ensure_fishing_rod_equipped,
     extract_catch_name,
     format_harvest_summary,
@@ -979,7 +979,7 @@ class CoastalFishingAction(CustomAction):
                 break
             if (now_b - last_popup_check_at) >= 1.2:
                 last_popup_check_at = now_b
-                if detect_friend_summary_popup(frame) is not None:
+                if has_fishing_social_popup(frame):
                     pop_res = dismiss_fishing_blocking_popup(runtime, frame)
                     cleared, after_pop = pop_res if isinstance(pop_res, tuple) else (bool(pop_res), None)
                     if cleared:
@@ -3529,7 +3529,7 @@ class CoastalFishingAction(CustomAction):
                 return False
 
             init_frame = runtime.capture()
-            if detect_friend_summary_popup(init_frame) is not None:
+            if has_fishing_social_popup(init_frame):
                 pop_res = dismiss_fishing_blocking_popup(runtime, init_frame)
                 cleared_init = pop_res[0] if isinstance(pop_res, tuple) else bool(pop_res)
                 if cleared_init and not runtime.stopped:
@@ -3691,7 +3691,7 @@ class CoastalFishingAction(CustomAction):
                 hud_checkable = bool(
                     fishing_vision.tool_tab_ready if patrol_only else (fishing_vision.tool_tab_ready or fishing_vision.rod_action_ready)
                 )
-                friend_popup_hint = detect_friend_summary_popup(frame) is not None
+                friend_popup_hint = has_fishing_social_popup(frame)
                 if (hud_checkable and not is_idle_hud(fishing_vision, frame)) or friend_popup_hint:
                     _sync_sprint(frame, now, want=False)
                     if walking:
@@ -3706,7 +3706,7 @@ class CoastalFishingAction(CustomAction):
                         fish_confirm_streak = 0
                         stall_grace_until = task_time.monotonic() + 2.0
                         continue
-                    rechk_friend_popup = detect_friend_summary_popup(rechk) is not None
+                    rechk_friend_popup = has_fishing_social_popup(rechk)
                     if (
                         not runtime.stopped
                         and detector.detect(rechk) is None
@@ -3728,7 +3728,7 @@ class CoastalFishingAction(CustomAction):
                             place_warned = False
                             stall_grace_until = task_time.monotonic() + 2.5
                             continue
-                        if patrol_only or is_idle_hud(fishing_vision, rechk):
+                        if patrol_only or rechk_friend_popup or is_idle_hud(fishing_vision, rechk):
                             continue
                         # Only click LMB to retract when the shifted active-cast rod icon confirms
                         # the line is actually in the water; never click during eating/UI fade animations
