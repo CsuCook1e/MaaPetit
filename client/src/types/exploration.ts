@@ -25,6 +25,13 @@ export const explorationFeatures = [
     defaultValue: false,
   },
   {
+    key: 'AssistAutoSprint',
+    category: 'explore' as ExplorationCategory,
+    label: '自动疾跑',
+    description: '游戏在前台时，移动中识别右下角跑步图标，自动按 Shift 疾跑。',
+    defaultValue: false,
+  },
+  {
     key: 'AssistAutoEat',
     category: 'explore' as ExplorationCategory,
     label: '自动吃食物',

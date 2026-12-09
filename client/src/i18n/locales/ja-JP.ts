@@ -1502,6 +1502,11 @@ export default {
         shortLabel: 'ジャンプ',
         hint: '右側に黄色のジャンプ表示が出ると自動で Space を押して障害物を越えます',
       },
+      AssistAutoSprint: {
+        label: '自動ダッシュ',
+        shortLabel: 'ダッシュ',
+        hint: 'ゲームが前面にあり、移動中に右下の走行アイコンを確認して Shift でダッシュ',
+      },
       AssistAutoCatch: {
         label: '自動潮干狩り',
         shortLabel: '潮干狩り',

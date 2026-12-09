@@ -1488,6 +1488,11 @@ export default {
         shortLabel: '점프',
         hint: '오른쪽에 노란색 점프 안내가 나타나면 자동으로 Space를 눌러 장애물을 넘습니다',
       },
+      AssistAutoSprint: {
+        label: '자동 질주',
+        shortLabel: '질주',
+        hint: '게임이 활성화된 상태에서 이동 중 오른쪽 아래 달리기 아이콘을 확인하고 Shift를 눌러 질주',
+      },
       AssistAutoCatch: {
         label: '자동 갯벌 채집',
         shortLabel: '갯벌 채집',

@@ -247,6 +247,8 @@
   "option.AssistAutoEat.description": "常驻监测右下角饥饿值，为 0 且快捷栏已配置食物时自动按 Z 吃食物；未配置食物时自动跳过。",
   "option.AssistAutoJump.label": "自动跳跃",
   "option.AssistAutoJump.description": "跑图经过低矮障碍或草丛弹出右侧黄色跳跃提示时，自动按空格翻越。",
+  "option.AssistAutoSprint.label": "自动疾跑",
+  "option.AssistAutoSprint.description": "游戏在前台时，移动中识别右下角跑步图标，自动按 Shift 疾跑。",
   "option.AssistAutoCatch.label": "自动赶海",
   "option.AssistAutoCatch.description": "画面出现黄色赶海捕捉提示图标时，自动按左键捕捉。",
   "option.AssistAutoBug.label": "自动捕虫",

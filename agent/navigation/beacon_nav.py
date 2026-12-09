@@ -19,6 +19,7 @@ import numpy as np
 
 from daily.runtime import RESOURCE, Runtime
 from game_keys import Binding
+from game_view import scale_bottom_anchored_roi
 from jump_vision import JUMP_PROMPT_ROI, has_jump_prompt as _has_jump_prompt
 from navigation.controller import ForegroundInput, relative_camera
 from task_control import task_time
@@ -373,12 +374,12 @@ def cancel_map_tracking(
     return canceled
 
 
-def _is_sprinting(frame: np.ndarray) -> bool:
+def _is_sprinting(frame: np.ndarray, *, vertical_scale: float = 1.0) -> bool:
     """检测右下角奔跑按钮的径向暖金光晕，并对比外围背景环带与内部结构对比度防晴天亮金沙滩透底误判。"""
     if frame is None or getattr(frame, "ndim", 0) != 3 or getattr(frame, "size", 0) == 0:
         return False
     h, w = frame.shape[:2]
-    rx, ry, rw, rh = SPRINT_GLOW_ROI
+    rx, ry, rw, rh = scale_bottom_anchored_roi(SPRINT_GLOW_ROI, vertical_scale)
     if h < ry + rh or w < rx + rw or rw <= 0 or rh <= 0:
         return False
 
@@ -433,6 +434,34 @@ def _is_sprinting(frame: np.ndarray) -> bool:
         return (in_s_med - out_s_med) >= 18.0 or (in_v_med - out_v_med) >= 16.0
 
     return (inner_gold - outer_gold) >= 0.08 or hi_boost
+
+
+def sprint_button_state(frame: np.ndarray | None, *, vertical_scale: float = 1.0) -> bool | None:
+    """确认跑步图标存在后判定金色光晕。图标缺失或被遮挡时返回 None。"""
+    if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
+        return None
+
+    rx, ry, rw, rh = scale_bottom_anchored_roi((1202, 640, 44, 55), vertical_scale)
+    if frame.shape[0] < ry + rh or frame.shape[1] < rx + rw:
+        return None
+
+    hsv = cv2.cvtColor(frame[ry:ry + rh, rx:rx + rw], cv2.COLOR_BGR2HSV)
+    hue, saturation, value = cv2.split(hsv)
+    cream = (value >= 185) & (saturation <= 75) & (
+        (saturation <= 26) | ((hue >= 14) & (hue <= 42))
+    )
+    _, _, stats, centers = cv2.connectedComponentsWithStats(cream.astype(np.uint8))
+    expected_y = 720 - 51 * vertical_scale
+    for (_, _, width, height, area), (cx, cy) in zip(stats[1:], centers[1:]):
+        if (
+            23 <= width <= 39
+            and 27 * vertical_scale <= height <= 46 * vertical_scale
+            and 0.28 * width * height <= area <= 0.65 * width * height
+            and abs(rx + cx - 1223) <= 9
+            and abs(ry + cy - expected_y) <= 7
+        ):
+            return _is_sprinting(frame, vertical_scale=vertical_scale)
+    return None
 
 
 def _ocean_mask(bgr: np.ndarray) -> np.ndarray:

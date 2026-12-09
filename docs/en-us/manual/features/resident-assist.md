@@ -1,4 +1,4 @@
-# Resident Assist (11 Items)
+# Resident Assist (12 Items)
 
 When you are playing *Petit Planet* manually instead of running a task queue, switch on **Resident Assist** on the right-hand **Petit Planet · Quick Assist** card to let lightweight helpers handle repetitive prompts in the background.
 
@@ -8,15 +8,16 @@ When you are playing *Petit Planet* manually instead of running a task queue, sw
 
 - **Instant Hotkey Control**: Toggle all selected helpers at once with the master switch on the card or the global hotkey (default **`F9`**). Under **Settings -> Hotkeys -> Toggle Resident Assist**, you can rebind it to any keyboard key, modifier combination, or mouse button (`Mouse Side 1 (MouseX1)`, `Mouse Side 2 (MouseX2)`, or `Middle Click (MouseMiddle)`).
 - **Automatic Queue Yielding**: Resident Assist pauses automatically whenever you start a task queue and resumes as soon as the queue stops.
-- **Coalesced Low-Overhead Polling**: Click **Manage** on the Resident Assist card to open **Resident Assist Manager**. All **11** switches are grouped into **Exploration & Interaction**, **Gathering & Activities**, and **UI Auto-Claim**, sharing a single capture loop so idle CPU overhead stays minimal. Toggling any item saves immediately.
+- **Coalesced Low-Overhead Polling**: Click **Manage** on the Resident Assist card to open **Resident Assist Manager**. All **12** switches are grouped into **Exploration & Interaction**, **Gathering & Activities**, and **UI Auto-Claim**, sharing a single capture loop so idle CPU overhead stays minimal. Toggling any item saves immediately.
 
-## All 11 Resident Assist Features
+## All 12 Resident Assist Features
 
 | Feature | Group | Default | Behavior |
 | --- | --- | --- | --- |
 | **Auto-Dialogue** | Exploration & Interaction | Enabled | Switches to high-frequency polling when dialogue opens, presses the advance key, handles choice pills per your strategy, and returns to low-frequency idle polling once dialogue closes |
 | **Auto-Pickup** | Exploration & Interaction | Disabled | Presses the Interact key on enabled `[F]` prompts for drops, weeds, shells, dew, flowers, or mature crops without talking to Neighbors or triggering furniture |
 | **Auto-Jump** | Exploration & Interaction | Disabled | Presses `Space` when the yellow jump indicator appears on the right near low obstacles or bushes |
+| **Auto-Sprint** | Exploration & Interaction | Disabled | While you hold a movement key with the game in the foreground, presses Shift when the bottom-right running icon shows the normal state |
 | **Auto-Eat Food** | Exploration & Interaction | Disabled | Presses `Z` when bottom-right stamina reaches `0` (or the no-stamina tool toast appears) and quick-slot food is equipped; skips safely when blocked or during a fish bite |
 | **Auto-Reel Fishing** | Gathering & Activities | Disabled | Watches for the bite icon after you cast manually, holds Left Mouse Button to reel with high-duty red-line anti-snap control, logs catches (including Radiant fish) to the Fishing Report, and releases once landed |
 | **Auto-Clamming** | Gathering & Activities | Disabled | Left-clicks automatically when holding Clamming Tongs and the yellow capture icon pops up |

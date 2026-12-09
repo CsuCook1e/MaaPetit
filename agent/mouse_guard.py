@@ -176,6 +176,17 @@ def _any_modifier_down(u32) -> bool:
     return False
 
 
+def has_unmodified_key_down(key_codes: tuple[int, ...]) -> bool:
+    """Check held movement keys while no keyboard modifier is down."""
+    apis = _apis()
+    if apis is None:
+        return False
+    u32, _ = apis
+    return not _any_modifier_down(u32) and any(
+        u32.GetAsyncKeyState(vk) & 0x8000 for vk in key_codes
+    )
+
+
 def _is_host_client_foreground(u32) -> bool:
     fg = int(u32.GetForegroundWindow() or 0)
     if not fg:

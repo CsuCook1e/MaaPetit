@@ -27,6 +27,8 @@ import numpy as np
 from client_config import node_action_params
 from daily.runtime import RESOURCE, Runtime
 from game_view import DisplayProfile, GameFrameSizeError, require_game_frame, scale_bottom_anchored_roi
+from mouse_guard import has_unmodified_key_down
+from navigation.beacon_nav import VK_LSHIFT, sprint_button_state
 from navigation.controller import ForegroundInput, scroll_controller, swipe_controller
 from navigation.models import GameWindowClosed
 from scheduling import PeriodicSchedule
@@ -929,7 +931,7 @@ class Exploration(Runtime):
     """Resident assist runner invoked by `MaaPetit_Exploration`."""
 
     # Unified harmonic polling grid (0.10s base + 0.035s coalescing) keeps IPC
-    # screencaps capped at <=10 Hz when idle even when all 11 assist toggles are enabled.
+    # screencaps capped at <=10 Hz when idle even when all assist toggles are enabled.
     # Once auto-dialogue triggers, it temporarily boosts to a harmonic 0.05s (fg) / 0.10s (bg)
     # burst cadence until the dialogue bubble disappears.
     COALESCE_WINDOW = 0.035
@@ -950,6 +952,8 @@ class Exploration(Runtime):
     AUTO_EAT_GUARD = 2.40
     AUTO_JUMP_INTERVAL = 0.10
     AUTO_JUMP_COOLDOWN = 0.55
+    AUTO_SPRINT_INTERVAL = 0.20
+    AUTO_SPRINT_COOLDOWN = 1.80
     AUTO_CATCH_INTERVAL = 0.10
     AUTO_CATCH_COOLDOWN = 0.75
     AUTO_BUG_INTERVAL = 0.10
@@ -1424,6 +1428,7 @@ class Exploration(Runtime):
         fishing_on = self._feature_enabled("MaaPetit_Assist_Fishing", False)
         auto_eat_on = self._feature_enabled("MaaPetit_Assist_AutoEat", False)
         auto_jump_on = self._feature_enabled("MaaPetit_Assist_AutoJump", False)
+        auto_sprint_on = self._feature_enabled("MaaPetit_Assist_AutoSprint", False)
         auto_catch_on = self._feature_enabled("MaaPetit_Assist_AutoCatch", False)
         auto_bug_on = self._feature_enabled("MaaPetit_Assist_AutoBug", False)
         rhythm_on = self._feature_enabled("MaaPetit_Assist_Rhythm", False)
@@ -1436,6 +1441,7 @@ class Exploration(Runtime):
             fishing_on,
             auto_eat_on,
             auto_jump_on,
+            auto_sprint_on,
             auto_catch_on,
             auto_bug_on,
             rhythm_on,
@@ -1540,6 +1546,7 @@ class Exploration(Runtime):
             fishing_on,
             auto_eat_on,
             auto_jump_on,
+            auto_sprint_on,
             auto_catch_on,
             auto_bug_on,
             rhythm_on,
@@ -1552,6 +1559,10 @@ class Exploration(Runtime):
         adapter = self._foreground_input()
         binding = self.game_keys.get("skip")
         jump_binding = self.game_keys.get("jump")
+        sprint_movement_keys: tuple[int, ...] = ()
+        if auto_sprint_on:
+            movement = (self.game_keys.get(name) for name in ("forward", "backward", "left", "right"))
+            sprint_movement_keys = tuple(binding.code for binding in movement if binding.kind == "key")
         choice_mode = self._choice_mode()
         choice_skip_npc, choice_custom_blacklist, choice_blacklist = self._choice_blacklist_config()
         choice_labels = {
@@ -1598,6 +1609,8 @@ class Exploration(Runtime):
             enabled_desc.append("自动吃食物（饥饿值为 0 且已配置食物时按 Z）")
         if auto_jump_on:
             enabled_desc.append("自动跳跃（右侧黄色跳跃提示出现时自动按空格）")
+        if auto_sprint_on:
+            enabled_desc.append("自动疾跑（前台移动时识别右下角跑步图标并按 Shift）")
         if auto_catch_on:
             enabled_desc.append("自动赶海（出现黄色赶海捕捉提示时自动按左键）")
         if auto_bug_on:
@@ -1631,6 +1644,9 @@ class Exploration(Runtime):
         if auto_jump_on:
             intervals["auto_jump"] = self.AUTO_JUMP_INTERVAL
             cooldowns["auto_jump"] = self.AUTO_JUMP_COOLDOWN
+        if auto_sprint_on:
+            intervals["auto_sprint"] = self.AUTO_SPRINT_INTERVAL
+            cooldowns["auto_sprint"] = self.AUTO_SPRINT_COOLDOWN
         if auto_catch_on:
             intervals["auto_catch"] = self.AUTO_CATCH_INTERVAL
             cooldowns["auto_catch"] = self.AUTO_CATCH_COOLDOWN
@@ -1660,6 +1676,7 @@ class Exploration(Runtime):
         assist_fishing_tracker = None
         eats = 0
         jumps = 0
+        sprints = 0
         catches = 0
         bugs = 0
         rhythm_runs = 0
@@ -1706,7 +1723,7 @@ class Exploration(Runtime):
             choice_cache["settle_boxes"] = None
 
         def _loop() -> bool:
-            nonlocal advances, choice_blocks, pickups, reels, eats, jumps, catches, bugs, rhythm_runs, cooking_clicks
+            nonlocal advances, choice_blocks, pickups, reels, eats, jumps, sprints, catches, bugs, rhythm_runs, cooking_clicks
             nonlocal assist_bg_reels, assist_fishing_timeouts, assist_fishing_tracker
             nonlocal footprints_claims, encyclopedia_claims
             nonlocal eat_stall_streak, eat_pending_verify, eat_started_from_zero
@@ -1750,6 +1767,8 @@ class Exploration(Runtime):
                     schedule.intervals["auto_eat"] = self.AUTO_EAT_INTERVAL if foreground else 1.20
                 if auto_jump_on:
                     schedule.intervals["auto_jump"] = self.AUTO_JUMP_INTERVAL if foreground else 1.00
+                if auto_sprint_on:
+                    schedule.intervals["auto_sprint"] = self.AUTO_SPRINT_INTERVAL if foreground else 1.00
                 if auto_catch_on:
                     schedule.intervals["auto_catch"] = self.AUTO_CATCH_INTERVAL if foreground else 1.00
                 if auto_bug_on:
@@ -1774,6 +1793,9 @@ class Exploration(Runtime):
                     schedule.intervals["encyclopedia"] = self.ENCYCLOPEDIA_INTERVAL if foreground else 1.00
 
                 due = schedule.due(now, coalesce_window=self.COALESCE_WINDOW)
+                if "auto_sprint" in due and (not foreground or not has_unmodified_key_down(sprint_movement_keys)):
+                    schedule.checked("auto_sprint", now)
+                    due.remove("auto_sprint")
                 if not due:
                     wait_for = max(0.02, schedule.deadline() - now)
                     if not self._assist_pause(min(wait_for, 0.12)):
@@ -2047,6 +2069,26 @@ class Exploration(Runtime):
                         burst_active=dialogue_burst_active,
                     )
                     schedule.checked("dialogue", wall_time.monotonic(), acted=acted)
+
+                if "auto_sprint" in due:
+                    sprint_acted = False
+                    now_s = wall_time.monotonic()
+                    in_dialogue_guard = dialogue_active_now or (now_s - last_dialogue_seen_at) < 0.55
+                    if (
+                        not in_dialogue_guard
+                        and sprint_button_state(frame, vertical_scale=self.capture_vertical_scale) is False
+                        and adapter.foreground()
+                        and not self.stopped
+                    ):
+                        if not dialogue_on and self._detector.ready and self._detector.detect(frame, include_waiting=True) is not None:
+                            last_dialogue_seen_at = now_s
+                        elif has_unmodified_key_down(sprint_movement_keys) and adapter.foreground() and not self.stopped:
+                            sprint_acted = bool(self.controller.post_click_key(VK_LSHIFT).wait().succeeded)
+                            if sprint_acted:
+                                sprints += 1
+                                if sprints == 1 or sprints % 20 == 0:
+                                    self.log(f"自动疾跑已触发 {sprints} 次。", detail=True)
+                    schedule.checked("auto_sprint", wall_time.monotonic(), acted=sprint_acted)
 
                 # Priority: check zero-stamina auto-eat on its own 0.80s cadence OR lazily
                 # right before a stamina tool fires (avoiding 10 Hz redundant checks).

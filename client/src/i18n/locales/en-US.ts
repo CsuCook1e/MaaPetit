@@ -1501,6 +1501,11 @@ export default {
         shortLabel: 'Jump',
         hint: 'Presses Space automatically when the yellow jump prompt appears on the right',
       },
+      AssistAutoSprint: {
+        label: 'Auto-Sprint',
+        shortLabel: 'Sprint',
+        hint: 'While moving in the foreground, checks the bottom-right running icon and presses Shift to sprint',
+      },
       AssistAutoCatch: {
         label: 'Auto-Clamming',
         shortLabel: 'Clamming',

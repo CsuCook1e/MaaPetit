@@ -247,6 +247,8 @@
   "option.AssistAutoEat.description": "Monitors the bottom-right stamina indicator and automatically presses Z when stamina hits 0 and quick-slot food is equipped; skips empty slots.",
   "option.AssistAutoJump.label": "Auto-Jump",
   "option.AssistAutoJump.description": "Automatically presses Space to vault over low obstacles or bushes when the yellow jump prompt appears on the right.",
+  "option.AssistAutoSprint.label": "Auto-Sprint",
+  "option.AssistAutoSprint.description": "While moving in the foreground, checks the bottom-right running icon and presses Shift to sprint.",
   "option.AssistAutoCatch.label": "Auto-Clamming",
   "option.AssistAutoCatch.description": "Automatically left-clicks to catch when the yellow clamming capture icon appears on screen.",
   "option.AssistAutoBug.label": "Auto-Bug Catching",

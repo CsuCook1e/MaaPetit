@@ -1466,6 +1466,11 @@ export default {
         shortLabel: '跳跃',
         hint: '遇到右侧黄色跳跃提示自动按空格翻越障碍',
       },
+      AssistAutoSprint: {
+        label: '自动疾跑',
+        shortLabel: '疾跑',
+        hint: '游戏在前台时，移动中识别右下角跑步图标，自动按 Shift 疾跑',
+      },
       AssistAutoCatch: {
         label: '自动赶海',
         shortLabel: '赶海',
