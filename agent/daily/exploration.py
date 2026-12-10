@@ -2238,12 +2238,27 @@ class Exploration(Runtime):
                             caught_radiant = False
                             if result.outcome in ("caught", "new_catch"):
                                 try:
-                                    from fishing_vision import inspect_catch_toast_rarity, recognize_catch_info
+                                    from fishing_vision import (
+                                        inspect_catch_toast_rarity,
+                                        recognize_catch_info,
+                                        wait_for_catch_dialogue_settle,
+                                    )
 
                                     catch_rarity, _ = inspect_catch_toast_rarity(result.catch_toast_frames)
+                                    settled_dialogue = result.dialogue_frame
+                                    if (
+                                        result.outcome == "new_catch"
+                                        and settled_dialogue is not None
+                                        and self._detector.ready
+                                    ):
+                                        settled_dialogue, _ = wait_for_catch_dialogue_settle(
+                                            self,
+                                            self._detector.detect,
+                                            settled_dialogue,
+                                        )
                                     catch_info = recognize_catch_info(
                                         self,
-                                        dialogue_frame=result.dialogue_frame,
+                                        dialogue_frame=settled_dialogue,
                                         toast_frames=result.catch_toast_frames,
                                         live_fallback=False,
                                     )

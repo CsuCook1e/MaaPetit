@@ -60,6 +60,7 @@ GOLD_FISH_NAMES: frozenset[str] = frozenset(
         "孔雀鲆",
         "黑鲔",
         "黄金突额隆头鱼",
+        "金黄突额隆头鱼",
     }
 )
 
@@ -210,7 +211,6 @@ EXTRA_FISH_NAMES: frozenset[str] = frozenset(
         "迷你灯鱼",
         "透红小丑鱼",
         "金鲳",
-        "金黄突额隆头鱼",
         "金龙鱼",
         "钻石彩虹鲫",
         "阿氏锉鳞鲀",
@@ -222,9 +222,9 @@ EXTRA_FISH_NAMES: frozenset[str] = frozenset(
     }
 )
 
-ALL_KNOWN_FISH_NAMES: frozenset[str] = (
-    GOLD_FISH_NAMES | PURPLE_FISH_NAMES | NORMAL_FISH_NAMES | EXTRA_FISH_NAMES
-)
+ACTIVE_FISH_NAMES: frozenset[str] = GOLD_FISH_NAMES | PURPLE_FISH_NAMES | NORMAL_FISH_NAMES
+
+ALL_KNOWN_FISH_NAMES: frozenset[str] = ACTIVE_FISH_NAMES | EXTRA_FISH_NAMES
 
 # English in-game labels mapped to the existing ledger keys. Sources checked in Dec 2026.
 # https://gamenavi.net/zh/petit-planet/tools/creature-finder/
@@ -401,6 +401,17 @@ _TRAD_TO_SIMP = str.maketrans(
         "鱔": "鳝",
         "鰉": "鳇",
         "鰭": "鳍",
+        "魨": "鲀",
+        "鮃": "鲆",
+        "鰨": "鳎",
+        "鰺": "鲹",
+        "鱂": "鳉",
+        "鯷": "鳀",
+        "鰟": "鳑",
+        "鮍": "鲏",
+        "鱧": "鳢",
+        "鸚": "鹦",
+        "鰓": "鳃",
         "紅": "红",
         "藍": "蓝",
         "黃": "黄",
@@ -421,13 +432,62 @@ _TRAD_TO_SIMP = str.maketrans(
         "體": "体",
         "烏": "乌",
         "鰣": "鲥",
+        "馬": "马",
+        "羅": "罗",
+        "燈": "灯",
+        "燭": "烛",
+        "櫻": "樱",
+        "單": "单",
+        "圖": "图",
+        "寶": "宝",
+        "寫": "写",
+        "淺": "浅",
+        "蓋": "盖",
+        "軟": "软",
+        "鈍": "钝",
+        "錦": "锦",
+        "鑷": "镊",
+        "鑽": "钻",
+        "間": "间",
+        "陰": "阴",
+        "陽": "阳",
+        "電": "电",
+        "額": "额",
+        "齒": "齿",
+        "藥": "药",
+        "車": "车",
+        "豬": "猪",
+        "費": "费",
+        "獅": "狮",
+        "橫": "横",
+        "擬": "拟",
+        "繩": "绳",
+        "鉤": "钩",
+        "閃": "闪",
+        "圓": "圆",
+        "吳": "吴",
+        "紀": "纪",
+        "釘": "钉",
+        "煥": "焕",
+        "發": "发",
     }
 )
 
-# Deterministic OCR / variant aliases observed in real catch logs.
+# Deterministic Chinese OCR / BWIKI / GameNavi former-name / zh-TW regional aliases
+# mapped to the canonical simplified Chinese ledger keys.
+# Sources cross-checked in Dec 2026:
+# - https://wiki.biligame.com/xbgd/%E5%9B%BE%E9%AA%8C/%E9%B1%BC%E7%B1%BB
+# - https://gamenavi.net/zh/petit-planet/tools/creature-finder/
+# - client/src/data/handbook/creatures.json (zh-CN / zh-TW)
 _OCR_FISH_ALIASES: dict[str, str] = {
+    # Deterministic OCR character-confusion variants observed in real catch logs
     "赤红": "赤魟",
+    "赤钉": "赤魟",
+    "赤杠": "赤魟",
+    "赤缸": "赤魟",
     "花尾燕红": "花尾燕魟",
+    "花尾燕钉": "花尾燕魟",
+    "花尾燕杠": "花尾燕魟",
     "豹纹红": "豹纹魟",
     "鞭尾红": "鞭尾魟",
     "黑斑条尾红": "黑斑条尾魟",
@@ -447,7 +507,144 @@ _OCR_FISH_ALIASES: dict[str, str] = {
     "红杉鱼": "红衫鱼",
     "玫瑰䰾": "玫瑰鿕",
     "玫瑰鲃": "玫瑰鿕",
+    "玫瑰鲏": "玫瑰鿕",
+    "彩石螃鲏": "彩石鳑鲏",
+    "彩石螃皱": "彩石鳑鲏",
+    "彩石鳑皱": "彩石鳑鲏",
+    "彩石旁鲏": "彩石鳑鲏",
+    "彩石旁皱": "彩石鳑鲏",
+    "彩虹鳞": "彩虹鱥",
+    # BWIKI / GameNavi former-beta Chinese variant names
+    "黄金鲽鱼": "黄金蝶鱼",
+    "彩虹鳅": "彩虹鱥",
+    "花鲻": "花鮨",
+    "豹鲽": "豹鳎",
+    "青鳝": "青鳉",
+    "鰶鱼": "鳀鱼",
+    # Official zh-TW regional names (simplified via _TRAD_TO_SIMP)
+    "玫瑰斑马鱼": "玫瑰鿕",
+    "日光灯鱼": "红绿灯鱼",
+    "黑雷龙鱼": "暗雷龙",
+    "奇力鱼": "蓝刀鱼",
+    "褐鳟": "亚东鲑",
+    "刻齿雀鲷": "金翅雀鲷",
+    "三带圆雀鲷": "宅泥鱼",
+    "黄金蝶": "黄金蝶鱼",
+    "暗纹多纪鲀": "暗纹东方鲀",
+    "闪光银板鱼": "闪光银板",
+    "小鳞犬牙南极鱼": "小鳞犬牙鱼",
+    "草海龙": "海草龙鱼",
+    "黄鳍棘鲷": "黄脚立",
+    "翻车鱼": "翻车鲀",
+    "唐鱼": "白云金丝鱼",
+    "食人鱼": "水虎鱼",
+    "荷包鱼": "蓝带荷包鱼",
+    "大肚鱼": "食蚊鱼",
+    "红钩吻鲑": "红鲑",
+    "吴郭鱼": "罗非鱼",
+    "蛇鱼": "蛇仔鱼",
+    "金线鱼": "红衫鱼",
+    "舒氏猪齿鱼": "青衣鱼",
+    "白鲳": "银鲳",
+    "拟刺尾鲷": "蓝唐王鱼",
+    "月鱼": "月亮鱼",
+    "虱目鱼": "遮目鱼",
+    "双带狐鲷": "双带狐狸鱼",
+    "倒刺䰾": "青竹鱼",
+    "蓝点鹦哥鱼": "青点鹦嘴鱼",
+    "南方黑鲔": "蓝鳍金枪鱼",
+    "黑鳍澳小鳉": "黑珍珠鱂",
+    "草绳恐龙": "草绳恐龙鱼",
+    "蓝倒吊": "蓝刺尾鱼",
+    "黄鳍鲔": "黄鳍金枪鱼",
+    "虹彩鹦哥鱼": "虹彩鹦嘴鱼",
+    "大齿斑鲆": "大牙斑鲆",
+    "薄荷炫彩灯": "薄荷炫彩灯鱼",
+    "乌鳢": "黑鱼",
+    "巨型黄貂鱼": "多鳞沙粒魟",
+    "角鳞鲀": "角扳机鲀",
+    "黑鲔鱼": "黑鲔",
 }
+
+CHINESE_FISH_ALIASES: dict[str, str] = _OCR_FISH_ALIASES
+
+FISH_SPECIES_CHARS: frozenset[str] = frozenset(
+    "鱼鲑鲳鳟鲤鲈鳗鳅鲔鲷鳜鳕鲫鳝鳇魟鲀豚鳉鱂鮨鲆鳎鳐鲹鳀鱥鿕鲇鰤鳢鲯鳑鲏鲨鲸虾蟹贝螺蚌"
+)
+
+
+def resolve_truncated_fish_name(
+    fragment: str | None,
+    *,
+    observed_rarity: str | None = None,
+) -> str | None:
+    """Resolve an OCR-clipped toast fragment (e.g. `口鱼` -> `马口鱼`) if it uniquely matches the catalog."""
+    cleaned = str(fragment or "").strip()
+    if len(cleaned) < 2:
+        return None
+    simplified = cleaned.translate(_TRAD_TO_SIMP)
+    if simplified in ALL_KNOWN_FISH_NAMES:
+        return simplified
+    if simplified in CHINESE_FISH_ALIASES:
+        return CHINESE_FISH_ALIASES[simplified]
+    if simplified.endswith(("的", "是")):
+        return None
+    if not all("\u4e00" <= ch <= "\u9fff" for ch in simplified):
+        return None
+
+    has_fish_char = any(ch in FISH_SPECIES_CHARS for ch in simplified)
+    rarity_hint = str(observed_rarity or "").strip().lower()
+    if rarity_hint not in ("gold", "purple", "normal"):
+        rarity_hint = ""
+
+    def _narrow_rarity(candidates: list[str]) -> list[str]:
+        if not rarity_hint or len(candidates) <= 1:
+            return candidates
+        matched = [name for name in candidates if lookup_species_rarity(name) == rarity_hint]
+        return matched if len(matched) == 1 else candidates
+
+    def _search(pool: frozenset[str]) -> list[str]:
+        if len(simplified) == 2:
+            # 2-char toast fragments are almost always left-edge clips of 3-char species
+            # (e.g. 口鱼 -> 马口鱼, 虎鱼 -> 水虎鱼, 衫鱼 -> 红衫鱼, 脚立 -> 黄脚立).
+            suffix_hits = [
+                name
+                for name in pool
+                if len(name) == 3 and name.endswith(simplified) and (has_fish_char or simplified == "脚立")
+            ]
+            suffix_hits = _narrow_rarity(suffix_hits)
+            if suffix_hits:
+                return suffix_hits
+            if has_fish_char:
+                prefix_hits = [name for name in pool if len(name) == 3 and name.startswith(simplified)]
+                return _narrow_rarity(prefix_hits)
+            return []
+
+        # 3+ char fragments: allow edge clips (missing 1-3 chars for suffix, 1 char for prefix)
+        # or inner substrings (missing 1-2 chars) with a unique catalog match.
+        edge_hits = [
+            name
+            for name in pool
+            if (name.endswith(simplified) and 1 <= len(name) - len(simplified) <= 3)
+            or (name.startswith(simplified) and len(name) - len(simplified) == 1)
+        ]
+        edge_hits = _narrow_rarity(edge_hits)
+        if edge_hits:
+            return edge_hits
+        sub_hits = [
+            name
+            for name in pool
+            if simplified in name and 1 <= len(name) - len(simplified) <= 2
+        ]
+        return _narrow_rarity(sub_hits)
+
+    for pool in (ACTIVE_FISH_NAMES, ALL_KNOWN_FISH_NAMES):
+        hits = _search(pool)
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            return None
+    return None
 
 
 def normalize_fish_lookup_name(name: str | None) -> str:

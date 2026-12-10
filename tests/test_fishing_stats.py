@@ -119,6 +119,77 @@ class CatchDialogueTests(unittest.TestCase):
         self.assertTrue(info.is_radiant)
         self.assertEqual(events, ["wait", "frame", "read", "skip", "frame"])
 
+    def test_mid_typing_radiant_prefix_waits_or_recovers_real_species_from_later_frame(self) -> None:
+        typing_frames = [object() for _ in range(6)]
+        complete = object()
+        idle = object()
+        captured = iter((*typing_frames[1:], complete, idle))
+        ocr_text = {
+            typing_frames[-1]: ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了难得一见的"],
+            complete: ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了难得一见的月亮鱼的焕彩个体！"],
+        }
+
+        def ocr(*, roi, frame):
+            del roi
+            return [_FakeHit(t, (430, 560 + i * 34, 380, 26), 0.98) for i, t in enumerate(ocr_text[frame])]
+
+        runtime = SimpleNamespace(
+            stopped=False,
+            ocr=ocr,
+            sleep=lambda _s: None,
+            capture=lambda: next(captured),
+            press_key=lambda *_a, **_kw: None,
+        )
+        vision = SimpleNamespace(tool_tab_ready=True, is_tool_visible=lambda frame: frame is idle)
+        detect_dialogue = lambda frame: (
+            None
+            if frame is idle
+            else SimpleNamespace(kind="typing" if frame in typing_frames else "teardrop")
+        )
+        counts = Counter()
+        info = fv_mod.finish_catch_dialogue(
+            runtime,
+            vision,
+            detect_dialogue,
+            dialogue_frame=typing_frames[0],
+            harvest_counts=counts,
+        )
+        self.assertEqual(info, fv_mod.CatchOcrResult(name="月亮鱼", is_radiant=True))
+        self.assertEqual(counts, {"月亮鱼": 1})
+
+    def test_wait_for_catch_dialogue_settle_exits_on_pixel_stability_and_keeps_last_bubble(self) -> None:
+        # 1. Changing pixels keep polling, then 3 consecutive stable frames break early even if still "typing".
+        f0 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        f1 = f0.copy()
+        f1[580:620, 450:550] = 220
+        f2 = f1.copy()
+        f2[580:620, 550:650] = 220
+        f3, f4, f5 = f2.copy(), f2.copy(), f2.copy()
+        captures = iter((f1, f2, f3, f4, f5))
+        sleeps = []
+        rt = SimpleNamespace(stopped=False, sleep=lambda s: sleeps.append(s), capture=lambda: next(captures))
+        settled, hit = fv_mod.wait_for_catch_dialogue_settle(
+            rt,
+            lambda _fr: SimpleNamespace(kind="typing"),
+            f0,
+            max_polls=12,
+        )
+        self.assertIs(settled, f5)
+        self.assertEqual(hit.kind, "typing")
+        self.assertEqual(len(sleeps), 5)
+
+        # 2. If the dialogue vanishes mid-wait, preserve the last frame that still contained the bubble.
+        gone = np.zeros((720, 1280, 3), dtype=np.uint8)
+        captures2 = iter((f1, gone))
+        rt2 = SimpleNamespace(stopped=False, sleep=lambda _s: None, capture=lambda: next(captures2))
+        settled2, hit2 = fv_mod.wait_for_catch_dialogue_settle(
+            rt2,
+            lambda fr: None if fr is gone else SimpleNamespace(kind="typing"),
+            f0,
+        )
+        self.assertIs(settled2, f1)
+        self.assertIsNone(hit2)
+
 
 class CatchOcrFilteringTests(unittest.TestCase):
     def test_extract_catch_name_rejects_single_char_water_noise(self) -> None:
@@ -243,6 +314,111 @@ class CatchOcrFilteringTests(unittest.TestCase):
             live_fallback=False,
         )
         self.assertEqual(info, fv_mod.CatchOcrResult(name="青鱼", is_radiant=True))
+
+    def test_extract_catch_info_rejects_incomplete_radiant_prefixes_and_handles_color_splits(self) -> None:
+        # All real mid-typing radiant dialogue prefixes must never be recorded as species names.
+        for lines in (
+            ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了难得一见的"],
+            ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了会发生"],
+            ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了可能在伪"],
+            ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了尾巴亮黄色的蓝唐"],
+            ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了……的大黄"],
+            ["更好的生态让生物焕发了新光彩！", "钓到了和草鱼有点像的"],
+        ):
+            with self.subTest(lines=lines):
+                self.assertEqual(
+                    fv_mod.extract_catch_info(lines, dialogue_only=True),
+                    fv_mod.CatchOcrResult(name=None, is_radiant=True),
+                )
+
+        # Complete radiant dialogues (including OCR spaces around teal highlights).
+        for lines, expected_name in (
+            (["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了难得一见的月亮鱼的焕彩个体！"], "月亮鱼"),
+            (["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了难得一见的 月亮鱼 的 焕彩 个体！"], "月亮鱼"),
+            (["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了可重达一吨的鳇鱼的焕彩个体。"], "鳇鱼"),
+            (["更好的生态让生物焕发了新光彩！", "钓到了喜欢啃食螺蛳的青鱼的焕彩个体。"], "青鱼"),
+        ):
+            with self.subTest(expected_name=expected_name, lines=lines):
+                self.assertEqual(
+                    fv_mod.extract_catch_info(lines, dialogue_only=True),
+                    fv_mod.CatchOcrResult(name=expected_name, is_radiant=True),
+                )
+
+        # Same-line color-split boxes with 1-3px vertical jitter must stay left-to-right.
+        hits = [
+            _FakeHit(text="的焕彩个体！", box=(670, 597, 110, 25), score=0.98),
+            _FakeHit(text="呼、哈……更好的生态让生物焕发了新光彩！", box=(430, 562, 410, 25), score=0.97),
+            _FakeHit(text="钓到了难得一见的", box=(440, 599, 165, 25), score=0.99),
+            _FakeHit(text="月亮鱼", box=(608, 598, 60, 25), score=0.95),
+        ]
+        ordered = fv_mod.filter_catch_ocr_hits(hits, roi=fv_mod.DIALOGUE_TEXT_ROI, single_line=False)
+        self.assertEqual(
+            ordered,
+            ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了难得一见的", "月亮鱼", "的焕彩个体！"],
+        )
+        self.assertEqual(
+            fv_mod.extract_catch_info(ordered, dialogue_only=True),
+            fv_mod.CatchOcrResult(name="月亮鱼", is_radiant=True),
+        )
+
+    def test_toast_ocr_filters_stray_labels_resolves_aliases_and_unique_truncations(self) -> None:
+        # Stray player nicknames, statuses, and left-HUD labels must be rejected by catalog gating.
+        for noise in ("怪猫柒柒", "睡小觉", "量子", "户外餐厅地", "太阳", "月亮", "地图"):
+            with self.subTest(noise=noise):
+                self.assertEqual(fv_mod.extract_catch_info([noise]), fv_mod.CatchOcrResult())
+
+        # Mid-screen nameplates far to the right of the left-side toast icon are rejected by geometry.
+        hits = [
+            _FakeHit(text="怪猫柒柒", box=(240, 400, 96, 24), score=0.99),
+            _FakeHit(text="蓝唐王鱼", box=(68, 400, 88, 24), score=0.97),
+        ]
+        self.assertEqual(
+            fv_mod.filter_catch_ocr_hits(hits, roi=fv_mod.CATCH_TOAST_ROI, single_line=True),
+            ["蓝唐王鱼"],
+        )
+
+        # Wiki / former-beta / zh-TW / real OCR aliases resolve to canonical ledger species.
+        for raw, canonical in (
+            ("金黄突额隆头鱼", "金黄突额隆头鱼"),
+            ("黄金鲽鱼", "黄金蝶鱼"),
+            ("玫瑰鲏", "玫瑰鿕"),
+            ("玫瑰斑馬魚", "玫瑰鿕"),
+            ("彩石螃皱", "彩石鳑鲏"),
+            ("彩石螃鲏", "彩石鳑鲏"),
+            ("彩虹鱗", "彩虹鱥"),
+            ("彩虹鳅", "彩虹鱥"),
+            ("赤釘", "赤魟"),
+            ("花鲻", "花鮨"),
+            ("豹鲽", "豹鳎"),
+            ("青鳝", "青鳉"),
+            ("鰶鱼", "鳀鱼"),
+            ("擬刺尾鯛", "蓝唐王鱼"),
+            ("虱目魚", "遮目鱼"),
+            ("吳郭魚", "罗非鱼"),
+        ):
+            with self.subTest(alias=raw):
+                self.assertEqual(fv_mod.extract_catch_name([raw]), canonical)
+        self.assertEqual(fr_mod.lookup_species_rarity("金黄突额隆头鱼"), "gold")
+
+        # Unique OCR-clipped fragments resolve cleanly; ambiguous ones stay None unless rarity disambiguates.
+        for frag, rarity, expected in (
+            ("口鱼", None, "马口鱼"),
+            ("虎鱼", None, "水虎鱼"),
+            ("衫鱼", None, "红衫鱼"),
+            ("丁鱼", None, "沙丁鱼"),
+            ("目鱼", None, "遮目鱼"),
+            ("脚立", None, "黄脚立"),
+            ("软棘鱼", None, "黑带软棘鱼"),
+            ("唐王鱼", None, "蓝唐王鱼"),
+            ("黄鱼", None, None),
+            ("黄鱼", "purple", "大黄鱼"),
+            ("黄鱼", "normal", "小黄鱼"),
+        ):
+            with self.subTest(frag=frag, rarity=rarity):
+                self.assertEqual(
+                    fv_mod.extract_catch_info([frag], observed_rarity=rarity).name,
+                    expected,
+                )
 
 
 class FishingStatsLedgerTests(unittest.TestCase):
