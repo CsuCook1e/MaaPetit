@@ -21,6 +21,7 @@ import {
   raritySortRank,
   type FishRarity,
 } from '@/utils/fishRarity';
+import { buildFishingStatsExportFilename } from '@/utils/fishingAccounts';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Card, Segmented, Stat } from './ui/FeaturePage';
 
@@ -493,6 +494,13 @@ export function FishingReportPanel({
   const activeHoverVal = dayMetricValue(daysMap[activeHoverDay], metric, fishFilter, knownFishRarity);
   const activeHoverRarity = dayRarityCounts(daysMap[activeHoverDay], knownFishRarity);
 
+  const currentAccountLabel = useMemo(
+    () => data?.accounts.find((acc) => acc.key === data.selected_key)?.label ?? null,
+    [data?.accounts, data?.selected_key],
+  );
+  const isScopedAccount =
+    (data?.accounts.length ?? 0) > 1 || Boolean(data?.selected_key && data.selected_key !== 'default');
+
   const handleExportJson = () => {
     if (!data?.stats) return;
     const blob = new Blob([JSON.stringify(data.stats, null, 2)], {
@@ -501,7 +509,7 @@ export function FishingReportPanel({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `maapetit-fishing-stats-${todayKey}.json`;
+    a.download = buildFishingStatsExportFilename(data.selected_key, todayKey);
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -1243,7 +1251,11 @@ export function FishingReportPanel({
       <ConfirmDialog
         open={clearConfirmOpen}
         title="清空本地钓鱼统计"
-        message="确定要清空所有本地钓鱼统计记录吗？此操作无法撤销，建议先点击「导出」备份。"
+        message={
+          isScopedAccount && currentAccountLabel
+            ? `确定要清空「${currentAccountLabel}」的本地钓鱼统计记录吗？不会影响其他账号的记录，此操作无法撤销，建议先点击「导出」备份。`
+            : '确定要清空所有本地钓鱼统计记录吗？此操作无法撤销，建议先点击「导出」备份。'
+        }
         confirmText="确认清空"
         cancelText="取消"
         onConfirm={() => {

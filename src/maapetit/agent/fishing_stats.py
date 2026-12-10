@@ -16,11 +16,12 @@ Design highlights (aligned with MaaNikki's adventure report architecture):
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 import time
 from uuid import uuid4
 
@@ -34,6 +35,99 @@ SCHEMA_VERSION = 1
 MAX_DAYS = 400
 MAX_SESSIONS_PER_DAY = 200
 VALID_MODES = ("spot", "coastal", "bazaar_bridge", "assist")
+# Bottom-right HUD UID strip (verified on 16:9 / 16:10 / ultrawide captures: "UID: 123456789").
+UID_OCR_REF_SIZE = (1280, 720)
+UID_OCR_REF_BOX = (240, 40)
+UID_OCR_MIN_SCORE = 0.65
+_UID_LABEL_RE = re.compile(r"(?:[UuJjVv][IiLl1][Dd])\s*[:：;.\-]?\s*(\d{6,15})")
+
+
+def normalize_account_key(account_key: str | None) -> str:
+    """Normalize a fishing-stats account key (`CN:<digits>` or `default`)."""
+    raw = str(account_key or "").strip()
+    if not raw or raw == "default":
+        return "default"
+    if raw.startswith("CN:"):
+        uid = raw[3:].strip()
+        if uid and len(uid) <= 32 and uid.isascii() and uid.isdigit():
+            return f"CN:{uid}"
+        return "default"
+    if 6 <= len(raw) <= 32 and raw.isascii() and raw.isdigit():
+        return f"CN:{raw}"
+    return "default"
+
+
+def compute_uid_ocr_roi(frame_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
+    """Anchor the bottom-right UID OCR crop using the same aspect-preserving scale as diagnostics."""
+    height, width = int(frame_shape[0]), int(frame_shape[1])
+    rw, rh = UID_OCR_REF_SIZE
+    bw, bh = UID_OCR_REF_BOX
+    num, den = (width, rw) if width * rh <= height * rw else (height, rh)
+    sw = min(width, max(1, (bw * num + den // 2) // den))
+    sh = min(height, max(1, (bh * num + den // 2) // den))
+    return (max(0, width - sw), max(0, height - sh), sw, sh)
+
+
+def extract_uid_from_texts(texts: Iterable[str]) -> str | None:
+    """Extract a player UID string from bottom-right HUD OCR texts, requiring an explicit `UID` prefix."""
+    lines = [t.strip() for t in texts if isinstance(t, str) and t.strip()]
+    if not lines:
+        return None
+    for line in lines:
+        match = _UID_LABEL_RE.search(line)
+        if match:
+            return match.group(1)
+    joined = "".join("".join(lines).split())
+    match = _UID_LABEL_RE.search(joined)
+    return match.group(1) if match else None
+
+
+def detect_account_key(
+    runtime,
+    frame=None,
+    *,
+    min_score: float = UID_OCR_MIN_SCORE,
+) -> str | None:
+    """Best-effort bottom-right HUD UID detection returning `CN:<uid>`, or `None` if unavailable.
+
+    Never raises and never logs the raw UID to preserve telemetry/diagnostic privacy boundaries.
+    """
+    ocr_fn = getattr(runtime, "ocr", None)
+    if not callable(ocr_fn):
+        return None
+    try:
+        img = frame
+        if img is None:
+            capture_fn = getattr(runtime, "capture", None)
+            if callable(capture_fn):
+                img = capture_fn()
+        if img is None or getattr(img, "ndim", 0) != 3:
+            return None
+        h, w = img.shape[:2]
+        if h < 40 or w < 120:
+            return None
+        roi = compute_uid_ocr_roi((h, w))
+        hits = ocr_fn(roi=roi, frame=img) or ()
+        ordered: list[tuple[int, str]] = []
+        for hit in hits:
+            text = getattr(hit, "text", None)
+            if not isinstance(text, str) or not text.strip():
+                continue
+            score = float(getattr(hit, "score", 1.0) or 0.0)
+            if score < min_score:
+                continue
+            box = getattr(hit, "box", None)
+            bx = int(box[0]) if isinstance(box, (tuple, list)) and len(box) == 4 else 0
+            ordered.append((bx, text.strip()))
+        if not ordered:
+            return None
+        ordered.sort(key=lambda item: item[0])
+        uid = extract_uid_from_texts(text for _, text in ordered)
+        if uid:
+            return normalize_account_key(f"CN:{uid}")
+    except Exception:
+        return None
+    return None
 
 
 def stats_dir(root: Path | None = None) -> Path:
@@ -43,8 +137,9 @@ def stats_dir(root: Path | None = None) -> Path:
 
 def stats_path(root: Path | None = None, account_key: str = "default") -> Path:
     base = stats_dir(root)
-    if account_key.startswith("CN:") and account_key[3:].isdigit():
-        return base / "CN" / f"{account_key[3:]}.json"
+    normalized = normalize_account_key(account_key)
+    if normalized.startswith("CN:"):
+        return base / "CN" / f"{normalized[3:]}.json"
     return base / "default.json"
 
 
@@ -479,7 +574,8 @@ def upsert_fishing_session(
     if os.environ.get("PI_MAAPETIT_FISHING_STATS") == "0":
         return False
 
-    path = stats_path(root, account_key)
+    normalized_account_key = normalize_account_key(account_key)
+    path = stats_path(root, normalized_account_key)
     now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
     fish_map = _sanitize_fish_map(fish)
     radiant_fish_map = _sanitize_fish_map(radiant_fish)
@@ -521,7 +617,8 @@ def upsert_fishing_session(
     with _stats_lock(root):
         doc = read_json(path, default=None)
         if not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA_VERSION:
-            doc = _blank_ledger(account_key)
+            doc = _blank_ledger(normalized_account_key)
+        doc["account_key"] = normalized_account_key
         days = doc.get("days")
         if not isinstance(days, dict):
             days = {}
@@ -570,11 +667,13 @@ class FishingSessionTracker:
         root: Path | None = None,
         min_flush_interval_s: float = 2.0,
         clock: Callable[[], float] | None = None,
+        account_key: str = "default",
     ) -> None:
         self.mode = mode if mode in VALID_MODES else "spot"
         self.record_harvest = bool(record_harvest)
         self.meta: dict = dict(meta or {})
         self.root = root
+        self.account_key = normalize_account_key(account_key)
         self.min_flush_interval_s = max(0.0, float(min_flush_interval_s))
         # Active running-time clock: callers inside a task session pass
         # `task_control.active_clock()` so pauses are excluded from duration.
@@ -607,6 +706,22 @@ class FishingSessionTracker:
 
     def _elapsed_secs(self) -> int:
         return max(1, int(round(self._clock() - self._start_clock)))
+
+    def bind_account_key(self, account_key: str | None) -> bool:
+        """Bind a detected `CN:<uid>` key before the first ledger flush."""
+        normalized = normalize_account_key(account_key)
+        if normalized == "default" or self.account_key != "default" or self._flushed_once:
+            return False
+        self.account_key = normalized
+        return True
+
+    def try_detect_account(self, runtime, frame=None) -> str:
+        """Best-effort UID detection from bottom-right HUD before the first flush."""
+        if self.account_key == "default" and not self._flushed_once:
+            detected = detect_account_key(runtime, frame=frame)
+            if detected:
+                self.bind_account_key(detected)
+        return self.account_key
 
     def note_catch_radiant(self, fish_name: str | None = None) -> None:
         """Record one radiant (`焕彩`) catch, optionally attributed to `fish_name`."""
@@ -745,6 +860,7 @@ class FishingSessionTracker:
             meta=self.meta,
             ended_at=ended_at,
             root=self.root,
+            account_key=self.account_key,
         )
         if ok:
             self._last_flush_mono = now_m

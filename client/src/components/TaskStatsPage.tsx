@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import clsx from 'clsx';
@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  User,
 } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import { useExplorationStore } from '@/services/explorationService';
@@ -36,6 +37,12 @@ import {
   raritySortRank,
   type FishRarity,
 } from '@/utils/fishRarity';
+import {
+  buildFishingStatsApiPath,
+  formatFishingAccountOption,
+  resolvePreferredAccountKey,
+  sortFishingAccounts,
+} from '@/utils/fishingAccounts';
 import { Segmented } from './ui/FeaturePage';
 
 const MODE_ORDER: readonly FishingMode[] = ['coastal', 'bazaar_bridge', 'spot', 'assist'];
@@ -56,6 +63,8 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
 
   const [activeTab, setActiveTab] = useState<'daily' | 'overview'>('daily');
   const [data, setData] = useState<FishingStatsResponse | null>(null);
+  const [selectedAccountKey, setSelectedAccountKey] = useState<string | null>(null);
+  const selectedAccountKeyRef = useRef<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState('');
@@ -63,36 +72,76 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const [speciesSort, setSpeciesSort] = useState<'count' | 'rarity' | 'recent'>('count');
   const [speciesRarityFilter, setSpeciesRarityFilter] = useState<SpeciesRarityFilter>('all');
 
-  const loadStats = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    try {
-      const res = isTauri()
-        ? await invoke<FishingStatsResponse>('get_fishing_stats', { accountKey: null })
-        : await apiGet<FishingStatsResponse>('/fishing-stats');
-      setData(res);
-      setError('');
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      if (!silent) setLoading(false);
-    }
+  const fetchStatsByKey = useCallback(async (accountKey: string | null) => {
+    return isTauri()
+      ? await invoke<FishingStatsResponse>('get_fishing_stats', { accountKey })
+      : await apiGet<FishingStatsResponse>(buildFishingStatsApiPath('/fishing-stats', accountKey));
   }, []);
+
+  const loadStats = useCallback(
+    async (silent = false, targetAccountKey?: string | null) => {
+      if (!silent) setLoading(true);
+      try {
+        const requestedKey =
+          targetAccountKey !== undefined ? targetAccountKey : selectedAccountKeyRef.current;
+        let res = await fetchStatsByKey(requestedKey);
+        const preferredKey = resolvePreferredAccountKey(
+          res.accounts ?? [],
+          requestedKey,
+          res.selected_key,
+        );
+        if (preferredKey !== res.selected_key) {
+          res = await fetchStatsByKey(preferredKey);
+        }
+        selectedAccountKeyRef.current = res.selected_key;
+        setSelectedAccountKey(res.selected_key);
+        setData(res);
+        setError('');
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [fetchStatsByKey],
+  );
+
+  const handleAccountChange = useCallback(
+    (nextKey: string) => {
+      selectedAccountKeyRef.current = nextKey;
+      setSelectedAccountKey(nextKey);
+      void loadStats(false, nextKey);
+    },
+    [loadStats],
+  );
 
   const handleClear = useCallback(async () => {
     setClearing(true);
     try {
+      const activeKey = selectedAccountKeyRef.current ?? data?.selected_key ?? null;
+      const activeLabel = data?.accounts.find((acc) => acc.key === activeKey)?.label;
+      const hasMultipleAccounts = (data?.accounts.length ?? 0) > 1;
       const res = isTauri()
-        ? await invoke<FishingStatsResponse>('clear_fishing_stats', { accountKey: null })
-        : await apiPost<FishingStatsResponse>('/fishing-stats/clear', {});
+        ? await invoke<FishingStatsResponse>('clear_fishing_stats', { accountKey: activeKey })
+        : await apiPost<FishingStatsResponse>(
+            buildFishingStatsApiPath('/fishing-stats/clear', activeKey),
+            {},
+          );
+      selectedAccountKeyRef.current = res.selected_key;
+      setSelectedAccountKey(res.selected_key);
       setData(res);
       setError('');
-      toast.success('已清空本地钓鱼统计');
+      toast.success(
+        activeLabel && (hasMultipleAccounts || activeKey !== 'default')
+          ? `已清空「${activeLabel}」的本地钓鱼统计`
+          : '已清空本地钓鱼统计',
+      );
     } catch (err) {
       toast.error(`清空失败：${String(err)}`);
     } finally {
       setClearing(false);
     }
-  }, []);
+  }, [data?.accounts, data?.selected_key]);
 
   useEffect(() => {
     void loadStats();
@@ -243,10 +292,20 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     });
   }, [modeRarityTotals, totals?.by_mode]);
 
+  const sortedAccounts = useMemo(
+    () => sortFishingAccounts(data?.accounts ?? []),
+    [data?.accounts],
+  );
+  const activeAccountKey = selectedAccountKey ?? data?.selected_key ?? 'default';
+  const activeAccount = useMemo(
+    () => sortedAccounts.find((acc) => acc.key === activeAccountKey) ?? null,
+    [activeAccountKey, sortedAccounts],
+  );
+
   return (
     <div className="flex flex-1 min-h-0 flex-col overflow-hidden bg-bg-primary text-text-primary">
       {/* 页面顶栏 */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border bg-bg-secondary px-4">
+      <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-bg-secondary px-4 py-1.5">
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -265,7 +324,31 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {sortedAccounts.length > 1 ? (
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-bg-primary px-2 py-1 text-xs text-text-secondary">
+              <User className="h-3.5 w-3.5 shrink-0 text-accent" />
+              <select
+                aria-label="切换统计账号"
+                value={activeAccountKey}
+                onChange={(e) => handleAccountChange(e.target.value)}
+                className="bg-transparent text-xs font-medium text-text-primary outline-none"
+              >
+                {sortedAccounts.map((acc) => (
+                  <option key={acc.key} value={acc.key} className="bg-bg-secondary text-text-primary">
+                    {formatFishingAccountOption(acc)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            activeAccount?.uid && (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-bg-primary px-2.5 py-1 text-xs font-medium text-text-secondary">
+                <User className="h-3.5 w-3.5 text-accent" />
+                <span>{activeAccount.label}</span>
+              </span>
+            )
+          )}
           <Segmented
             label="统计视图"
             value={activeTab}
@@ -295,6 +378,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
         {activeTab === 'daily' ? (
           <div className="mx-auto max-w-5xl">
             <FishingReportPanel
+              key={activeAccountKey}
               data={data}
               loading={loading}
               error={error}

@@ -828,5 +828,89 @@ class FishingStatsPauseClockTests(unittest.TestCase):
             self.assertEqual(day_doc["sessions"][0]["duration_secs"], 20)
 
 
+class FishingStatsMultiAccountUidTests(unittest.TestCase):
+    def test_normalize_account_key_and_roi_scaling(self) -> None:
+        self.assertEqual(fs_mod.normalize_account_key(None), "default")
+        self.assertEqual(fs_mod.normalize_account_key(""), "default")
+        self.assertEqual(fs_mod.normalize_account_key("default"), "default")
+        self.assertEqual(fs_mod.normalize_account_key("CN:123456789"), "CN:123456789")
+        self.assertEqual(fs_mod.normalize_account_key("123456789"), "CN:123456789")
+        self.assertEqual(fs_mod.normalize_account_key("CN:../etc"), "default")
+        self.assertEqual(fs_mod.normalize_account_key("12345"), "default")
+
+        # 16:9 720p, 16:10 800p, 16:9 1080p, and ultrawide 720p all anchor cleanly to bottom-right.
+        self.assertEqual(fs_mod.compute_uid_ocr_roi((720, 1280)), (1040, 680, 240, 40))
+        self.assertEqual(fs_mod.compute_uid_ocr_roi((800, 1280)), (1040, 760, 240, 40))
+        self.assertEqual(fs_mod.compute_uid_ocr_roi((1080, 1920)), (1560, 1020, 360, 60))
+        self.assertEqual(fs_mod.compute_uid_ocr_roi((720, 1603)), (1363, 680, 240, 40))
+
+    def test_extract_uid_from_texts_requires_explicit_prefix(self) -> None:
+        for texts, expected in (
+            (["UID: 123456789"], "123456789"),
+            (["UID：123456789"], "123456789"),
+            (["UID:123456789"], "123456789"),
+            (["JID:123456789"], "123456789"),
+            (["U1D 200000002"], "200000002"),
+            (["UID:", "123456789"], "123456789"),
+            # Bare numbers without UID label must never fabricate an account file.
+            (["123456789"], None),
+            (["FPS 120", "99999999"], None),
+            (["UID: 12345"], None),
+            (["沙丁鱼"], None),
+        ):
+            with self.subTest(texts=texts):
+                self.assertEqual(fs_mod.extract_uid_from_texts(texts), expected)
+
+    def test_detect_account_key_and_isolated_account_ledgers(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        roi = fs_mod.compute_uid_ocr_roi(frame.shape)
+
+        rt_a = _FakeRuntime({roi: [_FakeHit("UID: 123456789", (1120, 697, 130, 18), 0.99)]}, live_frame=frame)
+        rt_b = _FakeRuntime({roi: [_FakeHit("UID: 200000002", (1120, 697, 130, 18), 0.97)]}, live_frame=frame)
+        rt_none = _FakeRuntime({roi: [_FakeHit("12345678", (1120, 697, 90, 18), 0.99)]}, live_frame=frame)
+
+        self.assertEqual(fs_mod.detect_account_key(rt_a, frame=frame), "CN:123456789")
+        self.assertEqual(fs_mod.detect_account_key(rt_b), "CN:200000002")
+        self.assertIsNone(fs_mod.detect_account_key(rt_none, frame=frame))
+        # Test stubs without `.ocr` fail safely to None without raising.
+        self.assertIsNone(fs_mod.detect_account_key(SimpleNamespace(), frame=frame))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracker_a = fs_mod.FishingSessionTracker("coastal", root=root, min_flush_interval_s=0.0)
+            self.assertEqual(tracker_a.try_detect_account(rt_a, frame=frame), "CN:123456789")
+            tracker_a.record_catch("月亮鱼", is_radiant=True, casts=2)
+            tracker_a.finish(status="completed")
+
+            tracker_b = fs_mod.FishingSessionTracker(
+                "spot", root=root, min_flush_interval_s=0.0, account_key="CN:200000002",
+            )
+            tracker_b.record_catch("蓝唐王鱼", casts=1)
+            # Once flushed, rebinding must not split the active session across files.
+            self.assertFalse(tracker_b.bind_account_key("CN:123456789"))
+            tracker_b.finish(status="completed")
+
+            tracker_default = fs_mod.FishingSessionTracker("assist", root=root, min_flush_interval_s=0.0)
+            tracker_default.try_detect_account(rt_none, frame=frame)
+            tracker_default.record_catch("红衫鱼", casts=1)
+            tracker_default.finish(status="completed")
+
+            doc_a = json.loads(fs_mod.stats_path(root, "CN:123456789").read_text(encoding="utf-8"))
+            doc_b = json.loads(fs_mod.stats_path(root, "CN:200000002").read_text(encoding="utf-8"))
+            doc_def = json.loads(fs_mod.stats_path(root, "default").read_text(encoding="utf-8"))
+
+            self.assertEqual(doc_a["account_key"], "CN:123456789")
+            self.assertEqual(doc_a["totals"]["total_catches"], 1)
+            self.assertEqual(list(doc_a["totals"]["fish"].keys()), ["月亮鱼"])
+
+            self.assertEqual(doc_b["account_key"], "CN:200000002")
+            self.assertEqual(doc_b["totals"]["total_catches"], 1)
+            self.assertEqual(list(doc_b["totals"]["fish"].keys()), ["蓝唐王鱼"])
+
+            self.assertEqual(doc_def["account_key"], "default")
+            self.assertEqual(doc_def["totals"]["total_catches"], 1)
+            self.assertEqual(list(doc_def["totals"]["fish"].keys()), ["红衫鱼"])
+
+
 if __name__ == "__main__":
     unittest.main()

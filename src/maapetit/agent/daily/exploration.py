@@ -2266,12 +2266,34 @@ class Exploration(Runtime):
                                     caught_radiant = catch_info.is_radiant
                                 except Exception:
                                     caught_name = None
-                                if assist_fishing_tracker is None:
-                                    from maapetit.agent.fishing_stats import FishingSessionTracker
+                                from maapetit.agent.fishing_stats import (
+                                    FishingSessionTracker,
+                                    detect_account_key,
+                                )
 
+                                uid_probe_frame = (
+                                    result.catch_toast_frames[0]
+                                    if result.catch_toast_frames
+                                    else (result.dialogue_frame if result.dialogue_frame is not None else frame)
+                                )
+                                detected_account_key = detect_account_key(self, frame=uid_probe_frame)
+                                if assist_fishing_tracker is not None and detected_account_key is not None:
+                                    if assist_fishing_tracker.account_key == "default":
+                                        assist_fishing_tracker.bind_account_key(detected_account_key)
+                                    if assist_fishing_tracker.account_key != detected_account_key:
+                                        assist_fishing_tracker.finish(
+                                            status="completed",
+                                            stop_reason="切换账号",
+                                        )
+                                        assist_fishing_tracker = None
+                                        reels = 1
+                                        assist_fishing_timeouts = 0
+                                        assist_bg_reels = 1 if result.used_background else 0
+                                if assist_fishing_tracker is None:
                                     assist_fishing_tracker = FishingSessionTracker(
                                         "assist",
                                         record_harvest=True,
+                                        account_key=detected_account_key or "default",
                                     )
                                 assist_fishing_tracker.record_catch(
                                     caught_name,

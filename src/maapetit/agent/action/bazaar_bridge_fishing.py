@@ -1479,6 +1479,7 @@ class BazaarBridgeFishingAction(CustomAction):
                     if target.is_gold:
                         stats["gold_catches"] += 1
                 if stats_tracker is not None:
+                    stats_tracker.try_detect_account(runtime)
                     stats_tracker.note_catch_rarity(c_name, c_rarity)
                     if getattr(self, "_last_catch_radiant", False):
                         stats_tracker.note_catch_radiant(c_name)
@@ -1754,9 +1755,11 @@ class BazaarBridgeFishingAction(CustomAction):
             )
 
         try:
+            startup_frame = runtime.capture()
+            stats_tracker.try_detect_account(runtime, frame=startup_frame)
             startup_net = network_guard.check_and_recover(
                 runtime,
-                runtime.capture(),
+                startup_frame,
                 fishing_vision=fishing_vision,
                 adapter=adapter,
                 require_visual_hint=True,

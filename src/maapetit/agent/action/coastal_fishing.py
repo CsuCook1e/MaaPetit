@@ -3520,6 +3520,8 @@ class CoastalFishingAction(CustomAction):
                 clock=active_clock(),
             )
         )
+        if stats_tracker is not None:
+            stats_tracker.try_detect_account(runtime)
 
         walking = False
         walk_time = 0.0
@@ -4318,6 +4320,7 @@ class CoastalFishingAction(CustomAction):
                                 catches += 1
                                 if best_fish.is_gold:
                                     gold_catches += 1
+                                stats_tracker.try_detect_account(runtime, frame=last_patrol_frame)
                                 stats_tracker.note_catch_rarity(c_name, c_rarity)
                                 if getattr(self, "_last_catch_radiant", False):
                                     stats_tracker.note_catch_radiant(c_name)
