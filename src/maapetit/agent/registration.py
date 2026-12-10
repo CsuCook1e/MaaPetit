@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from threading import Event
 import time
 import traceback
+from maapetit.agent.debug_hud import debug_hud_scope, finish_scope as finish_debug_hud
 from maapetit.agent.performance import action_profile
 from maapetit.agent.message_log import message_scope
 from maapetit.agent.navigation.models import GameWindowClosed, NavigationError
@@ -74,7 +75,7 @@ def agent_action(name, *, stop_on_failure=False):
             succeeded = False
             outcome = "failed"
             started_at = time.monotonic()
-            with action_profile(argv.node_name) as profile, message_scope(argv.node_name), telemetry_scope() as t_metrics:
+            with action_profile(argv.node_name) as profile, message_scope(argv.node_name), debug_hud_scope(name, argv.node_name), telemetry_scope() as t_metrics:
                 try:
                     with task_session(context, task_id) as session:
                         saved = session.evidence.saved if session else 0
@@ -129,6 +130,7 @@ def agent_action(name, *, stop_on_failure=False):
                         pass
                     return False
                 finally:
+                    finish_debug_hud(outcome)
                     if name not in _TELEMETRY_SILENT_ACTIONS:
                         try:
                             duration_s = round(max(0.0, time.monotonic() - started_at), 1)

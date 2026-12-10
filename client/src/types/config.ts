@@ -141,6 +141,98 @@ export interface ProxySettings {
   url: string; // 代理地址，格式：http://host:port 或 socks5://host:port
 }
 
+// 调试信息悬浮窗配置（完全独立于钓鱼数据悬浮窗）
+export type DebugOverlayPosition =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right'
+  | 'custom';
+
+export type DebugOverlayShowMode = 'always' | 'whenRunning';
+
+export interface DebugOverlaySettings {
+  enabled: boolean;
+  showMode: DebugOverlayShowMode;
+  position: DebugOverlayPosition;
+  customX?: number;
+  customY?: number;
+  collapsed: boolean;
+  clickThroughLocked: boolean;
+  /** 背景不透明度百分比（35–100，默认 86） */
+  opacity: number;
+  /** 是否显示 detail=True 的详细调试日志 */
+  showDetailLogs: boolean;
+  /** 悬浮窗内最多展示的日志行数（20–200，默认 60） */
+  maxLogLines: number;
+}
+
+export const defaultDebugOverlaySettings: DebugOverlaySettings = {
+  enabled: false,
+  showMode: 'always',
+  position: 'top-left',
+  collapsed: false,
+  clickThroughLocked: false,
+  opacity: 86,
+  showDetailLogs: true,
+  maxLogLines: 60,
+};
+
+const VALID_DEBUG_OVERLAY_POSITIONS: readonly DebugOverlayPosition[] = [
+  'top-left',
+  'top-center',
+  'top-right',
+  'bottom-left',
+  'bottom-center',
+  'bottom-right',
+  'custom',
+];
+
+export function normalizeDebugOverlaySettings(
+  raw?: Partial<DebugOverlaySettings> | null,
+): DebugOverlaySettings {
+  const pos = VALID_DEBUG_OVERLAY_POSITIONS.includes(raw?.position as DebugOverlayPosition)
+    ? (raw!.position as DebugOverlayPosition)
+    : defaultDebugOverlaySettings.position;
+  const showMode: DebugOverlayShowMode =
+    raw?.showMode === 'whenRunning' || raw?.showMode === 'always'
+      ? raw.showMode
+      : defaultDebugOverlaySettings.showMode;
+  const opacity =
+    typeof raw?.opacity === 'number' && Number.isFinite(raw.opacity)
+      ? Math.max(35, Math.min(100, Math.round(raw.opacity)))
+      : defaultDebugOverlaySettings.opacity;
+  const maxLogLines =
+    typeof raw?.maxLogLines === 'number' && Number.isFinite(raw.maxLogLines)
+      ? Math.max(20, Math.min(200, Math.round(raw.maxLogLines)))
+      : defaultDebugOverlaySettings.maxLogLines;
+  const customX =
+    typeof raw?.customX === 'number' && Number.isFinite(raw.customX)
+      ? Math.round(raw.customX)
+      : undefined;
+  const customY =
+    typeof raw?.customY === 'number' && Number.isFinite(raw.customY)
+      ? Math.round(raw.customY)
+      : undefined;
+  return {
+    enabled: Boolean(raw?.enabled),
+    showMode,
+    position: pos,
+    customX,
+    customY,
+    collapsed: Boolean(raw?.collapsed),
+    clickThroughLocked: Boolean(raw?.clickThroughLocked),
+    opacity,
+    showDetailLogs:
+      typeof raw?.showDetailLogs === 'boolean'
+        ? raw.showDetailLogs
+        : defaultDebugOverlaySettings.showDetailLogs,
+    maxLogLines,
+  };
+}
+
 // 快捷键设置
 export interface HotkeySettings {
   /** 开始任务快捷键（例如：F10） */
@@ -320,6 +412,8 @@ export interface AppSettings {
   helpImproveCoastalSamples?: boolean;
   /** 是否开启祝福闪光匿名统计上报（帮助改进软件），默认 true */
   helpImproveBlessingStats?: boolean;
+  /** 独立调试信息悬浮窗配置（默认关闭） */
+  debugOverlay?: DebugOverlaySettings;
 }
 
 // MXU 配置文件完整结构

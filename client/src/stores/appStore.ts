@@ -32,10 +32,12 @@ import {
   clampAddTaskPanelHeight,
   DEFAULT_MAX_LOGS_PER_INSTANCE,
   defaultAddTaskPanelHeight,
+  defaultDebugOverlaySettings,
   defaultExternalNotificationSettings,
   defaultFishingOverlaySettings,
   defaultMirrorChyanSettings,
   normalizeAutoUpdateInterval,
+  normalizeDebugOverlaySettings,
   defaultWindowSize,
   normalizeAddTaskPanelHeight,
 } from '@/types/config';
@@ -1673,6 +1675,7 @@ export const useAppStore = create<AppState>()(
           localLayout?.connectionPanelExpanded ?? config.settings.connectionPanelExpanded ?? true,
         welcomeShownHash: config.settings.welcomeShownHash ?? '',
         devMode: config.settings.devMode ?? false,
+        debugOverlay: normalizeDebugOverlaySettings(config.settings.debugOverlay),
         tcpCompatMode: config.settings.tcpCompatMode ?? false,
         allowLanAccess: config.settings.allowLanAccess ?? false,
         webServerEnabled: config.settings.webServerEnabled ?? false,
@@ -2239,6 +2242,13 @@ export const useAppStore = create<AppState>()(
     devMode: false,
     setDevMode: (devMode) => set({ devMode }),
 
+    // 独立调试信息悬浮窗
+    debugOverlay: { ...defaultDebugOverlaySettings },
+    setDebugOverlay: (patch) =>
+      set((state) => ({
+        debugOverlay: normalizeDebugOverlaySettings({ ...state.debugOverlay, ...patch }),
+      })),
+
     // 通信兼容模式
     tcpCompatMode: false,
     explorationEnabled: false,
@@ -2799,6 +2809,7 @@ function generateConfig(): MxuConfig {
           proxy: state.proxySettings,
           welcomeShownHash: state.welcomeShownHash,
           devMode: state.devMode,
+          debugOverlay: state.debugOverlay,
           tcpCompatMode: state.tcpCompatMode,
           explorationEnabled: state.explorationEnabled,
           exploration: state.explorationSettings,
@@ -2980,6 +2991,7 @@ useAppStore.subscribe(
       proxySettings: state.proxySettings,
       welcomeShownHash: state.welcomeShownHash,
       devMode: state.devMode,
+      debugOverlay: state.debugOverlay,
       tcpCompatMode: state.tcpCompatMode,
       explorationEnabled: state.explorationEnabled,
       explorationSettings: state.explorationSettings,

@@ -93,6 +93,7 @@ pnpm run build:app                                      # release: client/src-ta
 ### 已知限制与排错
 
 - `启动游戏` 与 `关闭游戏` 仅面向 Windows 端，在 Linux 任务列表中保持隐藏。
+- 调试信息悬浮窗仅支持 Windows；Linux 端不显示设置入口，也不会创建悬浮窗窗口。
 - GNOME 默认不显示托盘图标时，安装并启用 AppIndicator/KStatusNotifierItem 扩展；托盘初始化失败只记录日志，不影响主窗口。
 - Wayland 下若 WebKitGTK 出现空白窗口，可用 `WEBKIT_DISABLE_DMABUF_RENDERER=1 pnpm run dev:app` 重试。
 - 只运行 `cargo build --release` 或 `cargo build` 得到的是仍指向 Vite dev server 的调试版前端（窗口里显示 `Could not connect to localhost:1420`）；需要独立运行时请使用 `tauri build --no-bundle --debug` 或 `pnpm run build:app`。

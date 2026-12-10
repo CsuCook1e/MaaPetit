@@ -812,3 +812,11 @@ body {
 .has-background-image .bg-bg-elevated {
   background-color: var(--mxu-bg-elevated) !important;
 }
+
+/* 独立调试信息悬浮窗透明背景 */
+html.debug-overlay-page,
+html.debug-overlay-page body,
+html.debug-overlay-page #root {
+  background: transparent !important;
+  overflow: hidden !important;
+}

@@ -18,6 +18,7 @@ import type {
   ExternalNotificationDeliverySettings,
   ExternalNotificationSettings,
   FishingOverlaySettings,
+  DebugOverlaySettings,
 } from '@/types/config';
 import type {
   ConnectionStatus,
@@ -475,6 +476,10 @@ export interface AppState {
   // 开发模式
   devMode: boolean;
   setDevMode: (devMode: boolean) => void;
+
+  // 独立调试信息悬浮窗
+  debugOverlay: DebugOverlaySettings;
+  setDebugOverlay: (patch: Partial<DebugOverlaySettings>) => void;
 
   // 通信兼容模式
   tcpCompatMode: boolean;

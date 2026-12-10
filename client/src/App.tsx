@@ -92,6 +92,7 @@ import {
 } from '@/utils/windowUtils';
 import { LoadingScreen } from './components/app';
 import { useRunResultNotifier } from '@/utils/useRunResultNotifier';
+import { useDebugOverlaySync } from '@/hooks/useDebugOverlaySync';
 
 /** Keep in step with SETUP_VERSION in FirstRunSetup, which stays lazily loaded. */
 const SETUP_VERSION = 1;
@@ -206,6 +207,7 @@ function App() {
   useMaaCallbackLogger();
   useRunResultNotifier();
   useMaaAgentLogger();
+  useDebugOverlaySync(loadingState === 'success');
 
   useEffect(() => {
     void startGlobalCallbackListener().catch(() => {});

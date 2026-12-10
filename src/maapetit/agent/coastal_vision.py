@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 
 from maapetit.agent.coastal_ai import get_coastal_segmenter, get_fish_detector, get_reticle_classifier
+from maapetit.agent import debug_hud
 from maapetit.agent.daily.runtime import RESOURCE
 
 
@@ -3438,7 +3439,8 @@ def aim_and_cast_reticle(
     set_left_hold(adapter, True, allow_background=False)
     try:
         runtime.sleep(max(0.18, min(0.25, fallback_hold_s)))
-        aim_deadline = task_time.monotonic() + timeout_s
+        aim_started_at = task_time.monotonic()
+        aim_deadline = aim_started_at + timeout_s
 
         while task_time.monotonic() < aim_deadline and not runtime.stopped:
             adapter.check()
@@ -3466,6 +3468,19 @@ def aim_and_cast_reticle(
                     break
             if ret is None:
                 missing_ret_streak += 1
+                if debug_hud.is_active():
+                    debug_hud.update_fishing(
+                        phase="aiming",
+                        phase_label="闭环瞄准中",
+                        detail=f"未识别到抛竿指示器 ({missing_ret_streak}/{6 if strict else 3})",
+                        timer_label="瞄准超时",
+                        elapsed_s=max(0.0, now_t - aim_started_at),
+                        timeout_s=timeout_s,
+                        fish_shadow={
+                            "state": "aiming",
+                            "reticle_state": "missing",
+                        },
+                    )
                 # Only run OCR for zero-stamina toast when reticle failed to appear
                 # (keeps the active aiming loop running at ~10-12 FPS instead of ~1.8 FPS).
                 if missing_ret_streak == 2:
@@ -3482,6 +3497,23 @@ def aim_and_cast_reticle(
                 runtime.sleep(0.07)
                 continue
             missing_ret_streak = 0
+            if debug_hud.is_active():
+                debug_hud.update_fishing(
+                    phase="aiming",
+                    phase_label="闭环瞄准中",
+                    detail=f"落点 {ret.state} ({ret.cx},{ret.cy}) cov={getattr(ret, 'coverage', 0.0):.2f} tr={getattr(ret, 'transitions', 0)}",
+                    timer_label="瞄准超时",
+                    elapsed_s=max(0.0, now_t - aim_started_at),
+                    timeout_s=timeout_s,
+                    fish_shadow={
+                        "state": "locked" if ret.state == "hit" else "aiming",
+                        "x": int(round(target_x)) if target_x is not None else None,
+                        "y": int(round(target_y)) if target_y is not None else None,
+                        "reticle_state": str(ret.state),
+                        "reticle_xy": [int(ret.cx), int(ret.cy)],
+                    },
+                    force=ret.state == "hit",
+                )
 
             if ret.state in ("hit", "miss"):
                 last_water_ret = (ret.cx, ret.cy)
@@ -4097,6 +4129,18 @@ def aim_and_cast_reticle(
         cancelled_on_red = False
         if not hit_cast:
             if strict or abort_triggered:
+                reason_tag = str(cancel_reason or "timeout")
+                debug_hud.update_fishing(
+                    phase="retreating",
+                    phase_label="取消抛竿 · 回拉落点",
+                    detail=f"瞄准未命中 ({reason_tag})，正将落点拖回岸上取消",
+                    clear_timer=True,
+                    fish_shadow={
+                        "state": "retreating",
+                        "retreat_reason": reason_tag,
+                    },
+                    force=True,
+                )
                 if cancel_reason is None:
                     runtime.log(
                         f"闭环瞄准超时未触发实线命中（最佳 cov={best_ring_diag[0]:.2f}, tr={best_ring_diag[1]}, ib={best_ring_diag[2]}），取消本次抛竿。",

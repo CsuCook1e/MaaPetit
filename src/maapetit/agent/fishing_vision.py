@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from maapetit.agent.daily.runtime import FULL_ROI, OCRHit, RESOURCE
+from maapetit.agent import debug_hud
 from maapetit.agent.fish_rarity import (
     ALL_KNOWN_FISH_NAMES,
     CHINESE_FISH_ALIASES,
@@ -2094,6 +2095,44 @@ def run_reel_loop(
             return True
         return bool(allow_background and adapter.capturable())
 
+    def _emit_reel_hud(
+        line_state: str,
+        detail: str,
+        *,
+        lmb_down: bool | None = None,
+        red_seg: tuple[int, int, int, int] | None = None,
+        final_outcome: str | None = None,
+        force: bool = False,
+    ) -> None:
+        if not debug_hud.is_active():
+            return
+        elapsed_now = max(0.0, now_fn() - reel_start)
+        reel_payload: dict[str, object] = {
+            "line_state": line_state,
+            "lmb_down": (hold_started_at is not None) if lmb_down is None else lmb_down,
+            "red_pauses": red_events,
+            "line_locked": line_lock.region is not None,
+            "hdr_guard": use_hdr_heartbeat,
+            "bg_ignored": len(bg_ignore_segments),
+            "tab_streak": tab_visible_streak,
+            "red_clear_streak": red_clear_streak,
+            "elapsed_s": elapsed_now,
+            "timeout_s": reel_timeout,
+            "outcome": final_outcome,
+        }
+        if red_seg is not None:
+            reel_payload["red_seg"] = list(red_seg)
+        debug_hud.update_fishing(
+            phase="reeling",
+            phase_label="收线控线中",
+            detail=detail,
+            timer_label="收线超时",
+            elapsed_s=elapsed_now,
+            timeout_s=reel_timeout,
+            reel=reel_payload,
+            force=force,
+        )
+
     def _hold(want: bool) -> bool:
         nonlocal used_background, hold_started_at
         if want and not adapter.foreground():
@@ -2273,6 +2312,11 @@ def run_reel_loop(
                 if not _hold(True):
                     outcome = "focus_lost"
                     break
+                _emit_reel_hud(
+                    "initial_lift",
+                    f"初提竿保护 ({elapsed:.1f}/{initial_lift_s:.1f}s) · 屏蔽背景红段 {len(bg_ignore_segments)}",
+                    lmb_down=True,
+                )
                 if sleep_fn(0.05) is False:
                     outcome = "stopped"
                     break
@@ -2281,6 +2325,7 @@ def run_reel_loop(
             # If idle HUD was just spotted on this frame, never release & re-press LMB (which would
             # start a brand-new aim/cast from idle); hold steady one more frame to confirm exit.
             if tab_visible_streak > 0:
+                _emit_reel_hud("tab_confirm", f"检测到空闲界面 · 复核收竿 ({tab_visible_streak}/2)")
                 if sleep_fn(0.05) is False:
                     outcome = "stopped"
                     break
@@ -2307,6 +2352,13 @@ def run_reel_loop(
                         red_events += 1
                     last_red_seen_at = now
                     if held_s >= _RED_ENTRY_MIN_HOLD_S:
+                        _emit_reel_hud(
+                            "red_danger",
+                            f"检测到红线 · 立即松手泄压 #{red_events}",
+                            lmb_down=False,
+                            red_seg=red_seg,
+                            force=True,
+                        )
                         if not _flush_and_rehold(eff_red_release):
                             break
                         if sleep_fn(min(0.05, eff_red_hold)) is False:
@@ -2317,6 +2369,13 @@ def run_reel_loop(
                     last_red_seen_at = now
 
                 if held_s >= eff_red_hold:
+                    _emit_reel_hud(
+                        "red_danger",
+                        f"红线持续 · 脉冲松手泄压 #{red_events}",
+                        lmb_down=False,
+                        red_seg=red_seg,
+                        force=True,
+                    )
                     if not _flush_and_rehold(eff_red_release):
                         break
                     if sleep_fn(min(0.05, eff_red_hold)) is False:
@@ -2326,6 +2385,12 @@ def run_reel_loop(
                     if not _hold(True):
                         outcome = "focus_lost"
                         break
+                    _emit_reel_hud(
+                        "red_danger",
+                        f"红线脉冲拉线 #{red_events} ({held_s * 1000:.0f}/{eff_red_hold * 1000:.0f}ms)",
+                        lmb_down=True,
+                        red_seg=red_seg,
+                    )
                     wait_s = min(0.05, max(0.015, eff_red_hold - held_s))
                     if sleep_fn(wait_s) is False:
                         outcome = "stopped"
@@ -2348,6 +2413,12 @@ def run_reel_loop(
                             _hold(False)
                             outcome = "caught"
                             break
+                        _emit_reel_hud(
+                            "hdr_heartbeat",
+                            f"HDR 防断线心跳微松手 ({eff_hb_release * 1000:.0f}ms)",
+                            lmb_down=False,
+                            force=True,
+                        )
                         if not _flush_and_rehold(eff_hb_release):
                             break
                         if sleep_fn(0.05) is False:
@@ -2357,6 +2428,11 @@ def run_reel_loop(
                     if not _hold(True):
                         outcome = "focus_lost"
                         break
+                    _emit_reel_hud(
+                        "red_clearing" if red_active else "safe_pull",
+                        "红线消退确认中 · 持续拉线" if red_active else "白/黄线安全拉线中 (HDR保护)",
+                        lmb_down=True,
+                    )
                     iter_s = max(0.0, now_fn() - loop_start)
                     wait_s = min(0.055, max(0.015, eff_hb_hold - held_s))
                     adaptive_wait_s = max(0.005, wait_s - iter_s)
@@ -2367,6 +2443,11 @@ def run_reel_loop(
                     if not _hold(True):
                         outcome = "focus_lost"
                         break
+                    _emit_reel_hud(
+                        "red_clearing" if red_active else "safe_pull",
+                        "红线消退确认中 · 持续拉线" if red_active else "白/黄线安全持续拉线中",
+                        lmb_down=True,
+                    )
                     iter_s = max(0.0, now_fn() - loop_start)
                     adaptive_wait_s = max(0.005, 0.055 - iter_s)
                     if sleep_fn(adaptive_wait_s) is False:
@@ -2374,6 +2455,13 @@ def run_reel_loop(
                         break
     finally:
         set_left_hold(adapter, False, allow_background=allow_background)
+        _emit_reel_hud(
+            "done",
+            f"收线结束: {outcome}（红线控线 {red_events} 次）",
+            lmb_down=False,
+            final_outcome=outcome,
+            force=True,
+        )
 
     return ReelResult(
         outcome=outcome,

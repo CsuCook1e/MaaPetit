@@ -22,6 +22,7 @@ pub mod aggregator;
 pub mod app_config;
 pub mod credential;
 pub(crate) mod credential_store;
+pub mod debug_overlay;
 mod diagnostic_images;
 mod diagnostic_upload;
 pub mod download;

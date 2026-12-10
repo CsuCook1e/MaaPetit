@@ -14,7 +14,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 from maa.custom_action import CustomAction
 
-from maapetit.agent import fishing_vision as _fv, food_vision as _food_v
+from maapetit.agent import debug_hud, fishing_vision as _fv, food_vision as _food_v
 from maapetit.agent.daily.exploration import DialogueDetector
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.fishing_vision import (
@@ -321,6 +321,25 @@ def wait_for_bite(
         hit = vision.detect_bite(frame)
         if hit is not None:
             bite_hit = hit
+            if debug_hud.is_active():
+                cc_v = float(getattr(hit, "cc_score", 0.0) or 0.0)
+                sq_v = float(getattr(hit, "sq_score", 0.0) or 0.0)
+                sc_v = float(getattr(hit, "scale", 1.0) or 1.0)
+                debug_hud.update_fishing(
+                    phase="bite_detected",
+                    phase_label="检测到咬钩",
+                    detail=f"咬钩命中 (cc={cc_v:.2f}, sq={sq_v:.2f}, scale={sc_v:.2f})",
+                    bite={
+                        "elapsed_s": max(0.0, now_b - bite_start),
+                        "timeout_s": bite_timeout,
+                        "cc_score": cc_v,
+                        "sq_score": sq_v,
+                        "scale": sc_v,
+                        "hit": True,
+                        "fish_present": True,
+                    },
+                    force=True,
+                )
             break
         if detector.detect(frame) is not None:
             early_dialogue = True
@@ -383,7 +402,31 @@ def wait_for_bite(
 
         if check_escape is not None and check_escape(frame, now_b, bite_start):
             escaped_retract = True
+            if debug_hud.is_active():
+                debug_hud.update_fishing(
+                    phase="retreating",
+                    phase_label="丢失鱼影回退",
+                    detail="落点附近鱼影已游走，提前收竿重寻",
+                    clear_timer=True,
+                    fish_shadow={"state": "retreating", "retreat_reason": "鱼影游走"},
+                    force=True,
+                )
             break
+        if debug_hud.is_active():
+            debug_hud.update_fishing(
+                phase="waiting_bite",
+                phase_label="等待咬钩中",
+                detail="监控咬钩图标与落点鱼影中",
+                timer_label="等咬钩超时",
+                elapsed_s=max(0.0, now_b - bite_start),
+                timeout_s=bite_timeout,
+                bite={
+                    "elapsed_s": max(0.0, now_b - bite_start),
+                    "timeout_s": bite_timeout,
+                    "tab_streak": tab_return_streak,
+                    "hit": False,
+                },
+            )
         runtime.sleep(0.06)
 
     if runtime.stopped:
@@ -398,6 +441,15 @@ def wait_for_bite(
         return BiteWaitResult("bite", bite_hit=bite_hit, frame=frame)
     if early_dialogue:
         return BiteWaitResult("early_dialogue", frame=frame)
+    if not escaped_retract and debug_hud.is_active():
+        debug_hud.update_fishing(
+            phase="bite_timeout",
+            phase_label="等咬钩超时",
+            detail=f"等待 {bite_timeout:.0f}s 未咬钩，收竿重寻",
+            clear_timer=True,
+            fish_shadow={"state": "retreating", "retreat_reason": "等咬钩超时"},
+            force=True,
+        )
     return BiteWaitResult("escaped" if escaped_retract else "timeout", frame=frame)
 
 

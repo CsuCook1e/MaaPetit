@@ -318,6 +318,14 @@ pub fn run() {
             commands::fishing_overlay::fishing_overlay_begin_drag,
             commands::fishing_overlay::fishing_overlay_finish_drag,
             commands::fishing_overlay::fishing_overlay_focus_game,
+            commands::debug_overlay::sync_debug_overlay,
+            commands::debug_overlay::set_debug_overlay_size,
+            commands::debug_overlay::debug_overlay_drag_start,
+            commands::debug_overlay::debug_overlay_drag_end,
+            commands::debug_overlay::get_debug_overlay_options,
+            commands::debug_overlay::get_debug_overlay_snapshot,
+            commands::debug_overlay::push_debug_overlay_ui_log,
+            commands::debug_overlay::clear_debug_overlay_logs,
             commands::user_routes::list_routes,
             commands::user_routes::save_user_route,
             commands::user_routes::delete_user_route,
@@ -458,6 +466,7 @@ pub fn run() {
                 // 窗口销毁时清理所有 agent 子进程与悬浮窗
                 tauri::WindowEvent::Destroyed => {
                     commands::fishing_overlay::destroy_overlay(window.app_handle());
+                    commands::debug_overlay::destroy_overlay(window.app_handle());
                     if let Some(state) = window.try_state::<Arc<MaaState>>() {
                         state.cleanup_all_agent_children();
                     }

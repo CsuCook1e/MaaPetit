@@ -72,6 +72,7 @@ pnpm run build:app                                      # release: client/src-ta
 ### Known limitations and troubleshooting
 
 - `Start Game` and `Close Game` remain Windows-only and are hidden in Linux task lists.
+- The debug HUD overlay is Windows-only; Linux hides its settings entry and never creates the overlay window.
 - GNOME hides tray icons by default; install and enable the AppIndicator/KStatusNotifierItem extension. A failed tray init is only logged and does not affect the main window.
 - If WebKitGTK shows a blank window under Wayland, retry with `WEBKIT_DISABLE_DMABUF_RENDERER=1 pnpm run dev:app`.
 - A bare `cargo build --release` or `cargo build` still points the webview at the Vite dev server (the window shows `Could not connect to localhost:1420`); use `tauri build --no-bundle --debug` or `pnpm run build:app` for standalone binaries.
