@@ -44,6 +44,19 @@ export interface FishingModeBucket {
   last_run_at?: string | null;
 }
 
+export interface FishingHourlyBucket {
+  catches: number;
+  active_secs: number;
+}
+
+export interface FishingLastCatch {
+  time: string;
+  name: string;
+  rarity?: string | null;
+  radiant?: boolean;
+  cast_no?: number;
+}
+
 export interface FishingSessionEntry {
   id: string;
   session_id: string;
@@ -70,6 +83,8 @@ export interface FishingSessionEntry {
   fish?: Record<string, number>;
   fish_rarity?: Record<string, string>;
   radiant_fish?: Record<string, number>;
+  hourly?: Record<string, FishingHourlyBucket>;
+  last_catch?: FishingLastCatch | null;
   meta?: Record<string, unknown>;
 }
 
@@ -96,6 +111,8 @@ export interface FishingDayDoc {
   fish?: Record<string, number>;
   fish_rarity?: Record<string, string>;
   radiant_fish?: Record<string, number>;
+  hourly?: Record<string, FishingHourlyBucket>;
+  last_catch?: FishingLastCatch | null;
   sessions?: FishingSessionEntry[];
 }
 

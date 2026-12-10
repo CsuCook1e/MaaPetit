@@ -6,6 +6,7 @@ import {
   BrushCleaning,
   Check,
   ChevronDown,
+  Fish,
   HeartHandshake,
   ListChecks,
   Maximize2,
@@ -37,6 +38,9 @@ export function GeneralSection() {
     hdrBrightness,
     setHdrCaptureMode,
     setHdrBrightness,
+    fishingOverlay,
+    setFishingOverlay,
+    resetFishingOverlayPosition,
     setRightPanelWidth,
     setRightPanelCollapsed,
     setAddTaskPanelHeight,
@@ -67,6 +71,9 @@ export function GeneralSection() {
       hdrBrightness: state.hdrBrightness,
       setHdrCaptureMode: state.setHdrCaptureMode,
       setHdrBrightness: state.setHdrBrightness,
+      fishingOverlay: state.fishingOverlay,
+      setFishingOverlay: state.setFishingOverlay,
+      resetFishingOverlayPosition: state.resetFishingOverlayPosition,
       setRightPanelWidth: state.setRightPanelWidth,
       setRightPanelCollapsed: state.setRightPanelCollapsed,
       setAddTaskPanelHeight: state.setAddTaskPanelHeight,
@@ -542,6 +549,225 @@ export function GeneralSection() {
           </p>
         </div>
       )}
+
+      {/* 钓鱼数据悬浮窗（桌面端透明置顶 HUD） */}
+      <DesktopOnlyWrapper>
+        <div className="bg-bg-secondary rounded-xl p-4 border border-border space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <Fish className="w-5 h-5 text-accent mt-0.5 shrink-0" />
+              <div className="min-w-0">
+                <span className="font-medium text-text-primary">
+                  {t('settings.fishingOverlay')}
+                </span>
+                <p className="text-xs text-text-muted mt-0.5 leading-5">
+                  {t('settings.fishingOverlayHint')}
+                </p>
+              </div>
+            </div>
+            <SwitchButton
+              value={fishingOverlay.enabled}
+              onChange={(v) => setFishingOverlay({ enabled: v })}
+            />
+          </div>
+
+          {fishingOverlay.enabled && (
+            <div className="ml-8 space-y-4 pt-3 border-t border-border">
+              {/* 显示时机 */}
+              <div>
+                <span className="text-xs font-medium text-text-primary block mb-2">
+                  {t('settings.fishingOverlayShowMode')}
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {(
+                    [
+                      { value: 'fishing', label: t('settings.fishingOverlayShowWhenFishing') },
+                      { value: 'always', label: t('settings.fishingOverlayShowAlways') },
+                    ] as const
+                  ).map((opt) => {
+                    const active = fishingOverlay.showMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setFishingOverlay({ showMode: opt.value })}
+                        className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors text-left ${
+                          active
+                            ? 'bg-accent/15 border-accent text-accent'
+                            : 'bg-bg-primary border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 悬浮窗位置预设 */}
+              <div className="pt-3 border-t border-border">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <span className="text-xs font-medium text-text-primary">
+                    {t('settings.fishingOverlayPosition')}
+                  </span>
+                  {fishingOverlay.position === 'custom' && (
+                    <button
+                      type="button"
+                      onClick={() => resetFishingOverlayPosition()}
+                      className="px-2 py-0.5 text-[11px] rounded bg-bg-tertiary hover:bg-bg-hover text-text-secondary transition-colors"
+                    >
+                      {t('settings.fishingOverlayResetPos')}
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { value: 'top-left', label: t('settings.fishingOverlayPosTopLeft') },
+                      { value: 'top-center', label: t('settings.fishingOverlayPosTopCenter') },
+                      { value: 'top-right', label: t('settings.fishingOverlayPosTopRight') },
+                      { value: 'bottom-left', label: t('settings.fishingOverlayPosBottomLeft') },
+                      { value: 'bottom-center', label: t('settings.fishingOverlayPosBottomCenter') },
+                      { value: 'bottom-right', label: t('settings.fishingOverlayPosBottomRight') },
+                    ] as const
+                  ).map((opt) => {
+                    const active = fishingOverlay.position === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() =>
+                          setFishingOverlay({
+                            position: opt.value,
+                            customX: undefined,
+                            customY: undefined,
+                          })
+                        }
+                        className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors text-center ${
+                          active
+                            ? 'bg-accent/15 border-accent text-accent'
+                            : 'bg-bg-primary border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {fishingOverlay.position === 'custom' && (
+                  <p className="text-[11px] text-accent mt-1.5">
+                    {t('settings.fishingOverlayPosCustom', {
+                      x: fishingOverlay.customX ?? 0,
+                      y: fishingOverlay.customY ?? 0,
+                    })}
+                  </p>
+                )}
+              </div>
+
+              {/* 默认展开形态 & 鼠标交互 */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-border">
+                <div>
+                  <span className="text-xs font-medium text-text-primary block mb-2">
+                    {t('settings.fishingOverlayDefaultState')}
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { value: false, label: t('settings.fishingOverlayExpanded') },
+                        { value: true, label: t('settings.fishingOverlayCollapsed') },
+                      ] as const
+                    ).map((opt) => {
+                      const active = fishingOverlay.collapsed === opt.value;
+                      return (
+                        <button
+                          key={String(opt.value)}
+                          type="button"
+                          onClick={() => setFishingOverlay({ collapsed: opt.value })}
+                          className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors text-center ${
+                            active
+                              ? 'bg-accent/15 border-accent text-accent'
+                              : 'bg-bg-primary border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="text-xs font-medium text-text-primary block mb-2">
+                    {t('settings.fishingOverlayClickThrough')}
+                  </span>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {(
+                      [
+                        { value: false, label: t('settings.fishingOverlaySmartHeader') },
+                        { value: true, label: t('settings.fishingOverlayLockThrough') },
+                      ] as const
+                    ).map((opt) => {
+                      const active = fishingOverlay.clickThroughLocked === opt.value;
+                      return (
+                        <button
+                          key={String(opt.value)}
+                          type="button"
+                          onClick={() => setFishingOverlay({ clickThroughLocked: opt.value })}
+                          className={`px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors text-left ${
+                            active
+                              ? 'bg-accent/15 border-accent text-accent'
+                              : 'bg-bg-primary border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* 背景不透明度 */}
+              <div className="pt-3 border-t border-border">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="fishing-overlay-opacity-slider"
+                    className="text-xs font-medium text-text-primary"
+                  >
+                    {t('settings.fishingOverlayOpacity')}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-mono text-text-secondary w-11 text-right">
+                      {fishingOverlay.opacity}%
+                    </span>
+                    <button
+                      type="button"
+                      disabled={fishingOverlay.opacity === 84}
+                      onClick={() => setFishingOverlay({ opacity: 84 })}
+                      className="px-2 py-0.5 text-[11px] rounded bg-bg-tertiary hover:bg-bg-hover text-text-secondary disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    >
+                      {t('common.reset')}
+                    </button>
+                  </div>
+                </div>
+                <input
+                  id="fishing-overlay-opacity-slider"
+                  type="range"
+                  min={45}
+                  max={95}
+                  step={1}
+                  value={fishingOverlay.opacity}
+                  onChange={(e) => setFishingOverlay({ opacity: Number(e.target.value) })}
+                  className="mt-2 w-full accent-accent cursor-pointer"
+                />
+                <p className="text-[11px] text-text-muted mt-1 leading-4">
+                  {t('settings.fishingOverlayOpacityHint')}
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+      </DesktopOnlyWrapper>
 
       {/* ⑨ 重置窗口布局 */}
       {isTauri() && (

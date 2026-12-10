@@ -1480,10 +1480,17 @@ class BazaarBridgeFishingAction(CustomAction):
                         stats["gold_catches"] += 1
                 if stats_tracker is not None:
                     stats_tracker.note_catch_rarity(c_name, c_rarity)
-                    if getattr(self, "_last_catch_radiant", False):
+                    is_radiant_catch = bool(getattr(self, "_last_catch_radiant", False))
+                    if is_radiant_catch:
                         stats_tracker.note_catch_radiant(c_name)
                     if getattr(self, "_last_catch_new", False):
                         stats_tracker.new_catches += 1
+                    stats_tracker.note_last_catch(
+                        c_name,
+                        rarity=c_rarity,
+                        is_radiant=is_radiant_catch,
+                        cast_no=casts + casts_added,
+                    )
                     stats_tracker.sync(
                         casts=casts + casts_added,
                         catches=catches + catches_added,

@@ -288,7 +288,7 @@ const OCR_FISH_ALIASES: Record<string, string> = {
   鰶鱼: '鳀鱼',
 };
 
-function normalizeFishLookupName(name: string): string {
+export function normalizeFishLookupName(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) return '';
   if (

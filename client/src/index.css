@@ -1,6 +1,16 @@
 @import 'tailwindcss';
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* 独立透明悬浮窗（?window=fishing-overlay）强制背景透明、无滚动条 */
+html.maapetit-overlay-window,
+body.maapetit-overlay-window,
+body.maapetit-overlay-window #root {
+  background: transparent !important;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
 /* Market-only AA text colors. Never override the app's global theme variables:
    portal dialogs opt into the same scope as the page. Native dark colors remain. */
 :is([data-testid='aggregator-page'], .aggregator-surface) {

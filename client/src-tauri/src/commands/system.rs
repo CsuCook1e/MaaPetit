@@ -199,6 +199,7 @@ pub fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
     if let Some(state) = app_handle.try_state::<Arc<MaaState>>() {
         state.cleanup_all_agent_children();
     }
+    super::fishing_overlay::destroy_overlay(app_handle);
     crate::web_server::shutdown_web_server();
     crate::mouse_guard::shutdown_server();
     super::telemetry::on_app_exit();

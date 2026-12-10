@@ -1,4 +1,5 @@
 import { useAccountStateStore } from '@/stores/accountStateStore';
+import { useFishingOverlaySync } from '@/hooks/useFishingOverlaySync';
 import {
   initializeExploration,
   monitorExploration,
@@ -178,6 +179,7 @@ function App() {
   }, []);
   useEffect(() => monitorExploration(), []);
   const [loadingState, setLoadingState] = useState<LoadingState>('loading');
+  useFishingOverlaySync(loadingState === 'success');
   useEffect(() => {
     if (loadingState !== 'success' || !isTauri()) return;
     const runLogMaintenance = async () => {

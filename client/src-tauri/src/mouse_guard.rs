@@ -739,6 +739,10 @@ mod imp {
         }
     }
 
+    pub fn is_armed() -> bool {
+        HOOK_ARMED.load(Ordering::Acquire)
+    }
+
     pub fn shutdown_server() {
         let Some(lock) = SERVER_RUNTIME.get() else {
             return;
@@ -850,6 +854,10 @@ mod imp {
         None
     }
 
+    pub fn is_armed() -> bool {
+        false
+    }
+
     pub fn shutdown_server() {}
 
     pub fn maybe_run_cli() -> Option<i32> {
@@ -857,4 +865,4 @@ mod imp {
     }
 }
 
-pub use imp::{ensure_server_channel, maybe_run_cli, shutdown_server};
+pub use imp::{ensure_server_channel, is_armed, maybe_run_cli, shutdown_server};

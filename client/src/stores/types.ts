@@ -17,6 +17,7 @@ import type {
   ExternalNotificationConfig,
   ExternalNotificationDeliverySettings,
   ExternalNotificationSettings,
+  FishingOverlaySettings,
 } from '@/types/config';
 import type {
   ConnectionStatus,
@@ -493,6 +494,11 @@ export interface AppState {
   hdrBrightness: number;
   setHdrCaptureMode: (mode: 'auto' | 'force' | 'off') => void;
   setHdrBrightness: (brightness: number) => void;
+
+  // 钓鱼数据悬浮窗设置（屏幕半透明 HUD）
+  fishingOverlay: FishingOverlaySettings;
+  setFishingOverlay: (patch: Partial<FishingOverlaySettings>) => void;
+  resetFishingOverlayPosition: () => void;
 
   // 是否为开机自启动模式（无人值守，跳过阻塞式弹窗）
   isAutoStartMode: boolean;

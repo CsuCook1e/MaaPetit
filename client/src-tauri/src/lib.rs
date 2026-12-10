@@ -254,6 +254,12 @@ pub fn run() {
             commands::account_state::get_account_state,
             commands::fishing_stats::get_fishing_stats,
             commands::fishing_stats::clear_fishing_stats,
+            commands::fishing_overlay::sync_fishing_overlay,
+            commands::fishing_overlay::get_fishing_overlay_config,
+            commands::fishing_overlay::fishing_overlay_set_size,
+            commands::fishing_overlay::fishing_overlay_begin_drag,
+            commands::fishing_overlay::fishing_overlay_finish_drag,
+            commands::fishing_overlay::fishing_overlay_focus_game,
             commands::user_routes::list_routes,
             commands::user_routes::save_user_route,
             commands::user_routes::delete_user_route,
@@ -391,8 +397,9 @@ pub fn run() {
                         api.prevent_close();
                     }
                 }
-                // 窗口销毁时清理所有 agent 子进程
+                // 窗口销毁时清理所有 agent 子进程与悬浮窗
                 tauri::WindowEvent::Destroyed => {
+                    commands::fishing_overlay::destroy_overlay(window.app_handle());
                     if let Some(state) = window.try_state::<Arc<MaaState>>() {
                         state.cleanup_all_agent_children();
                     }
