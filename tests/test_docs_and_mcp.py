@@ -4,17 +4,14 @@ import html
 import json
 from pathlib import Path
 import re
-import sys
 import tempfile
 import unittest
 from unittest import mock
 from urllib.parse import unquote
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "ai") not in sys.path:
-    sys.path.insert(0, str(ROOT / "ai"))
+import mcp_server
 
-import mcp_server  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 LOCALES = ("zh-cn", "en-us")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")

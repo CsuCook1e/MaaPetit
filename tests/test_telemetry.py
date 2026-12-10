@@ -3,19 +3,14 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 
-AGENT_DIR = Path(__file__).resolve().parents[1] / "agent"
-if str(AGENT_DIR) not in sys.path:
-    sys.path.insert(0, str(AGENT_DIR))
-
-import telemetry as tm  # noqa: E402
-from diagnostics import diagnostic_image  # noqa: E402
+import telemetry as tm
+from diagnostics import diagnostic_image
 
 
 class TestDiagnosticUidMask(unittest.TestCase):

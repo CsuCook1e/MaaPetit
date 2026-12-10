@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import json
-import sys
 import types
 import unittest
 from pathlib import Path
@@ -11,18 +10,14 @@ from unittest.mock import patch
 
 import numpy as np
 
-from tests._support import ROOT, ensure_runtime_stubs
-
-ensure_runtime_stubs()
-if str(ROOT / "ai") not in sys.path:
-    sys.path.insert(0, str(ROOT / "ai"))
-
 import fishing_stop
 import fishing_vision as fv_mod
 import mcp_server
 import task_control
 from action import coastal_fishing as cf_mod
 from action import fishing as f_mod
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class _FakeClock:

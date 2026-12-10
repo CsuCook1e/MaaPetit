@@ -17,10 +17,15 @@ release = [
 ]
 dev = [
     { include-group = "release" },
+    "pytest>=8.0.0",
 ]
 
 [tool.uv]
 package = false
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["agent", "scripts", "ai"]
+
 [tool.ty.environment]
-root = [".", "agent", "scripts", "ai", "tests"]
+root = [".", "agent", "scripts", "ai"]

@@ -848,7 +848,7 @@ export default {
     collapse: 'Collapse panels above',
     scrollToLogs: 'View logs',
     freeOpenSourceNotice:
-      '[Free & Open-Source Notice] MaaPetit is 100% free and open-source and is never sold by the authors. If you paid for it, request a refund and report the seller immediately! Repo: https://github.com/architect9331/MaaPetit · Official QQ Groups: 1131051992 / 1139251633',
+      '[Free & Open-Source Notice] MaaPetit is 100% free and open-source and is never sold by the authors. If you paid for it, request a refund and report the seller immediately! Repo: https://github.com/architect9331/MaaPetit · Official QQ Groups: 1131051992 / 1139251633 / 1129074063',
     // Log messages
     messages: {
       // Connection messages
@@ -923,7 +923,7 @@ export default {
     freeNoticeTitle: 'Free & Open-Source Statement',
     freeNoticeBody:
       'MaaPetit is 100% free and open-source. The authors never sell it on any marketplace or via paid activation keys. If you paid to obtain this software, please request a refund and report the seller immediately!',
-    freeNoticeChannels: 'Official QQ groups: 1131051992 / 1139251633 · Official repository:',
+    freeNoticeChannels: 'Official QQ groups: 1131051992 / 1139251633 / 1129074063 · Official repository:',
     freeNoticeMirrorNote:
       'Note: MirrorChyan is only an optional third-party high-speed download mirror. MaaPetit itself is completely free and unaffiliated with any reseller.',
   },
@@ -1572,7 +1572,7 @@ export default {
     freeNoticeBody:
       'MaaPetit is 100% free and open-source. The authors never sell it on any marketplace or via paid activation keys. If you paid to obtain this software, please request a refund and report the seller immediately!',
     freeNoticeChannels:
-      'Official repository: https://github.com/architect9331/MaaPetit · Official QQ groups: 1131051992 / 1139251633',
+      'Official repository: https://github.com/architect9331/MaaPetit · Official QQ groups: 1131051992 / 1139251633 / 1129074063',
     freeNoticeMirrorNote:
       'Note: MirrorChyan is only an optional third-party high-speed download mirror. MaaPetit itself is completely free and unaffiliated with any reseller.',
     disclaimerBody:
@@ -1739,8 +1739,13 @@ export default {
     notifyDurationUnderMinute: 'under 1 min',
     notifySucceededList: 'Completed {{count}}: {{tasks}}',
     notifyFailedItem: 'Incomplete: {{task}}',
-    notifyScheduleStartFailedTitle: 'MaaPetit: Scheduled run did not start',
-    notifyScheduleStartFailedContent: 'The schedule "{{policy}}" ({{time}}) for profile "{{name}}" failed to start or was skipped; this run did not execute.',
+    notifyConflictItem: 'Status conflict, result awaiting confirmation: {{task}}',
+    notifyConflictTitle: 'MaaPetit: {{count}} task(s) awaiting result confirmation',
+    notifyMixedTitle: 'MaaPetit: {{failed}} task(s) incomplete, {{conflicts}} awaiting result confirmation',
+    notifyFailureGenericReason: 'Check the local run log for details.',
+    notifyUnnamedTask: 'Unnamed task',
+    notifyScheduleStartFailedTitle: 'MaaPetit: Scheduled start did not finish',
+    notifyScheduleStartFailedContent: 'The schedule "{{policy}}" ({{time}}) for profile "{{name}}" did not finish starting. Please confirm on this device whether the tasks ran.',
     notifyFishingHeader: '— Fishing summary —',
     notifyFishingStats: '{{sessions}} session(s) this run: {{casts}} casts, {{catches}} caught, {{duration}}',
     notifyFishingRare: 'Gold rarity {{gold}} · Purple {{purple}} · Gold-edge {{goldEdge}} · New species {{newFish}} · Escaped {{escaped}} · Timeouts {{timeouts}}',

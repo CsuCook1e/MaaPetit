@@ -22,7 +22,7 @@ MaaPetit/
 ├── resource/               # MaaFramework bundle: pipeline/, model/, image/, i18n/
 ├── scripts/                # build.ps1, release.py, publish_release.py, incremental.py, mirror sync
 ├── tasks/                  # Modular task & preset schemas imported by interface.json
-├── tests/                  # Standard-library Python unittest suite (19 test modules)
+├── tests/                  # Python pytest unit test suite
 ├── interface.json          # ProjectInterface v2 root manifest
 ├── .python-version         # Pinned CPython version (3.12.10)
 ├── pyproject.toml          # Python dependencies & dev/release dependency groups
@@ -50,5 +50,5 @@ MaaPetit/
 2. [Build & Packaging](build.md): Set up a Windows x64 build machine, run `scripts/build.ps1` actions, and hot-sync a compiled `MaaPetit.exe` locally.
 3. [Custom Agent Guide](custom-agent.md): Add a new task, register `@agent_action` or `@agent_recognition` classes, handle `720p` coordinates and cooperative focus pauses, reuse `agent/navigation/`, and run CPU ONNX inference via `ort_ctypes`.
 4. [Protocol Overview](../protocol/README.md): Look up exact keys in `interface.json`, `resource/pipeline/*.json`, and `ai/mcp_server.py`.
-5. [Testing, CI & Release](testing-and-ci.md): Run `unittest` and `scripts/release.py check`, inspect GitHub Actions workflows, and review incremental patch generation and mirror speed-testing.
+5. [Testing, CI & Release](testing-and-ci.md): Run `pytest` and `scripts/release.py check`, inspect GitHub Actions workflows, and review incremental patch generation and mirror speed-testing.
 6. [Contributing & PR Guide](contributing.md) and [Documentation Guidelines](documentation-guidelines.md): Follow branch scope rules, three-file client version sync, in-game verification requirements, and bilingual doc parity rules.

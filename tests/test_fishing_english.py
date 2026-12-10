@@ -9,17 +9,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-try:
-    from tests._support import ensure_runtime_stubs
-except ImportError:
-    from _support import ensure_runtime_stubs
-
-ensure_runtime_stubs()
-from action import bazaar_bridge_fishing as bazaar  # noqa: E402
-from daily.runtime import OCRHit, Runtime  # noqa: E402
-import fish_rarity as catalog  # noqa: E402
-import fishing_stats as stats  # noqa: E402
-import fishing_vision as vision  # noqa: E402
+from action import bazaar_bridge_fishing as bazaar
+from daily.runtime import OCRHit, Runtime
+import fish_rarity as catalog
+import fishing_stats as stats
+import fishing_vision as vision
 
 
 class EnglishCatchTests(unittest.TestCase):

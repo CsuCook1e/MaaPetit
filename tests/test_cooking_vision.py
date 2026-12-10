@@ -8,12 +8,6 @@ import unittest
 import cv2
 import numpy as np
 
-try:
-    from tests._support import ROOT, ensure_paths
-except ImportError:
-    from _support import ROOT, ensure_paths
-
-ensure_paths()
 from action.cooking import run_auto_cook_loop
 from cooking_vision import (
     CookingSkipController,
@@ -24,6 +18,8 @@ from cooking_vision import (
     SLOT_SWATCH_PURPLE_BGR,
     normalize_cook_max_quality,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _paste_rgba(canvas: np.ndarray, rgba: np.ndarray, x: int, y: int) -> None:

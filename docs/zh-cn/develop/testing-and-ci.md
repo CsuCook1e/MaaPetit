@@ -22,14 +22,14 @@ uv run --frozen python scripts/release.py check
 6. 所有 `.py` 源文件均可通过 `compile()` 语法编译检查。
 7. 单个公开源文件体积均小于 GitHub `100 MiB` 限制，并将最终公开文件列表写入 `.build/source-files.txt`。
 
-### 2. Python 单元测试套件（`unittest`）
+### 2. Python 单元测试套件（`pytest`）
 
 ```powershell
 # 跑全量测试套件（uv 会按 .python-version 与 uv.lock 自动同步环境）
-uv run --frozen python -m unittest discover -s tests -p "test_*.py" -v
+uv run --frozen pytest
 
 # 单独跑某一个测试模块（如文档与 MCP 契约测试）
-uv run --frozen python -m unittest tests/test_docs_and_mcp.py -v
+uv run --frozen pytest tests/test_docs_and_mcp.py -v
 ```
 
 `uv sync --frozen` 会一次性安装全部锁定的运行时与测试依赖（包含 `numpy`、`opencv-python` 与发版卡片单测所需的 `pillow`）。`tests/` 目录覆盖以下核心领域：
@@ -64,7 +64,7 @@ cargo test --locked
 
 | 工作流文件 | 名称 | 触发条件 | 运行环境与职责 |
 | --- | --- | --- | --- |
-| `ci.yml` | `CI` | 针对 `main` 的 `push` 与 `pull_request` | 并行执行 `python-checks`（`windows-2022`，跑 `release.py check` 与全量 `unittest`）和 `client-checks`（`ubuntu-24.04`，跑 `pnpm install --frozen-lockfile` 与 `pnpm run build`）。普通推送和 PR 仅运行此检查，不触发安装包编译。 |
+| `ci.yml` | `CI` | 针对 `main` 的 `push` 与 `pull_request` | 并行执行 `python-checks`（`windows-2022`，跑 `release.py check` 与全量 `pytest`）和 `client-checks`（`ubuntu-24.04`，跑 `pnpm install --frozen-lockfile` 与 `pnpm run build`）。普通推送和 PR 仅运行此检查，不触发安装包编译。 |
 | `build-windows.yml` | `Build Windows x64` | 默认分支手动 `workflow_dispatch`（可选 `version` 参数） | 执行 `prepare`（定稿版本号与 `CHANGELOG.md`）-> `build`（`windows-2022` 带四层缓存运行 `scripts/build.ps1 -Action Package`）-> `publish`（校验哈希、生成增量包、创建 Git 标签并公开 GitHub Release）。 |
 | `sync-update-mirrors.yml` | `Sync update mirrors` | `workflow_call` 或手动 `workflow_dispatch`（可选 `tag` 参数） | 读取 `build/update-mirrors.json`，在启用 `sourceforge_project` 时通过 SSH 同步完整包、增量包、校验文件与 `releases.json`。 |
 | `mirrorchyan_release.yml` | `mirrorchyan_release` | 发版成功后自动触发或手动 `workflow_dispatch` | 在官方仓库 `architect9331/MaaPetit` 下将最新 `MaaPetit-v*-win-x86_64.zip` 上传至 Mirror酱分发节点。 |

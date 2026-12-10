@@ -59,7 +59,7 @@ import {
   waitForResResult,
 } from '@/components/connection/callbackCache';
 import { clearScheduleTrigger, recordScheduleTrigger, scheduleService } from '@/services/scheduleService';
-import { dispatchExternalNotification } from '@/utils/sendExternalNotification';
+import { notifyScheduleStartFailure } from '@/utils/scheduleStartFailureNotice';
 import { stopInstanceTasks } from '@/services/taskStopService';
 import {
   taskStartService,
@@ -1451,20 +1451,11 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
         // 用户取消前置动作不是失败：按「手动停止不通知」规则跳过。
         // 真启动失败意味着这一轮不会有任何运行结果通知，属于每日汇报的盲区：
         // 单独发一条失败通知（按「有任务失败时发送」门控），让用户在手机上能区分
-        // 「没执行」与「执行了但没出问题」。
+        // 「没执行」与「执行了但没出问题」。提交前失败与异步启动/部分提交后失败
+        // 都会落到 failed，前端无法证明零提交/零执行，因此文案只保守提示本地确认
+        // （见 scheduleStartFailureNotice）。
         if (outcome === 'failed') {
-          const { externalNotification } = useAppStore.getState();
-          if (externalNotification.delivery.enable && externalNotification.delivery.sendWhenError) {
-            void dispatchExternalNotification(
-              externalNotification.configs,
-              currentT('taskRuntime.notifyScheduleStartFailedTitle'),
-              currentT('taskRuntime.notifyScheduleStartFailedContent', {
-                name: inst.name,
-                policy: policyName,
-                time: slotLabel,
-              }),
-            );
-          }
+          void notifyScheduleStartFailure(inst, policyName, slotLabel);
         }
       }
 

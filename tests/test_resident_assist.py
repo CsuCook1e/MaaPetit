@@ -2,19 +2,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import cv2
 import numpy as np
-
-try:
-    from tests._support import ROOT, ensure_paths
-except ImportError:
-    from _support import ROOT, ensure_paths
-
-ensure_paths()
 
 from claim_assist import (
     CollectionAssistVision,
@@ -50,6 +44,8 @@ from claim_assist import (
 from navigation.controller import scroll_controller, swipe_controller
 from scheduling import PeriodicSchedule
 from tongs_vision import BugNetVision, TongsVision, extract_yellow_catch_candidates
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _paste_rgba(canvas: np.ndarray, rgba: np.ndarray, x: int, y: int) -> None:

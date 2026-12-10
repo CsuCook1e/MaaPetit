@@ -110,7 +110,7 @@ docs/
 仓库通过 `tests/test_docs_and_mcp.py` 在本地与 GitHub Actions CI 中对文档树执行自动化回归检查。每次修改文档后请运行：
 
 ```powershell
-python -m unittest tests/test_docs_and_mcp.py -v
+uv run --frozen pytest tests/test_docs_and_mcp.py -v
 ```
 
 测试会逐项校验：

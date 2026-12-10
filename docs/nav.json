@@ -221,7 +221,7 @@
           "file": "develop/testing-and-ci.md",
           "title": { "zh-cn": "测试、CI 与发布", "en-us": "Testing, CI & Release" },
           "description": {
-            "zh-cn": "unittest 套件、release.py check、GitHub Actions、增量补丁与镜像测速同步。",
+            "zh-cn": "pytest 套件、release.py check、GitHub Actions、增量补丁与镜像测速同步。",
             "en-us": "Unittest suite, release.py check, GitHub Actions workflows, delta patches, and mirror sync."
           }
         },

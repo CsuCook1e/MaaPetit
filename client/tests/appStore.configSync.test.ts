@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
   saved: [] as Array<{ dataPath: string; config: Record<string, unknown>; projectName: string }>,
+  saveImpl: null as
+    | ((dataPath: string, config: Record<string, unknown>, projectName: string) => Promise<boolean>)
+    | null,
+  credentialCalls: [] as Array<{ op: 'set' | 'delete'; kind: string; value?: string }>,
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -14,20 +18,45 @@ vi.mock('@/services/appearanceStorage', async () => {
 
 vi.mock('@/services/configService', () => ({
   saveConfig: async (dataPath: string, config: Record<string, unknown>, projectName: string) => {
+    if (h.saveImpl) {
+      return await h.saveImpl(dataPath, config, projectName);
+    }
     h.saved.push({ dataPath, config, projectName });
     return true;
   },
 }));
 
 vi.mock('@/services/credentialService', () => ({
-  setCredential: vi.fn(),
-  deleteCredential: vi.fn(),
+  setCredential: vi.fn(async (kind: string, value: string) => {
+    h.credentialCalls.push({ op: 'set', kind, value });
+    return {
+      storage: 'os' as const,
+      available: true,
+      cdkConfigured: kind === 'cdk',
+      cdkLast4: value.slice(-4),
+      githubPatConfigured: kind === 'githubPat',
+      credentialVersion: 3,
+      legacyPending: false,
+    };
+  }),
+  deleteCredential: vi.fn(async (kind: string) => {
+    h.credentialCalls.push({ op: 'delete', kind });
+    return {
+      storage: 'os' as const,
+      available: true,
+      cdkConfigured: false,
+      githubPatConfigured: false,
+      credentialVersion: 3,
+      legacyPending: false,
+    };
+  }),
   getCredentialStatus: vi.fn(),
 }));
 
 import { loadWebUILayout } from '../src/services/appearanceStorage';
 import {
   flushPendingConfig,
+  flushSaveConfigAsync,
   hasPendingConfigSave,
   useAppStore,
 } from '@/stores/appStore';
@@ -142,6 +171,8 @@ describe('multi-client config sync stability (WebUI + Desktop)', () => {
 
     useAppStore.setState(initialState, true);
     h.saved.length = 0;
+    h.saveImpl = null;
+    h.credentialCalls.length = 0;
 
     useAppStore.setState({
       projectInterface: TEST_INTERFACE,
@@ -316,5 +347,249 @@ describe('multi-client config sync stability (WebUI + Desktop)', () => {
 
     await vi.advanceTimersByTimeAsync(1000);
     expect(h.saved).toHaveLength(0);
+  });
+
+  it('serializes overlapping saves, coalesces edits during an in-flight write, and keeps hasPendingConfigSave true until settled', async () => {
+    setTauriEnv(true);
+    useAppStore.getState().importConfig(makeConfig({ lastActiveInstanceId: 'tab-1' }));
+    useAppStore.getState().setConfigPersistenceReady(true);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let releaseFirstSave!: () => void;
+    let firstSaveStarted!: () => void;
+    const firstSaveStartedPromise = new Promise<void>((res) => {
+      firstSaveStarted = res;
+    });
+    const firstSaveGate = new Promise<void>((res) => {
+      releaseFirstSave = res;
+    });
+
+    h.saveImpl = async (dataPath, config, projectName) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        if (h.saved.length === 0) {
+          firstSaveStarted();
+          await firstSaveGate;
+        }
+        h.saved.push({ dataPath, config, projectName });
+        return true;
+      } finally {
+        inFlight--;
+      }
+    };
+
+    // Edit 1 -> wait for 500ms debounce to start the first async save.
+    useAppStore.getState().setTheme('light');
+    await vi.advanceTimersByTimeAsync(500);
+    await firstSaveStartedPromise;
+
+    // While save 1 is in flight, hasPendingConfigSave must stay true so external sync won't clobber local state.
+    expect(hasPendingConfigSave()).toBe(true);
+
+    // Rapid edits while save 1 is still writing, then request an immediate async flush.
+    useAppStore.getState().setLanguage('en-US');
+    useAppStore.getState().setLanguage('ja-JP');
+
+    let flushDone = false;
+    const flushPromise = flushSaveConfigAsync().then(() => {
+      flushDone = true;
+    });
+
+    await Promise.resolve();
+    expect(flushDone).toBe(false);
+    expect(maxInFlight).toBe(1);
+
+    releaseFirstSave();
+    await flushPromise;
+
+    expect(flushDone).toBe(true);
+    expect(maxInFlight).toBe(1);
+    expect(hasPendingConfigSave()).toBe(false);
+    expect(h.saved).toHaveLength(2);
+    expect((h.saved[0].config.settings as Record<string, unknown>).theme).toBe('light');
+    expect((h.saved[1].config.settings as Record<string, unknown>).language).toBe('ja-JP');
+  });
+
+  it('waits for an already in-flight debounced save before flushSaveConfigAsync or credential updates proceed', async () => {
+    setTauriEnv(true);
+    useAppStore.getState().importConfig(makeConfig());
+    useAppStore.getState().setConfigPersistenceReady(true);
+
+    const events: string[] = [];
+    let releaseFirstSave!: () => void;
+    let firstSaveStarted!: () => void;
+    const firstSaveStartedPromise = new Promise<void>((res) => {
+      firstSaveStarted = res;
+    });
+    const firstSaveGate = new Promise<void>((res) => {
+      releaseFirstSave = res;
+    });
+
+    h.saveImpl = async (dataPath, config, projectName) => {
+      events.push('save:start');
+      if (h.saved.length === 0) {
+        firstSaveStarted();
+        await firstSaveGate;
+      }
+      h.saved.push({ dataPath, config, projectName });
+      events.push('save:done');
+      return true;
+    };
+
+    // Edit -> debounce fires, clearing saveTimeout while saveConfig is still in flight.
+    useAppStore.getState().setWebServerPort(18080);
+    await vi.advanceTimersByTimeAsync(500);
+    await firstSaveStartedPromise;
+
+    let asyncFlushResolved = false;
+    const asyncFlushPromise = flushSaveConfigAsync().then(() => {
+      asyncFlushResolved = true;
+      events.push('flush:done');
+    });
+
+    let credResolved = false;
+    const credPromise = useAppStore.getState().saveMirrorChyanCdk('MY_TEST_CDK_9999').then(() => {
+      credResolved = true;
+      events.push('cred:done');
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(asyncFlushResolved).toBe(false);
+    expect(credResolved).toBe(false);
+    expect(h.credentialCalls).toHaveLength(0);
+
+    releaseFirstSave();
+    await Promise.all([asyncFlushPromise, credPromise]);
+
+    expect(asyncFlushResolved).toBe(true);
+    expect(credResolved).toBe(true);
+    expect(h.credentialCalls).toHaveLength(1);
+    // The in-flight save must complete BEFORE flush resolves and BEFORE credential write completes.
+    expect(events.indexOf('save:done')).toBeLessThan(events.indexOf('flush:done'));
+    expect(events.indexOf('save:done')).toBeLessThan(events.indexOf('cred:done'));
+  });
+
+  it('does not advance the persisted baseline when saveConfig returns false, allowing a subsequent retry', async () => {
+    setTauriEnv(true);
+    useAppStore.getState().importConfig(makeConfig());
+    useAppStore.getState().setConfigPersistenceReady(true);
+
+    let attempt = 0;
+    h.saveImpl = async (dataPath, config, projectName) => {
+      attempt++;
+      if (attempt === 1) {
+        return false;
+      }
+      h.saved.push({ dataPath, config, projectName });
+      return true;
+    };
+
+    useAppStore.getState().setTheme('light');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(attempt).toBe(1);
+    expect(h.saved).toHaveLength(0);
+
+    await flushSaveConfigAsync();
+    expect(attempt).toBe(2);
+    expect(h.saved).toHaveLength(1);
+    expect((h.saved[0].config.settings as Record<string, unknown>).theme).toBe('light');
+  });
+
+  it('drains newer queued snapshots after an in-flight save returns false', async () => {
+    setTauriEnv(true);
+    useAppStore.getState().importConfig(makeConfig());
+    useAppStore.getState().setConfigPersistenceReady(true);
+
+    let attempt = 0;
+    let releaseFirstSave!: () => void;
+    let firstSaveStarted!: () => void;
+    const firstSaveStartedPromise = new Promise<void>((res) => {
+      firstSaveStarted = res;
+    });
+    const firstSaveGate = new Promise<void>((res) => {
+      releaseFirstSave = res;
+    });
+
+    h.saveImpl = async (dataPath, config, projectName) => {
+      attempt++;
+      if (attempt === 1) {
+        firstSaveStarted();
+        await firstSaveGate;
+        return false;
+      }
+      h.saved.push({ dataPath, config, projectName });
+      return true;
+    };
+
+    // Edit 1 starts saving and stays in flight.
+    useAppStore.getState().setTheme('light');
+    await vi.advanceTimersByTimeAsync(500);
+    await firstSaveStartedPromise;
+
+    // While save 1 is in flight, Edit 2 occurs and its debounce fires (consuming saveTimeout).
+    useAppStore.getState().setLanguage('en-US');
+    await vi.advanceTimersByTimeAsync(500);
+
+    // Save 1 fails; without any extra edits or manual flushes, the queue must still drain
+    // the newer queued snapshot instead of dropping it.
+    releaseFirstSave();
+    await vi.waitFor(() => {
+      expect(attempt).toBe(2);
+      expect(hasPendingConfigSave()).toBe(false);
+    });
+
+    expect(h.saved).toHaveLength(1);
+    expect((h.saved[0].config.settings as Record<string, unknown>).theme).toBe('light');
+    expect((h.saved[0].config.settings as Record<string, unknown>).language).toBe('en-US');
+  });
+
+  it('does not loop endlessly when a queued flush targets the exact same failed snapshot', async () => {
+    setTauriEnv(true);
+    useAppStore.getState().importConfig(makeConfig());
+    useAppStore.getState().setConfigPersistenceReady(true);
+
+    let attempt = 0;
+    let releaseFirstSave!: () => void;
+    let firstSaveStarted!: () => void;
+    const firstSaveStartedPromise = new Promise<void>((res) => {
+      firstSaveStarted = res;
+    });
+    const firstSaveGate = new Promise<void>((res) => {
+      releaseFirstSave = res;
+    });
+
+    h.saveImpl = async (dataPath, config, projectName) => {
+      attempt++;
+      if (attempt === 1) {
+        firstSaveStarted();
+        await firstSaveGate;
+        return false;
+      }
+      h.saved.push({ dataPath, config, projectName });
+      return true;
+    };
+
+    useAppStore.getState().setTheme('light');
+    await vi.advanceTimersByTimeAsync(500);
+    await firstSaveStartedPromise;
+
+    // Queue an immediate flush without changing state while save 1 is still in flight.
+    const flushPromise = flushSaveConfigAsync();
+    releaseFirstSave();
+    await flushPromise;
+
+    // Must not spin-retry the identical failed snapshot inside the same drain cycle.
+    expect(attempt).toBe(1);
+    expect(h.saved).toHaveLength(0);
+    expect(hasPendingConfigSave()).toBe(false);
+
+    // A later explicit flush can still retry because the persisted baseline did not advance.
+    await flushSaveConfigAsync();
+    expect(attempt).toBe(2);
+    expect(h.saved).toHaveLength(1);
+    expect((h.saved[0].config.settings as Record<string, unknown>).theme).toBe('light');
   });
 });

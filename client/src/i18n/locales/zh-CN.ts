@@ -834,7 +834,7 @@ export default {
     collapse: '折叠上方面板',
     scrollToLogs: '查看日志',
     freeOpenSourceNotice:
-      '【免费开源声明】MaaPetit 完全免费开源，官方从未在闲鱼/淘宝等任何平台售卖，如您是付费购买请立即申请退款并举报商家！官方仓库：https://github.com/architect9331/MaaPetit · 官方 QQ 群：1131051992 / 1139251633',
+      '【免费开源声明】MaaPetit 完全免费开源，官方从未在闲鱼/淘宝等任何平台售卖，如您是付费购买请立即申请退款并举报商家！官方仓库：https://github.com/architect9331/MaaPetit · 官方 QQ 群：1131051992 / 1139251633 / 1129074063',
     // 日志消息
     messages: {
       // 连接消息
@@ -907,7 +907,7 @@ export default {
     freeNoticeTitle: '免费开源防骗声明',
     freeNoticeBody:
       'MaaPetit 完全免费开源，官方从未在闲鱼、淘宝、拼多多等任何平台售卖，也不存在付费卡密或激活码。如果你是通过付费购买获得的本软件，请立即申请退款并举报商家！',
-    freeNoticeChannels: '官方 QQ 群：1131051992 / 1139251633 · 官方仓库：',
+    freeNoticeChannels: '官方 QQ 群：1131051992 / 1139251633 / 1129074063 · 官方仓库：',
     freeNoticeMirrorNote:
       '注：Mirror酱 仅为可选第三方高速下载通道，软件本体 100% 免费，与任何收费商家无关。',
   },
@@ -1537,7 +1537,7 @@ export default {
     freeNoticeBody:
       'MaaPetit 完全免费开源，官方从未在闲鱼、淘宝、拼多多等任何平台售卖，也不存在付费卡密或激活码。如果你是通过付费购买获得的本软件，请立即申请退款并举报商家！',
     freeNoticeChannels:
-      '官方仓库：https://github.com/architect9331/MaaPetit · 官方 QQ 群：1131051992 / 1139251633',
+      '官方仓库：https://github.com/architect9331/MaaPetit · 官方 QQ 群：1131051992 / 1139251633 / 1129074063',
     freeNoticeMirrorNote:
       '注：Mirror酱 仅为可选第三方高速下载通道，软件本体 100% 免费，与任何收费商家无关。',
     disclaimerBody:
@@ -1694,8 +1694,13 @@ export default {
     notifyDurationUnderMinute: '不足 1 分钟',
     notifySucceededList: '完成 {{count}} 个：{{tasks}}',
     notifyFailedItem: '未完成：{{task}}',
-    notifyScheduleStartFailedTitle: 'MaaPetit：定时任务未能启动',
-    notifyScheduleStartFailedContent: '配置「{{name}}」的定时策略「{{policy}}」（{{time}}）启动失败或被跳过，本次任务没有执行。',
+    notifyConflictItem: '状态冲突，结果待确认：{{task}}',
+    notifyConflictTitle: 'MaaPetit：{{count}} 个任务结果待确认',
+    notifyMixedTitle: 'MaaPetit：{{failed}} 个任务未完成，{{conflicts}} 个任务结果待确认',
+    notifyFailureGenericReason: '具体原因请查看本地运行日志。',
+    notifyUnnamedTask: '未命名任务',
+    notifyScheduleStartFailedTitle: 'MaaPetit：定时启动未完成',
+    notifyScheduleStartFailedContent: '配置「{{name}}」的定时策略「{{policy}}」（{{time}}）定时启动未完成，任务执行情况请在本地确认。',
     notifyFishingHeader: '— 钓鱼小结 —',
     notifyFishingStats: '本轮 {{sessions}} 场：抛竿 {{casts}} 次，渔获 {{catches}} 条，用时 {{duration}}',
     notifyFishingRare: '金品质 {{gold}} · 紫品质 {{purple}} · 金边 {{goldEdge}} · 新鱼种 {{newFish}} · 逃脱 {{escaped}} · 超时 {{timeouts}}',

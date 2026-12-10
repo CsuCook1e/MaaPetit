@@ -20,12 +20,12 @@ uv run --frozen python scripts/release.py check
 - Every fragment in `interface.json` `import` and every locale dictionary in `interface.json` `languages` exists on disk.
 - Every tracked `.json` file (excluding JSONC `tsconfig*.json`) parses cleanly, every `.py` file passes `compile()`, and no tracked source file reaches GitHub's `100 MiB` limit.
 
-### 2. Python Unit Test Suite (`unittest`)
+### 2. Python Unit Test Suite (`pytest`)
 
-Sync the locked Python environment with `uv` (automatically provisions CPython `3.12.10` and all pinned runtime + dev/test packages from `uv.lock`) and run the standard-library test runner:
+Sync the locked Python environment with `uv` (automatically provisions CPython `3.12.10` and all pinned runtime + dev/test packages from `uv.lock`) and run `pytest`:
 
 ```powershell
-uv run --frozen python -m unittest discover -s tests -p "test_*.py" -v
+uv run --frozen pytest
 ```
 
 Key test modules under `tests/`:
@@ -56,7 +56,7 @@ Pop-Location
 
 | Workflow File | Trigger | Runner(s) | Purpose |
 | --- | --- | --- | --- |
-| `ci.yml` | `push` & `pull_request` on `main` | `windows-2022`, `ubuntu-24.04` | Runs `python scripts/release.py check` + `unittest` (`python-checks`) and `pnpm install --frozen-lockfile` + `pnpm run build` (`client-checks`) |
+| `ci.yml` | `push` & `pull_request` on `main` | `windows-2022`, `ubuntu-24.04` | Runs `scripts/release.py check` + `pytest` (`python-checks`) and `pnpm install --frozen-lockfile` + `pnpm run build` (`client-checks`) |
 | `build-windows.yml` | `workflow_dispatch` on `main` | `ubuntu-24.04`, `windows-2022` | Finalizes `CHANGELOG.md` & versions (`prepare`), builds Windows x64 packages (`build`), creates tag/delta patches/GitHub Release (`publish`), and calls mirror sync (`mirrors`) |
 | `sync-update-mirrors.yml` | `workflow_call` or `workflow_dispatch` | `ubuntu-24.04` | Uploads full zip, `.patch.zip` files, checksums, and `releases.json` to SourceForge when `sourceforge_project` is configured |
 | `mirrorchyan_release.yml` | `workflow_dispatch` (triggered by `publish`) | `ubuntu-latest` | Uploads `MaaPetit-v*-win-x86_64.zip` to MirrorChyan (`rid: MaaPetit`) on `architect9331/MaaPetit` |

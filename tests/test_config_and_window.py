@@ -2,18 +2,15 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import unittest
 
-try:
-    from tests._support import ROOT, ensure_paths
-except ImportError:
-    from _support import ROOT, ensure_paths
-
-ensure_paths()
 import game_keys
 import publish_release
 import start_game
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestConfigAndWindowConsistency(unittest.TestCase):

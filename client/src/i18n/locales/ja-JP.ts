@@ -852,7 +852,7 @@ export default {
     collapse: '上部パネルを折りたたむ',
     scrollToLogs: 'ログを表示',
     freeOpenSourceNotice:
-      '【無料オープンソース宣言】MaaPetit は完全無料のオープンソースソフトであり、公式による販売は一切行っていません。有料で購入された場合は直ちに返金申請・通報を行ってください。公式リポジトリ：https://github.com/architect9331/MaaPetit · 公式 QQ グループ：1131051992 / 1139251633',
+      '【無料オープンソース宣言】MaaPetit は完全無料のオープンソースソフトであり、公式による販売は一切行っていません。有料で購入された場合は直ちに返金申請・通報を行ってください。公式リポジトリ：https://github.com/architect9331/MaaPetit · 公式 QQ グループ：1131051992 / 1139251633 / 1129074063',
     // ログメッセージ
     messages: {
       // 接続メッセージ
@@ -927,7 +927,7 @@ export default {
     freeNoticeTitle: '無料オープンソース・転売防止のお知らせ',
     freeNoticeBody:
       'MaaPetit は完全無料のオープンソースツールです。公式がフリマアプリや通販サイト等で有償販売したり、有料ライセンスキーを発行したりすることは一切ありません。有料で購入された場合は、直ちに返金申請および出品者の通報を行ってください。',
-    freeNoticeChannels: '公式 QQ グループ：1131051992 / 1139251633 · 公式リポジトリ：',
+    freeNoticeChannels: '公式 QQ グループ：1131051992 / 1139251633 / 1129074063 · 公式リポジトリ：',
     freeNoticeMirrorNote:
       '※ MirrorChyan は任意のサードパーティ高速ダウンロードミラーであり、ソフト本体は 100% 無料です。',
   },
@@ -1573,7 +1573,7 @@ export default {
     freeNoticeBody:
       'MaaPetit は完全無料のオープンソースツールです。公式がフリマアプリや通販サイト等で有償販売したり、有料ライセンスキーを発行したりすることは一切ありません。有料で購入された場合は、直ちに返金申請および出品者の通報を行ってください。',
     freeNoticeChannels:
-      '公式リポジトリ：https://github.com/architect9331/MaaPetit · 公式 QQ グループ：1131051992 / 1139251633',
+      '公式リポジトリ：https://github.com/architect9331/MaaPetit · 公式 QQ グループ：1131051992 / 1139251633 / 1129074063',
     freeNoticeMirrorNote:
       '※ MirrorChyan は任意のサードパーティ高速ダウンロードミラーであり、ソフト本体は 100% 無料です。',
     disclaimerBody: 'MaaPetit はゲーム開発元とは無関係の非公式オープンソースツールです。スクリーンショットと疑似入力のみを用いてプチプラネットを操作し、ゲームファイルの改変やメモリ読み書きは一切行いませんが、サードパーティツールの利用はゲーム規約に抵触する可能性があります。',
@@ -1721,8 +1721,13 @@ export default {
     notifyDurationUnderMinute: '1 分未満',
     notifySucceededList: '完了 {{count}} 件：{{tasks}}',
     notifyFailedItem: '未完了：{{task}}',
-    notifyScheduleStartFailedTitle: 'MaaPetit：スケジュール実行が開始できませんでした',
-    notifyScheduleStartFailedContent: 'プロファイル「{{name}}」のスケジュール「{{policy}}」（{{time}}）は開始に失敗したかスキップされ、今回のタスクは実行されませんでした。',
+    notifyConflictItem: '状態が競合しています。結果待ち：{{task}}',
+    notifyConflictTitle: 'MaaPetit：{{count}} 件のタスクは結果確認待ちです',
+    notifyMixedTitle: 'MaaPetit：{{failed}} 件未完了、{{conflicts}} 件は結果確認待ちです',
+    notifyFailureGenericReason: '詳細はローカルの実行ログを確認してください。',
+    notifyUnnamedTask: '名称未設定のタスク',
+    notifyScheduleStartFailedTitle: 'MaaPetit：スケジュール起動が完了しませんでした',
+    notifyScheduleStartFailedContent: 'プロファイル「{{name}}」のスケジュール「{{policy}}」（{{time}}）の起動が完了しませんでした。タスクの実行状況はこの端末で確認してください。',
     notifyFishingHeader: '— 釣りまとめ —',
     notifyFishingStats: '今回 {{sessions}} セッション：キャスト {{casts}} 回、釣果 {{catches}} 匹、所要 {{duration}}',
     notifyFishingRare: '金品質 {{gold}} · 紫品質 {{purple}} · 金縁 {{goldEdge}} · 新魚種 {{newFish}} · 逃走 {{escaped}} · タイムアウト {{timeouts}}',

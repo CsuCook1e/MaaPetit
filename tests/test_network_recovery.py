@@ -1,16 +1,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
-
-from _support import ROOT, ensure_runtime_stubs
-
-ensure_runtime_stubs()
 
 from daily.runtime import OCRHit
 from daily.ui import GameUI
@@ -29,6 +26,8 @@ from network_recovery import (
     load_network_reconnect_config,
     network_reconnect_override_from_mxu_config,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _synth_network_modal_frame(

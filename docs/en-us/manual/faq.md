@@ -69,5 +69,5 @@ Solutions for the most common startup, window capture, simulated input, HDR, fis
 
 1. Open **Settings -> Debug** and click **Export Logs** to bundle recent logs and UID-masked failure snapshots into a single `.zip` archive (capped at `24.5 MB`).
 2. Share the exported archive along with your game resolution, display profile (`16:9` or `16:10`), Windows HDR mode, and scene description in:
-   - **User QQ Groups**: `1131051992` (Group 1) or `1139251633` (Group 2)
+   - **User QQ Groups**: `1131051992` (Group 1) / `1139251633` (Group 2) / `1129074063` (Group 3)
    - **GitHub Issues**: [architect9331/MaaPetit/issues](https://github.com/architect9331/MaaPetit/issues)

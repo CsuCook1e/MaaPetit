@@ -9,15 +9,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-try:
-    from tests._support import ensure_runtime_stubs
-except ImportError:
-    from _support import ensure_runtime_stubs
-
-ensure_runtime_stubs()
-from action import coastal_fishing as cf_mod  # noqa: E402
-import coastal_ai as ai_mod  # noqa: E402
-import coastal_vision as cv_mod  # noqa: E402
+from action import coastal_fishing as cf_mod
+import coastal_ai as ai_mod
+import coastal_vision as cv_mod
 
 
 class _FakeNet:

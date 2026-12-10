@@ -73,7 +73,7 @@ Use standard GitHub Flavored Markdown constructs instead:
 Before committing documentation edits, run:
 
 ```powershell
-python -m unittest tests.test_docs_and_mcp -v
+uv run --frozen pytest tests/test_docs_and_mcp.py -v
 ```
 
 `tests/test_docs_and_mcp.py` verifies:

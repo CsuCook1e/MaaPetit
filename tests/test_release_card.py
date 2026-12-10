@@ -2,16 +2,12 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "scripts"
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
+import render_release_card as card
 
-import render_release_card as card  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 
 SAMPLE_CHANGELOG = """# 更新日志

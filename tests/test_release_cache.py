@@ -4,17 +4,14 @@ import io
 import json
 import os
 from pathlib import Path
-import sys
 import tarfile
 import tempfile
 import unittest
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "scripts") not in sys.path:
-    sys.path.insert(0, str(ROOT / "scripts"))
-
 import release
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseCacheTests(unittest.TestCase):

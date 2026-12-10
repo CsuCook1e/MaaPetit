@@ -14,13 +14,6 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
-try:
-    from tests._support import ensure_runtime_stubs
-except ImportError:
-    from _support import ensure_runtime_stubs
-
-ensure_runtime_stubs()
-
 import action.bazaar_bridge_fishing as bf_mod
 import action.coastal_fishing as cf_mod
 import action.fishing as f_mod

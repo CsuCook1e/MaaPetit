@@ -8,12 +8,6 @@ import unittest
 import cv2
 import numpy as np
 
-try:
-    from tests._support import ensure_paths
-except ImportError:
-    from _support import ensure_paths
-
-ensure_paths()
 from fishing_vision import (
     BLOCKING_DISMISS_POINT,
     FRIEND_SUMMARY_TITLE_ROI,

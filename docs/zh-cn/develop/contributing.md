@@ -38,7 +38,7 @@
 
 ```powershell
 uv run --frozen python scripts/release.py check
-uv run --frozen python -m unittest discover -s tests -p "test_*.py" -v
+uv run --frozen pytest
 ```
 
 若改动涉及 `client/src/` 前端代码，额外运行 `pnpm --dir client run build`；若涉及 `client/src-tauri/` Rust 代码，额外运行 `cargo check --manifest-path client/src-tauri/Cargo.toml --locked` 与 `cargo test`。为新增的复杂识别逻辑、过滤规则或状态机补充对应的 `tests/test_*.py` 离线单测能显著加快合入速度。

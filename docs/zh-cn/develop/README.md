@@ -30,7 +30,7 @@ MaaPetit/
 |   `-- skills/maapetit-setup/# 供用户复制到外部 AI 客户端的首次配置引导技能
 |-- build/                    # 运行时依赖锁、OCR 模型哈希锁与在线更新镜像配置
 |-- scripts/                  # PowerShell 构建入口、源码校验、增量补丁与发布同步脚本
-|-- tests/                    # Python 标准库 unittest 测试套件
+|-- tests/                    # Python pytest 单元测试套件
 |-- docs/                     # 双语文档树（zh-cn/、en-us/）、共享截图（images/）与 nav.json
 `-- licenses/                 # 上游开源组件许可证原文
 ```

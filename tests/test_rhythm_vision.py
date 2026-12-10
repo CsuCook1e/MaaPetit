@@ -7,11 +7,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
-from _support import ensure_runtime_stubs
-
-ensure_runtime_stubs()
-
-import rhythm_vision as rv  # noqa: E402
+import rhythm_vision as rv
 from game_view import DisplayProfile, require_game_frame
 
 

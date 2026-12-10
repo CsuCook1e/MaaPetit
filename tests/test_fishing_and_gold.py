@@ -8,22 +8,16 @@ from unittest.mock import patch
 
 import numpy as np
 
-try:
-    from tests._support import ensure_runtime_stubs
-except ImportError:
-    from _support import ensure_runtime_stubs
-
-ensure_runtime_stubs()
-from action import coastal_fishing as cf_mod  # noqa: E402
-import coastal_vision as cv_mod  # noqa: E402
-from coastal_vision import (  # noqa: E402
+from action import coastal_fishing as cf_mod
+import coastal_vision as cv_mod
+from coastal_vision import (
     CastReticle,
     FishShadow,
     normalize_fish_target_quality,
     select_fish_shadows,
 )
-import fishing_vision as fv_mod  # noqa: E402
-from game_keys import Binding  # noqa: E402
+import fishing_vision as fv_mod
+from game_keys import Binding
 
 
 def _fish(

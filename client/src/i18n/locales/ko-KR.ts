@@ -845,7 +845,7 @@ export default {
     collapse: '상단 패널 접기',
     scrollToLogs: '로그 보기',
     freeOpenSourceNotice:
-      '[무료 오픈소스 안내] MaaPetit은 100% 무료 오픈소스 도구이며 공식적으로 판매하지 않습니다. 유료로 구매하셨다면 즉시 환불을 신청하고 판매자를 신고하세요! 공식 저장소: https://github.com/architect9331/MaaPetit · 공식 QQ 그룹: 1131051992 / 1139251633',
+      '[무료 오픈소스 안내] MaaPetit은 100% 무료 오픈소스 도구이며 공식적으로 판매하지 않습니다. 유료로 구매하셨다면 즉시 환불을 신청하고 판매자를 신고하세요! 공식 저장소: https://github.com/architect9331/MaaPetit · 공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063',
     // 로그 메시지
     messages: {
       // 연결 메시지
@@ -919,7 +919,7 @@ export default {
     freeNoticeTitle: '무료 오픈소스 및 되팔이 주의 안내',
     freeNoticeBody:
       'MaaPetit은 100% 무료 오픈소스 도구이며, 개발자는 어떤 플랫폼에서도 유료로 판매하거나 유료 인증키를 발급하지 않습니다. 비용을 지불하고 구매하셨다면 즉시 환불을 신청하고 판매자를 신고해 주세요!',
-    freeNoticeChannels: '공식 QQ 그룹: 1131051992 / 1139251633 · 공식 저장소:',
+    freeNoticeChannels: '공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063 · 공식 저장소:',
     freeNoticeMirrorNote:
       '참고: MirrorChyan은 선택 사항인 제3자 고속 다운로드 미러일 뿐이며, 소프트웨어 본체는 완전히 무료입니다.',
   },
@@ -1559,7 +1559,7 @@ export default {
     freeNoticeBody:
       'MaaPetit은 100% 무료 오픈소스 도구이며, 개발자는 어떤 플랫폼에서도 유료로 판매하거나 유료 인증키를 발급하지 않습니다. 비용을 지불하고 구매하셨다면 즉시 환불을 신청하고 판매자를 신고해 주세요!',
     freeNoticeChannels:
-      '공식 저장소: https://github.com/architect9331/MaaPetit · 공식 QQ 그룹: 1131051992 / 1139251633',
+      '공식 저장소: https://github.com/architect9331/MaaPetit · 공식 QQ 그룹: 1131051992 / 1139251633 / 1129074063',
     freeNoticeMirrorNote:
       '참고: MirrorChyan은 선택 사항인 제3자 고속 다운로드 미러일 뿐이며, 소프트웨어 본체는 완전히 무료입니다.',
     disclaimerBody: 'MaaPetit은 비공식 오픈소스 도구로 게임 개발사와 무관합니다. 게임 파일을 수정하거나 메모리를 읽고 쓰지 않고 화면 캡처와 키보드·마우스 입력 시뮬레이션만으로 Petit Planet을 조작하지만, 서드파티 도구는 여전히 게임 약관에 위배될 수 있습니다. ',
@@ -1707,8 +1707,13 @@ export default {
     notifyDurationUnderMinute: '1분 미만',
     notifySucceededList: '완료 {{count}}개: {{tasks}}',
     notifyFailedItem: '미완료: {{task}}',
-    notifyScheduleStartFailedTitle: 'MaaPetit: 예약 실행이 시작되지 않음',
-    notifyScheduleStartFailedContent: '프로필 "{{name}}"의 예약 정책 "{{policy}}"({{time}})이(가) 시작에 실패했거나 건너뛰어 이번 작업이 실행되지 않았습니다.',
+    notifyConflictItem: '상태 충돌, 결과 확인 대기: {{task}}',
+    notifyConflictTitle: 'MaaPetit: {{count}}개 작업 결과 확인 대기 중',
+    notifyMixedTitle: 'MaaPetit: {{failed}}개 작업 미완료, {{conflicts}}개 결과 확인 대기 중',
+    notifyFailureGenericReason: '자세한 내용은 로컬 실행 로그를 확인하세요.',
+    notifyUnnamedTask: '이름 없는 작업',
+    notifyScheduleStartFailedTitle: 'MaaPetit: 예약 시작이 완료되지 않았습니다',
+    notifyScheduleStartFailedContent: '프로필 "{{name}}"의 예약 정책 "{{policy}}"({{time}}) 시작이 완료되지 않았습니다. 작업 실행 여부는 이 기기에서 확인하세요.',
     notifyFishingHeader: '— 낚시 요약 —',
     notifyFishingStats: '이번 실행 {{sessions}}세션: 캐스트 {{casts}}회, 어획 {{catches}}마리, 소요 {{duration}}',
     notifyFishingRare: '금 품질 {{gold}} · 보라 품질 {{purple}} · 금테 {{goldEdge}} · 새 어종 {{newFish}} · 도주 {{escaped}} · 시간 초과 {{timeouts}}',

@@ -6,13 +6,6 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-try:
-    from tests._support import ensure_runtime_stubs
-except ImportError:
-    from _support import ensure_runtime_stubs
-
-ensure_runtime_stubs()
-
 from action import close_game as cg_mod
 from action import start_game as sg_mod
 import fishing_vision as fv_mod

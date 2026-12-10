@@ -1,17 +1,10 @@
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-AGENT_DIR = ROOT / "agent"
-if str(AGENT_DIR) not in sys.path:
-    sys.path.insert(0, str(AGENT_DIR))
-
-import task_control  # noqa: E402
+import task_control
 
 
 class _CountingTasker:

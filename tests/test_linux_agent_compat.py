@@ -8,13 +8,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-try:
-    from tests._support import ROOT, ensure_runtime_stubs
-except ImportError:
-    from _support import ROOT, ensure_runtime_stubs
-
-ensure_runtime_stubs()
-
 import client_config
 import task_control as tc_mod
 from daily.runtime import Runtime
@@ -23,6 +16,8 @@ from navigation.controller import (
     is_linux_controller_info,
     relative_camera,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class _Job:

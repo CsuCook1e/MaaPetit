@@ -32,7 +32,7 @@ Run all applicable automated checks locally before opening your pull request:
 ```powershell
 # Always run manifest, hash, i18n, docs, and unit tests
 uv run --frozen python scripts/release.py check
-uv run --frozen python -m unittest discover -s tests -p "test_*.py" -v
+uv run --frozen pytest
 
 # Run when modifying client/src/
 cd client && pnpm install --frozen-lockfile && pnpm run build
@@ -63,5 +63,5 @@ By submitting a pull request, you agree to license your code contributions under
 ## Developer Community
 
 - **Developer & contributor QQ group**: `1136899996` (architecture discussion, vision model coordination, and PR reviews).
-- **Player feedback QQ groups**: Group 1 `1131051992`, Group 2 `1139251633`.
+- **Player feedback QQ groups**: Group 1 `1131051992`, Group 2 `1139251633`, Group 3 `1129074063`.
 - **Issue tracker**: [GitHub Issues](https://github.com/architect9331/MaaPetit/issues).

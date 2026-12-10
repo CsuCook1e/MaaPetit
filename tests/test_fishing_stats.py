@@ -13,16 +13,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-try:
-    from tests._support import ensure_runtime_stubs
-except ImportError:
-    from _support import ensure_runtime_stubs
-
-ensure_runtime_stubs()
-import fish_rarity as fr_mod  # noqa: E402
-import fishing_stats as fs_mod  # noqa: E402
-import fishing_vision as fv_mod  # noqa: E402
-import task_control as tc_mod  # noqa: E402
+import fish_rarity as fr_mod
+import fishing_stats as fs_mod
+import fishing_vision as fv_mod
+import task_control as tc_mod
 
 
 @dataclass

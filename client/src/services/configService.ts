@@ -29,6 +29,9 @@ export function consumeSelfSave(): boolean {
 // 配置文件子目录
 const CONFIG_DIR = 'config';
 const BACKUP_SUBDIR = 'config_backup';
+/** 同一目标配置路径的串行写入队列，防止并发保存互踩临时文件或旧快照反盖新配置 */
+const _saveQueues = new Map<string, Promise<unknown>>();
+let _tempSaveSeq = 0;
 /** 滚动备份最小间隔：距上一份备份不足 1 天则跳过本次备份 */
 const BACKUP_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
 /**
@@ -260,12 +263,33 @@ export async function loadConfig(basePath: string, projectName?: string): Promis
 }
 
 /**
- * 保存配置到文件
+ * 保存配置到文件（同一目标路径自动串行化，避免并发保存互踩临时文件或旧快照反盖新配置）
  * @param basePath 基础路径（exe 所在目录）
  * @param config 配置对象
  * @param projectName 项目名称（来自 interface.json 的 name 字段）
  */
-export async function saveConfig(
+export function saveConfig(
+  basePath: string,
+  config: MxuConfig,
+  projectName?: string,
+): Promise<boolean> {
+  const queueKey = isTauri()
+    ? `tauri:${getConfigPathSync(basePath, projectName)}`
+    : `web:${projectName ?? ''}`;
+  const prev = _saveQueues.get(queueKey) ?? Promise.resolve();
+  const current = prev
+    .catch(() => undefined)
+    .then(() => saveConfigInternal(basePath, config, projectName));
+  const settled = current.finally(() => {
+    if (_saveQueues.get(queueKey) === settled) {
+      _saveQueues.delete(queueKey);
+    }
+  });
+  _saveQueues.set(queueKey, settled);
+  return current;
+}
+
+async function saveConfigInternal(
   basePath: string,
   config: MxuConfig,
   projectName?: string,
@@ -332,12 +356,12 @@ export async function saveConfig(
     await rollingBackup(basePath, projectName);
 
     const content = JSON.stringify(config, null, 2);
-    // 原子写：先写到 .tmp，再 rename 覆盖正式文件。
+    // 原子写：先写到唯一临时文件，再 rename 覆盖正式文件。
     // 这样即使进程在写入中途被杀（典型场景：自动更新后 Tauri relaunch
     // 触发 beforeunload，writeTextFile 已经把目标文件截断为 0 字节但内容还没
     // 落盘），目标文件也只会停留在上一份完整内容，不会出现空 / 损坏的
     // mxu-{projectName}.json。
-    const tempPath = configPath + '.tmp';
+    const tempPath = `${configPath}.${Date.now()}-${++_tempSaveSeq}.tmp`;
     try {
       await writeTextFile(tempPath, content);
       await rename(tempPath, configPath);

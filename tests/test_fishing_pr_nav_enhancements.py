@@ -5,7 +5,6 @@ import ast
 from contextlib import ExitStack
 import inspect
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -13,11 +12,6 @@ from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
-
-ROOT = Path(__file__).resolve().parents[1]
-AGENT_DIR = ROOT / "agent"
-if str(AGENT_DIR) not in sys.path:
-    sys.path.insert(0, str(AGENT_DIR))
 
 from action import coastal_fishing as cf_mod
 import coastal_vision as cv_mod

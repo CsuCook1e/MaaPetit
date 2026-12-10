@@ -1,16 +1,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
 import cv2
 import numpy as np
-
-from _support import ROOT, ensure_runtime_stubs
-
-ensure_runtime_stubs()
 
 from daily.exploration import ARROW_ROI, DialogueDetector, Exploration, QUOTE_ROI
 from daily.runtime import Runtime
@@ -22,6 +19,8 @@ from game_view import (
     scale_bottom_anchored_roi,
 )
 from jump_vision import has_jump_prompt
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestDisplayProfiles(unittest.TestCase):

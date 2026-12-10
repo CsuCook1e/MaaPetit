@@ -6,13 +6,7 @@ import unittest
 
 import numpy as np
 
-try:
-    from tests._support import ensure_runtime_stubs
-except ImportError:
-    from _support import ensure_runtime_stubs
-
-ensure_runtime_stubs()
-from daily.exploration import (  # noqa: E402
+from daily.exploration import (
     DEFAULT_PICKUP_EXACT_LABELS,
     PICKUP_LABEL_HARVEST,
     PICKUP_LABEL_PICK,

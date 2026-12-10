@@ -7,9 +7,6 @@ import unittest
 import cv2
 import numpy as np
 
-from _support import ensure_paths
-
-ensure_paths()
 from fishing_vision import (
     BLOCKING_DISMISS_POINT,
     FRIENDSHIP_PROMPT_ROI,

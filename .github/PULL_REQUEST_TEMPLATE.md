@@ -36,7 +36,7 @@
 <!-- 如实勾选已执行的检查，未执行的请保持未勾选并在下方注明原因，切勿省略或伪造结果。/ Check only what you actually ran; list unexecuted checks honestly below. -->
 
 - [ ] `uv run --frozen python scripts/release.py check`（源码清单、依赖锁、客户端三端版本号、OCR 模型哈希与 JSON/语法校验）
-- [ ] `uv run --frozen python -m unittest discover -s tests -p "test_*.py" -v`（全量 Python 单元测试）
+- [ ] `uv run --frozen pytest`（全量 Python 单元测试）
 - [ ] `pnpm --dir client run build`（前端 `tsc` 类型检查 + `vite build`，改动 `client/src/` 时勾选）
 - [ ] `cargo check --manifest-path client/src-tauri/Cargo.toml --locked`（改动 `client/src-tauri/` 时勾选）
 - [ ] `cargo test --manifest-path client/src-tauri/Cargo.toml --lib --locked`（改动 `client/src-tauri/` 时勾选）

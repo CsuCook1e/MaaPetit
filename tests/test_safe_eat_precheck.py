@@ -2,18 +2,11 @@
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import numpy as np
-
-ROOT = Path(__file__).resolve().parents[1]
-AGENT_DIR = ROOT / "agent"
-if str(AGENT_DIR) not in sys.path:
-    sys.path.insert(0, str(AGENT_DIR))
 
 from action import bazaar_bridge_fishing as bf_mod
 from action import coastal_fishing as cf_mod

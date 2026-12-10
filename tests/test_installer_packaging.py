@@ -5,17 +5,16 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 import uuid
 from unittest import mock
 import zipfile
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
 import release
 import publish_release
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstallerPackagingTests(unittest.TestCase):
