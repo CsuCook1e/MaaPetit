@@ -41,6 +41,9 @@ POST_CLICK_POLL_INTERVAL_SEC = 0.10
 STAGE2_POLL_INTERVAL_SEC = 0.05
 POST_CLICK_MODAL_WAIT_SEC = 4.5
 POST_CLICK_RETRY_AFTER_SEC = 1.8
+POST_CLICK_INSUFFICIENT_CONFIRM_FRAMES = 2
+POST_CLICK_DISABLED_CONFIRM_FRAMES = 3
+POST_CLICK_DISABLED_CONFIRM_SEC = 0.80
 HQ_CONFIRM_RETRY_SEC = 0.50
 HQ_CONFIRM_MAX_ATTEMPTS = 2
 ROUND_CLEAR_TIMEOUT_SEC = 22.0
@@ -112,6 +115,7 @@ def run_auto_cook_loop(
     start_wait_sec: float = START_UI_WAIT_TIMEOUT_SEC,
     post_click_timeout_sec: float = POST_CLICK_MODAL_WAIT_SEC,
     retry_after_sec: float = POST_CLICK_RETRY_AFTER_SEC,
+    disabled_confirm_sec: float = POST_CLICK_DISABLED_CONFIRM_SEC,
     hq_confirm_retry_sec: float = HQ_CONFIRM_RETRY_SEC,
     round_clear_timeout_sec: float = ROUND_CLEAR_TIMEOUT_SEC,
 ) -> AutoCookResult:
@@ -229,6 +233,25 @@ def run_auto_cook_loop(
             stop_reason = "cooking_ui_closed"
             runtime.log(f"烹饪界面已关闭或离开（已完成 {rounds} 轮），自动做菜安全停止。")
             break
+        if not btn1.enabled and btn1.dimmed:
+            # Allow one brief settle retry in case the previous reward overlay is still fading out.
+            if double_check_sec > 0:
+                runtime.sleep(double_check_sec)
+                if runtime.stopped:
+                    break
+            frame1 = runtime.capture()
+            hq1_dim = vision.detect_high_quality_warning(frame1, allow_structural_fallback=False)
+            if hq1_dim is not None:
+                hq_cancels += 1
+                runtime.log("检测到高品质食材确认弹窗，正在点击「取消」并安全停机。")
+                _dismiss_hq_warning(runtime, vision, hq1_dim.cancel_point)
+                stop_reason = "hq_warning_modal"
+                break
+            btn1 = vision.detect_cook_button(frame1)
+            if btn1 is None:
+                stop_reason = "cooking_ui_closed"
+                runtime.log(f"烹饪界面已关闭或离开（已完成 {rounds} 轮），自动做菜安全停止。")
+                break
         if not btn1.enabled:
             stop_reason = "ingredients_exhausted"
             runtime.log(f"「开始烹饪」按钮当前不可用（材料已耗尽或未满足配方，共完成 {rounds} 轮），自动做菜安全停止。")
@@ -284,6 +307,8 @@ def run_auto_cook_loop(
         click_retries = 0
         hq_confirm_attempts = 0
         next_hq_confirm_at = 0.0
+        disabled_streak = 0
+        disabled_since: float | None = None
         left_main_screen = False
         seen_cook_overlay = False
         skip_ctrl = CookingSkipController(
@@ -305,6 +330,8 @@ def run_auto_cook_loop(
             # Priority 1: Always handle the high-quality confirmation popup before anything else.
             hq = vision.detect_high_quality_warning(frame, allow_structural_fallback=True)
             if hq is not None:
+                disabled_streak = 0
+                disabled_since = None
                 if not allow_hq_modal:
                     hq_cancels += 1
                     runtime.log(
@@ -356,6 +383,8 @@ def run_auto_cook_loop(
 
             # Stage 1 skip -> Stage 2 unconditional rapid Esc -> Stage 3 single-close reward.
             if btn is None:
+                disabled_streak = 0
+                disabled_since = None
                 left_main_screen = True
                 decision = skip_ctrl.step(
                     frame,
@@ -402,29 +431,50 @@ def run_auto_cook_loop(
             else:
                 # Still sitting on the main screen without leaving.
                 if not btn.enabled:
-                    stop_reason = "ingredients_exhausted"
-                    runtime.log(f"「开始烹饪」按钮变为不可用（已完成 {rounds} 轮），自动做菜安全停止。")
-                    aborted = True
-                    break
-                if now - click_started >= retry_after_sec:
-                    if click_retries < 1:
-                        # Re-verify slots are still within `max_quality` before retrying the click!
-                        recheck = vision.inspect_slots(frame, max_quality=tier)
-                        if not recheck.allowed:
-                            stop_reason = recheck.blocked_reason
-                            runtime.log(f"{_slot_block_message(recheck.blocked_reason, tier)}（已完成 {rounds} 轮）")
+                    if btn.dimmed:
+                        # Active yellow `开始烹饪` button darkened by a modal backdrop scrim
+                        # (e.g., HQ warning fading in/out) or cutscene transition fade.
+                        # Never abort as `ingredients_exhausted` while dimmed; let Priority 1
+                        # HQ detection or cutscene entry resolve within `post_click_timeout_sec`.
+                        disabled_streak = 0
+                        disabled_since = None
+                    else:
+                        disabled_streak += 1
+                        if disabled_since is None:
+                            disabled_since = now
+                        need_frames = (
+                            POST_CLICK_INSUFFICIENT_CONFIRM_FRAMES
+                            if btn.kind == "insufficient"
+                            else POST_CLICK_DISABLED_CONFIRM_FRAMES
+                        )
+                        need_sec = 0.0 if btn.kind == "insufficient" else max(0.0, disabled_confirm_sec)
+                        if disabled_streak >= need_frames and (now - disabled_since) >= need_sec:
+                            stop_reason = "ingredients_exhausted"
+                            runtime.log(f"「开始烹饪」按钮变为不可用（已完成 {rounds} 轮），自动做菜安全停止。")
                             aborted = True
                             break
-                        click_retries += 1
-                        click_started = now
-                        runtime.click(btn.click_point[0], btn.click_point[1], post_delay=0.18)
-                        continue
-                    stop_reason = "cook_start_no_response"
-                    runtime.log(
-                        f"点击「开始烹饪」后未进入烹饪（可能背包已满或配方不可制作，已完成 {rounds} 轮），自动做菜安全停止。"
-                    )
-                    aborted = True
-                    break
+                else:
+                    disabled_streak = 0
+                    disabled_since = None
+                    if now - click_started >= retry_after_sec:
+                        if click_retries < 1:
+                            # Re-verify slots are still within `max_quality` before retrying the click!
+                            recheck = vision.inspect_slots(frame, max_quality=tier)
+                            if not recheck.allowed:
+                                stop_reason = recheck.blocked_reason
+                                runtime.log(f"{_slot_block_message(recheck.blocked_reason, tier)}（已完成 {rounds} 轮）")
+                                aborted = True
+                                break
+                            click_retries += 1
+                            click_started = now
+                            runtime.click(btn.click_point[0], btn.click_point[1], post_delay=0.18)
+                            continue
+                        stop_reason = "cook_start_no_response"
+                        runtime.log(
+                            f"点击「开始烹饪」后未进入烹饪（可能背包已满或配方不可制作，已完成 {rounds} 轮），自动做菜安全停止。"
+                        )
+                        aborted = True
+                        break
 
             if now >= round_deadline:
                 stop_reason = "round_timeout"

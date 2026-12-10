@@ -89,6 +89,10 @@ SLOT_RARE_CONTAMINATION_MAX = 0.08
 
 COOK_START_CC_THRESHOLD = 0.72
 COOK_START_YELLOW_MIN_RATIO = 0.45
+COOK_START_YELLOW_MIN_SAT = 75
+COOK_START_DIMMED_MIN_SAT = 65
+COOK_START_DIMMED_MIN_VAL = 45
+COOK_START_BRIGHT_MIN_VAL = 190
 COOK_EXPLORE_CC_THRESHOLD = 0.72
 HQ_TITLE_CC_THRESHOLD = 0.72
 HQ_CANCEL_CC_THRESHOLD = 0.72
@@ -149,6 +153,17 @@ class CookStartButton:
     score: float
     yellow_ratio: float
     enabled: bool
+    kind: str = "start"  # "start" | "start_hq" | "insufficient"
+    dimmed_yellow_ratio: float = 0.0
+
+    @property
+    def dimmed(self) -> bool:
+        """True when an active yellow `开始烹饪` button is temporarily darkened by a modal scrim or fade."""
+        return (
+            self.kind != "insufficient"
+            and not self.enabled
+            and (self.yellow_ratio + self.dimmed_yellow_ratio) >= COOK_START_YELLOW_MIN_RATIO
+        )
 
 
 @dataclass(frozen=True)
@@ -538,7 +553,8 @@ class CookingVision:
         best_cc = -1.0
         best_loc = (0, 0)
         best_tpl: np.ndarray | None = None
-        for tpl in (self._start_btn_gray, self._start_btn_hq_gray):
+        best_kind = "start"
+        for tpl_kind, tpl in (("start", self._start_btn_gray), ("start_hq", self._start_btn_hq_gray)):
             if tpl is None:
                 continue
             cc, lx, ly = self._safe_match_max(crop_gray, tpl)
@@ -546,19 +562,23 @@ class CookingVision:
                 best_cc = cc
                 best_loc = (lx, ly)
                 best_tpl = tpl
+                best_kind = tpl_kind
 
         if best_tpl is not None and best_cc >= COOK_START_CC_THRESHOLD:
             lx, ly = best_loc
             th, tw = best_tpl.shape[:2]
             patch_bgr = crop_bgr[ly : ly + th, lx : lx + tw]
             hsv = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
-            yellow = (
-                (hsv[:, :, 0] >= 15)
-                & (hsv[:, :, 0] <= 32)
-                & (hsv[:, :, 1] >= 100)
-                & (hsv[:, :, 2] >= 190)
+            hue_ok = (hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 32)
+            yellow = hue_ok & (hsv[:, :, 1] >= COOK_START_YELLOW_MIN_SAT) & (hsv[:, :, 2] >= COOK_START_BRIGHT_MIN_VAL)
+            dimmed_yellow = (
+                hue_ok
+                & (hsv[:, :, 1] >= COOK_START_DIMMED_MIN_SAT)
+                & (hsv[:, :, 2] >= COOK_START_DIMMED_MIN_VAL)
+                & (hsv[:, :, 2] < COOK_START_BRIGHT_MIN_VAL)
             )
             yellow_ratio = float(yellow.mean())
+            dimmed_yellow_ratio = float(dimmed_yellow.mean())
             abs_x = rx + lx
             abs_y = ry + ly
             return CookStartButton(
@@ -567,6 +587,8 @@ class CookingVision:
                 score=best_cc,
                 yellow_ratio=yellow_ratio,
                 enabled=yellow_ratio >= COOK_START_YELLOW_MIN_RATIO,
+                kind=best_kind,
+                dimmed_yellow_ratio=dimmed_yellow_ratio,
             )
 
         if self._insufficient_btn_gray is not None:
@@ -583,6 +605,8 @@ class CookingVision:
                         score=ins_cc,
                         yellow_ratio=0.0,
                         enabled=False,
+                        kind="insufficient",
+                        dimmed_yellow_ratio=0.0,
                     )
         return None
 
