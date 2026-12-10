@@ -18,7 +18,11 @@ import {
   raritySortRank,
   type FishRarity,
 } from '@/utils/fishRarity';
-import { buildFishingStatsExportFilename } from '@/utils/fishingAccounts';
+import {
+  buildFishingStatsExportFilename,
+  resolveClearAccountTarget,
+  type FishingClearTarget,
+} from '@/utils/fishingAccounts';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Segmented } from './ui/FeaturePage';
 
@@ -343,7 +347,7 @@ export function FishingReportPanel({
   loading: boolean;
   error: string;
   onRefresh: () => void;
-  onClear: (accountKey: string, accountLabel?: string) => Promise<void>;
+  onClear: (target: FishingClearTarget) => Promise<void>;
   clearing: boolean;
   monthKey?: string;
   onMonthKeyChange?: (next: string) => void;
@@ -376,11 +380,7 @@ export function FishingReportPanel({
   const [fishFilter, setFishFilter] = useState<string>('all');
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
   const [hoverDay, setHoverDay] = useState<string | null>(null);
-  const [pendingClearTarget, setPendingClearTarget] = useState<{
-    key: string;
-    label: string | null;
-    scoped: boolean;
-  } | null>(null);
+  const [pendingClearTarget, setPendingClearTarget] = useState<FishingClearTarget | null>(null);
 
   const monthDays = useMemo(() => monthDaysList(monthKey), [monthKey]);
   const leadingEmptyCells = useMemo(() => {
@@ -544,23 +544,20 @@ export function FishingReportPanel({
   const activeHoverVal = dayMetricValue(daysMap[activeHoverDay], metric, fishFilter, knownFishRarity);
   const activeHoverRarity = dayRarityCounts(daysMap[activeHoverDay], knownFishRarity);
 
-  const currentAccountLabel = useMemo(
-    () => data?.accounts.find((acc) => acc.key === data.selected_key)?.label ?? null,
-    [data?.accounts, data?.selected_key],
+  const clearTarget = useMemo(
+    () => resolveClearAccountTarget(data, expectedAccountKey),
+    [data, expectedAccountKey],
   );
-  const isScopedAccount =
-    (data?.accounts.length ?? 0) > 1 || Boolean(data?.selected_key && data.selected_key !== 'default');
 
   const handleExportJson = () => {
-    if (!data?.stats) return;
-    if (expectedAccountKey && data.selected_key !== expectedAccountKey) return;
+    if (!data?.stats || !clearTarget) return;
     const blob = new Blob([JSON.stringify(data.stats, null, 2)], {
       type: 'application/json;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = buildFishingStatsExportFilename(data.selected_key, todayKey);
+    a.download = buildFishingStatsExportFilename(clearTarget.key, todayKey);
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -636,7 +633,7 @@ export function FishingReportPanel({
             <button
               type="button"
               onClick={handleExportJson}
-              disabled={!availableDayKeys.length}
+              disabled={loading || !availableDayKeys.length || !clearTarget}
               title="导出本地钓鱼统计 JSON"
               className="mp-btn mp-btn-sm"
             >
@@ -646,15 +643,9 @@ export function FishingReportPanel({
             <button
               type="button"
               onClick={() => {
-                if (!data) return;
-                if (expectedAccountKey && data.selected_key !== expectedAccountKey) return;
-                setPendingClearTarget({
-                  key: data.selected_key,
-                  label: currentAccountLabel,
-                  scoped: isScopedAccount,
-                });
+                if (clearTarget) setPendingClearTarget(clearTarget);
               }}
-              disabled={clearing || !availableDayKeys.length || (Boolean(expectedAccountKey) && data?.selected_key !== expectedAccountKey)}
+              disabled={clearing || loading || !availableDayKeys.length || !clearTarget}
               title="清空本地钓鱼统计"
               className="mp-btn mp-btn-sm mp-btn-ghost text-error"
             >
@@ -1334,7 +1325,7 @@ export function FishingReportPanel({
         open={pendingClearTarget !== null}
         title="清空本地钓鱼统计"
         message={
-          pendingClearTarget?.scoped && pendingClearTarget.label
+          pendingClearTarget?.isScoped && pendingClearTarget.label
             ? `确定要清空「${pendingClearTarget.label}」的本地钓鱼统计记录吗？不会影响其他账号的记录，此操作无法撤销，建议先点击「导出」备份。`
             : '确定要清空所有本地钓鱼统计记录吗？此操作无法撤销，建议先点击「导出」备份。'
         }
@@ -1345,7 +1336,7 @@ export function FishingReportPanel({
           const target = pendingClearTarget;
           setPendingClearTarget(null);
           if (target) {
-            void onClear(target.key, target.label ?? undefined);
+            void onClear(target);
           }
         }}
         onCancel={() => setPendingClearTarget(null)}

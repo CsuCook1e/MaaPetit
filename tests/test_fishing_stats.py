@@ -947,6 +947,51 @@ class FishingStatsMultiAccountUidTests(unittest.TestCase):
             self.assertEqual(doc_def["totals"]["total_catches"], 1)
             self.assertEqual(list(doc_def["totals"]["fish"].keys()), ["红衫鱼"])
 
+    def test_late_uid_bind_before_empty_cast_flush_and_short_circuit_after_bind(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        roi = fs_mod.compute_uid_ocr_roi(frame.shape)
+        ocr_calls = 0
+
+        class _CountingRuntime:
+            def __init__(self, responses):
+                self._responses = list(responses)
+
+            def capture(self):
+                return frame
+
+            def ocr(self, *, roi, frame=None):
+                nonlocal ocr_calls
+                ocr_calls += 1
+                del frame
+                return self._responses.pop(0) if self._responses else []
+
+        rt = _CountingRuntime([
+            [],  # Startup missed UID (e.g. popup/loading overlay)
+            [_FakeHit("UID: 123456789", (1120, 697, 130, 18), 0.99)],  # Available before first empty-cast flush
+        ])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracker = fs_mod.FishingSessionTracker("bazaar_bridge", root=root, min_flush_interval_s=0.0)
+            self.assertEqual(fs_mod.try_bind_tracker_account(tracker, rt, frame=frame), "default")
+            self.assertEqual(ocr_calls, 1)
+
+            # Empty casts (catches=0, casts=3) must bind UID BEFORE first flush locks `_flushed_once`.
+            self.assertEqual(fs_mod.try_bind_tracker_account(tracker, rt), "CN:123456789")
+            self.assertEqual(ocr_calls, 2)
+            tracker.sync(casts=3, catches=0, escaped=3)
+            self.assertTrue(tracker.flush(force=True))
+
+            # Once bound, repeated checks must short-circuit without invoking OCR again.
+            self.assertEqual(fs_mod.try_bind_tracker_account(tracker, rt), "CN:123456789")
+            self.assertEqual(ocr_calls, 2)
+            tracker.finish(status="completed")
+
+            self.assertFalse(fs_mod.stats_path(root, "default").exists())
+            doc = json.loads(fs_mod.stats_path(root, "CN:123456789").read_text(encoding="utf-8"))
+            self.assertEqual(doc["account_key"], "CN:123456789")
+            self.assertEqual(doc["totals"]["total_casts"], 3)
+
     def test_sync_and_finish_do_not_overwrite_new_catches_with_total_catches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
