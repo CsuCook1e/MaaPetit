@@ -47,7 +47,7 @@ from maapetit.agent.coastal_vision import (
 from maapetit.agent.daily.exploration import DialogueDetector
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.game_view import DisplayProfile
-from maapetit.agent.fishing_stats import FishingSessionTracker
+from maapetit.agent.fishing_stats import FishingSessionTracker, try_bind_tracker_account
 from maapetit.agent.network_recovery import NetworkReconnectGuard
 from maapetit.agent.fishing_stop import (
     FishingStopController,
@@ -257,7 +257,7 @@ class FishingAction(CustomAction):
             meta={"auto_aim": aim_enabled, "target_quality": target_quality},
             clock=active_clock(),
         )
-        stats_tracker.try_detect_account(runtime)
+        try_bind_tracker_account(stats_tracker, runtime)
         max_loop_guards = max_casts * 2 + 8
         loop_steps = 0
         post_eat_hunger_grace_until = -1e9
@@ -899,7 +899,8 @@ class FishingAction(CustomAction):
                         catch_rarity=catch_rarity,
                         catch_badge_bgr=catch_badge_bgr,
                     )
-                    stats_tracker.try_detect_account(
+                    try_bind_tracker_account(
+                        stats_tracker,
                         runtime,
                         frame=toast_catch_frames[0] if toast_catch_frames else dialogue_catch_frame,
                     )
@@ -944,7 +945,8 @@ class FishingAction(CustomAction):
                         name_tag = f"（{caught_name}）" if caught_name else ""
                         radiant_tag = "【焕彩】" if caught_radiant else ""
                         runtime.log(f"第 {idx} 竿成功收竿{name_tag}{radiant_tag}（红线控线 {red_pauses} 次）。", detail=True)
-                        stats_tracker.try_detect_account(
+                        try_bind_tracker_account(
+                            stats_tracker,
                             runtime,
                             frame=toast_catch_frames[0] if toast_catch_frames else None,
                         )

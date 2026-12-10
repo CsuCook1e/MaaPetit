@@ -906,3 +906,11 @@ class FishingSessionTracker:
         )
         ended_iso = datetime.now().astimezone().isoformat(timespec="seconds")
         return self.flush(force=True, status=status, stop_reason=stop_reason, ended_at=ended_iso)
+
+
+def try_bind_tracker_account(tracker, runtime, frame=None) -> str:
+    """Safely detect and bind UID on `tracker` while tolerating lightweight test stubs."""
+    fn = getattr(tracker, "try_detect_account", None)
+    if callable(fn):
+        return fn(runtime, frame=frame)
+    return str(getattr(tracker, "account_key", "default") or "default")

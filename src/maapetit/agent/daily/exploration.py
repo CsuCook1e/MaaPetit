@@ -2278,9 +2278,12 @@ class Exploration(Runtime):
                                 )
                                 detected_account_key = detect_account_key(self, frame=uid_probe_frame)
                                 if assist_fishing_tracker is not None and detected_account_key is not None:
-                                    if assist_fishing_tracker.account_key == "default":
-                                        assist_fishing_tracker.bind_account_key(detected_account_key)
-                                    if assist_fishing_tracker.account_key != detected_account_key:
+                                    current_key = str(getattr(assist_fishing_tracker, "account_key", "default") or "default")
+                                    if current_key == "default":
+                                        bind_fn = getattr(assist_fishing_tracker, "bind_account_key", None)
+                                        if callable(bind_fn) and bind_fn(detected_account_key):
+                                            current_key = detected_account_key
+                                    if current_key != detected_account_key:
                                         assist_fishing_tracker.finish(
                                             status="completed",
                                             stop_reason="切换账号",

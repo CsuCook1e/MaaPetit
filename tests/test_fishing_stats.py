@@ -872,8 +872,9 @@ class FishingStatsMultiAccountUidTests(unittest.TestCase):
         self.assertEqual(fs_mod.detect_account_key(rt_a, frame=frame), "CN:123456789")
         self.assertEqual(fs_mod.detect_account_key(rt_b), "CN:200000002")
         self.assertIsNone(fs_mod.detect_account_key(rt_none, frame=frame))
-        # Test stubs without `.ocr` fail safely to None without raising.
+        # Test stubs without `.ocr` or `.try_detect_account` fail safely without raising.
         self.assertIsNone(fs_mod.detect_account_key(SimpleNamespace(), frame=frame))
+        self.assertEqual(fs_mod.try_bind_tracker_account(SimpleNamespace(), rt_a, frame=frame), "default")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -63,7 +63,7 @@ from maapetit.agent.daily.exploration import DialogueDetector
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.game_view import DisplayProfile
 from maapetit.agent.network_recovery import NetworkReconnectGuard
-from maapetit.agent.fishing_stats import FishingSessionTracker
+from maapetit.agent.fishing_stats import FishingSessionTracker, try_bind_tracker_account
 from maapetit.agent.fishing_vision import (
     BAG_FULL_KEYWORDS,
     BiteHit,
@@ -1479,7 +1479,7 @@ class BazaarBridgeFishingAction(CustomAction):
                     if target.is_gold:
                         stats["gold_catches"] += 1
                 if stats_tracker is not None:
-                    stats_tracker.try_detect_account(runtime)
+                    try_bind_tracker_account(stats_tracker, runtime)
                     stats_tracker.note_catch_rarity(c_name, c_rarity)
                     if getattr(self, "_last_catch_radiant", False):
                         stats_tracker.note_catch_radiant(c_name)
@@ -1756,7 +1756,7 @@ class BazaarBridgeFishingAction(CustomAction):
 
         try:
             startup_frame = runtime.capture()
-            stats_tracker.try_detect_account(runtime, frame=startup_frame)
+            try_bind_tracker_account(stats_tracker, runtime, frame=startup_frame)
             startup_net = network_guard.check_and_recover(
                 runtime,
                 startup_frame,
