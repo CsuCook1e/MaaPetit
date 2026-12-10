@@ -141,6 +141,9 @@ class _FakeStatsTracker:
     def note_catch_radiant(self, *args, **kwargs) -> None:
         pass
 
+    def note_last_catch(self, *args, **kwargs) -> None:
+        pass
+
     def sync(self, *args, **kwargs) -> None:
         pass
 

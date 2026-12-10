@@ -17,6 +17,12 @@ import {
 
 /** 估算系数：参考图鉴基础/最高售价的 0.8 折算实际平均售价 */
 export const ESTIMATED_PRICE_FACTOR = 0.8;
+/** 《星布谷地》服务器时钟偏移（UTC+8），与 petitServerDayKey / daily.clock 保持一致 */
+const PETIT_SERVER_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function toServerDate(ms: number): Date {
+  return new Date(ms + PETIT_SERVER_OFFSET_MS);
+}
 
 const FISH_PRICE_MAP = (() => {
   const map = new Map<string, number>();
@@ -145,10 +151,10 @@ function formatDateBadge(dayKey: string): string {
     return `${dayKey} · 06:00起`;
   }
   const [y, m, d] = parts;
-  const dt = new Date(y, m - 1, d);
+  const dt = new Date(Date.UTC(y, m - 1, d));
   const mm = String(m).padStart(2, '0');
   const dd = String(d).padStart(2, '0');
-  const wk = WEEKDAY_ZH[dt.getDay()] ?? '';
+  const wk = WEEKDAY_ZH[dt.getUTCDay()] ?? '';
   return `${mm}-${dd} ${wk} · 06:00起`;
 }
 
@@ -222,26 +228,34 @@ function buildHourlyMapFromDay(dayDoc?: FishingDayDoc): Map<number, FishingHourl
     if (catches <= 0 && activeSecs <= 0) continue;
 
     if (endMs <= startMs + 1000) {
-      addBucket(new Date(startMs).getHours(), catches, activeSecs);
+      addBucket(toServerDate(startMs).getUTCHours(), catches, activeSecs);
       continue;
     }
 
     const segments: { hour: number; wallMs: number }[] = [];
     let cursor = startMs;
     while (cursor < endMs && segments.length < 25) {
-      const dt = new Date(cursor);
-      const nextHourDt = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate(), dt.getHours() + 1, 0, 0, 0);
-      const segEnd = Math.min(endMs, nextHourDt.getTime());
+      const dt = toServerDate(cursor);
+      const nextHourServerMs = Date.UTC(
+        dt.getUTCFullYear(),
+        dt.getUTCMonth(),
+        dt.getUTCDate(),
+        dt.getUTCHours() + 1,
+        0,
+        0,
+        0,
+      );
+      const segEnd = Math.min(endMs, nextHourServerMs - PETIT_SERVER_OFFSET_MS);
       const wallMs = Math.max(0, segEnd - cursor);
       if (wallMs > 0) {
-        segments.push({ hour: dt.getHours(), wallMs });
+        segments.push({ hour: dt.getUTCHours(), wallMs });
       }
       cursor = segEnd;
     }
 
     const totalWall = segments.reduce((sum, s) => sum + s.wallMs, 0);
     if (totalWall <= 0) {
-      addBucket(new Date(startMs).getHours(), catches, activeSecs);
+      addBucket(toServerDate(startMs).getUTCHours(), catches, activeSecs);
       continue;
     }
 
@@ -267,8 +281,8 @@ function formatClockTime(iso: string): string {
     const match = iso.match(/(\d{2}:\d{2}:\d{2})/);
     return match ? match[1] : '';
   }
-  const dt = new Date(ms);
-  return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}:${String(dt.getSeconds()).padStart(2, '0')}`;
+  const dt = toServerDate(ms);
+  return `${String(dt.getUTCHours()).padStart(2, '0')}:${String(dt.getUTCMinutes()).padStart(2, '0')}:${String(dt.getUTCSeconds()).padStart(2, '0')}`;
 }
 
 function resolveLastCatch(dayDoc?: FishingDayDoc): OverlayLastCatchInfo | null {
@@ -433,8 +447,8 @@ export function buildFishingOverlayViewModel(
   const radiantCount = Math.max(0, summary?.radiant_catches ?? 0);
   const normalCount = Math.max(0, totalCatches - goldCount - purpleCount);
 
-  // 分小时统计（游戏日 06:00 起）
-  const curHourNum = now.getHours();
+  // 分小时统计（游戏日 06:00 起，按服务器 UTC+8 划分）
+  const curHourNum = toServerDate(now.getTime()).getUTCHours();
   const prevHourNum = (curHourNum + 23) % 24;
   const hourlyMap = buildHourlyMapFromDay(dayDoc);
 

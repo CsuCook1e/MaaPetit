@@ -838,21 +838,19 @@ class FishingStatsPauseClockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with patch.object(fs_mod.FishingSessionTracker, "_now_dt", lambda _self: current_dt[0]):
-                with patch.object(fs_mod, "datetime") as mock_dt:
-                    mock_dt.now.side_effect = lambda: current_dt[0]
-                    tracker = fs_mod.FishingSessionTracker(
-                        "coastal", root=root, min_flush_interval_s=0.0, clock=clock.monotonic,
-                    )
-                    # 10 minutes active in 10:00 hour -> 10:50..11:00, plus 5 minutes in 11:00 -> 11:05
-                    clock.now = 700.0
-                    current_dt[0] = datetime(2026, 12, 10, 11, 0, 0, tzinfo=tz)
-                    tracker.record_catch("黄脚立", casts=10)
+                tracker = fs_mod.FishingSessionTracker(
+                    "coastal", root=root, min_flush_interval_s=0.0, clock=clock.monotonic,
+                )
+                # 10 minutes active in 10:00 hour -> 10:50..11:00, plus 5 minutes in 11:00 -> 11:05
+                clock.now = 700.0
+                current_dt[0] = datetime(2026, 12, 10, 11, 0, 0, tzinfo=tz)
+                tracker.record_catch("黄脚立", casts=10)
 
-                    clock.now = 1000.0
-                    current_dt[0] = datetime(2026, 12, 10, 11, 5, 0, tzinfo=tz)
-                    tracker.note_last_catch("彩虹仙女龙鱼", rarity="gold", is_radiant=True, cast_no=11)
-                    tracker.sync(casts=11, catches=2, fish={"黄脚立": 1, "彩虹仙女龙鱼": 1})
-                    tracker.flush(force=True)
+                clock.now = 1000.0
+                current_dt[0] = datetime(2026, 12, 10, 11, 5, 0, tzinfo=tz)
+                tracker.note_last_catch("彩虹仙女龙鱼", rarity="gold", is_radiant=True, cast_no=11)
+                tracker.sync(casts=11, catches=2, fish={"黄脚立": 1, "彩虹仙女龙鱼": 1})
+                tracker.flush(force=True)
 
             doc = json.loads(fs_mod.stats_path(root).read_text(encoding="utf-8"))
             day_doc = doc["days"]["2026-12-10"]

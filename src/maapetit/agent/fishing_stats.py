@@ -24,7 +24,7 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from maapetit.agent.daily.clock import server_day_key
+from maapetit.agent.daily.clock import server_day_key, server_now
 from maapetit.agent.file_io import read_json, write_json
 from maapetit.agent.fish_rarity import RARE_TIERS, resolve_fish_rarity
 from maapetit.paths import app_root
@@ -670,7 +670,7 @@ class FishingSessionTracker:
         # The resident assist and ad-hoc callers keep the plain monotonic clock.
         self._clock = clock if clock is not None else time.monotonic
 
-        now_dt = datetime.now().astimezone()
+        now_dt = server_now(self._now_dt())
         self.day_key = server_day_key(now_dt)
         self.started_at = now_dt.isoformat(timespec="seconds")
         self.session_id = f"{self.mode}-{uuid4().hex[:10]}"
@@ -700,10 +700,10 @@ class FishingSessionTracker:
         self.last_catch: dict | None = None
 
     def _now_dt(self) -> datetime:
-        return datetime.now().astimezone()
+        return server_now()
 
     def _advance_hourly_time(self, now_dt: datetime | None = None) -> datetime:
-        cur_dt = now_dt or self._now_dt()
+        cur_dt = server_now(now_dt if now_dt is not None else self._now_dt())
         cur_clock = self._clock()
         delta_active = max(0.0, cur_clock - self._last_hourly_clock)
         prev_dt = self._last_hourly_dt
