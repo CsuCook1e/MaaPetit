@@ -21,7 +21,11 @@ import {
   raritySortRank,
   type FishRarity,
 } from '@/utils/fishRarity';
-import { buildFishingStatsExportFilename } from '@/utils/fishingAccounts';
+import {
+  buildFishingStatsExportFilename,
+  resolveClearAccountTarget,
+  type FishingClearTarget,
+} from '@/utils/fishingAccounts';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Card, Segmented, Stat } from './ui/FeaturePage';
 
@@ -307,6 +311,7 @@ function dayMetricValue(
 
 export function FishingReportPanel({
   data,
+  selectedAccountKey,
   loading,
   error,
   onRefresh,
@@ -314,10 +319,11 @@ export function FishingReportPanel({
   clearing,
 }: {
   data: FishingStatsResponse | null;
+  selectedAccountKey?: string | null;
   loading: boolean;
   error: string;
   onRefresh: () => void;
-  onClear: () => Promise<void>;
+  onClear: (target: FishingClearTarget) => Promise<void>;
   clearing: boolean;
 }) {
   const todayKey = petitServerDayKey();
@@ -330,7 +336,7 @@ export function FishingReportPanel({
   const [fishFilter, setFishFilter] = useState<string>('all');
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
   const [hoverDay, setHoverDay] = useState<string | null>(null);
-  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [pendingClearTarget, setPendingClearTarget] = useState<FishingClearTarget | null>(null);
 
   const monthDays = useMemo(() => monthDaysList(monthKey), [monthKey]);
   const leadingEmptyCells = useMemo(() => {
@@ -494,15 +500,16 @@ export function FishingReportPanel({
   const activeHoverVal = dayMetricValue(daysMap[activeHoverDay], metric, fishFilter, knownFishRarity);
   const activeHoverRarity = dayRarityCounts(daysMap[activeHoverDay], knownFishRarity);
 
-  const currentAccountLabel = useMemo(
-    () => data?.accounts.find((acc) => acc.key === data.selected_key)?.label ?? null,
-    [data?.accounts, data?.selected_key],
+  const clearTarget = useMemo(
+    () => resolveClearAccountTarget(data, selectedAccountKey),
+    [data, selectedAccountKey],
   );
-  const isScopedAccount =
-    (data?.accounts.length ?? 0) > 1 || Boolean(data?.selected_key && data.selected_key !== 'default');
+  const isAccountMismatched = Boolean(
+    selectedAccountKey && data?.selected_key && selectedAccountKey !== data.selected_key,
+  );
 
   const handleExportJson = () => {
-    if (!data?.stats) return;
+    if (!data?.stats || isAccountMismatched) return;
     const blob = new Blob([JSON.stringify(data.stats, null, 2)], {
       type: 'application/json;charset=utf-8',
     });
@@ -574,7 +581,7 @@ export function FishingReportPanel({
           <button
             type="button"
             onClick={handleExportJson}
-            disabled={!availableDayKeys.length}
+            disabled={loading || isAccountMismatched || !availableDayKeys.length}
             title="导出本地钓鱼统计 JSON"
             className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-primary px-2.5 py-1.5 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-40"
           >
@@ -583,8 +590,10 @@ export function FishingReportPanel({
           </button>
           <button
             type="button"
-            onClick={() => setClearConfirmOpen(true)}
-            disabled={clearing || !availableDayKeys.length}
+            onClick={() => {
+              if (clearTarget) setPendingClearTarget(clearTarget);
+            }}
+            disabled={clearing || loading || !clearTarget || !availableDayKeys.length}
             title="清空本地钓鱼统计"
             className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-primary px-2.5 py-1.5 text-xs text-text-secondary hover:border-error/40 hover:text-error disabled:opacity-40"
           >
@@ -1249,20 +1258,23 @@ export function FishingReportPanel({
       </Card>
 
       <ConfirmDialog
-        open={clearConfirmOpen}
+        open={pendingClearTarget !== null}
         title="清空本地钓鱼统计"
         message={
-          isScopedAccount && currentAccountLabel
-            ? `确定要清空「${currentAccountLabel}」的本地钓鱼统计记录吗？不会影响其他账号的记录，此操作无法撤销，建议先点击「导出」备份。`
+          pendingClearTarget?.isScoped && pendingClearTarget.label
+            ? `确定要清空「${pendingClearTarget.label}」的本地钓鱼统计记录吗？不会影响其他账号的记录，此操作无法撤销，建议先点击「导出」备份。`
             : '确定要清空所有本地钓鱼统计记录吗？此操作无法撤销，建议先点击「导出」备份。'
         }
         confirmText="确认清空"
         cancelText="取消"
         onConfirm={() => {
-          setClearConfirmOpen(false);
-          void onClear();
+          const target = pendingClearTarget;
+          setPendingClearTarget(null);
+          if (target) {
+            void onClear(target);
+          }
         }}
-        onCancel={() => setClearConfirmOpen(false)}
+        onCancel={() => setPendingClearTarget(null)}
       />
     </div>
   );

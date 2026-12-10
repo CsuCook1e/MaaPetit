@@ -42,6 +42,7 @@ import {
   formatFishingAccountOption,
   resolvePreferredAccountKey,
   sortFishingAccounts,
+  type FishingClearTarget,
 } from '@/utils/fishingAccounts';
 import { Segmented } from './ui/FeaturePage';
 
@@ -65,6 +66,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const [data, setData] = useState<FishingStatsResponse | null>(null);
   const [selectedAccountKey, setSelectedAccountKey] = useState<string | null>(null);
   const selectedAccountKeyRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState('');
@@ -80,11 +82,13 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
 
   const loadStats = useCallback(
     async (silent = false, targetAccountKey?: string | null) => {
+      const seq = ++loadSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const requestedKey =
           targetAccountKey !== undefined ? targetAccountKey : selectedAccountKeyRef.current;
         let res = await fetchStatsByKey(requestedKey);
+        if (seq !== loadSeqRef.current) return;
         const preferredKey = resolvePreferredAccountKey(
           res.accounts ?? [],
           requestedKey,
@@ -92,15 +96,17 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
         );
         if (preferredKey !== res.selected_key) {
           res = await fetchStatsByKey(preferredKey);
+          if (seq !== loadSeqRef.current) return;
         }
         selectedAccountKeyRef.current = res.selected_key;
         setSelectedAccountKey(res.selected_key);
         setData(res);
         setError('');
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setError(String(err));
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && seq === loadSeqRef.current) setLoading(false);
       }
     },
     [fetchStatsByKey],
@@ -115,25 +121,25 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     [loadStats],
   );
 
-  const handleClear = useCallback(async () => {
+  const handleClear = useCallback(async (target: FishingClearTarget) => {
+    const seq = ++loadSeqRef.current;
     setClearing(true);
     try {
-      const activeKey = selectedAccountKeyRef.current ?? data?.selected_key ?? null;
-      const activeLabel = data?.accounts.find((acc) => acc.key === activeKey)?.label;
-      const hasMultipleAccounts = (data?.accounts.length ?? 0) > 1;
       const res = isTauri()
-        ? await invoke<FishingStatsResponse>('clear_fishing_stats', { accountKey: activeKey })
+        ? await invoke<FishingStatsResponse>('clear_fishing_stats', { accountKey: target.key })
         : await apiPost<FishingStatsResponse>(
-            buildFishingStatsApiPath('/fishing-stats/clear', activeKey),
+            buildFishingStatsApiPath('/fishing-stats/clear', target.key),
             {},
           );
-      selectedAccountKeyRef.current = res.selected_key;
-      setSelectedAccountKey(res.selected_key);
-      setData(res);
-      setError('');
+      if (seq === loadSeqRef.current) {
+        selectedAccountKeyRef.current = res.selected_key;
+        setSelectedAccountKey(res.selected_key);
+        setData(res);
+        setError('');
+      }
       toast.success(
-        activeLabel && (hasMultipleAccounts || activeKey !== 'default')
-          ? `已清空「${activeLabel}」的本地钓鱼统计`
+        target.label && target.isScoped
+          ? `已清空「${target.label}」的本地钓鱼统计`
           : '已清空本地钓鱼统计',
       );
     } catch (err) {
@@ -141,7 +147,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     } finally {
       setClearing(false);
     }
-  }, [data?.accounts, data?.selected_key]);
+  }, []);
 
   useEffect(() => {
     void loadStats();
@@ -380,6 +386,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
             <FishingReportPanel
               key={activeAccountKey}
               data={data}
+              selectedAccountKey={selectedAccountKey}
               loading={loading}
               error={error}
               onRefresh={() => void loadStats()}

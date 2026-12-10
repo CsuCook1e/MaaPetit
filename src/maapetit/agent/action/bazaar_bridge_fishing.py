@@ -1770,6 +1770,8 @@ class BazaarBridgeFishingAction(CustomAction):
                 return False
             if startup_net.status == "stopped" or runtime.stopped:
                 return False
+            if startup_net.recovered:
+                try_bind_tracker_account(stats_tracker, runtime)
 
             if not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
                 return False
@@ -1893,6 +1895,7 @@ class BazaarBridgeFishingAction(CustomAction):
                     if status == "avoided":
                         avoided_spots += 1
                     if c_add > 0 or cast_add > 0:
+                        try_bind_tracker_account(stats_tracker, runtime)
                         stats_tracker.sync(
                             casts=casts,
                             catches=catches,
@@ -1986,6 +1989,8 @@ class BazaarBridgeFishingAction(CustomAction):
             casts = max(casts, int(spot_stats["casts"]))
             catches = max(catches, int(spot_stats["catches"]))
             eats = max(eats, int(spot_stats["eats"]))
+            if (casts > 0 or catches > 0) and not runtime.stopped:
+                try_bind_tracker_account(stats_tracker, runtime)
             stats_tracker.finish(
                 status=(
                     "stopped"
