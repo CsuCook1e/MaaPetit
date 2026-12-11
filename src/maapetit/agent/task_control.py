@@ -222,17 +222,23 @@ class ForegroundSession:
     def register(self, inputs: _Releasable) -> None:
         self._inputs.add(inputs)
 
+    def _require_context(self):
+        context = self.context
+        if context is None:
+            raise RuntimeError("ForegroundSession has no bound context outside an active node scope.")
+        return context
+
     @property
     def controller(self):
         # Repeated Tasker.controller queries replace the Agent's native proxy,
         # invalidating controllers already held by Runtime/input adapters.
         # All nested callbacks must use one proxy for the active root scope.
         if self._controller is None:
-            self._controller = self.context.tasker.controller
+            self._controller = self._require_context().tasker.controller
         return self._controller
 
     def notify(self, message: str) -> None:
-        self.context.run_task("MaaPetit_Daily_Message", {
+        self._require_context().run_task("MaaPetit_Daily_Message", {
             "MaaPetit_Daily_Message": {"focus": {"Node.Action.Starting": message}}})
 
     def begin_pause(self) -> float | None:
@@ -369,7 +375,9 @@ class ForegroundSession:
                 traceback.print_exc()
             finally:
                 try:
-                    self.context.tasker.post_stop()
+                    context = self.context
+                    if context is not None:
+                        context.tasker.post_stop()
                 except Exception:
                     traceback.print_exc()
             raise TaskStopped(message) from error
@@ -416,7 +424,9 @@ class ForegroundSession:
                 traceback.print_exc()
             finally:
                 try:
-                    self.context.tasker.post_stop()
+                    context = self.context
+                    if context is not None:
+                        context.tasker.post_stop()
                 except Exception:
                     traceback.print_exc()
         raise GameWindowClosed("连接的游戏窗口已经关闭，请重新连接。")
@@ -446,7 +456,7 @@ class ForegroundSession:
         ):
             count("control.stop_reused")
             return cache.stopping
-        stopping = bool(self.context.tasker.stopping)
+        stopping = bool(self._require_context().tasker.stopping)
         # Timestamp after the IPC response so slow queries do not immediately repeat.
         self._stop_cache = _StopCache(checked_at=wall_time.monotonic(), stopping=stopping)
         count("control.stop_queries")
