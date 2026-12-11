@@ -169,7 +169,7 @@ MaaPetit 在 `interface.json` 中声明 1 个 Windows 控制器与 2 个 Linux �
 | --- | --- | --- | --- |
 | `game_keys` | 游戏键位与对话辅助 | `true` | `GameKey_Skip`, `AssistDialogueChoice`, `AssistDialogueChoiceSkipNpc`, `AssistDialogueChoiceBlacklist` |
 | `runtime_behavior` | 运行行为 | `true` | `FocusLostBehavior`, `GameDisplayProfile` |
-| `pickup_assist` | 自动拾取过滤 | `false` | `AssistPickupAllowPick`, `AssistPickupAllowHarvest`, `AssistPickupAllowSnowball`, `AssistPickupWhitelist`, `AssistPickupBlacklist` |
+| `pickup_assist` | 自动拾取过滤 | `false` | `AssistPickupAllowPick`, `AssistPickupAllowHarvest`, `AssistPickupAllowSnowball`, `AssistPickupAllowOpen`, `AssistPickupWhitelist`, `AssistPickupBlacklist` |
 
 ### 全量选项参考表（共 64 项）
 
@@ -246,6 +246,7 @@ MaaPetit 在 `interface.json` 中声明 1 个 Windows 控制器与 2 个 Linux �
 | `AssistPickupAllowPick` | 常规拾取（[F] 拾取） | `switch` | `"Yes"` | `Yes`, `No` |
 | `AssistPickupAllowHarvest` | 成熟作物采摘（[F] 采摘） | `switch` | `"No"` | `Yes`, `No` |
 | `AssistPickupAllowSnowball` | 雪球拾取（[F] 拾取雪球） | `switch` | `"No"` | `Yes`, `No` |
+| `AssistPickupAllowOpen` | 宝箱打开（[F] 打开） | `switch` | `"No"` | `Yes`, `No` |
 | `AssistPickupWhitelist` | 自动拾取补充触发词（白名单） | `input` | `""` | 字段 `keywords` |
 | `AssistPickupBlacklist` | 自动拾取排除关键词（黑名单） | `input` | `""` | 字段 `keywords` |
 

@@ -193,6 +193,7 @@ Cases on `select` and `switch` options can declare nested `option: ["ChildOption
 | `AssistPickupAllowPick` | `tasks/Exploration.json` (`pickup_assist`) | `switch` | `Yes`, `No` | `"Yes"` | `MaaPetit_Assist_PickupFilter` |
 | `AssistPickupAllowHarvest` | `tasks/Exploration.json` (`pickup_assist`) | `switch` | `Yes`, `No` | `"No"` | `MaaPetit_Assist_PickupFilter` |
 | `AssistPickupAllowSnowball` | `tasks/Exploration.json` (`pickup_assist`) | `switch` | `Yes`, `No` | `"No"` | `MaaPetit_Assist_PickupFilter` |
+| `AssistPickupAllowOpen` | `tasks/Exploration.json` (`pickup_assist`) | `switch` | `Yes`, `No` | `"No"` | `MaaPetit_Assist_PickupFilter` |
 | `AssistPickupWhitelist` | `tasks/Exploration.json` (`pickup_assist`) | `input` | `keywords` (string) | `""` | `MaaPetit_Assist_PickupFilter` |
 | `AssistPickupBlacklist` | `tasks/Exploration.json` (`pickup_assist`) | `input` | `keywords` (string) | `""` | `MaaPetit_Assist_PickupFilter` |
 

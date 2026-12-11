@@ -34,6 +34,7 @@
       "allow_pick": true,
       "allow_harvest": false,
       "allow_snowball": false,
+      "allow_open": false,
       "blacklist": "",
       "whitelist": ""
     }

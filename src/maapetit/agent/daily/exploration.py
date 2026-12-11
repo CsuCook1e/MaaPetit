@@ -68,6 +68,7 @@ PICKUP_TEXT_SQ_THRESHOLD = 0.88
 PICKUP_LABEL_PICK = "拾取"
 PICKUP_LABEL_HARVEST = "采摘"
 PICKUP_LABEL_SNOWBALL = "拾取雪球"
+PICKUP_LABEL_OPEN = "打开"
 DEFAULT_PICKUP_EXACT_LABELS: tuple[str, ...] = (PICKUP_LABEL_PICK,)
 DEFAULT_DIALOGUE_CHOICE_BLACKLIST: tuple[str, ...] = (
     # 友邻（邻居）一级入口与日常互动菜单（覆盖解包全部随机句式变体）
@@ -1491,6 +1492,7 @@ class Exploration(Runtime):
         else:
             # Backward compatibility for configs saved with legacy skip_snowball.
             allow_snowball = not bool(params.get("skip_snowball", True))
+        allow_open = bool(params.get("allow_open", False))
         exact_labels: list[str] = []
         if allow_pick:
             exact_labels.append(PICKUP_LABEL_PICK)
@@ -1498,6 +1500,8 @@ class Exploration(Runtime):
             exact_labels.append(PICKUP_LABEL_HARVEST)
         if allow_snowball:
             exact_labels.append(PICKUP_LABEL_SNOWBALL)
+        if allow_open:
+            exact_labels.append(PICKUP_LABEL_OPEN)
         blacklist = parse_pickup_keywords(params.get("blacklist", ""))
         extra_whitelist = parse_pickup_keywords(params.get("whitelist", ""))
         return (tuple(exact_labels), blacklist, extra_whitelist)
