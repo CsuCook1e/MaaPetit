@@ -42,7 +42,18 @@ import {
   resolvePreferredAccountKey,
   sortFishingAccounts,
 } from '@/utils/fishingAccounts';
+import {
+  calcWeightedUnitPrice,
+  estimateFishingProfit,
+  formatDough,
+  formatUnitDough,
+  loadFishingProfitSettings,
+  lookupFishPriceInfo,
+  saveFishingProfitSettings,
+  type FishingProfitSettings,
+} from '@/utils/fishingProfit';
 import { ConfirmDialog } from './ConfirmDialog';
+import { FishingProfitCard } from './FishingProfitCard';
 import { Segmented } from './ui/FeaturePage';
 
 const MODE_ORDER: readonly FishingMode[] = ['coastal', 'bazaar_bridge', 'spot', 'assist'];
@@ -83,6 +94,13 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const [speciesQuery, setSpeciesQuery] = useState('');
   const [speciesSort, setSpeciesSort] = useState<'count' | 'rarity' | 'recent'>('count');
   const [speciesRarityFilter, setSpeciesRarityFilter] = useState<SpeciesRarityFilter>('all');
+  const [profitSettings, setProfitSettings] = useState<FishingProfitSettings>(() =>
+    loadFishingProfitSettings(),
+  );
+  const handleChangeProfitSettings = useCallback((next: FishingProfitSettings) => {
+    setProfitSettings(next);
+    saveFishingProfitSettings(next);
+  }, []);
 
   const fetchStatsByKey = useCallback(async (accountKey: string | null) => {
     return isTauri()
@@ -277,6 +295,27 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     () => Object.values(totals?.fish ?? {}).reduce((sum, item) => sum + (item.count ?? 0), 0),
     [totals?.fish],
   );
+
+  const overviewProfitEstimate = useMemo(() => {
+    const fishMap: Record<string, number> = {};
+    const rarityMap: Record<string, string> = {};
+    const radiantMap: Record<string, number> = {};
+    for (const [name, info] of Object.entries(totals?.fish ?? {})) {
+      if ((info.count ?? 0) > 0) fishMap[name] = info.count;
+      if (info.rarity) rarityMap[name] = info.rarity;
+      if ((info.radiant_count ?? 0) > 0) radiantMap[name] = info.radiant_count!;
+    }
+    return estimateFishingProfit(
+      {
+        fish: fishMap,
+        fishRarity: rarityMap,
+        radiantFish: radiantMap,
+        unidentifiedCatches: totals?.total_unidentified_catches ?? 0,
+        durationSecs: totalDuration,
+      },
+      profitSettings,
+    );
+  }, [profitSettings, totalDuration, totals?.fish, totals?.total_unidentified_catches]);
 
   const modeRarityTotals = useMemo(() => {
     const acc: Record<string, { gold: number; purple: number }> = {};
@@ -549,6 +588,8 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
             onNavigateFlows={goToFlows}
             onNavigateAssist={goToAssist}
             canOpenAssist={tauriRuntime}
+            profitSettings={profitSettings}
+            onChangeProfitSettings={handleChangeProfitSettings}
           />
         ) : (
           <div className="w-full flex-1 flex flex-col gap-4 min-h-0">
@@ -653,6 +694,15 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
               </section>
             ) : (
               <>
+                {/* 累计收益估算白卡 */}
+                <FishingProfitCard
+                  title="累计渔获收益估算"
+                  estimate={overviewProfitEstimate}
+                  settings={profitSettings}
+                  onChangeSettings={handleChangeProfitSettings}
+                  emptyHint="暂无可估价的已识别鱼种，开启鱼名识别后将自动估算累计直卖与时鱼汤收益。"
+                />
+
                 {/* 全周期鱼种排行榜白卡（4 列 .mp-table，符合 stats-01-overview.html） */}
                 <section className="mp-card flex flex-col">
                   <div className="mp-card-head flex-wrap">
@@ -726,8 +776,15 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                           {speciesRows.map((row) => {
                             const sharePct =
                               namedTotal > 0 ? Math.round((row.count / namedTotal) * 1000) / 10 : 0;
+                            const priceInfo = lookupFishPriceInfo(row.name, row.rarity);
+                            const unitWeighted = priceInfo
+                              ? calcWeightedUnitPrice(priceInfo.sellPrices, profitSettings.starWeights)
+                              : null;
+                            const rowPriceTitle = priceInfo && unitWeighted !== null
+                              ? `${row.name} · 加权单价约 ${formatUnitDough(unitWeighted)} 碎钱（1★${priceInfo.sellPrices[0]} / 2★${priceInfo.sellPrices[1]} / 3★${priceInfo.sellPrices[2]}）· 累计约 ${formatDough(unitWeighted * row.count)} 碎钱`
+                              : undefined;
                             return (
-                              <tr key={row.name}>
+                              <tr key={row.name} title={rowPriceTitle}>
                                 <td className="!pl-4">
                                   <span className="inline-flex items-center gap-2 font-medium text-text-primary">
                                     <span>{row.name}</span>

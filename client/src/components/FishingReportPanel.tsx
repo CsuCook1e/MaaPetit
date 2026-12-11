@@ -19,7 +19,18 @@ import {
   type FishRarity,
 } from '@/utils/fishRarity';
 import { buildFishingStatsExportFilename } from '@/utils/fishingAccounts';
+import {
+  calcWeightedUnitPrice,
+  estimateFishingProfit,
+  formatDough,
+  formatUnitDough,
+  loadFishingProfitSettings,
+  lookupFishPriceInfo,
+  saveFishingProfitSettings,
+  type FishingProfitSettings,
+} from '@/utils/fishingProfit';
 import { ConfirmDialog } from './ConfirmDialog';
+import { FishingProfitCard } from './FishingProfitCard';
 import { Segmented } from './ui/FeaturePage';
 
 export type FishingMode = 'spot' | 'coastal' | 'bazaar_bridge' | 'assist';
@@ -337,6 +348,8 @@ export function FishingReportPanel({
   onNavigateFlows,
   onNavigateAssist,
   canOpenAssist = false,
+  profitSettings: externalProfitSettings,
+  onChangeProfitSettings: externalOnChangeProfitSettings,
 }: {
   data: FishingStatsResponse | null;
   expectedAccountKey?: string;
@@ -353,6 +366,8 @@ export function FishingReportPanel({
   onNavigateFlows?: () => void;
   onNavigateAssist?: () => void;
   canOpenAssist?: boolean;
+  profitSettings?: FishingProfitSettings;
+  onChangeProfitSettings?: (next: FishingProfitSettings) => void;
 }) {
   const todayKey = petitServerDayKey();
   const daysMap = data?.stats?.days ?? {};
@@ -375,12 +390,25 @@ export function FishingReportPanel({
   const [metric, setMetric] = useState<ChartMetric>('catches');
   const [fishFilter, setFishFilter] = useState<string>('all');
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
+  const [profitScope, setProfitScope] = useState<'day' | 'month'>('day');
   const [hoverDay, setHoverDay] = useState<string | null>(null);
   const [pendingClearTarget, setPendingClearTarget] = useState<{
     key: string;
     label: string | null;
     scoped: boolean;
   } | null>(null);
+  const [localProfitSettings, setLocalProfitSettings] = useState<FishingProfitSettings>(() =>
+    loadFishingProfitSettings(),
+  );
+  const profitSettings = externalProfitSettings ?? localProfitSettings;
+  const handleChangeProfitSettings = (next: FishingProfitSettings) => {
+    if (externalOnChangeProfitSettings) {
+      externalOnChangeProfitSettings(next);
+    } else {
+      setLocalProfitSettings(next);
+      saveFishingProfitSettings(next);
+    }
+  };
 
   const monthDays = useMemo(() => monthDaysList(monthKey), [monthKey]);
   const leadingEmptyCells = useMemo(() => {
@@ -539,6 +567,113 @@ export function FishingReportPanel({
       return true;
     });
   }, [fishFilter, modeFilter, selectedDoc?.sessions]);
+
+  const monthProfitEstimate = useMemo(() => {
+    const fishMap: Record<string, number> = {};
+    const radiantMap: Record<string, number> = {};
+    let unidentified = 0;
+    let durationSecs = 0;
+
+    for (const day of monthDays) {
+      const doc = daysMap[day];
+      if (!doc) continue;
+      durationSecs += doc.summary?.duration_secs ?? 0;
+      if (fishFilter === 'all') {
+        unidentified += doc.summary?.unidentified_catches ?? 0;
+        for (const [name, qty] of Object.entries(doc.fish ?? {})) {
+          if (qty > 0) fishMap[name] = (fishMap[name] ?? 0) + qty;
+        }
+        for (const [name, qty] of Object.entries(doc.radiant_fish ?? {})) {
+          if (qty > 0) radiantMap[name] = (radiantMap[name] ?? 0) + qty;
+        }
+      } else {
+        const qty = doc.fish?.[fishFilter] ?? 0;
+        if (qty > 0) fishMap[fishFilter] = (fishMap[fishFilter] ?? 0) + qty;
+        const rQty = doc.radiant_fish?.[fishFilter] ?? 0;
+        if (rQty > 0) radiantMap[fishFilter] = (radiantMap[fishFilter] ?? 0) + rQty;
+      }
+    }
+
+    return estimateFishingProfit(
+      {
+        fish: fishMap,
+        fishRarity: knownFishRarity,
+        radiantFish: radiantMap,
+        unidentifiedCatches: unidentified,
+        durationSecs: fishFilter === 'all' ? durationSecs : 0,
+      },
+      profitSettings,
+    );
+  }, [daysMap, fishFilter, knownFishRarity, monthDays, profitSettings]);
+
+  const selectedDayProfitEstimate = useMemo(() => {
+    if (modeFilter === 'all' && fishFilter === 'all') {
+      return estimateFishingProfit(
+        {
+          fish: selectedDoc?.fish,
+          fishRarity: selectedDayRarityMap,
+          radiantFish: selectedDoc?.radiant_fish,
+          unidentifiedCatches: selectedDoc?.summary?.unidentified_catches,
+          durationSecs: selectedDoc?.summary?.duration_secs,
+        },
+        profitSettings,
+      );
+    }
+
+    const fishMap: Record<string, number> = {};
+    const radiantMap: Record<string, number> = {};
+    let unidentified = 0;
+    let durationSecs = 0;
+
+    for (const session of filteredSessions) {
+      durationSecs += session.duration_secs ?? 0;
+      if (fishFilter === 'all') {
+        unidentified += session.unidentified_catches ?? 0;
+        for (const [name, qty] of Object.entries(session.fish ?? {})) {
+          if (qty > 0) fishMap[name] = (fishMap[name] ?? 0) + qty;
+        }
+        for (const [name, qty] of Object.entries(session.radiant_fish ?? {})) {
+          if (qty > 0) radiantMap[name] = (radiantMap[name] ?? 0) + qty;
+        }
+      } else {
+        const qty = session.fish?.[fishFilter] ?? 0;
+        if (qty > 0) fishMap[fishFilter] = (fishMap[fishFilter] ?? 0) + qty;
+        const rQty = session.radiant_fish?.[fishFilter] ?? 0;
+        if (rQty > 0) radiantMap[fishFilter] = (radiantMap[fishFilter] ?? 0) + rQty;
+      }
+    }
+
+    return estimateFishingProfit(
+      {
+        fish: fishMap,
+        fishRarity: selectedDayRarityMap,
+        radiantFish: radiantMap,
+        unidentifiedCatches: unidentified,
+        durationSecs: fishFilter === 'all' ? durationSecs : 0,
+      },
+      profitSettings,
+    );
+  }, [
+    filteredSessions,
+    fishFilter,
+    modeFilter,
+    profitSettings,
+    selectedDayRarityMap,
+    selectedDoc,
+  ]);
+
+  const activeProfitEstimate =
+    profitScope === 'day' ? selectedDayProfitEstimate : monthProfitEstimate;
+  const activeProfitFilterHint = useMemo(() => {
+    const parts: string[] = [];
+    if (profitScope === 'day' && modeFilter !== 'all') {
+      parts.push(`模式：${MODE_META[modeFilter].label}`);
+    }
+    if (fishFilter !== 'all') {
+      parts.push(`鱼种：${fishFilter}`);
+    }
+    return parts.length > 0 ? `已按当前筛选统计（${parts.join(' · ')}）` : undefined;
+  }, [fishFilter, modeFilter, profitScope]);
 
   const activeHoverDay = hoverDay ?? selectedDay;
   const activeHoverVal = dayMetricValue(daysMap[activeHoverDay], metric, fishFilter, knownFishRarity);
@@ -794,8 +929,40 @@ export function FishingReportPanel({
           </div>
         </section>
       ) : (
-        /* 第八章 stats-02 / stats-02b：440px 左卡（月历|趋势切换）+ 1fr 右卡（当日渔获明细）主从一屏联动 */
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[440px_minmax(0,1fr)] flex-1 min-h-0">
+        <>
+          {/* 收益估算卡片（当日 / 本月切换） */}
+          <FishingProfitCard
+            title={
+              profitScope === 'day'
+                ? `${selectedDay} · 收益估算`
+                : `${formatMonthLabel(monthKey)} · 收益估算`
+            }
+            subtitle={activeProfitFilterHint}
+            headerAside={
+              <Segmented
+                label="收益统计周期"
+                value={profitScope}
+                onChange={setProfitScope}
+                options={
+                  [
+                    ['day', '当日'],
+                    ['month', '本月'],
+                  ] as const
+                }
+              />
+            }
+            estimate={activeProfitEstimate}
+            settings={profitSettings}
+            onChangeSettings={handleChangeProfitSettings}
+            emptyHint={
+              profitScope === 'day'
+                ? `${selectedDay} 暂无可估价的已识别鱼种，钓获并识别鱼名后将自动估算直卖与时鱼汤收益。`
+                : `${formatMonthLabel(monthKey)} 暂无可估价的已识别鱼种。`
+            }
+          />
+
+          {/* 第八章 stats-02 / stats-02b：440px 左卡（月历|趋势切换）+ 1fr 右卡（当日渔获明细）主从一屏联动 */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-[440px_minmax(0,1fr)] flex-1 min-h-[420px]">
           {/* 左卡：月历 / 趋势视图 */}
           <section className="mp-card flex flex-col min-h-0">
             <div className="mp-card-head">
@@ -1120,10 +1287,18 @@ export function FishingReportPanel({
                     {selectedDayFish.map(([name, qty]) => {
                       const active = fishFilter === name;
                       const rarity = getFishRarity(name, selectedDayRarityMap[name]);
+                      const priceInfo = lookupFishPriceInfo(name, selectedDayRarityMap[name]);
+                      const unitWeighted = priceInfo
+                        ? calcWeightedUnitPrice(priceInfo.sellPrices, profitSettings.starWeights)
+                        : null;
+                      const chipTitle = priceInfo && unitWeighted !== null
+                        ? `${name} · 加权单价约 ${formatUnitDough(unitWeighted)} 碎钱（1★${priceInfo.sellPrices[0]} / 2★${priceInfo.sellPrices[1]} / 3★${priceInfo.sellPrices[2]}）· ×${qty} 约 ${formatDough(unitWeighted * qty)} 碎钱`
+                        : undefined;
                       return (
                         <button
                           key={name}
                           type="button"
+                          title={chipTitle}
                           onClick={() => {
                             const next = active ? 'all' : name;
                             setFishFilter(next);
@@ -1211,6 +1386,16 @@ export function FishingReportPanel({
                           return b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN');
                         });
                       const cph = calcCatchesPerHour(session.catches, session.duration_secs);
+                      const sessionProfit = estimateFishingProfit(
+                        {
+                          fish: session.fish,
+                          fishRarity: sessionRarityMap,
+                          radiantFish: session.radiant_fish,
+                          unidentifiedCatches: session.unidentified_catches,
+                          durationSecs: session.duration_secs,
+                        },
+                        profitSettings,
+                      );
                       return (
                         <div
                           key={session.id}
@@ -1253,6 +1438,17 @@ export function FishingReportPanel({
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-secondary">
                             <span>耗时 {formatDuration(session.duration_secs)}</span>
                             {cph > 0 && <span>效率 {cph} 条/时</span>}
+                            {sessionProfit.pricedCount > 0 && (
+                              <span
+                                className="font-semibold text-text-primary"
+                                title={`生鱼直卖约 ${formatDough(sessionProfit.directWeighted)} 碎钱（1★–3★ ${formatDough(sessionProfit.directMin)}~${formatDough(sessionProfit.directMax)}）；时鱼汤方案约 ${formatDough(sessionProfit.soupStrategyWeighted)} 碎钱（可煮 ${sessionProfit.soupPotCount} 锅）`}
+                              >
+                                估约 {formatDough(sessionProfit.directWeighted)} 碎钱
+                                {sessionProfit.soupNetGainWeighted > 0
+                                  ? `（煮汤 ${formatDough(sessionProfit.soupStrategyWeighted)}）`
+                                  : ''}
+                              </span>
+                            )}
                             {sessionGoldQuality > 0 && (
                               <span className="font-semibold text-[#b45309] dark:text-amber-300">
                                 金色 {sessionGoldQuality} 条
@@ -1327,7 +1523,8 @@ export function FishingReportPanel({
               </p>
             </div>
           </section>
-        </div>
+          </div>
+        </>
       )}
 
       <ConfirmDialog
