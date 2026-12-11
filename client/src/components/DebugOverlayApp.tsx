@@ -101,6 +101,10 @@ export function DebugOverlayApp() {
   const rootRef = useRef<HTMLDivElement>(null);
   const logBoxRef = useRef<HTMLDivElement>(null);
   const logCounterRef = useRef(0);
+  const lastSyncedSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const resizeRafRef = useRef(0);
+  const collapsedRef = useRef(options.collapsed);
+  collapsedRef.current = options.collapsed;
   const dragStateRef = useRef<{
     pointerDown: boolean;
     started: boolean;
@@ -208,40 +212,46 @@ export function DebugOverlayApp() {
     }
   }, [visibleLogs, scrollPaused, options.collapsed]);
 
-  // 自适应窗口逻辑尺寸
-  useEffect(() => {
-    const el = rootRef.current;
-    if (!el) return;
-    let rafId = 0;
-    let lastW = 0;
-    let lastH = 0;
-
-    const syncSize = () => {
-      const targetW = options.collapsed ? COLLAPSED_WIDTH : EXPANDED_WIDTH;
+  const scheduleSizeSync = useCallback(() => {
+    if (!rootRef.current) return;
+    cancelAnimationFrame(resizeRafRef.current);
+    resizeRafRef.current = requestAnimationFrame(() => {
+      const el = rootRef.current;
+      if (!el) return;
+      const targetW = collapsedRef.current ? COLLAPSED_WIDTH : EXPANDED_WIDTH;
       const measuredH = Math.ceil(el.getBoundingClientRect().height);
       const targetH = Math.max(34, Math.min(660, measuredH + 2));
-      if (Math.abs(targetW - lastW) <= 1 && Math.abs(targetH - lastH) <= 1) return;
-      lastW = targetW;
-      lastH = targetH;
+      const last = lastSyncedSizeRef.current;
+      if (Math.abs(targetW - last.width) <= 1 && Math.abs(targetH - last.height) <= 1) return;
+      lastSyncedSizeRef.current = { width: targetW, height: targetH };
       void invoke('set_debug_overlay_size', {
         width: targetW,
         height: targetH,
         headerHeight: HEADER_HEIGHT,
       }).catch(() => {});
-    };
+    });
+  }, []);
 
+  // ResizeObserver 仅在挂载时创建一次，避免高频 telemetry 帧触发反复重建与窗口 API 调用
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
     const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(syncSize);
+      scheduleSizeSync();
     });
     observer.observe(el);
-    syncSize();
+    scheduleSizeSync();
 
     return () => {
-      cancelAnimationFrame(rafId);
+      cancelAnimationFrame(resizeRafRef.current);
       observer.disconnect();
     };
-  }, [options.collapsed, telemetry, visibleLogs.length]);
+  }, [scheduleSizeSync]);
+
+  // 折叠/展开切换时触发一次尺寸同步（width 在折叠与展开常量间变化）
+  useEffect(() => {
+    scheduleSizeSync();
+  }, [options.collapsed, scheduleSizeSync]);
 
   const toggleCollapsed = useCallback(() => {
     setOptions((prev) => {

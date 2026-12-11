@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::net::UdpSocket;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -130,6 +130,8 @@ impl ScreenRect {
 struct TelemetryBuffer {
     udp_port: Option<u16>,
     udp_stop: Option<Arc<AtomicBool>>,
+    udp_generation: u64,
+    active_generation: Option<u64>,
     latest_state: Option<serde_json::Value>,
     logs: VecDeque<serde_json::Value>,
 }
@@ -139,6 +141,8 @@ impl Default for TelemetryBuffer {
         Self {
             udp_port: None,
             udp_stop: None,
+            udp_generation: 0,
+            active_generation: None,
             latest_state: None,
             logs: VecDeque::with_capacity(MAX_BUFFERED_LOGS),
         }
@@ -188,10 +192,7 @@ fn endpoint_file_path() -> Option<PathBuf> {
         .map(|d| d.join("debug").join(ENDPOINT_FILENAME))
 }
 
-fn write_endpoint_file(port: u16) {
-    let Some(path) = endpoint_file_path() else {
-        return;
-    };
+fn write_endpoint_file_at(path: &Path, port: u16, generation: u64) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -203,24 +204,73 @@ fn write_endpoint_file(port: u16) {
         "host": "127.0.0.1",
         "port": port,
         "pid": std::process::id(),
+        "generation": generation,
         "updated_at": updated_at,
     });
     let Ok(text) = serde_json::to_string(&payload) else {
         return;
     };
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{generation}.tmp"));
     if std::fs::write(&tmp, text.as_bytes()).is_ok() {
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::write(&path, text.as_bytes());
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::write(path, text.as_bytes());
             let _ = std::fs::remove_file(&tmp);
         }
     }
 }
 
-fn remove_endpoint_file() {
-    if let Some(path) = endpoint_file_path() {
-        let _ = std::fs::remove_file(path);
+fn remove_endpoint_file_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn activate_udp_session(
+    buf: &mut TelemetryBuffer,
+    port: u16,
+    stop_flag: Arc<AtomicBool>,
+    endpoint_path: Option<&Path>,
+) -> u64 {
+    let next_gen = buf.udp_generation.wrapping_add(1).max(1);
+    buf.udp_generation = next_gen;
+    buf.active_generation = Some(next_gen);
+    buf.udp_port = Some(port);
+    buf.udp_stop = Some(stop_flag);
+    if let Some(path) = endpoint_path {
+        write_endpoint_file_at(path, port, next_gen);
     }
+    next_gen
+}
+
+fn deactivate_udp_session(buf: &mut TelemetryBuffer, endpoint_path: Option<&Path>) -> bool {
+    if let Some(flag) = buf.udp_stop.take() {
+        flag.store(true, Ordering::Release);
+    }
+    let had_active = buf.active_generation.take().is_some();
+    buf.udp_port = None;
+    if had_active {
+        if let Some(path) = endpoint_path {
+            remove_endpoint_file_at(path);
+        }
+    }
+    had_active
+}
+
+/// 仅当退出线程对应的代际仍是当前活动会话时才清理端点文件，
+/// 防止快速关闭再重开时旧接收线程（最长 200ms 超时后退出）误删新会话的 endpoint 文件。
+fn cleanup_exited_udp_session(
+    buf: &mut TelemetryBuffer,
+    generation: u64,
+    endpoint_path: Option<&Path>,
+) -> bool {
+    if buf.active_generation != Some(generation) {
+        return false;
+    }
+    buf.active_generation = None;
+    buf.udp_port = None;
+    buf.udp_stop = None;
+    if let Some(path) = endpoint_path {
+        remove_endpoint_file_at(path);
+    }
+    true
 }
 
 fn push_log_entry(buf: &mut TelemetryBuffer, entry: serde_json::Value) {
@@ -256,12 +306,17 @@ fn ingest_udp_packet(buf: &mut TelemetryBuffer, raw: &[u8]) -> (PacketKind, Opti
 }
 
 fn ensure_udp_receiver_running(app: &AppHandle) {
+    let ep_path = endpoint_file_path();
     {
         let tb = telemetry_lock().lock().unwrap();
-        if let Some(stop) = &tb.udp_stop {
+        if let (Some(stop), Some(port), Some(active_gen)) =
+            (&tb.udp_stop, tb.udp_port, tb.active_generation)
+        {
             if !stop.load(Ordering::Acquire) {
-                if let Some(port) = tb.udp_port {
-                    write_endpoint_file(port);
+                if let Some(path) = ep_path.as_deref() {
+                    if !path.exists() {
+                        write_endpoint_file_at(path, port, active_gen);
+                    }
                 }
                 return;
             }
@@ -281,16 +336,24 @@ fn ensure_udp_receiver_running(app: &AppHandle) {
     let port = local_addr.port();
     let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut tb = telemetry_lock().lock().unwrap();
-        tb.udp_port = Some(port);
-        tb.udp_stop = Some(stop_flag.clone());
+    if !state_lock().lock().unwrap().options.enabled {
+        return;
     }
-    write_endpoint_file(port);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let generation = {
+        let mut tb = telemetry_lock().lock().unwrap();
+        // 并发双检：若在 bind 期间其他调用已启动新会话，则直接复用并释放临时 socket
+        if let Some(existing_stop) = &tb.udp_stop {
+            if !existing_stop.load(Ordering::Acquire) && tb.active_generation.is_some() {
+                return;
+            }
+        }
+        activate_udp_session(&mut tb, port, stop_flag.clone(), ep_path.as_deref())
+    };
 
     let app_handle = app.clone();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("maapetit-debug-hud-udp".into())
         .spawn(move || {
             let mut recv_buf = [0u8; 8192];
@@ -327,20 +390,20 @@ fn ensure_udp_receiver_running(app: &AppHandle) {
                     }
                 }
             }
-            remove_endpoint_file();
-        })
-        .ok();
+            let mut tb = telemetry_lock().lock().unwrap();
+            cleanup_exited_udp_session(&mut tb, generation, endpoint_file_path().as_deref());
+        });
+
+    if spawned.is_err() {
+        let mut tb = telemetry_lock().lock().unwrap();
+        cleanup_exited_udp_session(&mut tb, generation, ep_path.as_deref());
+    }
 }
 
 fn stop_udp_receiver() {
-    {
-        let mut tb = telemetry_lock().lock().unwrap();
-        if let Some(flag) = tb.udp_stop.take() {
-            flag.store(true, Ordering::Release);
-        }
-        tb.udp_port = None;
-    }
-    remove_endpoint_file();
+    let ep_path = endpoint_file_path();
+    let mut tb = telemetry_lock().lock().unwrap();
+    deactivate_udp_session(&mut tb, ep_path.as_deref());
 }
 
 fn compute_anchor_position(
@@ -1190,5 +1253,55 @@ mod tests {
                 .and_then(|v| v.as_u64()),
             Some(25)
         );
+    }
+
+    #[test]
+    fn udp_generation_guards_endpoint_file_against_stale_thread_cleanup() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "maapetit-debug-overlay-test-{}-{unique}",
+            std::process::id()
+        ));
+        let ep_path = dir.join(ENDPOINT_FILENAME);
+
+        let mut buf = TelemetryBuffer::default();
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let gen1 = activate_udp_session(&mut buf, 51001, stop1.clone(), Some(&ep_path));
+        assert!(ep_path.exists());
+        let first_doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ep_path).unwrap()).unwrap();
+        assert_eq!(first_doc["port"].as_u64(), Some(51001));
+        assert_eq!(first_doc["generation"].as_u64(), Some(gen1));
+
+        // 模拟快速关闭再重开：停用会话 1 并立即启动会话 2（此时旧线程 1 尚未从 recv_from 醒来）
+        assert!(deactivate_udp_session(&mut buf, Some(&ep_path)));
+        assert!(stop1.load(Ordering::Acquire));
+        assert!(!ep_path.exists());
+
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let gen2 = activate_udp_session(&mut buf, 51002, stop2.clone(), Some(&ep_path));
+        assert!(gen2 > gen1);
+        assert!(ep_path.exists());
+
+        // 旧线程 1 延迟 200ms 后退出：不得误删会话 2 的 endpoint 文件或清空其端口状态
+        assert!(!cleanup_exited_udp_session(&mut buf, gen1, Some(&ep_path)));
+        assert!(ep_path.exists());
+        assert_eq!(buf.udp_port, Some(51002));
+        assert_eq!(buf.active_generation, Some(gen2));
+        let second_doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ep_path).unwrap()).unwrap();
+        assert_eq!(second_doc["port"].as_u64(), Some(51002));
+        assert_eq!(second_doc["generation"].as_u64(), Some(gen2));
+
+        // 若活动线程 2 自身异常退出，则应正常清理属于自己的 endpoint 文件
+        assert!(cleanup_exited_udp_session(&mut buf, gen2, Some(&ep_path)));
+        assert!(!ep_path.exists());
+        assert_eq!(buf.udp_port, None);
+        assert_eq!(buf.active_generation, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
