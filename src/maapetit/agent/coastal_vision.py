@@ -4059,6 +4059,12 @@ def _update_clamp_state(
     return phase
 
 
+@dataclass(frozen=True)
+class _SteeringMove:
+    phase: _AimPhase
+    move: tuple[int, int] | None
+
+
 def _compute_steering_step(
     phase: _AimPhase,
     ret: CastReticle,
@@ -4068,13 +4074,13 @@ def _compute_steering_step(
     predictive_lead: bool,
     evidence: _AimEvidence,
     runtime: Runtime,
-) -> tuple[_AimPhase, tuple[int, int] | None] | _LoopExit:
+) -> _SteeringMove | _LoopExit:
     """Advance `_AimPhase` by one tick and compute the reticle delta (or loop exit)."""
     if isinstance(phase, _WaterSweep):
         if phase.step >= len(_STATIONARY_SWEEP_DELTAS):
             return _ExitNeedWaterFallback(target=None)
         move = servo.sweep_move(ret, phase.step, evidence.last_water_ret)
-        return (_WaterSweep(step=phase.step + 1), move)
+        return _SteeringMove(phase=_WaterSweep(step=phase.step + 1), move=move)
 
     if isinstance(phase, _AwaitingTarget):
         return _ExitNeedCancelPull(reason="target_lost", abort_triggered=False, target=None)
@@ -4118,12 +4124,12 @@ def _compute_steering_step(
                 )
                 return _ExitNeedCancelPull(reason="on_target_miss", abort_triggered=False, target=target)
             evidence.rejected_sources.append(target.source)
-            return (_WaterSweep(step=0), None)
-        return (probing, servo.probe_move(ret, probing))
+            return _SteeringMove(phase=_WaterSweep(step=0), move=None)
+        return _SteeringMove(phase=probing, move=servo.probe_move(ret, probing))
 
     lead_x, lead_y = target.lead_offset(enabled=predictive_lead)
     move = servo.approach_move(ret, target.x + lead_x, target.y + lead_y, dist)
-    return (active, move)
+    return _SteeringMove(phase=active, move=move)
 
 
 def _execute_cancel_pull(
@@ -4928,10 +4934,11 @@ def aim_and_cast_reticle(
                 evidence=evidence,
                 runtime=runtime,
             )
-            if not isinstance(step_outcome, tuple):
+            if not isinstance(step_outcome, _SteeringMove):
                 loop_exit = step_outcome
                 break
-            phase, move_delta = step_outcome
+            phase = step_outcome.phase
+            move_delta = step_outcome.move
             if move_delta is None:
                 continue
 
