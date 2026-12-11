@@ -120,7 +120,7 @@ class FocusLostDebounceTests(unittest.TestCase):
     def _make_session(self, *, focus_lost_mode: str = "pause") -> tuple[_FakeContext, tc_mod.ForegroundSession]:
         context = _FakeContext(focus_lost_mode=focus_lost_mode)
         session = tc_mod.ForegroundSession(context)
-        session.started = True
+        session.mark_started()
         return context, session
 
     def test_transient_focus_glitch_is_ignored_without_pause_or_release(self) -> None:

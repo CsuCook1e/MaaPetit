@@ -93,7 +93,7 @@ class Runtime:
         bg_setting = bool(session.background_mode()) if session is not None else False
         self.allow_background = bool(allow_background and bg_setting)
         if session is not None:
-            session._allow_background = self.allow_background
+            session.set_allow_background(self.allow_background)
         self.controller = session.controller if session else context.tasker.controller
         self.game_keys = GameKeys(context)
         self._evidence = session.evidence if session else FailureEvidence()
@@ -111,12 +111,12 @@ class Runtime:
     def _sync_session_background(self) -> None:
         session = active_session()
         if session is not None:
-            session._allow_background = self.allow_background
+            session.set_allow_background(self.allow_background)
 
     def _foreground_guard(self, *, require_foreground: bool = False) -> None:
         session = active_session()
         if session is not None:
-            session._allow_background = self.allow_background
+            session.set_allow_background(self.allow_background)
             use_bg = self.allow_background and not require_foreground
             session.wait(require_foreground=not use_bg, allow_background=use_bg)
 
@@ -159,7 +159,7 @@ class Runtime:
     def capture(self, *, stop_on_bad_frame: bool = True) -> Frame:
         session = active_session()
         if session is not None:
-            session._allow_background = self.allow_background
+            session.set_allow_background(self.allow_background)
             session.wait(allow_background=self.allow_background)
         self.frame_viewport = None
         t0 = _wall_time.perf_counter()

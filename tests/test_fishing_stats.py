@@ -689,7 +689,7 @@ class ForegroundSessionClockTests(unittest.TestCase):
     def _session(self):
         context = _FakeContext()
         session = tc_mod.ForegroundSession(context)
-        session.started = True
+        session.mark_started()
         return context, session
 
     def test_foreground_pause_is_excluded_from_active_seconds(self) -> None:
@@ -718,12 +718,12 @@ class ForegroundSessionClockTests(unittest.TestCase):
         _, session = self._session()
         clock.now = 10.0
         with self._fake_time(clock):
-            self.assertTrue(session._begin_pause())
-            self.assertFalse(session._begin_pause())
+            self.assertIsNotNone(session.begin_pause())
+            self.assertIsNone(session.begin_pause())
             clock.now = 70.0
             self.assertEqual(session.active_seconds(), 10.0)
             self.assertTrue(session.waiting)
-            session._end_pause()
+            session.end_pause()
             self.assertAlmostEqual(session.paused_seconds, 60.0)
             self.assertEqual(session.active_seconds(), 10.0)
             self.assertFalse(session.waiting)
@@ -735,13 +735,13 @@ class ForegroundSessionClockTests(unittest.TestCase):
         _, session = self._session()
         with self._fake_time(clock):
             clock.now = 5.0
-            session._begin_pause()
+            session.begin_pause()
             clock.now = 15.0
-            session._end_pause()
+            session.end_pause()
             clock.now = 25.0
-            session._begin_pause()
+            session.begin_pause()
             clock.now = 35.0
-            session._end_pause()
+            session.end_pause()
             self.assertAlmostEqual(session.paused_seconds, 20.0)
             clock.now = 40.0
             self.assertEqual(session.active_seconds(), 20.0)
@@ -839,13 +839,13 @@ class FishingStatsPauseClockTests(unittest.TestCase):
                 )
                 clock.now = 10.0
                 tracker.record_catch("沙丁鱼", casts=1)
-                session._begin_pause()
+                session.begin_pause()
                 clock.now = 70.0
                 tracker.flush(force=True)
                 mid_doc = json.loads(fs_mod.stats_path(root).read_text(encoding="utf-8"))
                 mid_session = next(iter(mid_doc["days"].values()))["sessions"][0]
                 self.assertEqual(mid_session["duration_secs"], 10)
-                session._end_pause()
+                session.end_pause()
                 clock.now = 80.0
                 self.assertTrue(tracker.finish(status="completed", casts=1, catches=1))
                 self.assertFalse(tracker.finish(status="completed"))
