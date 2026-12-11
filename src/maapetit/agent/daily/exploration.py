@@ -1348,6 +1348,19 @@ class Exploration(Runtime):
             self._assist_pause(post_delay)
         return ok
 
+    def _assist_press_key(self, adapter: ForegroundInput, key: int, post_delay: float = 0.65) -> bool:
+        if self.stopped or not adapter.foreground():
+            return False
+        code = int(key)
+        ok = (
+            self._press_escape(adapter, True)
+            if code == 27
+            else bool(self.controller.post_click_key(code).wait().succeeded)
+        )
+        if ok and post_delay > 0:
+            self._assist_pause(post_delay)
+        return ok
+
     def _assist_swipe(
         self,
         adapter: ForegroundInput,
@@ -2818,6 +2831,7 @@ class Exploration(Runtime):
                                         swipe_fn=lambda x1, y1, x2, y2, dur, d: self._assist_swipe(
                                             adapter, x1, y1, x2, y2, dur, d
                                         ),
+                                        press_key_fn=lambda k, d: self._assist_press_key(adapter, k, d),
                                         sleep_fn=self._assist_pause,
                                         now_fn=wall_time.monotonic,
                                         is_stopped=lambda: self.stopped or not adapter.foreground(),
@@ -2829,6 +2843,7 @@ class Exploration(Runtime):
                                         return_to_main=False,
                                         capture_fn=self._capture_assist,
                                         click_fn=lambda x, y, d: self._assist_click(adapter, x, y, d),
+                                        press_key_fn=lambda k, d: self._assist_press_key(adapter, k, d),
                                         sleep_fn=self._assist_pause,
                                         now_fn=wall_time.monotonic,
                                         is_stopped=lambda: self.stopped or not adapter.foreground(),
@@ -2846,6 +2861,7 @@ class Exploration(Runtime):
                                         swipe_fn=lambda x1, y1, x2, y2, dur, d: self._assist_swipe(
                                             adapter, x1, y1, x2, y2, dur, d
                                         ),
+                                        press_key_fn=lambda k, d: self._assist_press_key(adapter, k, d),
                                         sleep_fn=self._assist_pause,
                                         is_stopped=lambda: self.stopped or not adapter.foreground(),
                                     )

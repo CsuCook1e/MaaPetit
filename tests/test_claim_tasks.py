@@ -12,6 +12,8 @@ from maapetit.agent.claim_assist import (
     ENCYCLOPEDIA_HEADER_ROI,
     ENCYCLOPEDIA_RETURN_PT,
     ENCYCLOPEDIA_SETTLE_CONFIRM_ROI,
+    ENCYCLOPEDIA_SETTLE_SKIP_ROI,
+    ENCYCLOPEDIA_SETTLE_TEXT_ROI,
     FOOTPRINTS_CARDS_ROI,
     FOOTPRINTS_DAILY_HINT_ROI,
     FOOTPRINTS_DAILY_REWARD_ROI,
@@ -401,6 +403,86 @@ class TestClaimTasksUnifiedActions(unittest.TestCase):
         self.assertEqual(state["plant_left"], 0)
         self.assertIn((584, 238), rt.clicks)
         self.assertTrue(any("共领取 2 项收藏奖励" in msg for msg in rt.logs))
+
+    def test_claim_encyclopedia_background_clicks_skip_on_record_card_without_stealing_focus(self) -> None:
+        badge_tpl = load_resource_bgr("ui/gift_badge.png")
+        if badge_tpl is None:
+            self.skipTest("gift_badge template missing")
+        th, tw = badge_tpl.shape[:2]
+
+        blank = np.full((720, 1280, 3), (45, 50, 55), dtype=np.uint8)
+        main_with_value_badge = blank.copy()
+        vx, vy = 165, 615  # Top-right of 当前收藏值 (147, 655)
+        main_with_value_badge[vy : vy + th, vx : vx + tw] = badge_tpl
+
+        splash_a = np.full((720, 1280, 3), (60, 180, 220), dtype=np.uint8)
+        splash_b = splash_a.copy()
+        splash_b[520:640, 580:700] = (180, 245, 255)
+        splash_tick = [0]
+        state = {"value_left": 1}
+
+        def _frame(screen: str) -> np.ndarray:
+            if screen == "enc_main" and state["value_left"] > 0:
+                return main_with_value_badge
+            if screen == "p1_splash":
+                splash_tick[0] += 1
+                return splash_a if splash_tick[0] % 2 == 1 else splash_b
+            return blank
+
+        def _ocr(
+            screen: str,
+            kws: tuple[str, ...],
+            roi: tuple[int, int, int, int] | None,
+            exact: bool,
+        ) -> _FakeHit | None:
+            if screen == "enc_main" and roi == ENCYCLOPEDIA_HEADER_ROI and "万象收藏" in kws:
+                return _FakeHit("万象收藏", (60, 23, 89, 23))
+            if screen == "p1_splash" and roi == ENCYCLOPEDIA_SETTLE_TEXT_ROI and "新的万象记录" in kws:
+                return _FakeHit("有79条新的万象记录", (430, 262, 416, 45))
+            if screen == "p2_card" and roi == ENCYCLOPEDIA_SETTLE_SKIP_ROI and "跳过" in kws:
+                return _FakeHit("跳过", (1177, 22, 75, 24))
+            if screen == "p3_value" and roi == ENCYCLOPEDIA_HEADER_ROI and "万象收藏" in kws:
+                return _FakeHit("万象收藏值", (68, 21, 113, 27))
+            if screen == "p3_value" and "领取" in kws and exact and state["value_left"] > 0:
+                return _FakeHit("领取", (605, 524, 70, 27))
+            if screen == "phone" and roi == claim_tasks.PHONE_APPS_ROI and "万象收藏" in kws:
+                return _FakeHit("万象收藏", (200, 300, 80, 30))
+            return None
+
+        def _click(screen: str, x: int, y: int) -> str | None:
+            if screen == "enc_main" and (x, y) == (147, 655):
+                return "p1_splash"
+            if screen == "p1_splash" and (x, y) == (640, 660):
+                return "p2_card"
+            if screen == "p2_card" and 1177 <= x <= 1252 and 22 <= y <= 46:
+                return "p3_value"
+            if screen == "p3_value" and 605 <= x <= 675 and 524 <= y <= 551 and state["value_left"] > 0:
+                state["value_left"] -= 1
+                return "p3_value"
+            if screen == "p3_value" and (x, y) == ENCYCLOPEDIA_RETURN_PT:
+                return "enc_main"
+            if screen == "enc_main" and (x, y) == claim_tasks.CLOSE_X_FALLBACK:
+                return "phone"
+            return None
+
+        rt = _FakeClaimRuntime(
+            screen="enc_main",
+            background=True,
+            frame_factory=_frame,
+            ocr_handler=_ocr,
+            on_click=_click,
+        )
+        ok = claim_tasks.ClaimEncyclopediaAction()._run_with_runtime(rt)
+        self.assertTrue(ok)
+        self.assertEqual(rt.screen, "phone")
+        self.assertEqual(state["value_left"], 0)
+        # In background mode, skip & return click buttons directly instead of pressing Esc.
+        self.assertEqual(rt.keys, [])
+        self.assertIn((147, 655), rt.clicks)
+        self.assertIn((640, 660), rt.clicks)
+        self.assertIn((1214, 34), rt.clicks)
+        self.assertIn((640, 537), rt.clicks)
+        self.assertTrue(any("共领取 1 项收藏奖励" in msg for msg in rt.logs))
 
     def test_claim_mail_action_uses_shared_popup_dismiss_and_optional_delete_read(self) -> None:
         popups = {"active": False}
