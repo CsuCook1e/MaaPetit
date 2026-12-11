@@ -11,6 +11,7 @@ import numpy as np
 from maapetit.agent.action import bazaar_bridge_fishing as bf_mod
 from maapetit.agent.action import coastal_fishing as cf_mod
 from maapetit.agent.action import fishing as f_mod
+from maapetit.agent.coastal_ai import PierAbsent
 from maapetit.agent.daily import exploration as exp_mod
 from maapetit.agent import fishing_vision as fv_mod
 from maapetit.agent import food_vision as food_mod
@@ -361,7 +362,7 @@ class TestFishingFallbackEatAndWalkingReset(unittest.TestCase):
             patch.object(cf_mod, "detect_ocean_side", return_value="left"),
             patch.object(cf_mod, "detect_fish_shadows", return_value=[]),
             patch.object(cf_mod, "analyze_coastline", return_value=coast_ok),
-            patch.object(cf_mod, "analyze_pier_obstacle", return_value=SimpleNamespace(detected=False)),
+            patch.object(cf_mod, "analyze_pier_obstacle", return_value=PierAbsent()),
             patch.object(cf_mod, "perform_safe_eat", return_value=(True, 0, blank)),
             patch("maapetit.agent.telemetry.record_task_metrics"),
         ):

@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 
 from maapetit.agent.action import coastal_fishing as cf_mod
+from maapetit.agent.coastal_ai import PierAbsent
 from maapetit.agent import coastal_vision as cv_mod
 from maapetit.agent.game_keys import Binding
 from maapetit.agent.daily.runtime import OCRHit
@@ -372,7 +373,7 @@ class TestSmoothTurnStallStreakAndBackoff(unittest.TestCase):
             patch.object(cf_mod, "detect_ocean_side", return_value="left"),
             patch.object(cf_mod, "detect_fish_shadows", return_value=[]),
             patch.object(cf_mod, "select_fish_shadows", return_value=[]),
-            patch.object(cf_mod, "analyze_pier_obstacle", return_value=SimpleNamespace(detected=False, ahead_px=0, near_feet_px=0)),
+            patch.object(cf_mod, "analyze_pier_obstacle", return_value=PierAbsent()),
             patch.object(cf_mod, "analyze_coastline", side_effect=_fake_analyze),
             patch.object(cf_mod, "relative_camera"),
             patch.object(action, "_pitch_to_top_down"),
