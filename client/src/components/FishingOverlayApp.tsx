@@ -5,6 +5,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ChevronDown, ChevronUp, Fish, GripHorizontal, Lock, Sparkles, Unlock } from 'lucide-react';
 
 import type { FishingStatsResponse } from '@/components/FishingReportPanel';
+import { resolvePreferredAccountKey } from '@/utils/fishingAccounts';
 import {
   buildFishingOverlayViewModel,
   type OverlaySpeciesItem,
@@ -94,7 +95,15 @@ export function FishingOverlayApp() {
 
   const loadStats = useCallback(async () => {
     try {
-      const res = await invoke<FishingStatsResponse>('get_fishing_stats', { accountKey: null });
+      let res = await invoke<FishingStatsResponse>('get_fishing_stats', { accountKey: null });
+      const preferredKey = resolvePreferredAccountKey(
+        res.accounts ?? [],
+        null,
+        res.selected_key,
+      );
+      if (preferredKey !== res.selected_key) {
+        res = await invoke<FishingStatsResponse>('get_fishing_stats', { accountKey: preferredKey });
+      }
       setStats(res);
       setNowTick(Date.now());
     } catch {

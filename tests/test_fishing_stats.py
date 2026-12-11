@@ -971,5 +971,314 @@ class FishingStatsMultiAccountUidTests(unittest.TestCase):
             self.assertEqual(day_doc["sessions"][0]["new_catches"], 1)
 
 
+class FishingStatsLegacyMigrationTests(unittest.TestCase):
+    @staticmethod
+    def _seed_session(
+        root: Path,
+        *,
+        account_key: str,
+        day_key: str,
+        session_id: str,
+        started_at: str,
+        casts: int,
+        catches: int,
+        fish: dict[str, int],
+        mode: str = "coastal",
+        radiant_fish: dict[str, int] | None = None,
+        status: str = "completed",
+    ) -> None:
+        ok = fs_mod.upsert_fishing_session(
+            session_id=session_id,
+            mode=mode,
+            started_at=started_at,
+            day_key=day_key,
+            casts=casts,
+            catches=catches,
+            duration_secs=300,
+            status=status,
+            fish=fish,
+            radiant_fish=radiant_fish,
+            ended_at=started_at,
+            root=root,
+            account_key=account_key,
+        )
+        assert ok
+
+    def test_fresh_upgrade_auto_merges_default_into_first_uid_and_archives_legacy_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-08",
+                session_id="coastal-legacy-1",
+                started_at="2026-12-08T09:00:00+08:00",
+                casts=12,
+                catches=10,
+                fish={"沙丁鱼": 7, "东星斑": 2},
+            )
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-09",
+                session_id="spot-legacy-2",
+                started_at="2026-12-09T11:00:00+08:00",
+                casts=5,
+                catches=4,
+                fish={"月亮鱼": 1, "红衫鱼": 3},
+                mode="spot",
+                radiant_fish={"月亮鱼": 1},
+            )
+
+            frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+            roi = fs_mod.compute_uid_ocr_roi(frame.shape)
+            rt = _FakeRuntime({roi: [_FakeHit("UID: 100000001", (1120, 697, 130, 18), 0.99)]}, live_frame=frame)
+
+            tracker = fs_mod.FishingSessionTracker("coastal", root=root, min_flush_interval_s=0.0)
+            self.assertEqual(tracker.try_detect_account(rt, frame=frame), "CN:100000001")
+
+            # Legacy default.json is already migrated & archived on bind, even before first catch.
+            self.assertFalse(fs_mod.stats_path(root, "default").exists())
+            archives = list(fs_mod.stats_dir(root).glob("default.migrated-*.json"))
+            self.assertEqual(len(archives), 1)
+
+            tracker.record_catch("青衣鱼", casts=2)
+            tracker.finish(status="completed")
+
+            doc = json.loads(fs_mod.stats_path(root, "CN:100000001").read_text(encoding="utf-8"))
+            self.assertEqual(doc["schema_version"], fs_mod.SCHEMA_VERSION)
+            self.assertEqual(doc["account_key"], "CN:100000001")
+            self.assertEqual(doc["legacy_sources"], ["default"])
+            self.assertTrue(isinstance(doc.get("migrated_at"), str) and doc["migrated_at"])
+            self.assertEqual(doc["totals"]["total_sessions"], 3)
+            self.assertEqual(doc["totals"]["total_catches"], 15)
+            # 1 unidentified catch from coastal-legacy-1 (10 - 9 = 1) must be recomputed accurately.
+            self.assertEqual(doc["totals"]["total_unidentified_catches"], 1)
+            self.assertEqual(doc["totals"]["total_purple_catches"], 2)
+            self.assertEqual(doc["totals"]["total_gold_rarity_catches"], 2)
+            self.assertEqual(doc["totals"]["total_radiant_catches"], 1)
+            self.assertEqual(doc["totals"]["first_recorded_at"], "2026-12-08T09:00:00+08:00")
+
+    def test_existing_beta_split_merges_overlapping_days_deduplicates_sessions_and_stays_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Simulate v0.2.5 legacy history + v0.2.6-beta.1 split UID ledger already on disk.
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-07",
+                session_id="coastal-d1",
+                started_at="2026-12-07T08:00:00+08:00",
+                casts=10,
+                catches=8,
+                fish={"沙丁鱼": 6, "大黄鱼": 1},
+            )
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-10",
+                session_id="coastal-overlap",
+                started_at="2026-12-10T09:00:00+08:00",
+                casts=4,
+                catches=3,
+                fish={"沙丁鱼": 3},
+            )
+            # Write an existing CN ledger manually (as created by v0.2.6-beta.1 before this fix)
+            # containing both a newer version of `coastal-overlap` and a distinct evening session.
+            cn_path = fs_mod.stats_path(root, "CN:100000001")
+            overlap_newer = {
+                "id": "2026-12-10-coastal-overlap",
+                "session_id": "coastal-overlap",
+                "mode": "coastal",
+                "started_at": "2026-12-10T09:00:00+08:00",
+                "updated_at": "2026-12-10T09:30:00+08:00",
+                "ended_at": "2026-12-10T09:30:00+08:00",
+                "duration_secs": 600,
+                "status": "completed",
+                "stop_reason": "",
+                "casts": 6,
+                "catches": 5,
+                "gold_catches": 0,
+                "purple_catches": 0,
+                "gold_rarity_catches": 0,
+                "radiant_catches": 0,
+                "new_catches": 0,
+                "unidentified_catches": 0,
+                "eats": 0,
+                "escaped": 0,
+                "timeouts": 0,
+                "red_pauses": 0,
+                "record_harvest": True,
+                "fish": {"沙丁鱼": 5},
+            }
+            evening_session = {
+                **overlap_newer,
+                "id": "2026-12-10-assist-eve",
+                "session_id": "assist-eve",
+                "mode": "assist",
+                "started_at": "2026-12-10T20:00:00+08:00",
+                "updated_at": "2026-12-10T20:20:00+08:00",
+                "ended_at": "2026-12-10T20:20:00+08:00",
+                "casts": 2,
+                "catches": 2,
+                "fish": {"月亮鱼": 2},
+            }
+            existing_days = {"2026-12-10": fs_mod._recompute_day({"sessions": [overlap_newer, evening_session]})}
+            existing_doc = {
+                "schema_version": fs_mod.SCHEMA_VERSION,
+                "scope": "fishing_stats",
+                "account_key": "CN:100000001",
+                "updated_at": "2026-12-10T20:20:00+08:00",
+                "totals": fs_mod._recompute_totals(existing_days),
+                "days": existing_days,
+            }
+            fs_mod.write_json(cn_path, existing_doc)
+            # Ensure legacy `coastal-overlap` has an older updated_at so the target version wins dedupe.
+            legacy_path = fs_mod.stats_path(root, "default")
+            legacy_raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+            legacy_raw["days"]["2026-12-10"]["sessions"][0]["updated_at"] = "2026-12-10T09:10:00+08:00"
+            fs_mod.write_json(legacy_path, legacy_raw)
+
+            self.assertTrue(fs_mod.migrate_legacy_default_ledger("CN:100000001", root=root))
+            self.assertFalse(legacy_path.exists())
+
+            merged = json.loads(cn_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["schema_version"], 1)
+            self.assertEqual(merged["legacy_sources"], ["default"])
+            self.assertEqual(sorted(merged["days"].keys()), ["2026-12-07", "2026-12-10"])
+            # 3 unique sessions total: coastal-d1 (8) + coastal-overlap newer (5) + assist-eve (2) = 15 catches.
+            self.assertEqual(merged["totals"]["total_sessions"], 3)
+            self.assertEqual(merged["totals"]["total_catches"], 15)
+            self.assertEqual(merged["totals"]["total_unidentified_catches"], 1)
+            self.assertEqual(merged["totals"]["total_purple_catches"], 1)
+            self.assertEqual(merged["totals"]["total_gold_rarity_catches"], 2)
+            self.assertEqual(
+                [s["session_id"] for s in merged["days"]["2026-12-10"]["sessions"]],
+                ["coastal-overlap", "assist-eve"],
+            )
+
+            # A subsequent OCR miss creating a new default.json MUST NOT be auto-merged again,
+            # even if the archive file is later removed (protected by both archive and legacy_sources).
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-12",
+                session_id="assist-later-miss",
+                started_at="2026-12-12T10:00:00+08:00",
+                casts=1,
+                catches=1,
+                fish={"红衫鱼": 1},
+            )
+            self.assertFalse(fs_mod.migrate_legacy_default_ledger("CN:100000001", root=root))
+            for arc in fs_mod.stats_dir(root).glob("default.migrated-*.json"):
+                arc.unlink()
+            self.assertFalse(fs_mod.migrate_legacy_default_ledger("CN:100000001", root=root))
+            self.assertTrue(fs_mod.stats_path(root, "default").is_file())
+
+    def test_multi_account_beta_upgrade_targets_earliest_uid_and_skips_newer_default_or_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Legacy default (Dec 7), first recognized UID 100000001 (Dec 10), second UID 200000002 (Dec 11).
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-07",
+                session_id="legacy-s1",
+                started_at="2026-12-07T08:00:00+08:00",
+                casts=3,
+                catches=3,
+                fish={"沙丁鱼": 3},
+            )
+            for uid, day, started, fish in (
+                ("CN:100000001", "2026-12-10", "2026-12-10T09:00:00+08:00", {"青衣鱼": 1}),
+                ("CN:200000002", "2026-12-11", "2026-12-11T09:00:00+08:00", {"东星斑": 1}),
+            ):
+                p = fs_mod.stats_path(root, uid)
+                day_doc = fs_mod._recompute_day(
+                    {
+                        "sessions": [
+                            {
+                                "id": f"{day}-seed",
+                                "session_id": f"seed-{uid}",
+                                "mode": "spot",
+                                "started_at": started,
+                                "updated_at": started,
+                                "ended_at": started,
+                                "duration_secs": 120,
+                                "status": "completed",
+                                "stop_reason": "",
+                                "casts": 1,
+                                "catches": 1,
+                                "fish": fish,
+                            }
+                        ]
+                    }
+                )
+                fs_mod.write_json(
+                    p,
+                    {
+                        "schema_version": 1,
+                        "scope": "fishing_stats",
+                        "account_key": uid,
+                        "updated_at": started,
+                        "totals": fs_mod._recompute_totals({day: day_doc}),
+                        "days": {day: day_doc},
+                    },
+                )
+
+            # Even when fishing starts on the second UID, legacy default merges into the FIRST UID (100000001).
+            self._seed_session(
+                root,
+                account_key="CN:200000002",
+                day_key="2026-12-11",
+                session_id="second-new",
+                started_at="2026-12-11T15:00:00+08:00",
+                casts=2,
+                catches=2,
+                fish={"红衫鱼": 2},
+            )
+            self.assertFalse(fs_mod.stats_path(root, "default").exists())
+            doc_first = json.loads(fs_mod.stats_path(root, "CN:100000001").read_text(encoding="utf-8"))
+            doc_second = json.loads(fs_mod.stats_path(root, "CN:200000002").read_text(encoding="utf-8"))
+            self.assertEqual(doc_first["legacy_sources"], ["default"])
+            self.assertEqual(doc_first["totals"]["total_catches"], 4)
+            self.assertNotIn("legacy_sources", doc_second)
+            self.assertEqual(doc_second["totals"]["total_catches"], 3)
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            root2 = Path(tmp2)
+            # Brand-new v0.2.6 user (CN ledger Dec 11) who hits a later OCR miss (default Dec 13) -> do NOT merge.
+            self._seed_session(
+                root2,
+                account_key="CN:100000001",
+                day_key="2026-12-11",
+                session_id="uid-first",
+                started_at="2026-12-11T10:00:00+08:00",
+                casts=2,
+                catches=2,
+                fish={"沙丁鱼": 2},
+            )
+            self._seed_session(
+                root2,
+                account_key="default",
+                day_key="2026-12-13",
+                session_id="later-ocr-miss",
+                started_at="2026-12-13T10:00:00+08:00",
+                casts=1,
+                catches=1,
+                fish={"红衫鱼": 1},
+            )
+            self.assertFalse(fs_mod.migrate_legacy_default_ledger("CN:100000001", root=root2))
+            self.assertTrue(fs_mod.stats_path(root2, "default").is_file())
+
+        with tempfile.TemporaryDirectory() as tmp3:
+            root3 = Path(tmp3)
+            # Empty default.json (0 sessions) must not be archived or create empty legacy_sources.
+            fs_mod.write_json(fs_mod.stats_path(root3, "default"), fs_mod._blank_ledger("default"))
+            self.assertFalse(fs_mod.migrate_legacy_default_ledger("CN:100000001", root=root3))
+            self.assertTrue(fs_mod.stats_path(root3, "default").is_file())
+            self.assertFalse(fs_mod.stats_path(root3, "CN:100000001").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

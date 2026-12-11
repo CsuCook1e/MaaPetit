@@ -622,6 +622,274 @@ def _recompute_totals(days: dict[str, dict]) -> dict:
     return totals
 
 
+def _parse_iso_epoch(value: object) -> float | None:
+    """Parse an ISO-8601 timestamp into POSIX seconds for timezone-safe ordering."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return dt.timestamp()
+
+
+def _timestamp_sort_key(value: object) -> tuple[int, float, str]:
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return (1, float("inf"), "")
+    epoch = _parse_iso_epoch(text)
+    if epoch is not None:
+        return (0, epoch, text)
+    return (0, float("inf"), text)
+
+
+def _session_freshness_key(entry: dict) -> tuple[float, str]:
+    for field in ("updated_at", "ended_at", "started_at"):
+        val = entry.get(field)
+        if isinstance(val, str) and val.strip():
+            epoch = _parse_iso_epoch(val)
+            return (epoch if epoch is not None else float("-inf"), val.strip())
+    return (float("-inf"), "")
+
+
+def _ledger_session_count(doc: object) -> int:
+    if not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA_VERSION:
+        return 0
+    days = doc.get("days")
+    if not isinstance(days, dict):
+        return 0
+    count = 0
+    for day_doc in days.values():
+        if not isinstance(day_doc, dict):
+            continue
+        sessions = day_doc.get("sessions")
+        if isinstance(sessions, list):
+            count += sum(1 for entry in sessions if isinstance(entry, dict))
+    return count
+
+
+def _ledger_earliest_timestamp(doc: dict) -> tuple[int, float, str]:
+    best: tuple[int, float, str] = (1, float("inf"), "")
+    days = doc.get("days")
+    if isinstance(days, dict):
+        for day_doc in days.values():
+            if not isinstance(day_doc, dict):
+                continue
+            for entry in day_doc.get("sessions") or ():
+                if not isinstance(entry, dict):
+                    continue
+                for field in ("started_at", "updated_at", "ended_at"):
+                    cand = _timestamp_sort_key(entry.get(field))
+                    if cand[0] == 0:
+                        if cand < best:
+                            best = cand
+                        break
+    if best[0] == 0:
+        return best
+    totals = doc.get("totals")
+    if isinstance(totals, dict):
+        cand = _timestamp_sort_key(totals.get("first_recorded_at"))
+        if cand[0] == 0:
+            return cand
+    return _timestamp_sort_key(doc.get("updated_at"))
+
+
+def _has_legacy_default_marker(doc: object) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    sources = doc.get("legacy_sources")
+    return isinstance(sources, list) and "default" in sources
+
+
+def _next_legacy_archive_path(base: Path, now_dt: datetime) -> Path:
+    stamp = now_dt.strftime("%Y%m%d-%H%M%S")
+    candidate = base / f"default.migrated-{stamp}.json"
+    if not candidate.exists():
+        return candidate
+    for idx in range(1, 1000):
+        alt = base / f"default.migrated-{stamp}-{idx}.json"
+        if not alt.exists():
+            return alt
+    return base / f"default.migrated-{stamp}-{uuid4().hex[:8]}.json"
+
+
+def _merge_ledger_docs(
+    target_doc: dict | None,
+    legacy_doc: dict,
+    target_account_key: str,
+    now_iso: str,
+) -> dict:
+    """Merge legacy `default.json` sessions into `target_doc` without double-counting totals."""
+    if isinstance(target_doc, dict) and target_doc.get("schema_version") == SCHEMA_VERSION:
+        merged_doc = dict(target_doc)
+    else:
+        merged_doc = _blank_ledger(target_account_key)
+
+    merged_doc["schema_version"] = SCHEMA_VERSION
+    merged_doc["scope"] = "fishing_stats"
+    merged_doc["account_key"] = target_account_key
+
+    # Collect sessions per day deduplicated by `(day_key, session_id)`.
+    # Process legacy first, then target so target wins ties and fresher timestamps always win.
+    by_day: dict[str, dict[str, dict]] = {}
+    fallback_idx = 0
+    for source_doc in (legacy_doc, merged_doc):
+        raw_days = source_doc.get("days")
+        if not isinstance(raw_days, dict):
+            continue
+        for raw_day_key, day_doc in raw_days.items():
+            day_key = str(raw_day_key or "").strip()
+            if not day_key or not isinstance(day_doc, dict):
+                continue
+            sessions = day_doc.get("sessions")
+            if not isinstance(sessions, list):
+                continue
+            day_bucket = by_day.setdefault(day_key, {})
+            for entry in sessions:
+                if not isinstance(entry, dict):
+                    continue
+                copied = dict(entry)
+                sid = str(copied.get("session_id") or "").strip()
+                if not sid:
+                    fallback_idx += 1
+                    sid = f"__legacy_{fallback_idx}"
+                existing = day_bucket.get(sid)
+                if existing is None or _session_freshness_key(copied) >= _session_freshness_key(existing):
+                    day_bucket[sid] = copied
+
+    rebuilt_days: dict[str, dict] = {}
+    for day_key in sorted(by_day.keys()):
+        day_sessions = sorted(
+            by_day[day_key].values(),
+            key=lambda e: (
+                _timestamp_sort_key(e.get("started_at")),
+                _timestamp_sort_key(e.get("updated_at")),
+                str(e.get("session_id") or ""),
+            ),
+        )
+        if day_sessions:
+            rebuilt_days[day_key] = _recompute_day({"sessions": day_sessions})
+
+    if len(rebuilt_days) > MAX_DAYS:
+        for old_day in sorted(rebuilt_days.keys())[:-MAX_DAYS]:
+            del rebuilt_days[old_day]
+
+    merged_doc["days"] = rebuilt_days
+    merged_doc["totals"] = _recompute_totals(rebuilt_days)
+
+    raw_sources = merged_doc.get("legacy_sources")
+    legacy_sources = [str(s) for s in raw_sources if isinstance(s, str) and s.strip()] if isinstance(raw_sources, list) else []
+    if "default" not in legacy_sources:
+        legacy_sources.append("default")
+    merged_doc["legacy_sources"] = legacy_sources
+    merged_doc["migrated_at"] = now_iso
+
+    best_updated = now_iso
+    best_updated_epoch = _parse_iso_epoch(now_iso) or float("-inf")
+    for cand in (merged_doc.get("updated_at"), legacy_doc.get("updated_at")):
+        if isinstance(cand, str) and cand.strip():
+            cand_epoch = _parse_iso_epoch(cand)
+            if cand_epoch is not None and cand_epoch > best_updated_epoch:
+                best_updated = cand.strip()
+                best_updated_epoch = cand_epoch
+    merged_doc["updated_at"] = best_updated
+    return merged_doc
+
+
+def _migrate_legacy_default_locked(
+    root: Path | None,
+    account_key: str,
+    now_iso: str,
+) -> bool:
+    """Auto-merge legacy `default.json` once into the first recognized UID ledger.
+
+    Caller MUST hold `_stats_lock(root)`.
+    """
+    target_key = normalize_account_key(account_key)
+    if not target_key.startswith("CN:"):
+        return False
+
+    base = stats_dir(root)
+    legacy_path = base / "default.json"
+    if not legacy_path.is_file():
+        return False
+
+    # One-shot guard: if legacy `default.json` was already archived before, never auto-merge again.
+    if any(base.glob("default.migrated-*.json")):
+        return False
+
+    legacy_doc = read_json(legacy_path, default=None)
+    if _ledger_session_count(legacy_doc) <= 0:
+        return False
+    assert isinstance(legacy_doc, dict)
+
+    cn_dir = base / "CN"
+    existing_cn: list[tuple[tuple[int, float, str], float, str, Path, dict]] = []
+    if cn_dir.is_dir():
+        for cn_path in sorted(cn_dir.glob("*.json")):
+            cn_key = normalize_account_key(f"CN:{cn_path.stem}")
+            if not cn_key.startswith("CN:"):
+                continue
+            cn_doc = read_json(cn_path, default=None)
+            if _has_legacy_default_marker(cn_doc):
+                return False
+            if _ledger_session_count(cn_doc) > 0 and isinstance(cn_doc, dict):
+                try:
+                    mtime = cn_path.stat().st_mtime
+                except OSError:
+                    mtime = float("inf")
+                existing_cn.append((_ledger_earliest_timestamp(cn_doc), mtime, cn_key, cn_path, cn_doc))
+
+    if not existing_cn:
+        dest_key = target_key
+        dest_path = stats_path(root, target_key)
+        dest_doc = read_json(dest_path, default=None)
+    else:
+        earliest_ts, _mtime, dest_key, dest_path, dest_doc = min(
+            existing_cn,
+            key=lambda item: (item[0], item[1], item[2]),
+        )
+        legacy_ts = _ledger_earliest_timestamp(legacy_doc)
+        # Only auto-merge genuine pre-UID legacy history; do not misattribute a newer post-UID OCR miss.
+        if legacy_ts[0] == 0 and earliest_ts[0] == 0 and legacy_ts > earliest_ts:
+            return False
+
+    merged_doc = _merge_ledger_docs(dest_doc, legacy_doc, dest_key, now_iso)
+    write_json(dest_path, merged_doc)
+    archive_path = _next_legacy_archive_path(base, datetime.now().astimezone())
+    os.replace(legacy_path, archive_path)
+    return True
+
+
+def migrate_legacy_default_ledger(account_key: str, *, root: Path | None = None) -> bool:
+    """Safely migrate legacy `default.json` once into the first recognized UID ledger."""
+    if os.environ.get("PI_MAAPETIT_FISHING_STATS") == "0":
+        return False
+    normalized = normalize_account_key(account_key)
+    if not normalized.startswith("CN:"):
+        return False
+    if not (stats_dir(root) / "default.json").is_file():
+        return False
+    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    with _stats_lock(root):
+        return _migrate_legacy_default_locked(root, normalized, now_iso)
+
+
+def try_migrate_legacy_default_ledger(account_key: str, *, root: Path | None = None) -> bool:
+    """Best-effort wrapper for automatic legacy ledger migration that never interrupts fishing."""
+    try:
+        return migrate_legacy_default_ledger(account_key, root=root)
+    except Exception:
+        return False
+
+
 def upsert_fishing_session(
     *,
     session_id: str,
@@ -704,6 +972,8 @@ def upsert_fishing_session(
         entry["meta"] = clean_meta
 
     with _stats_lock(root):
+        if normalized_account_key.startswith("CN:"):
+            _migrate_legacy_default_locked(root, normalized_account_key, now_iso)
         doc = read_json(path, default=None)
         if not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA_VERSION:
             doc = _blank_ledger(normalized_account_key)
@@ -877,6 +1147,7 @@ class FishingSessionTracker:
         if normalized == "default" or self.account_key != "default" or self._flushed_once:
             return False
         self.account_key = normalized
+        try_migrate_legacy_default_ledger(normalized, root=self.root)
         return True
 
     def try_detect_account(self, runtime, frame=None) -> str:
