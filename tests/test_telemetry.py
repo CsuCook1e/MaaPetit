@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from maapetit.agent import fishing_shared as fs_mod
 from maapetit.agent import telemetry as tm
 from maapetit.agent.diagnostics import diagnostic_image
 
@@ -255,11 +256,11 @@ class TestStructuredTelemetry(unittest.TestCase):
         with (
             patch.object(bf_mod, "detect_bazaar_canal_fish", side_effect=lambda *a, **kw: next(fish_calls, [])),
             patch.object(bf_mod, "aim_and_cast_reticle", side_effect=lambda *a, **kw: next(aim_seq)),
-            patch.object(action, "_finish_cast_and_reel", return_value=("caught", 0)),
-            patch.object(action, "_pitch_to_top_down", return_value=None),
-            patch.object(action, "_ensure_stamina", return_value=(True, 0, frame)),
+            patch.object(action, "_finish_cast_and_reel", return_value=bf_mod.CastCaught()),
+            patch.object(bf_mod, "pitch_to_top_down", return_value=None),
+            patch.object(bf_mod, "ensure_stamina", return_value=fs_mod.StaminaReady(frame=frame)),
         ):
-            status, c_add, cast_add, eat_add = action._fish_current_spot(
+            spot_res = action._fish_current_spot(
                 rt,
                 adapter,
                 coastal,
@@ -282,7 +283,7 @@ class TestStructuredTelemetry(unittest.TestCase):
                 stats_tracker=stats_tracker,
                 network_guard=network_guard,
             )
-        self.assertEqual((status, c_add, cast_add, eat_add), ("done", 1, 1, 0))
+        self.assertEqual(spot_res, bf_mod.SpotDone(1, 1, 0))
         self.assertEqual(stats["aim_cancels"], 1)
         self.assertEqual(stats["cancel:no_reticle"], 1)
         self.assertEqual(stats["gold_catches"], 1)

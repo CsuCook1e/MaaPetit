@@ -22,6 +22,7 @@ from maapetit.agent.coastal_ai import FishDetection
 from maapetit.agent import coastal_vision as cv_mod
 from maapetit.agent.coastal_vision import CastReticle, FishShadow, _has_nearby_bullseye_beacon, _split_reticle_move
 from maapetit.agent.daily.runtime import Runtime
+from maapetit.agent import fishing_shared as fsh_mod
 from maapetit.agent import fishing_stats as fs_mod
 from maapetit.agent import fishing_vision as fv_mod
 from maapetit.agent.fishing_vision import (
@@ -814,38 +815,24 @@ class TestInputEatAndCompetitionHardening(unittest.TestCase):
             patch.object(bf_mod, "perform_safe_eat", side_effect=_fake_eat),
             patch.object(cf_mod, "perform_safe_eat", side_effect=_fake_eat),
         ):
-            f_mod.FishingAction()._try_fallback_eat(
-                rt,
-                fv,
-                frame,
-                auto_eat=True,
-                exhausted_recoveries=0,
-                reason="low",
-                fishing_vision=fishing_v,
-                adapter=adapter,
-                dialogue_detector=detector,
-            )
-            bf_mod.BazaarBridgeFishingAction()._try_fallback_eat(
-                rt,
-                fv,
-                frame,
-                auto_eat=True,
-                reason="low",
-                fishing_vision=fishing_v,
-                adapter=adapter,
-                dialogue_detector=detector,
-            )
-            cf_mod.CoastalFishingAction()._try_fallback_eat(
-                rt,
-                fv,
-                frame,
-                auto_eat=True,
-                exhausted_recoveries=0,
-                reason="low",
-                fishing_vision=fishing_v,
-                adapter=adapter,
-                dialogue_detector=detector,
-            )
+            for mod, mode_cfg in (
+                (f_mod, f_mod._SPOT_MODE_CONFIG),
+                (bf_mod, bf_mod._BAZAAR_MODE_CONFIG),
+                (cf_mod, cf_mod._COASTAL_MODE_CONFIG),
+            ):
+                mod.try_fallback_eat(
+                    rt,
+                    fv,
+                    frame,
+                    auto_eat=True,
+                    exhausted_recoveries=0,
+                    reason="low",
+                    mode=mode_cfg,
+                    fishing_vision=fishing_v,
+                    adapter=adapter,
+                    dialogue_detector=detector,
+                    hooks=mod._runtime_hooks(),
+                )
         self.assertEqual(len(captured), 3)
 
     def test_bazaar_same_other_cast_two_frame_dedup(self) -> None:
@@ -917,7 +904,7 @@ class TestFishingStaminaRetry(unittest.TestCase):
                 def finish(*args, **kwargs):
                     if len(attempts) == 1:
                         return real_finish(*args, **kwargs)
-                    return ("caught", None)
+                    return fsh_mod.CastCaught()
 
                 def detect(*_args, **_kwargs):
                     return [other, moved] if meals else [first]
@@ -962,7 +949,7 @@ class TestFishingStaminaRetry(unittest.TestCase):
                     ) as retract_guard,
                     patch.object(bf_mod.task_time, "monotonic", side_effect=lambda: now),
                     patch.object(action, "_finish_cast_and_reel", side_effect=finish),
-                    patch.object(action, "_pitch_to_top_down"),
+                    patch.object(bf_mod, "pitch_to_top_down"),
                 ):
                     outcome = action._fish_current_spot(
                         runtime, adapter, reticle, vision, detector, food, sampler,
@@ -978,7 +965,7 @@ class TestFishingStaminaRetry(unittest.TestCase):
                 retract_guard.assert_called_once_with(
                     runtime, adapter, vision, frame, retract_fn=bf_mod.retract_cast_and_wait,
                 )
-                self.assertEqual(outcome, ("stop", 1, 1, 1))
+                self.assertEqual(outcome, bf_mod.SpotStop(1, 1, 1))
                 self.assertEqual(stats["misses"], 0)
 
     def test_coastal_cast_wait_reports_exhaustion_separately_from_a_miss(self) -> None:
@@ -1002,15 +989,16 @@ class TestFishingStaminaRetry(unittest.TestCase):
             detect_bite=lambda _frame: None,
         )
         with patch.object(cf_mod.task_time, "monotonic", side_effect=lambda: now):
-            outcome, interruption = cf_mod.CoastalFishingAction()._finish_cast_and_reel(
+            res = cf_mod.CoastalFishingAction()._finish_cast_and_reel(
                 runtime, SimpleNamespace(), vision, SimpleNamespace(detect=lambda _frame: None),
                 SimpleNamespace(ready=False), bite_timeout=10.0, reel_timeout=10.0,
-                record_harvest=False, harvest_counts=Counter(), cast_idx=1,
+                record_harvest=False, cast_idx=1,
                 tracker=cf_mod.CoastalAdaptiveTracker(),
                 network_guard=cf_mod.NetworkReconnectGuard(),
             )
-        self.assertEqual(outcome, "stamina")
-        self.assertIs(interruption, frame)
+        self.assertIsInstance(res, fsh_mod.CastStamina)
+        assert isinstance(res, fsh_mod.CastStamina)
+        self.assertIs(res.frame, frame)
 
     def test_unconfirmed_cast_only_checks_stamina_before_resuming_patrol(self) -> None:
         for action, extra in (
@@ -1033,10 +1021,10 @@ class TestFishingStaminaRetry(unittest.TestCase):
                     result = action._finish_cast_and_reel(
                         runtime, SimpleNamespace(), vision, SimpleNamespace(), SimpleNamespace(),
                         bite_timeout=10.0, reel_timeout=10.0, record_harvest=False,
-                        harvest_counts=Counter(), cast_idx=1, **extra,
+                        cast_idx=1, **extra,
                     )
 
-                self.assertEqual(result, ("miss", None))
+                self.assertEqual(result, fsh_mod.CastMiss())
                 self.assertEqual(find_text.call_count, 1)
                 self.assertEqual(find_text.call_args.args, (fv_mod.NO_STAMINA_KEYWORDS,))
                 self.assertIn("未确认入水", runtime.log.call_args.args[0])
@@ -1097,7 +1085,7 @@ class TestFishingRecastAfterRetraction(unittest.TestCase):
                 def finish(*args, **kwargs):
                     if len(targets) == 1 or reason == "repeated_timeout":
                         return real_finish(*args, **kwargs)
-                    return ("caught", None)
+                    return fsh_mod.CastCaught()
 
                 def resume_patrol(*_args, **_kwargs):
                     events.append("pitch")
@@ -1142,7 +1130,7 @@ class TestFishingRecastAfterRetraction(unittest.TestCase):
                                  return_value=(495, 260) if reason == "escape" else None),
                     patch.object(bf_mod, "retract_cast_and_wait", side_effect=retract),
                     patch.object(action, "_finish_cast_and_reel", side_effect=finish),
-                    patch.object(action, "_pitch_to_top_down", side_effect=resume_patrol),
+                    patch.object(bf_mod, "pitch_to_top_down", side_effect=resume_patrol),
                 ):
                     outcome = action._fish_current_spot(
                         runtime, adapter, SimpleNamespace(reticle_ready=False), vision,
@@ -1157,10 +1145,10 @@ class TestFishingRecastAfterRetraction(unittest.TestCase):
                 self.assertEqual(events[:3], ["aim", "retract", "aim"])
                 if reason == "repeated_timeout":
                     self.assertEqual(events, ["aim", "retract", "aim", "retract", "pitch"])
-                    self.assertEqual(outcome, ("stopped", 0, 2, 0))
+                    self.assertEqual(outcome, bf_mod.SpotStopped(0, 2, 0))
                     self.assertEqual(stats["misses"], 2)
                 else:
-                    self.assertEqual(outcome, ("stop", 1, 2, 0))
+                    self.assertEqual(outcome, bf_mod.SpotStop(1, 2, 0))
                     self.assertEqual(stats["escaped"], int(reason == "escape"))
                     self.assertEqual(stats["misses"], int(reason == "timeout"))
 
@@ -1193,16 +1181,17 @@ class TestFishingRecastAfterRetraction(unittest.TestCase):
                     patch.object(cf_mod.task_time, "monotonic", side_effect=lambda: now),
                     patch.object(cf_mod, "retract_cast_and_wait", side_effect=retract) as take_in_line,
                 ):
-                    outcome, retry_frame = cf_mod.CoastalFishingAction()._finish_cast_and_reel(
+                    res = cf_mod.CoastalFishingAction()._finish_cast_and_reel(
                         runtime, SimpleNamespace(), vision, SimpleNamespace(detect=lambda _frame: None),
                         SimpleNamespace(ready=False), bite_timeout=8.0, reel_timeout=15.0,
-                        record_harvest=False, harvest_counts=Counter(), cast_idx=1,
+                        record_harvest=False, cast_idx=1,
                         tracker=cf_mod.CoastalAdaptiveTracker(),
                         network_guard=cf_mod.NetworkReconnectGuard(),
                     )
                 take_in_line.assert_called_once()
-                self.assertEqual(outcome, "miss")
-                self.assertIs(retry_frame, frame if reverted and idle else None)
+                self.assertIsInstance(res, fsh_mod.CastMiss)
+                assert isinstance(res, fsh_mod.CastMiss)
+                self.assertIs(res.frame, frame if reverted and idle else None)
 
 
 class TestManualStopSummary(unittest.TestCase):
@@ -1217,6 +1206,7 @@ class TestManualStopSummary(unittest.TestCase):
 
         self.frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         self.summaries: list[str] = []
+        self._caught_count = 0
         adapter = SimpleNamespace(
             bindings=GameKeys(), capture_requires_foreground=False, foreground=lambda: False, check=lambda: None,
             release=lambda: None, release_key=lambda _code: None,
@@ -1233,12 +1223,12 @@ class TestManualStopSummary(unittest.TestCase):
         if self.runtime.stopped:
             raise TaskStopped("任务已停止。")
 
-    def _finish_cast(self, *_args, harvest_counts, **_kwargs):
-        if harvest_counts["沙丁鱼"] == 2:
+    def _finish_cast(self, *_args, **_kwargs):
+        if self._caught_count == 2:
             self.runtime.stopped = True
             self.runtime.sleep(0.06)
-        harvest_counts["沙丁鱼"] += 1
-        return ("caught", None)
+        self._caught_count += 1
+        return fsh_mod.CastCaught(name="沙丁鱼")
 
     def _run_until_stopped(self, module, action, params: dict, **stubs) -> dict:
         stubs = {
@@ -1302,11 +1292,11 @@ class TestManualStopSummary(unittest.TestCase):
         fish = FishShadow(640.0, 300.0, 500, 40.0, (620, 285, 40, 30), 150.0)
         no_sea = np.zeros((720, 1280), dtype=np.uint8)
         action = cf_mod.CoastalFishingAction()
-        action._pitch_to_top_down = lambda *_a, **_kw: None
         action._verify_fish_multi_angle = lambda *_a, **_kw: (fish, 0)
         action._finish_cast_and_reel = self._finish_cast
         self._run_until_stopped(
             cf_mod, action, {},
+            pitch_to_top_down=lambda *_a, **_kw: None,
             segment_open_ocean=lambda *_a, **_kw: no_sea,
             segment_coastal_scene=lambda *_a, **_kw: (no_sea, no_sea),
             detect_ocean_side=lambda *_a, **_kw: "left",
@@ -1324,7 +1314,6 @@ class TestManualStopSummary(unittest.TestCase):
         sea = np.zeros((720, 1280), dtype=np.uint8)
         sea[:, :560] = 255
         action = cf_mod.CoastalFishingAction()
-        action._pitch_to_top_down = lambda *_a, **_kw: None
         action._finish_cast_and_reel = self._finish_cast
         detector_calls = 0
         aimed = []
@@ -1342,6 +1331,7 @@ class TestManualStopSummary(unittest.TestCase):
 
         self._run_until_stopped(
             cf_mod, action, {},
+            pitch_to_top_down=lambda *_a, **_kw: None,
             segment_open_ocean=lambda *_a, **_kw: sea,
             segment_coastal_scene=lambda *_a, **_kw: (sea, None),
             detect_ocean_side=lambda *_a, **_kw: "left",
@@ -1360,9 +1350,9 @@ class TestManualStopSummary(unittest.TestCase):
         def _pitch(*_a, **_kw) -> None:
             popup_state["pitches"] += 1
 
-        def _finish(*args, harvest_counts, **kwargs):
-            res = self._finish_cast(*args, harvest_counts=harvest_counts, **kwargs)
-            if harvest_counts["沙丁鱼"] == 1 and popup_state["dismissed"] == 0:
+        def _finish(*args, **kwargs):
+            res = self._finish_cast(*args, **kwargs)
+            if self._caught_count == 1 and popup_state["dismissed"] == 0:
                 popup_state["active"] = True
             return res
 
@@ -1371,13 +1361,13 @@ class TestManualStopSummary(unittest.TestCase):
             popup_state["active"] = False
             return (True, self.frame)
 
-        action._pitch_to_top_down = _pitch
         action._verify_fish_multi_angle = lambda *_a, **_kw: (fish, 0)
         action._finish_cast_and_reel = _finish
         # Note: `_run_until_stopped` stubs `is_tool_visible` -> True, proving the social popup check
         # still intercepts and clears the modal even if backdrop-blurred Tab passes template threshold.
         self._run_until_stopped(
             cf_mod, action, {},
+            pitch_to_top_down=_pitch,
             has_fishing_blocking_popup_cue=lambda _f: popup_state["active"],
             dismiss_fishing_blocking_popup=_dismiss,
             segment_open_ocean=lambda *_a, **_kw: no_sea,
@@ -1395,12 +1385,12 @@ class TestManualStopSummary(unittest.TestCase):
         fish = FishShadow(640.0, 260.0, 500, 40.0, (620, 245, 40, 30), 130.0)
         pose = SimpleNamespace(x=-255.0, y=-210.0, yaw_deg=0.0, keyframe="test", inliers=40)
         action = bf_mod.BazaarBridgeFishingAction()
-        action._pitch_to_top_down = lambda *_a, **_kw: None
         action._acquire_initial_pose = lambda *_a, **_kw: pose
         action._navigate_to_spot = lambda *_a, **_kw: pose
         action._finish_cast_and_reel = self._finish_cast
         session = self._run_until_stopped(
             bf_mod, action, {"avoid_competition": False},
+            pitch_to_top_down=lambda *_a, **_kw: None,
             BazaarBridgeLocalizer=lambda: SimpleNamespace(ready=True),
             detect_bazaar_canal_fish=lambda *_a, **_kw: [fish],
             aim_and_cast_reticle=lambda *_a, **_kw: cv_mod.AimResult("hit_cast", self.frame, (640, 260)),

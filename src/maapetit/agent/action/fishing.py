@@ -21,7 +21,10 @@ Built on verified 《星布谷地》 fishing mechanics (referencing `mywen35-bee
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from typing import assert_never
+
+from maa.custom_action import CustomAction
 
 from maapetit.agent.img_types import Frame
 from maapetit.agent.bazaar_fishing_vision import (
@@ -37,6 +40,7 @@ from maapetit.agent.claim_assist import (
 from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent.coastal_samples import CoastalSampleCollector, submit_aim_samples
 from maapetit.agent.coastal_vision import (
+    AimResult,
     CoastalAdaptiveTracker,
     CoastalVision,
     aim_and_cast_reticle,
@@ -48,14 +52,31 @@ from maapetit.agent.daily.exploration import DialogueDetector
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.game_view import DisplayProfile
 from maapetit.agent.fishing_shared import (
-    BaseFishingAction,
-    check_network_guard as _shared_check_network_guard,
-    confirm_cast_entered as _shared_confirm_cast_entered,
-    make_overlay_dismisser as _shared_make_overlay_dismisser,
-    make_reel_network_checker as _shared_make_reel_network_checker,
-    settle_catch_outcome as _shared_settle_catch_outcome,
-    try_fallback_eat as _shared_try_fallback_eat,
-    wait_for_bite as _shared_wait_for_bite,
+    BiteCancelled,
+    BiteDurationReached,
+    BiteEarlyDialogue,
+    BiteEscaped,
+    BiteNetworkFailed,
+    BiteNetworkRecovered,
+    BiteStamina,
+    BiteStopped,
+    BiteTimeout,
+    CastCaught,
+    CastConfirmStamina,
+    CastConfirmStopped,
+    CastUnconfirmed,
+    FallbackEatBlocked,
+    FallbackEatRecovered,
+    FallbackEatStopped,
+    FishingModeConfig,
+    FishingRuntimeHooks,
+    check_network_guard,
+    confirm_cast_entered,
+    make_overlay_dismisser,
+    make_reel_network_checker,
+    settle_catch_outcome,
+    try_fallback_eat,
+    wait_for_bite,
 )
 from maapetit.agent.fishing_stats import FishingSessionTracker
 from maapetit.agent.network_recovery import (
@@ -96,43 +117,29 @@ from maapetit.agent.fishing_vision import (
     set_left_hold as _set_left_hold,
 )
 from maapetit.agent.food_vision import FoodVision, dismiss_overeat_confirm, perform_safe_eat
-from maapetit.agent.navigation.controller import ForegroundInput
 from maapetit.agent.registration import agent_action
 from maapetit.agent.task_control import active_clock, task_time
 
 
+_SPOT_MODE_CONFIG = FishingModeConfig(mode_label="自动钓鱼")
+
+
+def _runtime_hooks() -> FishingRuntimeHooks:
+    return FishingRuntimeHooks.from_namespace(globals())
+
+
+@dataclass(frozen=True)
+class CastContext:
+    """Immutable aim/frame/water context captured for a single aimed stationary cast."""
+
+    aim_res: AimResult
+    pre_frame: Frame
+    water_type: str
+
+
 @agent_action("maapetit.fishing")
-class FishingAction(BaseFishingAction):
+class FishingAction(CustomAction):
     """Fixed-spot auto-fishing loop for 《星布谷地》."""
-
-    _FISHING_MODE_LABEL = "自动钓鱼"
-
-    @classmethod
-    def _try_fallback_eat(
-        cls,
-        runtime: Runtime,
-        food_vision: FoodVision,
-        ref_frame: Frame,
-        *,
-        auto_eat: bool,
-        exhausted_recoveries: int,
-        reason: str,
-        fishing_vision: FishingVision,
-        adapter: ForegroundInput,
-        dialogue_detector: DialogueDetector,
-    ) -> tuple[bool, bool, int]:
-        """Attempt one fallback `[Z]` eat after a stamina toast.
-
-        Returns `(should_continue, ate_succeeded, next_exhausted_recoveries)`.
-        """
-        res = _shared_try_fallback_eat(
-            runtime, food_vision, ref_frame,
-            auto_eat=auto_eat, exhausted_recoveries=exhausted_recoveries, reason=reason,
-            mode_label=cls._FISHING_MODE_LABEL, continue_on_unconfirmed=True,
-            fishing_vision=fishing_vision, adapter=adapter, dialogue_detector=dialogue_detector,
-            hooks=cls._runtime_hooks(),
-        )
-        return (res.should_continue, res.recovered, res.next_recoveries)
 
     def run(self, context, argv):
         runtime = Runtime(context)
@@ -243,8 +250,8 @@ class FishingAction(BaseFishingAction):
                     break
 
                 pre_frame = runtime.capture()
-                pre_net = _shared_check_network_guard(
-                    network_guard, runtime, pre_frame, vision, adapter, hooks=self._runtime_hooks(),
+                pre_net = check_network_guard(
+                    network_guard, runtime, pre_frame, vision, adapter, hooks=_runtime_hooks(),
                 )
                 match pre_net:
                     case NetworkFatal(message=msg):
@@ -358,9 +365,7 @@ class FishingAction(BaseFishingAction):
                 else:
                     sampler.maybe_capture_lighting_shift(pre_frame)
 
-                cast_aim_res = None
-                cast_pre_frame = None
-                cast_water_type: str | None = None
+                cast_ctx: CastContext | None = None
 
                 def _flush_cast_samples(
                     bite_outcome: str,
@@ -369,23 +374,23 @@ class FishingAction(BaseFishingAction):
                     catch_rarity: str | None = None,
                     catch_badge_bgr: tuple[int, int, int] | None = None,
                 ) -> None:
-                    nonlocal cast_aim_res
-                    if cast_aim_res is None:
+                    nonlocal cast_ctx
+                    if cast_ctx is None:
                         return
                     submit_aim_samples(
                         sampler,
-                        cast_aim_res,
-                        pre_aim_frame=cast_pre_frame,
+                        cast_ctx.aim_res,
+                        pre_aim_frame=cast_ctx.pre_frame,
                         bite_outcome=bite_outcome,
                         catch_name=catch_name,
                         catch_rarity=catch_rarity,
                         catch_badge_bgr=catch_badge_bgr,
                         extra_meta={
-                            "water_type": cast_water_type,
+                            "water_type": cast_ctx.water_type,
                             "target_quality": target_quality,
                         },
                     )
-                    cast_aim_res = None
+                    cast_ctx = None
 
                 # ── Stage 1: Cast (or resume if already cast manually) ──────────────
                 already_cast = (
@@ -402,20 +407,26 @@ class FishingAction(BaseFishingAction):
                     break
                 if already_cast:
                     if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=pre_frame, ignore_case=True) is not None:
-                        cont, ate_ok, exhausted_recoveries = self._try_fallback_eat(
+                        eat_res = try_fallback_eat(
                             runtime,
                             food_vision,
                             pre_frame,
                             auto_eat=auto_eat,
                             exhausted_recoveries=exhausted_recoveries,
                             reason="检测到角色没有力气无法使用鱼竿",
+                            mode=_SPOT_MODE_CONFIG,
                             fishing_vision=vision,
                             adapter=adapter,
                             dialogue_detector=detector,
+                            hooks=_runtime_hooks(),
                         )
-                        if not cont:
+                        exhausted_recoveries = eat_res.next_recoveries
+                        if isinstance(eat_res, FallbackEatStopped):
+                            stop_reason = "手动停止"
+                            return False
+                        if isinstance(eat_res, FallbackEatBlocked):
                             break
-                        if ate_ok:
+                        if isinstance(eat_res, FallbackEatRecovered):
                             eats += 1
                             runtime.log(f"检测到「没有力气」提示，已按 Z 补充食物（累计 {eats} 次）。", detail=True)
                         continue
@@ -465,29 +476,38 @@ class FishingAction(BaseFishingAction):
                         elif aim_res.status == "fallback_cast":
                             fallback_casts += 1
                         if aim_res.status == "stamina":
-                            cont, ate_ok, exhausted_recoveries = self._try_fallback_eat(
+                            eat_res = try_fallback_eat(
                                 runtime,
                                 food_vision,
                                 aim_res.frame if aim_res.frame is not None else pre_frame,
                                 auto_eat=auto_eat,
                                 exhausted_recoveries=exhausted_recoveries,
                                 reason="检测到角色没有力气无法继续抛竿",
+                                mode=_SPOT_MODE_CONFIG,
                                 fishing_vision=vision,
                                 adapter=adapter,
                                 dialogue_detector=detector,
+                                hooks=_runtime_hooks(),
                             )
-                            if not cont:
+                            exhausted_recoveries = eat_res.next_recoveries
+                            if isinstance(eat_res, FallbackEatStopped):
+                                stop_reason = "手动停止"
+                                return False
+                            if isinstance(eat_res, FallbackEatBlocked):
                                 break
-                            if ate_ok:
+                            if isinstance(eat_res, FallbackEatRecovered):
                                 eats += 1
                                 runtime.log(f"抛竿时检测到「没有力气」提示，已按 Z 补充食物（累计 {eats} 次）。", detail=True)
                             continue
-                        cast_aim_res = aim_res
-                        cast_pre_frame = pre_frame
                         cast_water_type = (
                             "bazaar_canal"
                             if (used_bazaar_detector and not used_coastal_detector)
                             else "freshwater_or_coast"
+                        )
+                        cast_ctx = CastContext(
+                            aim_res=aim_res,
+                            pre_frame=pre_frame,
+                            water_type=cast_water_type,
                         )
                         if aim_res.rejected_sources:
                             rejected_candidates += len(aim_res.rejected_sources)
@@ -495,7 +515,7 @@ class FishingAction(BaseFishingAction):
                             gold_casts += 1
                             gold_meta = {
                                 "frame_kind": "pre_aim",
-                                "water_type": cast_water_type,
+                                "water_type": cast_ctx.water_type,
                                 "source": aim_res.target_source,
                                 "is_gold": True,
                             }
@@ -513,30 +533,36 @@ class FishingAction(BaseFishingAction):
                             _set_left_hold(adapter, False)
 
                     # Wait briefly for cast animation to hide the Tab tool badge.
-                    confirm = _shared_confirm_cast_entered(runtime, vision, initial_frame=pre_frame)
-                    if confirm.status == "stopped":
+                    confirm = confirm_cast_entered(runtime, vision, initial_frame=pre_frame)
+                    if isinstance(confirm, CastConfirmStopped):
                         return False
 
-                    if confirm.status == "stamina":
-                        cont, ate_ok, exhausted_recoveries = self._try_fallback_eat(
+                    if isinstance(confirm, CastConfirmStamina):
+                        eat_res = try_fallback_eat(
                             runtime,
                             food_vision,
-                            confirm.frame if confirm.frame is not None else pre_frame,
+                            confirm.frame,
                             auto_eat=auto_eat,
                             exhausted_recoveries=exhausted_recoveries,
                             reason="检测到角色没有力气无法继续抛竿",
+                            mode=_SPOT_MODE_CONFIG,
                             fishing_vision=vision,
                             adapter=adapter,
                             dialogue_detector=detector,
+                            hooks=_runtime_hooks(),
                         )
-                        if not cont:
+                        exhausted_recoveries = eat_res.next_recoveries
+                        if isinstance(eat_res, FallbackEatStopped):
+                            stop_reason = "手动停止"
+                            return False
+                        if isinstance(eat_res, FallbackEatBlocked):
                             break
-                        if ate_ok:
+                        if isinstance(eat_res, FallbackEatRecovered):
                             eats += 1
                             runtime.log(f"抛竿时检测到「没有力气」提示，已按 Z 补充食物（累计 {eats} 次）。", detail=True)
                         continue
 
-                    if confirm.status == "unconfirmed":
+                    if isinstance(confirm, CastUnconfirmed):
                         _flush_cast_samples("cast_unconfirmed")
                         casts += 1
                         cast_cancels += 1
@@ -547,8 +573,8 @@ class FishingAction(BaseFishingAction):
                     casts += 1
 
                 # ── Stage 2: Wait for golden hook bite icon ─────────────────────────
-                spot_hooks = self._runtime_hooks()
-                bite_res = _shared_wait_for_bite(
+                spot_hooks = _runtime_hooks()
+                bite_res = wait_for_bite(
                     runtime,
                     adapter,
                     vision,
@@ -561,21 +587,21 @@ class FishingAction(BaseFishingAction):
                     hooks=spot_hooks,
                 )
 
-                if runtime.stopped or bite_res.status == "stopped":
+                if runtime.stopped or isinstance(bite_res, BiteStopped):
                     return False
 
-                if bite_res.status == "network_failed":
-                    network_error_reason = bite_res.network_error
-                    stop_reason = bite_res.network_error
+                if isinstance(bite_res, BiteNetworkFailed):
+                    network_error_reason = bite_res.message
+                    stop_reason = bite_res.message
                     break
 
-                if bite_res.status == "network_recovered":
+                if isinstance(bite_res, BiteNetworkRecovered):
                     if vision.tool_tab_ready:
                         if not ensure_fishing_rod_equipped(runtime, adapter, vision):
                             return False
                     continue
 
-                if bite_res.status == "duration_reached":
+                if isinstance(bite_res, BiteDurationReached):
                     stop_reason = stop_ctrl.duration_reason_label()
                     if bite_res.cast_cancelled:
                         runtime.log(f"已满足自定义停止条件（{stop_reason}），定点自动钓鱼安全收尾。")
@@ -584,34 +610,40 @@ class FishingAction(BaseFishingAction):
                         retract_cast_and_wait(runtime, adapter, vision)
                     break
 
-                if bite_res.status == "stamina":
+                if isinstance(bite_res, BiteStamina):
                     casts = max(0, casts - 1)
-                    cont, ate_ok, exhausted_recoveries = self._try_fallback_eat(
+                    eat_res = try_fallback_eat(
                         runtime,
                         food_vision,
-                        bite_res.frame if bite_res.frame is not None else pre_frame,
+                        bite_res.frame,
                         auto_eat=auto_eat,
                         exhausted_recoveries=exhausted_recoveries,
                         reason="检测到角色没有力气无法抛竿",
+                        mode=_SPOT_MODE_CONFIG,
                         fishing_vision=vision,
                         adapter=adapter,
                         dialogue_detector=detector,
+                        hooks=spot_hooks,
                     )
-                    if not cont:
+                    exhausted_recoveries = eat_res.next_recoveries
+                    if isinstance(eat_res, FallbackEatStopped):
+                        stop_reason = "手动停止"
+                        return False
+                    if isinstance(eat_res, FallbackEatBlocked):
                         break
-                    if ate_ok:
+                    if isinstance(eat_res, FallbackEatRecovered):
                         eats += 1
                         runtime.log(f"检测到零体力空挥中断，已按 Z 补充食物（累计 {eats} 次）。", detail=True)
                     continue
 
-                if bite_res.status == "cancelled":
+                if isinstance(bite_res, BiteCancelled):
                     _flush_cast_samples("cast_cancelled")
                     cast_cancels += 1
                     runtime.log(f"第 {idx} 竿状态回到主界面，准备下一竿。", detail=True)
                     runtime.sleep(0.5)
                     continue
 
-                if bite_res.status == "timeout":
+                if isinstance(bite_res, (BiteTimeout, BiteEscaped)):
                     exhausted_recoveries = 0
                     bite_timeouts += 1
                     _flush_cast_samples("bite_timeout")
@@ -620,17 +652,17 @@ class FishingAction(BaseFishingAction):
                     retract_cast_and_wait(runtime, adapter, vision)
                     continue
 
-                bite_hit = bite_res.bite_hit
-                early_dialogue = bite_res.status == "early_dialogue"
-                frame = bite_res.frame
                 exhausted_recoveries = 0
 
                 # ── Stage 3: Initial lift hold + red-line pulsed tapping + round region lock ─
-                reel_outcome = "new_catch" if early_dialogue else "timeout"
                 red_pauses = 0
-                dialogue_catch_frame = frame if early_dialogue else None
+                dialogue_catch_frame: Frame | None = None
                 toast_catch_frames: tuple[Frame, ...] = ()
-                if bite_hit is not None:
+                if isinstance(bite_res, BiteEarlyDialogue):
+                    reel_outcome = "new_catch"
+                    dialogue_catch_frame = bite_res.frame
+                else:
+                    bite_hit = bite_res.hit
                     runtime.log(
                         f"第 {idx} 竿检测到咬钩图标（scale={bite_hit.scale:.2f}, cc={bite_hit.cc_score:.2f}, sq={bite_hit.sq_score:.2f}），按住左键收线。",
                         detail=True,
@@ -641,7 +673,7 @@ class FishingAction(BaseFishingAction):
                         network_error_reason = msg
                         stop_reason = msg
 
-                    dismiss_spot_overlay = _shared_make_overlay_dismisser(runtime, hooks=spot_hooks)
+                    dismiss_spot_overlay = make_overlay_dismisser(runtime, hooks=spot_hooks)
                     reel_result = run_reel_loop(
                         adapter,
                         vision,
@@ -658,7 +690,7 @@ class FishingAction(BaseFishingAction):
                         reel_timeout=reel_timeout,
                         allow_background=not adapter.capture_requires_foreground,
                         dismiss_blocking_popup=dismiss_spot_overlay,
-                        check_network_disconnect=_shared_make_reel_network_checker(
+                        check_network_disconnect=make_reel_network_checker(
                             runtime,
                             adapter,
                             vision,
@@ -685,11 +717,11 @@ class FishingAction(BaseFishingAction):
                             return False
                     continue
 
-                cast_is_gold = bool(cast_aim_res is not None and cast_aim_res.target_is_gold)
+                cast_is_gold = bool(cast_ctx is not None and cast_ctx.aim_res.target_is_gold)
 
                 # ── Stage 4: Settle / dismiss new-catch dialogue & record harvest ──
                 if reel_outcome in ("new_catch", "caught"):
-                    settled = _shared_settle_catch_outcome(
+                    settled = settle_catch_outcome(
                         runtime,
                         vision,
                         detector,
@@ -697,35 +729,35 @@ class FishingAction(BaseFishingAction):
                         cast_idx=idx,
                         red_pauses=red_pauses,
                         record_harvest=record_harvest,
-                        harvest_counts=harvest_counts,
                         dialogue_frame=dialogue_catch_frame,
                         toast_frames=toast_catch_frames,
                         new_catch_log_suffix="，自动关闭气泡",
                         hooks=spot_hooks,
                     )
-                    if settled.outcome == "caught":
-                        caught_name, catch_rarity, catch_badge_bgr = settled.last_catch_info
+                    if isinstance(settled, CastCaught):
                         catches += 1
-                        if settled.last_catch_new:
+                        if record_harvest and settled.name:
+                            harvest_counts[settled.name] += 1
+                        if settled.is_new:
                             new_catches += 1
                         if cast_is_gold:
                             gold_catches += 1
                         _flush_cast_samples(
                             "caught",
-                            catch_name=caught_name,
-                            catch_rarity=catch_rarity,
-                            catch_badge_bgr=catch_badge_bgr,
+                            catch_name=settled.name,
+                            catch_rarity=settled.rarity,
+                            catch_badge_bgr=settled.badge_bgr,
                         )
                         stats_tracker.try_detect_account(
                             runtime,
-                            frame=toast_catch_frames[0] if toast_catch_frames else (dialogue_catch_frame if settled.last_catch_new else None),
+                            frame=toast_catch_frames[0] if toast_catch_frames else (dialogue_catch_frame if settled.is_new else None),
                         )
                         stats_tracker.record_catch(
-                            caught_name,
+                            settled.name,
                             is_gold=cast_is_gold,
-                            rarity=catch_rarity,
-                            is_radiant=settled.last_catch_radiant,
-                            is_new=settled.last_catch_new,
+                            rarity=settled.rarity,
+                            is_radiant=settled.is_radiant,
+                            is_new=settled.is_new,
                             red_pauses=red_pauses,
                             casts=casts,
                             eats=eats,

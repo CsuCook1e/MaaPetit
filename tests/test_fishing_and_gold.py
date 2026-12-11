@@ -1864,7 +1864,7 @@ class TestBazaarCompetitionAvoidance(unittest.TestCase):
                 side_effect=lambda *a, **kw: aim_called.__setitem__("n", aim_called["n"] + 1),
             ),
         ):
-            status, c_add, cast_add, eat_add = action._fish_current_spot(
+            spot_res = action._fish_current_spot(
                 rt,
                 adapter,
                 coastal,
@@ -1887,7 +1887,7 @@ class TestBazaarCompetitionAvoidance(unittest.TestCase):
                 stats_tracker=stats_tracker,
                 network_guard=network_guard,
             )
-        self.assertEqual((status, c_add, cast_add, eat_add), ("avoided", 0, 0, 0))
+        self.assertEqual(spot_res, bf_mod.SpotAvoided(0, 0, 0))
         self.assertEqual(aim_called["n"], 0)
         self.assertEqual(submitted, [])
 
@@ -1902,7 +1902,7 @@ class TestBazaarCompetitionAvoidance(unittest.TestCase):
                 return_value=cv_mod.AimResult("cancelled", frame, (600, 280), cancel_reason="other_player_cast"),
             ) as mock_aim,
         ):
-            status2, c2, cast2, eat2 = action._fish_current_spot(
+            spot_res2 = action._fish_current_spot(
                 rt,
                 adapter,
                 coastal,
@@ -1925,7 +1925,7 @@ class TestBazaarCompetitionAvoidance(unittest.TestCase):
                 stats_tracker=stats_tracker,
                 network_guard=network_guard,
             )
-        self.assertEqual((status2, c2, cast2, eat2), ("avoided", 0, 0, 0))
+        self.assertEqual(spot_res2, bf_mod.SpotAvoided(0, 0, 0))
         self.assertEqual(mock_aim.call_count, 1)
         self.assertIsNotNone(mock_aim.call_args.kwargs.get("abort_check"))
         self.assertEqual(submitted, [])
@@ -3404,7 +3404,7 @@ class TestCoastalInlandEdgeNudge(unittest.TestCase):
             patch.object(cf_mod, "extend_ocean_with_surf", side_effect=lambda _f, oc, **_kw: oc),
             patch.object(cf_mod, "analyze_coastline", side_effect=_fake_analyze),
             patch.object(cf_mod, "relative_camera"),
-            patch.object(action, "_pitch_to_top_down"),
+            patch.object(cf_mod, "pitch_to_top_down"),
         ):
             ok = action.run(object(), argv)
 
@@ -3783,7 +3783,7 @@ class TestCoastalInlandEdgeNudge(unittest.TestCase):
                 patch.object(cf_mod, "extend_ocean_with_surf", side_effect=lambda _f, oc, **_kw: oc),
                 patch.object(cf_mod, "analyze_coastline", side_effect=_fake_analyze),
                 patch.object(cf_mod, "relative_camera"),
-                patch.object(action, "_pitch_to_top_down"),
+                patch.object(cf_mod, "pitch_to_top_down"),
             ):
                 ok = action.run(object(), argv)
             self.assertTrue(ok)

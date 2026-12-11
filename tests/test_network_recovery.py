@@ -1037,7 +1037,7 @@ class TestFishingAndStartGameNetworkIntegration(unittest.TestCase):
             patch.object(bf_mod, "FishingSessionTracker", return_value=tracker),
             patch.object(bf_mod, "ensure_fishing_rod_equipped", return_value=True),
             patch.object(bf_mod, "dismiss_fishing_blocking_popup", dismiss_mock),
-            patch.object(action, "_pitch_to_top_down"),
+            patch.object(bf_mod, "pitch_to_top_down"),
             patch.object(action, "_acquire_initial_pose", **acquire_kw),
             patch.object(action, "_navigate_to_spot", side_effect=navigate_to_spot),
             patch.object(action, "_fish_current_spot", fish_current_spot),
@@ -1067,7 +1067,7 @@ class TestFishingAndStartGameNetworkIntegration(unittest.TestCase):
                 return None if nav_calls["n"] == 1 else nav_pose_recovered
 
             cross_mock = Mock(return_value=init_pose)
-            fish_spot_mock = Mock(return_value=("stop", 0, 0, 0))
+            fish_spot_mock = Mock(return_value=bf_mod.SpotStop(0, 0, 0))
             ok, dismiss_mock, tracker = self._run_bazaar_action_with_guard(
                 guard_outcomes=[NetworkOk(frame=dummy_frame), nav_outcome],
                 acquire_pose=init_pose,
@@ -1109,8 +1109,8 @@ class TestFishingAndStartGameNetworkIntegration(unittest.TestCase):
             nav_poses_received.append(pose)
             return pose
 
-        # Finish 2 south-bank spots ("done"), cross bridge -> None -> recover north_pose -> 3rd spot stops.
-        spot_results = [("done", 0, 0, 0), ("done", 0, 0, 0), ("stop", 0, 0, 0)]
+        # Finish 2 south-bank spots (SpotDone), cross bridge -> None -> recover north_pose -> 3rd spot stops.
+        spot_results = [bf_mod.SpotDone(0, 0, 0), bf_mod.SpotDone(0, 0, 0), bf_mod.SpotStop(0, 0, 0)]
         ok, dismiss_mock, _ = self._run_bazaar_action_with_guard(
             guard_outcomes=[NetworkOk(frame=dummy_frame), NetworkRecovered(frame=dummy_frame, retries_in_window=1)],
             acquire_pose=lambda *_a, **_kw: acquire_poses.pop(0),

@@ -76,14 +76,12 @@ class CatchDialogueTests(unittest.TestCase):
                 )
                 vision = SimpleNamespace(tool_tab_ready=True, rod_action_ready=False, is_tool_visible=lambda frame: frame is idle)
                 detect_dialogue = lambda frame: SimpleNamespace(kind="teardrop") if frame in text_by_frame else None
-                counts = Counter()
                 info = fv_mod.finish_catch_dialogue(
                     runtime, vision, detect_dialogue,
-                    dialogue_frame=first, harvest_counts=counts if record_names else None,
+                    dialogue_frame=first, recognize_name=record_names,
                 )
                 self.assertTrue(info.is_radiant)
                 self.assertEqual(info.name, "蓝唐王鱼" if record_names else None)
-                self.assertEqual(counts, {"蓝唐王鱼": 1} if record_names else {})
                 self.assertEqual(reads, [first, second, third])
                 self.assertEqual(skips, ["skip"] * 3)
 
@@ -152,16 +150,14 @@ class CatchDialogueTests(unittest.TestCase):
             if frame is idle
             else SimpleNamespace(kind="typing" if id(frame) in typing_ids else "teardrop")
         )
-        counts = Counter()
         info = fv_mod.finish_catch_dialogue(
             runtime,
             vision,
             detect_dialogue,
             dialogue_frame=typing_frames[0],
-            harvest_counts=counts,
+            recognize_name=True,
         )
         self.assertEqual(info, fv_mod.CatchOcrResult(name="月亮鱼", is_radiant=True))
-        self.assertEqual(counts, {"月亮鱼": 1})
 
     def test_wait_for_catch_dialogue_settle_exits_on_pixel_stability_and_keeps_last_bubble(self) -> None:
         # 1. Changing pixels keep polling, then 3 consecutive stable frames break early even if still "typing".

@@ -152,13 +152,13 @@ class EnglishFishingStatusTests(unittest.TestCase):
         )
         reel = vision.ReelResult("caught", 0, False)
         with patch.object(bazaar, "run_reel_loop", return_value=reel):
-            outcome, _ = bazaar.BazaarBridgeFishingAction()._finish_cast_and_reel(
+            outcome = bazaar.BazaarBridgeFishingAction()._finish_cast_and_reel(
                 rt, SimpleNamespace(), fishing_vision, SimpleNamespace(detect=lambda _f: None),
                 SimpleNamespace(), active_side="left", bite_timeout=5.0, reel_timeout=5.0,
-                record_harvest=False, harvest_counts=Counter(), cast_idx=1,
+                record_harvest=False, cast_idx=1,
                 network_guard=network_guard,
             )
-        self.assertEqual(outcome, "caught")
+        self.assertIsInstance(outcome, bazaar.CastCaught)
         self.assertEqual([call.args for call in rt.find_text.call_args_list], [(vision.NO_STAMINA_KEYWORDS,)])
 
     def test_reward_overlay_requires_a_title_and_an_explicit_prompt(self) -> None:

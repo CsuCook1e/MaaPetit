@@ -1180,7 +1180,7 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
                 side_effect=[(True, fake_frame), (False, None), (False, None)],
             ),
         ):
-            outcome, _ = action._finish_cast_and_reel(
+            outcome = action._finish_cast_and_reel(
                 _FakeRuntime(),
                 SimpleNamespace(),
                 _FakeVision(),
@@ -1189,12 +1189,11 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
                 bite_timeout=1.0,
                 reel_timeout=1.0,
                 record_harvest=False,
-                harvest_counts=Counter(),
                 cast_idx=1,
                 tracker=cf_mod.CoastalAdaptiveTracker(),
                 network_guard=cf_mod.NetworkReconnectGuard(),
             )
-        self.assertEqual(outcome, "caught")
+        self.assertIsInstance(outcome, cf_mod.CastCaught)
         self.assertEqual(observed, [True, False, False])
 
     def test_monthly_card_classifier_handles_renewal_hint_and_blank_claim_variants(self) -> None:
@@ -1351,7 +1350,7 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
                 return_value=SimpleNamespace(outcome="caught", red_events=0, dialogue_frame=None, catch_toast_frames=(), toast_detected=False),
             ),
         ):
-            outcome, _ = action._finish_cast_and_reel(
+            outcome = action._finish_cast_and_reel(
                 _FakeRuntime(),
                 SimpleNamespace(),
                 _FakeVision(),
@@ -1360,7 +1359,6 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
                 bite_timeout=20.0,
                 reel_timeout=5.0,
                 record_harvest=False,
-                harvest_counts=Counter(),
                 cast_idx=1,
                 tracker=cf_mod.CoastalAdaptiveTracker(),
                 network_guard=SimpleNamespace(
@@ -1370,7 +1368,7 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
                 ),
             )
         self.assertEqual(dismiss_calls["n"], 1)
-        self.assertEqual(outcome, "caught")
+        self.assertIsInstance(outcome, cf_mod.CastCaught)
 
     def test_reel_loop_keeps_continuous_hold_when_side_view_hides_hud_past_5s(self) -> None:
         clock = [0.0]

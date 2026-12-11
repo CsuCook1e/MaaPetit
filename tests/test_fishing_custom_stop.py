@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from maapetit.agent import fishing_shared as fs_mod
 from maapetit.agent import fishing_stop
 from maapetit.agent import fishing_vision as fv_mod
 from maapetit import mcp as mcp_server
@@ -538,10 +539,11 @@ class CoastalFishingCustomStopTests(unittest.TestCase):
                 clock.advance_active(per_outcome_active_s)
             if pause_after_outcome and call_idx in pause_after_outcome:
                 clock.advance_paused(pause_after_outcome[call_idx])
-            action._last_catch_info = (None, None, None)
-            action._last_catch_radiant = False
-            action._last_catch_new = False
-            return (outcome, None)
+            if outcome == "caught":
+                return fs_mod.CastCaught()
+            if outcome == "escaped":
+                return fs_mod.CastEscaped()
+            return fs_mod.CastMiss()
 
         fake_task_time = SimpleNamespace(monotonic=clock.monotonic, sleep=lambda s: clock.advance_active(s))
         fake_aim_res = SimpleNamespace(status="hit_cast", drop_xy=(640, 360), cancel_reason=None, frame=None, rejected_sources=(), target_is_gold=False, target_source="cv", target_box=None, target_conf=None)
@@ -568,10 +570,10 @@ class CoastalFishingCustomStopTests(unittest.TestCase):
             patch.object(cf_mod, "relative_camera", lambda *a, **kw: None),
             patch.object(cf_mod, "task_time", fake_task_time),
             patch.object(fishing_stop, "task_time", fake_task_time),
-            patch.object(action, "_pitch_to_top_down", lambda *a, **kw: None),
+            patch.object(cf_mod, "pitch_to_top_down", lambda *a, **kw: None),
             patch.object(action, "_verify_fish_multi_angle", return_value=(fish_shadow, 0)),
             patch.object(action, "_finish_cast_and_reel", side_effect=_fake_finish_cast_and_reel),
-            patch.object(action, "_ensure_stamina", return_value=(True, 0, runtime._frame)),
+            patch.object(cf_mod, "ensure_stamina", return_value=fs_mod.StaminaReady(frame=runtime._frame)),
             patch("maapetit.agent.telemetry.record_task_metrics", lambda **kw: None),
         ]
         with ExitStack() as stack:
