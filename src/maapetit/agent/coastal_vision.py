@@ -74,31 +74,23 @@ _STATIONARY_SWEEP_DELTAS: tuple[tuple[int, int], ...] = (
 
 @dataclass(frozen=True)
 class CoastlineState:
-    ocean_side: str  # "left" | "right"
     ocean_ratio: float
     ahead_x: float | None
     side_x: float | None
     steer_err_x: float | None  # >0: steer right, <0: steer left
-    ahead_rows: int
-    side_rows: int
     has_ahead_coast: bool
     front_ocean_ratio: float = 0.0  # deep-ocean fraction directly ahead (top-center band)
-    inland_ocean_ratio: float = 0.0  # deep-ocean fraction on the inland half opposite `ocean_side`
+    inland_ocean_ratio: float = 0.0  # deep-ocean fraction on the inland half opposite the active ocean side
 
 
 @dataclass(frozen=True)
 class Contour2DPlan:
     """2D 距离场等高线纯追踪规划结果（以俯视画面角色脚下为原点）。"""
 
-    ocean_side: str
     bearing_deg: float  # [-180, +180]: >0 右转, <0 左转
     preview_bearing_deg: float  # 远处 280px 前瞻弯道偏角（用于提前降速/控奔跑）
     dist_to_lane_px: float  # 角色到等高线巡逻轨的最近欧氏距离（像素）
     player_ocean_dist_px: float  # 角色到最近深海/木码头边界的欧氏距离（像素）
-    target_xy: tuple[float, float]
-    nearest_xy: tuple[float, float]
-    preview_xy: tuple[float, float]
-    arc_ahead_px: float
 
 
 @dataclass(frozen=True)
@@ -163,7 +155,6 @@ COASTAL_CAST_STRATEGY_SPECS: dict[str, CoastalCastStrategySpec] = {
         predictive_lead=True,
     ),
 }
-COASTAL_CAST_STRATEGIES = tuple(COASTAL_CAST_STRATEGY_SPECS.keys())
 
 
 def normalize_coastal_cast_strategy(raw: object) -> str:
@@ -1549,13 +1540,10 @@ def analyze_coastline(
         steer_err_x = side_x - target_edge_x
 
     return CoastlineState(
-        ocean_side=ocean_side,
         ocean_ratio=ocean_ratio,
         ahead_x=ahead_x,
         side_x=side_x,
         steer_err_x=steer_err_x,
-        ahead_rows=len(ahead_xs),
-        side_rows=len(side_xs),
         has_ahead_coast=len(ahead_xs) >= 4,
         front_ocean_ratio=front_ocean_ratio,
         inland_ocean_ratio=inland_ocean_ratio,
@@ -1715,7 +1703,7 @@ def plan_coastal_contour_2d(
     # 离岸较远时适当缩短前瞻弧长，优先拉回贴岸轨道；在轨上时使用完整前瞻弧长平滑过弯。
     eff_look_px = max(95.0, float(lookahead_px) - 0.35 * max(0.0, dist_to_lane_px - 100.0))
 
-    def _march_arc(arc_px: float) -> tuple[float, float, float]:
+    def _march_arc(arc_px: float) -> tuple[float, float]:
         n = len(pts)
         target_s = max(8.0, arc_px * scale)
         acc = 0.0
@@ -1739,26 +1727,19 @@ def plan_coastal_contour_2d(
                 rem = max(0.0, 28.0 - acc)
                 end_x += (tx / norm) * rem
                 end_y += (ty / norm) * rem
-        return end_x / scale, end_y / scale, acc / scale
+        return end_x / scale, end_y / scale
 
-    tx_full, ty_full, arc_ahead_px = _march_arc(eff_look_px)
-    px_far, py_far, _ = _march_arc(max(eff_look_px, float(preview_px)))
-    nx_full = float(pts[i0, 0]) / scale
-    ny_full = float(pts[i0, 1]) / scale
+    tx_full, ty_full = _march_arc(eff_look_px)
+    px_far, py_far = _march_arc(max(eff_look_px, float(preview_px)))
 
     bearing_deg = math.degrees(math.atan2(tx_full - float(player_xy[0]), float(player_xy[1]) - ty_full))
     preview_bearing_deg = math.degrees(math.atan2(px_far - float(player_xy[0]), float(player_xy[1]) - py_far))
 
     return Contour2DPlan(
-        ocean_side=ocean_side,
         bearing_deg=bearing_deg,
         preview_bearing_deg=preview_bearing_deg,
         dist_to_lane_px=dist_to_lane_px,
         player_ocean_dist_px=player_ocean_dist_px,
-        target_xy=(tx_full, ty_full),
-        nearest_xy=(nx_full, ny_full),
-        preview_xy=(px_far, py_far),
-        arc_ahead_px=arc_ahead_px,
     )
 
 
@@ -2835,18 +2816,6 @@ def match_shore_progress(
     dx_1280 = (px2 - 320.0) * 2.0
     dy_1280 = (py2 - 210.0) * 2.0
     return (True, n_in, dy_1280, dx_1280, angle_deg)
-
-
-def sky_visible_ratio(frame: np.ndarray) -> float:
-    """Return sky pixel fraction in the top band (should be ~0 in full top-down view)."""
-    hsv = cv2.cvtColor(frame[60:220, 140:1140], cv2.COLOR_BGR2HSV)
-    sky = (
-        ((hsv[:, :, 0] >= 94) & (hsv[:, :, 0] <= 116) & (hsv[:, :, 1] >= 40) & (hsv[:, :, 2] >= 165))
-        | ((hsv[:, :, 0] >= 100) & (hsv[:, :, 0] <= 125) & (hsv[:, :, 1] >= 105) & (hsv[:, :, 2] >= 55))
-    )
-    # Exclude deep ocean (S >= 210) so looking at distant ocean isn't mistaken for sky.
-    sky = sky & (hsv[:, :, 1] < 210)
-    return float(np.mean(sky))
 
 
 class CoastalVision:

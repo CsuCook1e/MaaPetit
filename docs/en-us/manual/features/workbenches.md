@@ -42,7 +42,7 @@ Open **Flower Hybrid Workbench** to browse **14 flower families and 93 colors** 
 - **Dual-Constraint Solver**:
   - Solves layouts under two space modes: **Open Ground (Count-First)** (compact footprint with a 1-tile open-grass margin reminder) and **Custom Terrain** (paintable obstacles for rivers, cliffs, or paths, switchable between `Open Grass Edge` and `Walled Edge`, plus a manual plant brush).
   - Supports adjustable plant upper limits from **`4` to `300` plants** (default cap `50`, saved automatically) with direct numeric entry, `Set A / B Counts`, `Auto Split Total`, and `Fill Space`.
-  - Toggle **Strictly forbid byproduct self-crosses** to eliminate same-color parent interference, view blocked-plant warnings (plants lacking an empty orthogonal neighbor), and compare next-day target bud probability distributions.
+  - Toggle **Strictly forbid byproduct self-crosses** to eliminate same-color parent interference, view blocked-plant warnings (plants lacking an empty tile in their 3×3 neighborhood), and compare next-day target bud probability distributions.
 - **Collection**:
   - Locally tracks unlocked base seeds and hybrid colors across all 14 flower families.
 
@@ -74,7 +74,10 @@ Details include gift preferences and tag previews, signature recipes, birthdays,
 
 ## Creature Handbook
 
-Open **Creature Handbook** to search **317 creatures and 27 collection sets**. Choose Hexia, Tafa, or Starsea exploration, then filter fish, shore creatures, or insects. Home-planet creatures without an exclusive-planet label are shared by Hexia and Tafa. Advanced filters cover collection status, season, time, weather, and rarity. Each page shows up to 36 entries; bulk marking applies to all current filtered results.
+Open **Creature Handbook** to search **317 creatures and 27 collection sets**, with two views: **Condition Search** and **Planner & Compare**:
+
+- **Condition Search**: Filter by area (including **All areas**, Hexia, Tafa, Starsea exploration, and specific Starsea zones or islets), category (fish, shore, insects), **habitat** (sea, river, high/low lakes, waterfall, intertidal, and insect habitats), collection status, season, time, weather (including clear non-rain/snow weather), and rarity. Switch between **Scenario pool** (includes always-available species) and **Condition-exclusive only**, sort by missing/rarity/price, inspect the live pool summary, and pin any filtered scenario for comparison. Home-planet creatures without an exclusive-planet label are shared by Hexia and Tafa. Each page shows up to 36 entries, and bulk marking applies to all current filtered results.
+- **Planner & Compare**: Click **Plan farming & bycatch** on any creature detail or multi-select one or more target creatures (across fish, shore, and insects) in the planner tab to automatically derive viable home-planet scenarios and Starsea islet plans. Rank plans by target coverage, missing bycatch, smallest pool (focused farming), or rare bycatch, inspect co-occurring bycatch with inline collection toggles, and pin up to **3 plans** to compare pool sizes, missing/rare bycatch, average prices, and shared vs. unique species side by side (computed from offline spawn-condition overlap without hidden in-game spawn weights).
 
 Open a creature for its names, rarity, size, price, description, and capture conditions. Restricted seasons, times, and weather receive a highlighted background and must all be satisfied. Collection sets show progress and related creatures; click a member to switch details. Open an encounter islet to enter Starsea exploration with islets containing that creature highlighted.
 

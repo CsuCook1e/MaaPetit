@@ -278,6 +278,23 @@
     },
     "timeout": 3600000
   },
+  "MaaPetit_ShopBulkBuy": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.shop_bulk_buy",
+    "custom_action_param": {
+      "from_ui": true,
+      "items": {
+        "meat": true,
+        "egg": true,
+        "milk": true
+      },
+      "loops": 10,
+      "use_custom_loops": false,
+      "custom_loops": 15
+    },
+    "timeout": 1800000
+  },
   "MaaPetit_CloseGame": {
     "recognition": "DirectHit",
     "action": "Custom",

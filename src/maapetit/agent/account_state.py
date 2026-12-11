@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from maapetit.agent.file_io import read_json, write_json
 from maapetit.paths import app_root
 

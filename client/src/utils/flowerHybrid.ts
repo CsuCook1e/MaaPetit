@@ -2,8 +2,8 @@
  * 《星布谷地》（Petit Planet）花朵杂交数据、路线反查、网格判定与最优阵型计算引擎。
  *
  * 杂交规则：
- * - 花朵十字 4 邻域至少存在 1 个空位时，才会参与当天杂交判定；
- * - 满足空位条件的花朵会与其九宫格 8 邻域内所有可配对的同花系花朵各产生 1 次判定；
+ * - 花朵九宫格（周围 8 邻域，含斜角）至少存在 1 个空位时，才会参与当天杂交判定；仅当周围 8 格全满（3×3 实心包围）时受阻；
+ * - 满足空位条件的花朵会与其九宫格 8 邻域内所有可配对的同花系花朵各产生 1 次判定，新花苞落在周围 8 邻域的有效空位上；
  * - 浇水加成（核验自客户端官方配置表 BFlowerGuestWaterParticipCfg / BFlowerNpcWaterParticipCfg）：
  *   好友帮浇水 1~4 次：+10% / +25% / +35% / +45%
  *   友邻(NPC)帮浇水 1~4 次：+15% / +25% / +35% / +50%
@@ -99,7 +99,7 @@ export interface CellEvalResult {
   judgments: number;
   targetJudgments: number;
   byproductJudgments: number;
-  openCrossCount: number;
+  openNeighborCount: number;
   blocked: boolean;
   producedColors: FlowerColorId[];
 }
@@ -666,6 +666,17 @@ export function getRecipeByproductColors(
   return Array.from(colors);
 }
 
+const NEIGHBOR_DIRS_8: ReadonlyArray<readonly [number, number]> = [
+  [-1, -1],
+  [-1, 0],
+  [-1, 1],
+  [0, -1],
+  [0, 1],
+  [1, -1],
+  [1, 0],
+  [1, 1],
+];
+
 /** 按游戏真实规则计算整块花田的杂交判定次数、串色副产物与产出分布 */
 export function evaluateGarden(
   rows: number,
@@ -711,7 +722,7 @@ export function evaluateGarden(
         judgments: 0,
         targetJudgments: 0,
         byproductJudgments: 0,
-        openCrossCount: 0,
+        openNeighborCount: 0,
         blocked: false,
         producedColors: [],
       };
@@ -723,7 +734,7 @@ export function evaluateGarden(
         judgments: 0,
         targetJudgments: 0,
         byproductJudgments: 0,
-        openCrossCount: 0,
+        openNeighborCount: 0,
         blocked: false,
         producedColors: [],
       };
@@ -737,19 +748,20 @@ export function evaluateGarden(
     if (c < minC) minC = c;
     if (c > maxC) maxC = c;
 
-    const openCrossCoords: Array<[number, number]> = [];
-    if (isEmpty(r - 1, c)) openCrossCoords.push([r - 1, c]);
-    if (isEmpty(r + 1, c)) openCrossCoords.push([r + 1, c]);
-    if (isEmpty(r, c - 1)) openCrossCoords.push([r, c - 1]);
-    if (isEmpty(r, c + 1)) openCrossCoords.push([r, c + 1]);
+    const openNeighborCoords: Array<[number, number]> = [];
+    for (const [dr, dc] of NEIGHBOR_DIRS_8) {
+      const er = r + dr;
+      const ec = c + dc;
+      if (isEmpty(er, ec)) openNeighborCoords.push([er, ec]);
+    }
 
-    if (openCrossCoords.length === 0) {
+    if (openNeighborCoords.length === 0) {
       blockedCount++;
       perCell[i] = {
         judgments: 0,
         targetJudgments: 0,
         byproductJudgments: 0,
-        openCrossCount: 0,
+        openNeighborCount: 0,
         blocked: true,
         producedColors: [],
       };
@@ -806,7 +818,7 @@ export function evaluateGarden(
     }
 
     if (count > 0) {
-      for (const [er, ec] of openCrossCoords) {
+      for (const [er, ec] of openNeighborCoords) {
         activeSpawnKeys.add(`${er},${ec}`);
       }
     }
@@ -815,7 +827,7 @@ export function evaluateGarden(
       judgments: count,
       targetJudgments: cellTarget,
       byproductJudgments: cellByproduct,
-      openCrossCount: openCrossCoords.length,
+      openNeighborCount: openNeighborCoords.length,
       blocked: false,
       producedColors: Array.from(produced),
     };
@@ -880,23 +892,19 @@ export function estimateYieldDistribution(
 
   for (let i = 0; i < rows * cols; i++) {
     const info = evalResult.perCell[i];
-    if (!info || info.blocked || info.judgments <= 0 || info.openCrossCount <= 0) continue;
+    if (!info || info.blocked || info.judgments <= 0 || info.openNeighborCount <= 0) continue;
     const r = Math.floor(i / cols);
     const c = i % cols;
-    const d = info.openCrossCount;
+    const d = info.openNeighborCount;
     const hitPerRoll = Math.min(0.9999, effectiveRate / d);
     const negLogNoHit = -Math.log(1 - hitPerRoll);
     const factorAll = Math.pow(1 - hitPerRoll, info.judgments);
     const lTarget = info.targetJudgments * negLogNoHit;
     const lByproduct = info.byproductJudgments * negLogNoHit;
 
-    const dirs: Array<[number, number]> = [
-      [r - 1, c],
-      [r + 1, c],
-      [r, c - 1],
-      [r, c + 1],
-    ];
-    for (const [er, ec] of dirs) {
+    for (const [dr, dc] of NEIGHBOR_DIRS_8) {
+      const er = r + dr;
+      const ec = c + dc;
       if (!isEmpty(er, ec)) continue;
       const key = `${er},${ec}`;
       const existing = slotMap.get(key);
@@ -1069,9 +1077,9 @@ function createFastEvalContext(
   const slotNoHit = new Float64Array(padTotal);
   slotNoHit.fill(1);
   const clampedRate = Math.max(0.005, Math.min(0.95, effectiveRate));
-  const oneMinusHitByOpen = new Float64Array(5);
-  const negLogByOpen = new Float64Array(5);
-  for (let d = 1; d <= 4; d++) {
+  const oneMinusHitByOpen = new Float64Array(9);
+  const negLogByOpen = new Float64Array(9);
+  for (let d = 1; d <= 8; d++) {
     const h = Math.min(0.9999, clampedRate / d);
     oneMinusHitByOpen[d] = 1 - h;
     negLogByOpen[d] = -Math.log(1 - h);
@@ -1132,29 +1140,28 @@ function fastEvaluateGrid(grid: Int8Array, ctx: FastEvalContext): CandidateScore
       if (c < minC) minC = c;
       if (c > maxC) maxC = c;
 
-      const uEmpty = r > 0 ? grid[(r - 1) * cols + c] === 0 : openGrass;
-      const dEmpty = r + 1 < rows ? grid[(r + 1) * cols + c] === 0 : openGrass;
-      const lEmpty = c > 0 ? grid[rowOff + c - 1] === 0 : openGrass;
-      const rEmpty = c + 1 < cols ? grid[rowOff + c + 1] === 0 : openGrass;
-      const openCnt = (uEmpty ? 1 : 0) + (dEmpty ? 1 : 0) + (lEmpty ? 1 : 0) + (rEmpty ? 1 : 0);
-      if (openCnt === 0) continue;
-
+      let openCnt = 0;
+      let openMask = 0;
       let cellT = 0;
       let cellB = 0;
       const wantTarget = selfCross ? 1 : v === 1 ? 2 : 1;
       const hasSelfByproduct = !selfCross && (v === 1 ? aByproduct : bByproduct);
 
-      const rStart = r > 0 ? r - 1 : 0;
-      const rEnd = r + 1 < rows ? r + 1 : rows - 1;
-      const cStart = c > 0 ? c - 1 : 0;
-      const cEnd = c + 1 < cols ? c + 1 : cols - 1;
-
-      for (let nr = rStart; nr <= rEnd; nr++) {
-        const nRowOff = nr * cols;
-        for (let nc = cStart; nc <= cEnd; nc++) {
-          if (nr === r && nc === c) continue;
-          const nv = grid[nRowOff + nc];
-          if (nv <= 0) continue;
+      for (let di = 0; di < 8; di++) {
+        const nr = r + NEIGHBOR_DIRS_8[di][0];
+        const nc = c + NEIGHBOR_DIRS_8[di][1];
+        if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) {
+          if (openGrass) {
+            openCnt++;
+            openMask |= 1 << di;
+          }
+          continue;
+        }
+        const nv = grid[nr * cols + nc];
+        if (nv === 0) {
+          openCnt++;
+          openMask |= 1 << di;
+        } else if (nv > 0) {
           if (nv === wantTarget) {
             cellT++;
           } else if (hasSelfByproduct && nv === v) {
@@ -1163,7 +1170,7 @@ function fastEvaluateGrid(grid: Int8Array, ctx: FastEvalContext): CandidateScore
         }
       }
 
-      if (cellT === 0 && cellB === 0) continue;
+      if (openCnt === 0 || (cellT === 0 && cellB === 0)) continue;
       targetJudgments += cellT;
       byproductJudgments += cellB;
 
@@ -1177,29 +1184,9 @@ function fastEvaluateGrid(grid: Int8Array, ctx: FastEvalContext): CandidateScore
 
       const pr = r + 1;
       const pc = c + 1;
-      if (uEmpty) {
-        const si = (pr - 1) * padCols + pc;
-        if (slotLambdaT[si] === 0 && slotLambdaB[si] === 0) touchedSlots[touchedCount++] = si;
-        slotNoHit[si] *= factorAll;
-        slotLambdaT[si] += lT;
-        slotLambdaB[si] += lB;
-      }
-      if (dEmpty) {
-        const si = (pr + 1) * padCols + pc;
-        if (slotLambdaT[si] === 0 && slotLambdaB[si] === 0) touchedSlots[touchedCount++] = si;
-        slotNoHit[si] *= factorAll;
-        slotLambdaT[si] += lT;
-        slotLambdaB[si] += lB;
-      }
-      if (lEmpty) {
-        const si = pr * padCols + (pc - 1);
-        if (slotLambdaT[si] === 0 && slotLambdaB[si] === 0) touchedSlots[touchedCount++] = si;
-        slotNoHit[si] *= factorAll;
-        slotLambdaT[si] += lT;
-        slotLambdaB[si] += lB;
-      }
-      if (rEmpty) {
-        const si = pr * padCols + (pc + 1);
+      for (let di = 0; di < 8; di++) {
+        if ((openMask & (1 << di)) === 0) continue;
+        const si = (pr + NEIGHBOR_DIRS_8[di][0]) * padCols + (pc + NEIGHBOR_DIRS_8[di][1]);
         if (slotLambdaT[si] === 0 && slotLambdaB[si] === 0) touchedSlots[touchedCount++] = si;
         slotNoHit[si] *= factorAll;
         slotLambdaT[si] += lT;
@@ -1491,7 +1478,23 @@ function solveOnCanvas(
     makeLatticeSeed((r, c) => !inStrip(r, c), (r, c) => ((r + c) % 2 === 0 ? 1 : 2));
   }
 
-  // 起点 3：经典骑士稀疏空位晶格（大面积高密度最优）
+  // 起点 3：3×3 中心留空晶格（九宫格 8 邻域出苗下理论最高密度 8/9，无受阻花株）
+  for (const [sr, sc] of [
+    [1, 1],
+    [0, 0],
+    [1, 2],
+  ] as const) {
+    makeLatticeSeed(
+      (r, c) => r % 3 === sr && c % 3 === sc,
+      (r, c) => ((r + c) % 2 === 0 ? 1 : 2),
+    );
+    makeLatticeSeed((r, c) => r % 3 === sr && c % 3 === sc, (r) => (r % 2 === 0 ? 1 : 2));
+    if (!selfCross) {
+      makeLatticeSeed((r, c) => r % 3 === sr && c % 3 === sc, (_, c) => (c % 2 === 0 ? 1 : 2));
+    }
+  }
+
+  // 起点 4：经典骑士稀疏空位晶格（兼顾更高空位冗余与更低撞格损耗）
   for (let shift = 0; shift < 5; shift += 2) {
     makeLatticeSeed((r, c) => (r + 2 * c) % 5 === shift, (r, c) => ((r + c) % 2 === 0 ? 1 : 2));
     makeLatticeSeed((r, c) => (r + 2 * c) % 5 === shift, (r) => (r % 2 === 0 ? 1 : 2));
@@ -1500,7 +1503,7 @@ function solveOnCanvas(
     }
   }
 
-  // 起点 4：3 行/列空位通道 + 棋盘格（适合封闭边界与严格防串色）
+  // 起点 5：3 行/列空位通道 + 棋盘格（适合封闭边界与严格防串色）
   for (let shift = 0; shift < 3; shift++) {
     makeLatticeSeed((r) => r % 3 === shift, (r, c) => ((r + c) % 2 === 0 ? 1 : 2));
     makeLatticeSeed((_, c) => c % 3 === shift, (r, c) => ((r + c) % 2 === 0 ? 1 : 2));

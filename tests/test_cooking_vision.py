@@ -108,10 +108,6 @@ class TestCookingVision(unittest.TestCase):
             np.fromfile(str(cls.tpl_dir / "cook_reward_continue.png"), dtype=np.uint8),
             cv2.IMREAD_COLOR,
         )
-        cls.showcase_bgr = cv2.imdecode(
-            np.fromfile(str(cls.tpl_dir / "cook_showcase_leaves.png"), dtype=np.uint8),
-            cv2.IMREAD_COLOR,
-        )
         cls.start_btn_bgr = cv2.imdecode(
             np.fromfile(str(cls.tpl_dir / "cook_start_btn.png"), dtype=np.uint8),
             cv2.IMREAD_COLOR,
@@ -140,7 +136,6 @@ class TestCookingVision(unittest.TestCase):
     def test_templates_loaded_and_ready(self) -> None:
         self.assertTrue(self.vision.skip_ready)
         self.assertTrue(self.vision.reward_ready)
-        self.assertTrue(self.vision.showcase_ready)
         self.assertTrue(self.vision.ready)
         self.assertTrue(self.vision.auto_cook_ready)
 
@@ -149,7 +144,7 @@ class TestCookingVision(unittest.TestCase):
             frame = np.full((720, 1280, 3), bg_bgr, dtype=np.uint8)
             _paste_rgba(frame, self.esc_rgba, 1127, 31)
             _paste_rgba(frame, self.ico_rgba, 1229, 30)
-            hit = self.vision.detect(frame)
+            hit = self.vision.detect_skip(frame)
             self.assertIsNotNone(hit, f"expected skip hit over bg={bg_bgr}")
             assert hit is not None
             self.assertEqual(hit.kind, "skip")
@@ -160,11 +155,11 @@ class TestCookingVision(unittest.TestCase):
         # Esc badge alone without ⏭ icon must not trigger.
         frame = np.full((720, 1280, 3), (180, 130, 90), dtype=np.uint8)
         _paste_rgba(frame, self.esc_rgba, 1127, 31)
-        self.assertIsNone(self.vision.detect(frame))
+        self.assertIsNone(self.vision.detect_skip(frame))
 
         # Misaligned vertical offset must not trigger.
         _paste_rgba(frame, self.ico_rgba, 1229, 50)
-        self.assertIsNone(self.vision.detect(frame))
+        self.assertIsNone(self.vision.detect_skip(frame))
 
     def test_reward_detection_with_sparkle_and_faded_prompt(self) -> None:
         frame = np.full((720, 1280, 3), (55, 78, 84), dtype=np.uint8)
@@ -178,14 +173,12 @@ class TestCookingVision(unittest.TestCase):
         # Simulate a bright golden sparkle overlapping the middle character ('物').
         cv2.circle(frame, (654, 173), 9, (220, 250, 255), -1)
 
-        hit = self.vision.detect(frame)
+        hit = self.vision.detect_reward(frame)
         self.assertIsNotNone(hit)
         assert hit is not None
         self.assertEqual(hit.kind, "reward")
         self.assertTrue(625 <= hit.click_point[0] <= 660)
         self.assertTrue(648 <= hit.click_point[1] <= 672)
-        # Disarmed reward detection must stay quiet outside the post-cutscene window.
-        self.assertIsNone(self.vision.detect(frame, allow_reward=False))
 
     def test_reward_rejects_monochrome_title_or_missing_continue(self) -> None:
         # Title without `点击屏幕继续` must not trigger.
@@ -193,29 +186,23 @@ class TestCookingVision(unittest.TestCase):
         th, tw = self.title_bgr.shape[:2]
         ch, cw = self.cont_bgr.shape[:2]
         frame[158 : 158 + th, 615 : 615 + tw] = self.title_bgr
-        self.assertIsNone(self.vision.detect(frame))
+        self.assertIsNone(self.vision.detect_reward(frame))
 
         # Grayscale (non-gold) title + continue must not trigger.
         gray_title = cv2.cvtColor(cv2.cvtColor(self.title_bgr, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
         frame[158 : 158 + th, 615 : 615 + tw] = gray_title
         frame[649 : 649 + ch, 590 : 590 + cw] = self.cont_bgr
-        self.assertIsNone(self.vision.detect(frame))
-
-    def test_showcase_detection_and_disarm_gate(self) -> None:
-        frame = np.full((720, 1280, 3), (95, 110, 130), dtype=np.uint8)
-        sh, sw = self.showcase_bgr.shape[:2]
-        frame[676 : 676 + sh, 0:sw] = self.showcase_bgr
-        hit = self.vision.detect(frame, allow_reward=False, allow_showcase=True)
-        self.assertIsNotNone(hit)
-        assert hit is not None
-        self.assertEqual(hit.kind, "showcase")
-        self.assertIsNone(self.vision.detect(frame, allow_reward=False, allow_showcase=False))
+        self.assertIsNone(self.vision.detect_reward(frame))
 
     def test_blank_and_invalid_frames_safe(self) -> None:
-        self.assertIsNone(self.vision.detect(None))
-        self.assertIsNone(self.vision.detect(np.zeros((100, 100, 3), dtype=np.uint8)))
-        self.assertIsNone(self.vision.detect(np.zeros((720, 1280, 3), dtype=np.uint8)))
-        self.assertIsNone(self.vision.detect(np.full((720, 1280, 3), 255, dtype=np.uint8)))
+        for invalid in (
+            None,
+            np.zeros((100, 100, 3), dtype=np.uint8),
+            np.zeros((720, 1280, 3), dtype=np.uint8),
+            np.full((720, 1280, 3), 255, dtype=np.uint8),
+        ):
+            self.assertIsNone(self.vision.detect_skip(invalid))
+            self.assertIsNone(self.vision.detect_reward(invalid))
 
     def test_assist_cooking_option_and_pipeline_wired(self) -> None:
         tasks = json.loads((ROOT / "tasks" / "Exploration.json").read_text(encoding="utf-8-sig"))
@@ -303,43 +290,43 @@ class TestCookingVision(unittest.TestCase):
         gold_bgr = tuple(int(c) for c in SLOT_SWATCH_GOLD_BGR)
 
         rep_2n = self.vision.inspect_slots(self._make_main_screen([normal_bgr, normal_bgr]))
-        self.assertTrue(rep_2n.safe_normal_only)
+        self.assertTrue(rep_2n.allowed)
         self.assertEqual([s.rarity for s in rep_2n.slots], ["normal", "normal"])
 
         rep_2b = self.vision.inspect_slots(self._make_main_screen([blue_bgr, blue_bgr]))
-        self.assertTrue(rep_2b.safe_normal_only)
+        self.assertTrue(rep_2b.allowed)
         self.assertEqual([s.rarity for s in rep_2b.slots], ["blue", "blue"])
 
         rep_nb = self.vision.inspect_slots(self._make_main_screen([normal_bgr, blue_bgr]))
-        self.assertTrue(rep_nb.safe_normal_only)
+        self.assertTrue(rep_nb.allowed)
         self.assertEqual([s.rarity for s in rep_nb.slots], ["normal", "blue"])
 
         rep_3n = self.vision.inspect_slots(
             self._make_main_screen([normal_bgr, blue_bgr, normal_bgr], y_positions=[276, 369, 462])
         )
-        self.assertTrue(rep_3n.safe_normal_only)
+        self.assertTrue(rep_3n.allowed)
         self.assertEqual([s.rarity for s in rep_3n.slots], ["normal", "blue", "normal"])
 
         rep_np = self.vision.inspect_slots(self._make_main_screen([normal_bgr, purple_bgr]))
-        self.assertFalse(rep_np.safe_normal_only)
+        self.assertFalse(rep_np.allowed)
         self.assertEqual(rep_np.blocked_reason, "purple_slot")
         self.assertEqual([s.rarity for s in rep_np.slots], ["normal", "purple"])
 
         rep_bp = self.vision.inspect_slots(self._make_main_screen([blue_bgr, purple_bgr]))
-        self.assertFalse(rep_bp.safe_normal_only)
+        self.assertFalse(rep_bp.allowed)
         self.assertEqual(rep_bp.blocked_reason, "purple_slot")
         self.assertEqual([s.rarity for s in rep_bp.slots], ["blue", "purple"])
 
         rep_ng = self.vision.inspect_slots(self._make_main_screen([gold_bgr, blue_bgr]))
-        self.assertFalse(rep_ng.safe_normal_only)
+        self.assertFalse(rep_ng.allowed)
         self.assertEqual(rep_ng.blocked_reason, "gold_slot")
 
         rep_unk = self.vision.inspect_slots(self._make_main_screen([normal_bgr, (80, 180, 80)]))
-        self.assertFalse(rep_unk.safe_normal_only)
+        self.assertFalse(rep_unk.allowed)
         self.assertEqual(rep_unk.blocked_reason, "unknown_slot")
 
         rep_none = self.vision.inspect_slots(self._make_main_screen([]))
-        self.assertFalse(rep_none.safe_normal_only)
+        self.assertFalse(rep_none.allowed)
         self.assertEqual(rep_none.blocked_reason, "no_slots")
 
         # Purple-and-below allows normal/blue/purple, blocks gold/unknown/no_slots.

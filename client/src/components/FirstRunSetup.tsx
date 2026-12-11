@@ -18,6 +18,7 @@ import { GAME_ICONS } from '@/assets/gameIcons';
 import { getInterfaceLangKey } from '@/i18n';
 import { maaService } from '@/services/maaService';
 import { buildDesktopWindowControllerConfig } from '@/utils/controller';
+import { isLinuxOS } from '@/utils/paths';
 import {
   autoReconnectAttempted,
   startGlobalCallbackListener,
@@ -91,6 +92,7 @@ export function FirstRunSetup() {
   const setCachedWin32Windows = useAppStore((state) => state.setCachedWin32Windows);
   const hdrCaptureMode = useAppStore((state) => state.hdrCaptureMode);
   const hdrBrightness = useAppStore((state) => state.hdrBrightness);
+  const backendOS = useAppStore((state) => state.backendOS);
 
   const presets = useMemo(() => {
     const all = projectInterface?.preset ?? EMPTY_PRESETS;
@@ -144,6 +146,20 @@ export function FirstRunSetup() {
     [projectInterface],
   );
 
+  /**
+   * Linux 走另一套控制器（Gamescope / Portal），没有可枚举的 Win32 窗口。
+   *
+   * 原来的引导第三步只认 `type === 'Win32'`，Linux 上 `win32Controller` 恒为 undefined，
+   * 于是下拉框永远显示「未检测到运行中的游戏窗口」，点「开始」又只会静默 `finish(true)` ——
+   * 用户拿不到任何指引。这里按平台换掉这一步的内容。
+   */
+  const linuxControllers = useMemo(
+    () => (projectInterface?.controller ?? []).filter((c) => c.type === 'Linux'),
+    [projectInterface],
+  );
+  const isLinuxPlatform = isLinuxOS(backendOS);
+  const linuxConnectStep = isLinuxPlatform && linuxControllers.length > 0;
+
   const selectedWindow = useMemo(
     () => detectedWindows.find((w) => w.handle === selectedHandle) ?? null,
     [detectedWindows, selectedHandle],
@@ -180,10 +196,12 @@ export function FirstRunSetup() {
   }, [setCachedWin32Windows, win32Controller]);
 
   useEffect(() => {
+    // Linux 上没有 Win32 窗口可扫，触发扫描只会拿到空列表并刷一条无意义请求。
+    if (linuxConnectStep) return;
     if (step === 'connect' && detectedWindows.length === 0) {
       void scanWindows();
     }
-  }, [step, detectedWindows.length, scanWindows]);
+  }, [step, detectedWindows.length, scanWindows, linuxConnectStep]);
 
   /** Materialize the user's chosen starter preset instances (or 1 blank 0-task instance if none selected / skipped). */
   const ensureStarterInstances = useCallback(() => {
@@ -559,7 +577,83 @@ export function FirstRunSetup() {
             )}
 
             {/* Step 3: Detect & Connect Window (01c) */}
-            {step === 'connect' && (
+            {step === 'connect' && linuxConnectStep && (
+              <>
+                <div>
+                  <h1
+                    id="first-run-title"
+                    className="text-[19px] leading-tight font-semibold text-text-primary"
+                  >
+                    {t('firstRun.connectTitleLinux', '连接《星布谷地》（Linux）')}
+                  </h1>
+                  <p className="text-[12.5px] text-text-secondary mt-1">
+                    {t(
+                      'firstRun.connectSubtitleLinux',
+                      'Linux 通过 Gamescope 或桌面门户（Portal）接管画面与输入，不走窗口枚举。',
+                    )}
+                  </p>
+                </div>
+
+                <div className="rounded-[12px] border border-border bg-bg-secondary px-4 py-3 text-[12.5px] leading-[19px] text-text-secondary space-y-1.5">
+                  <p className="text-[13.5px] font-semibold text-text-primary">
+                    {t('firstRun.linuxHowToTitle', '进入主界面后按这个顺序连接')}
+                  </p>
+                  <p>1. {t('firstRun.linuxStep1', '点击底部状态栏左侧的「未连接」，展开连接面板。')}</p>
+                  <p>
+                    2.{' '}
+                    {t(
+                      'firstRun.linuxStep2',
+                      '在「控制器」里选择 Gamescope（Flatpak / Steam 启动）或 Portal（桌面门户截图）。',
+                    )}
+                  </p>
+                  <p>
+                    3.{' '}
+                    {t(
+                      'firstRun.linuxStep3',
+                      'Portal 模式首次连接会弹出屏幕捕获授权，需要允许后才能看到游戏画面。',
+                    )}
+                  </p>
+                </div>
+
+                <div className="rounded-[12px] border border-border bg-bg-secondary px-4 py-0.5 divide-y divide-border">
+                  <div className="min-h-[46px] py-2 flex items-center gap-3">
+                    <Info className="w-4 h-4 text-text-muted shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-[13.5px] font-medium text-text-primary">
+                        {t('firstRun.linuxControllerTitle', '可用的 Linux 控制器')}
+                      </div>
+                      <div className="text-xs text-text-muted mt-0.5 break-words">
+                        {linuxControllers.map((c) => c.name).join(' · ')}
+                      </div>
+                    </div>
+                    <span className="text-xs text-text-muted shrink-0">
+                      {t('firstRun.linuxControllerCount', {
+                        count: linuxControllers.length,
+                        defaultValue: '{{count}} 个',
+                      })}
+                    </span>
+                  </div>
+
+                  <div className="min-h-[46px] py-2 flex items-center gap-3">
+                    <Info className="w-4 h-4 text-text-muted shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-[13.5px] font-medium text-text-primary">
+                        {t('firstRun.linuxScreenCastTitle', '截图与输入权限')}
+                      </div>
+                      <div className="text-xs text-text-muted mt-0.5">
+                        {t(
+                          'firstRun.linuxScreenCastDesc',
+                          'Wayland 下需要 xdg-desktop-portal 授权；Portal + UInput 模式还要求当前用户可读写 /dev/uinput。',
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Step 3 (Windows / macOS)：窗口枚举 */}
+            {step === 'connect' && !linuxConnectStep && (
               <>
                 <div>
                   <h1
@@ -756,29 +850,42 @@ export function FirstRunSetup() {
                   {t('firstRun.prev')}
                 </button>
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={connecting}
-                    onClick={() => finish(true)}
-                    className="mp-btn mp-btn-ghost"
-                  >
-                    {t('firstRun.connectLater', '稍后连接')}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={connecting}
-                    onClick={() => void handleConnectAndStart()}
-                    className="mp-btn mp-btn-primary px-[22px]"
-                  >
-                    {connecting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    <span>
-                      {connecting
-                        ? t('controller.connecting')
-                        : connectError
-                          ? t('vcredist.retry', '重试')
-                          : t('firstRun.start')}
-                    </span>
-                  </button>
+                  {linuxConnectStep ? (
+                    // Linux 无法在这一步完成连接，只有一个诚实的出口：进主界面自己连。
+                    <button
+                      type="button"
+                      onClick={() => finish(true)}
+                      className="mp-btn mp-btn-primary px-[22px]"
+                    >
+                      <span>{t('firstRun.goToMainLinux', '进入主界面，稍后连接')}</span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={connecting}
+                        onClick={() => finish(true)}
+                        className="mp-btn mp-btn-ghost"
+                      >
+                        {t('firstRun.connectLater', '稍后连接')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={connecting}
+                        onClick={() => void handleConnectAndStart()}
+                        className="mp-btn mp-btn-primary px-[22px]"
+                      >
+                        {connecting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        <span>
+                          {connecting
+                            ? t('controller.connecting')
+                            : connectError
+                              ? t('vcredist.retry', '重试')
+                              : t('firstRun.start')}
+                        </span>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             )}

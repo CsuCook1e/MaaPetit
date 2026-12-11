@@ -650,6 +650,62 @@ class CoastalFishingCustomStopTests(unittest.TestCase):
         self.assertEqual(stats.finished_kwargs["catches"], 5)
         self.assertEqual(stats.finished_kwargs["stop_reason"], "已达到 25 分钟")
 
+    def test_coastal_default_stops_with_error_after_five_minutes_without_catches(self) -> None:
+        result, runtime, adapter, stats = self._run_coastal(
+            {"record_harvest": False}, clock=_FakeClock(),
+            outcomes=["miss", "escaped"], per_outcome_active_s=100.0,
+        )
+        self.assertFalse(result)
+        self.assertGreaterEqual(adapter.released, 1)
+        self.assertEqual(stats.finished_kwargs["casts"], 3)
+        self.assertEqual(stats.finished_kwargs["catches"], 0)
+        self.assertEqual(stats.finished_kwargs["status"], "interrupted")
+        self.assertEqual(stats.finished_kwargs["stop_reason"], "连续 5 分钟未有鱼获")
+        self.assertTrue(any("异常停止：连续 5 分钟未有鱼获" in log for log in runtime.logs))
+
+    def test_coastal_successful_catch_resets_timer_without_fish_name_tracking(self) -> None:
+        result, _runtime, _adapter, stats = self._run_coastal(
+            {"max_catches": 2, "record_harvest": False}, clock=_FakeClock(),
+            outcomes=["miss", "caught", "miss", "caught"], per_outcome_active_s=80.0,
+            pause_after_outcome={1: 3600.0},
+        )
+        self.assertTrue(result)
+        self.assertEqual(stats.finished_kwargs["catches"], 2)
+        self.assertEqual(stats.finished_kwargs["stop_reason"], "已钓够 2 条")
+
+    def test_no_catch_limit_can_be_disabled_and_does_not_apply_to_other_modes(self) -> None:
+        clock = _FakeClock()
+        for mode, params, patrol_only in (
+            ("coastal", {"no_catch_stop_minutes": "0"}, False),
+            ("coastal", {"no_catch_stop_minutes": "1"}, True),
+            ("spot", {"no_catch_stop_minutes": "1"}, False),
+        ):
+            with self.subTest(mode=mode, params=params, patrol_only=patrol_only):
+                policy = fishing_stop.parse_fishing_stop_policy(params, mode=mode, patrol_only=patrol_only)
+                controller = fishing_stop.FishingStopController(policy, now_fn=clock.monotonic)
+                controller.start()
+                clock.advance_active(3600.0)
+                self.assertIsNone(controller.timed_stop())
+
+    def test_coastal_no_catch_and_duration_use_the_earlier_deadline(self) -> None:
+        for no_catch_minutes, duration_minutes, expected in (
+            (1, 2, "no_catch_reached"), (2, 1, "duration_reached"),
+        ):
+            with self.subTest(no_catch_minutes=no_catch_minutes):
+                clock = _FakeClock()
+                policy = fishing_stop.parse_fishing_stop_policy({
+                    "no_catch_stop_minutes": no_catch_minutes, "custom_stop": True,
+                    "custom_max_duration_minutes": duration_minutes,
+                }, mode="coastal")
+                controller = fishing_stop.FishingStopController(policy, now_fn=clock.monotonic)
+                controller.start()
+                clock.advance_active(59.9)
+                self.assertIsNone(controller.timed_stop())
+                clock.advance_paused(120.0)
+                self.assertIsNone(controller.timed_stop())
+                clock.advance_active(61.0)
+                self.assertEqual(controller.timed_stop(), expected)
+
     def test_coastal_legacy_max_catches_preserved(self) -> None:
         clock = _FakeClock()
         result, _runtime, _adapter, stats = self._run_coastal(
@@ -671,6 +727,15 @@ class FishingCustomStopSchemaAndMcpTests(unittest.TestCase):
         self.assertNotIn("Fishing_CustomStop", tasks["fishing_bazaar_bridge"]["option"])
         self.assertNotIn("CoastalFishing_CustomStop", tasks["fishing_bazaar_bridge"]["option"])
         self.assertFalse(any("CustomStop" in opt for opt in tasks["fishing_bazaar_bridge"]["option"]))
+
+    def test_only_coastal_exposes_the_no_catch_timeout_option(self) -> None:
+        data = json.loads((ROOT / "tasks/Fishing.json").read_text(encoding="utf-8"))
+        key = "CoastalFishing_NoCatchStop"
+        self.assertEqual([task["name"] for task in data["task"] if key in task.get("option", [])], ["fishing_coastal"])
+        option = data["option"][key]
+        self.assertEqual(option["inputs"][0]["default"], "5")
+        self.assertEqual(option["pipeline_override"]["MaaPetit_CoastalFishing"]["custom_action_param"],
+                         {"no_catch_stop_minutes": "{minutes}"})
 
     def test_mcp_checked_value_validates_custom_stop_limits(self) -> None:
         interface = mcp_server.load_interface()

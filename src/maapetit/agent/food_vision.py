@@ -856,8 +856,6 @@ class FoodStatus:
     hud_visible: bool
     hunger_zero: bool
     food_configured: bool
-    zero_score: float = 0.0
-    empty_score: float = 0.0
     low_stamina_toast: bool = False
     toast_score: float = 0.0
 
@@ -1053,8 +1051,6 @@ class FoodVision:
             hud_visible=key is not None,
             hunger_zero=hunger_zero,
             food_configured=key is not None and empty_score < EMPTY_SLOT_GRAY_CC_THRESHOLD,
-            zero_score=zero_score,
-            empty_score=empty_score,
             low_stamina_toast=toast_score >= LOW_STAMINA_TOAST_CC_THRESHOLD,
             toast_score=toast_score,
         )

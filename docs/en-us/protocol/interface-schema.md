@@ -158,6 +158,7 @@ Hidden/developer tasks exist for developer testing and manual UI snapshot calibr
 | `fishing_coastal` | `tasks/Fishing.json` | `MaaPetit_CoastalFishing` | `periodic` | `false` | `CoastalFishing_MaxCatches`, `CoastalFishing_CustomStop`, `CoastalFishing_TargetQuality`, `CoastalFishing_AutoEat`, `CoastalFishing_RecordHarvest` |
 | `fishing_bazaar_bridge` | `tasks/Fishing.json` | `MaaPetit_BazaarBridgeFishing` | `periodic` | `false` | `BazaarFishing_MaxCatches`, `BazaarFishing_AvoidCompetition`, `BazaarFishing_AutoEat`, `BazaarFishing_RecordHarvest` |
 | `auto_cook` | `tasks/Cooking.json` | `MaaPetit_AutoCook` | `periodic` | `false` | `AutoCook_MaxQuality`, `AutoCook_MaxRounds` |
+| `shop_bulk_buy` | `tasks/Cooking.json` | `MaaPetit_ShopBulkBuy` | `periodic` | `false` | `ShopBuy_Items`, `ShopBuy_Loops`, `ShopBuy_CustomLoops` |
 | `close_game` | `tasks/CloseGame.json` | `MaaPetit_CloseGame` | `game_control` | `false` | `CloseGame_Mode` |
 | `coastal_patrol_test` | `tasks/Fishing.json` | `MaaPetit_CoastalPatrolTest` | `developer` (hidden) | `false` | None |
 | `inspect_daily_ui` | `tasks/Fishing.json` | `MaaPetit_InspectUI` | `developer` (hidden) | `false` | `Inspect_Tag` |
@@ -252,6 +253,9 @@ All 11 Resident Assist items are `switch` options (`Yes` / `No`) overriding thei
 | `Inspect_Tag` | `inspect_daily_ui` | `input` | `tag` | `"fishing"` |
 | `AutoCook_MaxQuality` | `auto_cook` | `select` | `blue`, `purple`, `gold` | `"blue"` |
 | `AutoCook_MaxRounds` | `auto_cook` | `select` | `unlimited`, `5`, `10`, `20`, `50` | `"unlimited"` |
+| `ShopBuy_Items` | `shop_bulk_buy` | `checkbox` | `meat`, `egg`, `milk` | All 3 checked |
+| `ShopBuy_Loops` | `shop_bulk_buy` | `select` | `5`, `10`, `20`, `30`, `50`, `custom` (reveals `ShopBuy_CustomLoops`) | `"10"` |
+| `ShopBuy_CustomLoops` | `shop_bulk_buy` | `input` | `custom_loops` (`^[1-9][0-9]{0,2}$`, `pipeline_type: "int"`, 1-999) | `"15"` |
 | `CloseGame_Mode` | `close_game` | `select` | `graceful_then_force`, `graceful_only` | `"graceful_then_force"` |
 
 ### Development Placeholder Options (`tasks/Daily.json`)

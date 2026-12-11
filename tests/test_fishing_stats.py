@@ -188,20 +188,20 @@ class CatchDialogueTests(unittest.TestCase):
 class CatchOcrFilteringTests(unittest.TestCase):
     def test_extract_catch_name_rejects_single_char_water_noise(self) -> None:
         for noisy in ("一", "二", "心", "福", "中", "1K", "CH", "00"):
-            self.assertIsNone(fv_mod.extract_catch_name([noisy]))
-        self.assertEqual(fv_mod.extract_catch_name(["红衫鱼"]), "红衫鱼")
-        self.assertEqual(fv_mod.extract_catch_name(["沙丁鱼"]), "沙丁鱼")
-        self.assertEqual(fv_mod.extract_catch_name(["花鳉 ×1"]), "花鳉")
+            self.assertIsNone(fv_mod.extract_catch_info([noisy]).name)
+        self.assertEqual(fv_mod.extract_catch_info(["红衫鱼"]).name, "红衫鱼")
+        self.assertEqual(fv_mod.extract_catch_info(["沙丁鱼"]).name, "沙丁鱼")
+        self.assertEqual(fv_mod.extract_catch_info(["花鳉 ×1"]).name, "花鳉")
         self.assertEqual(
-            fv_mod.extract_catch_name(["钓到了「红鲤鱼」！"], dialogue_only=True),
+            fv_mod.extract_catch_info(["钓到了「红鲤鱼」！"], dialogue_only=True).name,
             "红鲤鱼",
         )
 
     def test_extract_catch_name_filters_left_hud_tracker_and_prefers_known_fish(self) -> None:
-        self.assertIsNone(fv_mod.extract_catch_name(["显示布景提示"]))
-        self.assertIsNone(fv_mod.extract_catch_name(["户外餐厅地 (13%)", "显示布景提示"]))
+        self.assertIsNone(fv_mod.extract_catch_info(["显示布景提示"]).name)
+        self.assertIsNone(fv_mod.extract_catch_info(["户外餐厅地 (13%)", "显示布景提示"]).name)
         self.assertEqual(
-            fv_mod.extract_catch_name(["户外餐厅地", "显示布景提示", "蓝带荷包鱼"]),
+            fv_mod.extract_catch_info(["户外餐厅地", "显示布景提示", "蓝带荷包鱼"]).name,
             "蓝带荷包鱼",
         )
 
@@ -225,7 +225,7 @@ class CatchOcrFilteringTests(unittest.TestCase):
             },
             live_frame=dummy_frame,
         )
-        name = fv_mod.recognize_catch_name(rt, toast_frames=(dummy_frame,), live_fallback=True)
+        name = fv_mod.recognize_catch_info(rt, toast_frames=(dummy_frame,), live_fallback=True).name
         self.assertEqual(name, "沙丁鱼")
         self.assertEqual(rt.capture_calls, 0)
 
@@ -239,7 +239,7 @@ class CatchOcrFilteringTests(unittest.TestCase):
                 ],
             },
         )
-        name = fv_mod.recognize_catch_name(rt, toast_frames=(dummy_frame,), live_fallback=False)
+        name = fv_mod.recognize_catch_info(rt, toast_frames=(dummy_frame,), live_fallback=False).name
         self.assertEqual(name, "红衫鱼")
 
     def test_extract_catch_info_descriptive_and_radiant_dialogues(self) -> None:
@@ -391,7 +391,7 @@ class CatchOcrFilteringTests(unittest.TestCase):
             ("吳郭魚", "罗非鱼"),
         ):
             with self.subTest(alias=raw):
-                self.assertEqual(fv_mod.extract_catch_name([raw]), canonical)
+                self.assertEqual(fv_mod.extract_catch_info([raw]).name, canonical)
         self.assertEqual(fr_mod.lookup_species_rarity("金黄突额隆头鱼"), "gold")
 
         # Unique OCR-clipped fragments resolve cleanly; ambiguous ones stay None unless rarity disambiguates.
@@ -946,6 +946,51 @@ class FishingStatsMultiAccountUidTests(unittest.TestCase):
             self.assertEqual(doc_def["account_key"], "default")
             self.assertEqual(doc_def["totals"]["total_catches"], 1)
             self.assertEqual(list(doc_def["totals"]["fish"].keys()), ["红衫鱼"])
+
+    def test_late_uid_bind_before_empty_cast_flush_and_short_circuit_after_bind(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        roi = fs_mod.compute_uid_ocr_roi(frame.shape)
+        ocr_calls = 0
+
+        class _CountingRuntime:
+            def __init__(self, responses):
+                self._responses = list(responses)
+
+            def capture(self):
+                return frame
+
+            def ocr(self, *, roi, frame=None):
+                nonlocal ocr_calls
+                ocr_calls += 1
+                del frame
+                return self._responses.pop(0) if self._responses else []
+
+        rt = _CountingRuntime([
+            [],  # Startup missed UID (e.g. popup/loading overlay)
+            [_FakeHit("UID: 123456789", (1120, 697, 130, 18), 0.99)],  # Available before first empty-cast flush
+        ])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracker = fs_mod.FishingSessionTracker("bazaar_bridge", root=root, min_flush_interval_s=0.0)
+            self.assertEqual(fs_mod.try_bind_tracker_account(tracker, rt, frame=frame), "default")
+            self.assertEqual(ocr_calls, 1)
+
+            # Empty casts (catches=0, casts=3) must bind UID BEFORE first flush locks `_flushed_once`.
+            self.assertEqual(fs_mod.try_bind_tracker_account(tracker, rt), "CN:123456789")
+            self.assertEqual(ocr_calls, 2)
+            tracker.sync(casts=3, catches=0, escaped=3)
+            self.assertTrue(tracker.flush(force=True))
+
+            # Once bound, repeated checks must short-circuit without invoking OCR again.
+            self.assertEqual(fs_mod.try_bind_tracker_account(tracker, rt), "CN:123456789")
+            self.assertEqual(ocr_calls, 2)
+            tracker.finish(status="completed")
+
+            self.assertFalse(fs_mod.stats_path(root, "default").exists())
+            doc = json.loads(fs_mod.stats_path(root, "CN:123456789").read_text(encoding="utf-8"))
+            self.assertEqual(doc["account_key"], "CN:123456789")
+            self.assertEqual(doc["totals"]["total_casts"], 3)
 
     def test_sync_and_finish_do_not_overwrite_new_catches_with_total_catches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 import re
 import time as _wall_time
 from typing import Iterable, Sequence
@@ -409,12 +408,6 @@ class Runtime:
         finally:
             adapter._up(binding)
         return True
-
-    def key(self, name: str, post_delay: float = 0.0) -> bool:
-        return self.press_key(name, post_delay=post_delay)
-
-    def hold(self, name: str, seconds: float) -> bool:
-        return self.hold_key(name, seconds)
 
     def ocr(
         self,

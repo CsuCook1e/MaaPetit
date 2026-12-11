@@ -1817,7 +1817,11 @@ function App() {
     );
   }
 
-  // 统一使用新版桌面壳层（<768px 时通过横向滚动保持完整 768px 布局，不再切回旧版 UI）
+  // 统一使用新版桌面壳层，不再切回旧版 UI。
+  // 窗口下限由 tauri.conf.json 的 minWidth/minHeight(850×525) 与 windowUtils 的
+  // MIN_WINDOW_WIDTH/HEIGHT(800×500) 约束；壳层内部没有横向滚动兜底，
+  // 侧边栏靠 maapetit.css 的 959px / 1179px 断点收窄（180px → 164px）。
+  // 已实测 850 / 1024 / 1280 三档无横向溢出。
   const globalModals = (
     <>
       {projectInterface?.welcome && setupVersion >= SETUP_VERSION && (

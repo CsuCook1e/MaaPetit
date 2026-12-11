@@ -39,6 +39,7 @@ jobs:
               - 'src/**'
               - 'tests/**'
               - 'scripts/**'
+              - '.github/scripts/**'
               - 'tasks/**'
               - 'options/**'
               - 'resource/**'

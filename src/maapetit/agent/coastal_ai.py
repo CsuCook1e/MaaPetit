@@ -61,7 +61,6 @@ class CoastalSegResult:
     ocean_mask: np.ndarray
     pier_mask: np.ndarray
     ocean_px: int
-    pier_px: int
 
 
 @dataclass(frozen=True)
@@ -77,7 +76,6 @@ class PierObstacleState:
     ahead_px: int
     near_feet_px: int
     total_px: int
-    pier_cx: float | None
     pier_bottom_y: float | None
     blocking_center: bool
     pier_left_x: float | None = None
@@ -376,7 +374,6 @@ class CoastalSegmenterAI:
             ocean_mask=oc_full,
             pier_mask=pr_full,
             ocean_px=int(np.count_nonzero(oc_full)),
-            pier_px=int(np.count_nonzero(pr_full)),
         )
 
 
@@ -387,12 +384,12 @@ def analyze_pier_obstacle(
 ) -> PierObstacleState:
     """Inspect a 1280x720 wooden-pier mask for proactive bypass ahead of the player."""
     if pier_mask is None or pier_mask.size == 0:
-        return PierObstacleState(False, 0, 0, 0, None, None, False)
+        return PierObstacleState(False, 0, 0, 0, None, False)
 
     h, w = pier_mask.shape[:2]
     total_px = int(np.count_nonzero(pier_mask))
     if total_px < 4000:
-        return PierObstacleState(False, 0, 0, total_px, None, None, False)
+        return PierObstacleState(False, 0, 0, total_px, None, False)
 
     # Forward approach corridor ahead of player (upper-middle viewport)
     y0, y1 = int(h * 0.10), int(h * 0.61)
@@ -418,9 +415,6 @@ def analyze_pier_obstacle(
     pier_top_y = float(np.percentile(all_ys, 2))
     pier_bottom_y = float(np.percentile(all_ys, 98))
 
-    ys, xs = np.nonzero(ahead_roi)
-    pier_cx = (float(x0) + float(np.mean(xs))) if xs.size > 0 else float(np.mean(all_xs))
-
     # Pier pixels still ahead of / level with player feet (`y < 460` at 720p) so tiny far-seaward
     # dock slivers in the top corner cannot falsely hold `pier_in_side_front` after clearing the pier.
     side_front_px = int(np.count_nonzero(pier_mask[: int(h * 0.64), :]))
@@ -432,7 +426,6 @@ def analyze_pier_obstacle(
         ahead_px=ahead_px,
         near_feet_px=near_feet_px,
         total_px=total_px,
-        pier_cx=pier_cx,
         pier_bottom_y=pier_bottom_y,
         blocking_center=blocking_center,
         pier_left_x=pier_left_x,

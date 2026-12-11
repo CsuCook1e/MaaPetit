@@ -11,7 +11,6 @@ import numpy as np
 from maapetit.agent.action import coastal_fishing as cf_mod
 from maapetit.agent import coastal_vision as cv_mod
 from maapetit.agent.coastal_vision import (
-    COASTAL_CAST_STRATEGIES,
     COASTAL_CAST_STRATEGY_SPECS,
     DEFAULT_COASTAL_CAST_STRATEGY,
     CastReticle,
@@ -89,10 +88,10 @@ class _FakeAdapter:
 
 class TestFishingHarvestAndRodEquip(unittest.TestCase):
     def test_extract_catch_name_and_summary(self) -> None:
-        self.assertEqual(fv_mod.extract_catch_name(["花鳉 ×1"]), "花鳉")
-        self.assertEqual(fv_mod.extract_catch_name(["钓到了「红鲤鱼」！"], dialogue_only=True), "红鲤鱼")
-        self.assertIsNone(fv_mod.extract_catch_name(["哇好大一条！"], dialogue_only=True))
-        self.assertIsNone(fv_mod.extract_catch_name(["点击屏幕继续", "新纪录 28.5厘米"]))
+        self.assertEqual(fv_mod.extract_catch_info(["花鳉 ×1"]).name, "花鳉")
+        self.assertEqual(fv_mod.extract_catch_info(["钓到了「红鲤鱼」！"], dialogue_only=True).name, "红鲤鱼")
+        self.assertIsNone(fv_mod.extract_catch_info(["哇好大一条！"], dialogue_only=True).name)
+        self.assertIsNone(fv_mod.extract_catch_info(["点击屏幕继续", "新纪录 28.5厘米"]).name)
 
         summary = fv_mod.format_harvest_summary(Counter({"花鳉": 3, "青鱼": 1}), total_catches=5)
         self.assertEqual(summary, "花鳉 ×3、青鱼 ×1（未识别名称 ×1）")
@@ -436,8 +435,8 @@ class TestFishingHarvestAndRodEquip(unittest.TestCase):
 class TestCoastalCastStrategyOption(unittest.TestCase):
     def test_normalize_and_resolve_cast_strategy(self) -> None:
         self.assertEqual(DEFAULT_COASTAL_CAST_STRATEGY, "center_recheck")
-        self.assertIn("center_recheck", COASTAL_CAST_STRATEGIES)
-        self.assertIn("classic", COASTAL_CAST_STRATEGIES)
+        self.assertIn("center_recheck", COASTAL_CAST_STRATEGY_SPECS)
+        self.assertIn("classic", COASTAL_CAST_STRATEGY_SPECS)
 
         self.assertEqual(normalize_coastal_cast_strategy(None), "center_recheck")
         self.assertEqual(normalize_coastal_cast_strategy(""), "center_recheck")
@@ -482,7 +481,7 @@ class TestCoastalCastStrategyOption(unittest.TestCase):
             override = case["pipeline_override"]["MaaPetit_CoastalFishing"]["custom_action_param"]
             self.assertEqual(override["cast_strategy"], name)
             i18n_refs.append(case["label"])
-        self.assertEqual(case_names, list(COASTAL_CAST_STRATEGIES))
+        self.assertEqual(case_names, list(COASTAL_CAST_STRATEGY_SPECS))
 
         for ref in i18n_refs:
             self.assertTrue(ref.startswith("$"), ref)
@@ -1860,10 +1859,10 @@ class TestCoastalEndRecoveryAndNavigation(unittest.TestCase):
         # - step 5: front_ocean_ratio=0.65 (still staring into open ocean ahead!) -> REJECT
         # - step 6: clean reverse coastline + hold-to-verify frame -> ACCEPT WITHOUT EXTRA BLIND STEP!
         states = iter([
-            cv_mod.CoastlineState("right", 0.45, 780.0, 780.0, 0.0, 12, 10, True, front_ocean_ratio=0.30, inland_ocean_ratio=0.35),
-            cv_mod.CoastlineState("right", 0.50, 780.0, 780.0, 0.0, 12, 10, True, front_ocean_ratio=0.65, inland_ocean_ratio=0.05),
-            cv_mod.CoastlineState("right", 0.35, 790.0, 780.0, 7.2, 12, 10, True, front_ocean_ratio=0.18, inland_ocean_ratio=0.02),
-            cv_mod.CoastlineState("right", 0.35, 795.0, 785.0, 12.0, 12, 10, True, front_ocean_ratio=0.20, inland_ocean_ratio=0.03),
+            cv_mod.CoastlineState(0.45, 780.0, 780.0, 0.0, True, front_ocean_ratio=0.30, inland_ocean_ratio=0.35),
+            cv_mod.CoastlineState(0.50, 780.0, 780.0, 0.0, True, front_ocean_ratio=0.65, inland_ocean_ratio=0.05),
+            cv_mod.CoastlineState(0.35, 790.0, 780.0, 7.2, True, front_ocean_ratio=0.18, inland_ocean_ratio=0.02),
+            cv_mod.CoastlineState(0.35, 795.0, 785.0, 12.0, True, front_ocean_ratio=0.20, inland_ocean_ratio=0.03),
         ])
 
         with (
@@ -1926,7 +1925,7 @@ class TestCoastalEndRecoveryAndNavigation(unittest.TestCase):
             step_counter["n"] += 1
             step = step_counter["n"] + 3  # checked starting at step 4
             err = 12.0 if step == 9 else 240.0
-            return cv_mod.CoastlineState("left", 0.35, 500.0, 500.0, err, 10, 8, True, front_ocean_ratio=0.35, inland_ocean_ratio=0.22)
+            return cv_mod.CoastlineState(0.35, 500.0, 500.0, err, True, front_ocean_ratio=0.35, inland_ocean_ratio=0.22)
 
         with (
             patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (yaw_moves.append(dx) if dy == 0 else None, True)[1]),
@@ -1941,7 +1940,7 @@ class TestCoastalEndRecoveryAndNavigation(unittest.TestCase):
         # Case 2: Escalation level 2 walks forward ("W") inland out of a persistent pocket before reversing.
         held_keys.clear()
         yaw_moves.clear()
-        ok_state = cv_mod.CoastlineState("right", 0.35, 780.0, 780.0, 0.0, 12, 10, True, front_ocean_ratio=0.15, inland_ocean_ratio=0.02)
+        ok_state = cv_mod.CoastlineState(0.35, 780.0, 780.0, 0.0, True, front_ocean_ratio=0.15, inland_ocean_ratio=0.02)
         with (
             patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (yaw_moves.append(dx) if dy == 0 else None, True)[1]),
             patch.object(cf_mod, "segment_open_ocean", return_value=np.zeros((720, 1280), dtype=np.uint8)),

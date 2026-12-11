@@ -11,7 +11,6 @@ Uses the game's built-in Map -> 寻找友邻 cyan bullseye beacon (`◎`):
 from __future__ import annotations
 
 from collections.abc import Callable
-from pathlib import Path
 import time as wall_time
 
 import cv2
@@ -20,7 +19,7 @@ import numpy as np
 from maapetit.agent.daily.runtime import RESOURCE, Runtime
 from maapetit.agent.game_keys import Binding
 from maapetit.agent.game_view import scale_bottom_anchored_roi
-from maapetit.agent.jump_vision import JUMP_PROMPT_ROI, has_jump_prompt as _has_jump_prompt
+from maapetit.agent.jump_vision import has_jump_prompt as _has_jump_prompt
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.task_control import task_time
 

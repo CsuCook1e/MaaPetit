@@ -25,7 +25,6 @@ from maapetit.agent.task_control import TaskStopped, active_session, task_time a
 
 
 TITLE_BTN_ROI = (480, 545, 320, 95)
-TITLE_BTN_FALLBACK = (640, 590)
 TOP_RIGHT_HUD_ROI = (860, 0, 420, 120)
 BOTTOM_LEFT_HUD_ROI = (0, 610, 220, 110)
 PHONE_APPS_ROI = (90, 140, 410, 440)

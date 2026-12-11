@@ -430,10 +430,6 @@ class OrtCtypesSession:
             if name_ptr.value:
                 self._rt.check_status(self._rt.AllocatorFree(self._rt.allocator, name_ptr))
 
-    @property
-    def backend_version(self) -> str:
-        return self._rt.version
-
     def run(self, blob: np.ndarray) -> np.ndarray:
         """Execute float32 inference on a contiguous NCHW blob and return a float32 ndarray."""
         arr = np.ascontiguousarray(blob, dtype=np.float32)

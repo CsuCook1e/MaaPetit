@@ -32,10 +32,8 @@ _CMD_ARM = 1
 _CMD_RENEW = 2
 _CMD_SHUTDOWN = 3
 
-_STATE_DISARMED = 0
 _STATE_ARMED = 1
 _STATE_DEFERRED_BUTTON_DOWN = 2
-_STATE_HOOK_FAILED = 3
 
 _DEFAULT_LEASE_MS = 450
 _DEFAULT_MOVE_YIELD_S = 0.35
@@ -702,10 +700,6 @@ class BorrowLease:
 
     def __bool__(self) -> bool:
         return self.ok
-
-    @property
-    def intercepted(self) -> bool:
-        return self._armed
 
     def renew(self, lease_ms: int = _DEFAULT_LEASE_MS) -> bool:
         if not self.ok or not self._armed or self._guard is None:

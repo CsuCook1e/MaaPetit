@@ -58,7 +58,7 @@ Pop-Location
 | Workflow File | Trigger | Runner(s) | Purpose |
 | --- | --- | --- | --- |
 | `ci.yml` | `push` & `pull_request` on `main` | `ubuntu-24.04`, `windows-2022` | Runs `preflight`, path-filtered `python-checks` / `client-checks` / `rust-checks`, and aggregates them into the single required `CI Gate` check |
-| `pr-automerge.yml` | Maintainer `Approve`, `/merge` / `/cancel-merge` comment, `CI` completion, or PR `synchronize` | `ubuntu-24.04` | Merges immediately when `CI` is already green, or arms the `automerge` label pinned to the reviewed head commit so `CI` completion automatically merges the PR; revokes auto-merge automatically if an external contributor pushes new unreviewed commits |
+| `tracking-issue-sync.yml` | `issues` events, `push` on `main`, or `workflow_dispatch` | `ubuntu-24.04` | Runs `.github/scripts/tracking_issue_sync.py` to keep tracking issue checklists and native sub-issues synchronized without `pull_request_target` |
 | `build-windows.yml` | `workflow_dispatch` on `main` or `release/*` | `ubuntu-24.04`, `windows-2022` | Finalizes `CHANGELOG.md` & versions (`prepare`), builds Windows x64 packages (`build`), creates tag/delta patches/GitHub Release (`publish`), and calls mirror sync (`mirrors`) |
 | `sync-update-mirrors.yml` | `workflow_call` or `workflow_dispatch` | `ubuntu-24.04` | Uploads full zip, `.patch.zip` files, checksums, and `releases.json` to SourceForge when `sourceforge_project` is configured |
 | `mirrorchyan_release.yml` | `workflow_dispatch` (triggered by `publish`) | `ubuntu-latest` | Uploads `MaaPetit-v*-win-x86_64.zip` to MirrorChyan (`rid: MaaPetit`) on `architect9331/MaaPetit` |

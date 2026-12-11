@@ -26,7 +26,6 @@ MANUAL = ROOT / "docs" / "manual.md"
 _DEFAULT_MANUAL = MANUAL
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BACKUPS = 20
-START_TASK = "__MXU_PRETASK__start_game"
 # Not safe to turn on for users: they exist for development and need manual setup.
 HIDDEN_GROUPS = {"developer", "developer_zhaoxi", "developer_xinghai"}
 ROUTE_TEST_ENTRY = "MaaPetit_RouteTest"

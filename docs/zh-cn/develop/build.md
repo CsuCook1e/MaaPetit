@@ -97,6 +97,11 @@ pnpm run build:app                                      # release: client/src-ta
 - Wayland 下若 WebKitGTK 出现空白窗口，可用 `WEBKIT_DISABLE_DMABUF_RENDERER=1 pnpm run dev:app` 重试。
 - 只运行 `cargo build --release` 或 `cargo build` 得到的是仍指向 Vite dev server 的调试版前端（窗口里显示 `Could not connect to localhost:1420`）；需要独立运行时请使用 `tauri build --no-bundle --debug` 或 `pnpm run build:app`。
 - 若系统 OpenSSL 为 4.x（如 Fedora 45+）而 `cargo check` 在 `openssl-sys`（经 `native-tls` 引入）的 build script 中止，通常是本地 `Cargo.lock` 落后：执行 `cargo update -p openssl --precise 0.10.82` 后重试。当前锁定的 `openssl 0.10.82` / `openssl-sys 0.9.118` 已支持 OpenSSL 4.x，OpenSSL 3.x 与 4.x 发行版均可直接构建。
+- **新版界面（#297）的 Linux 实机走查记录**（2026-12-11，Fedora 45 / GNOME Shell 51.1 / Wayland / WebKitGTK 2.54.3 / 3072×1920 @2x）：
+  - 已验证：`:has()`、`color-mix()`、`backdrop-filter`、`@container`、`dvh`、`light-dark()`、`oklch()`、`accent-color`、`scrollbar-width` 全部可用；系统深色模式（`gsettings color-scheme prefer-dark`）能被 WebKit 正确感知；中文字形正常无豆腐块；850 / 1024 / 1280 三档窗口宽度均无横向溢出（`scrollWidth == innerWidth`）；原生标题栏下 `--mp-titlebar-height` 恒为 0，引导页与遮罩层对齐正确。
+  - **未覆盖**：X11 会话未实测；托盘图标在未装 AppIndicator 扩展的 GNOME 上是否可见未实测；真机 Portal 屏幕捕获授权弹窗未实测。
+- **Linux 暂不发布可安装的更新包**：GitHub Release 只有 Windows 产物（`.github/workflows/build-linux.yml` 为手动触发），Mirror酱对 `os=linux` 返回 `code 8001`。因此 Linux 上「检查更新」只比对版本号，不提供下载/安装入口；发布 Linux 包后把 `client/src/services/updateService.ts` 的 `platformHasInstallableUpdate()` 改回 `true` 即可恢复。
+- **Wayland 下全局快捷键不可靠**：`tauri-plugin-global-shortcut` 的 Linux 实现是 X11 `XGrabKey`，抓不到 Wayland 原生窗口的按键，注册会「成功」但按下去没反应。后端启动时会把会话类型注入 `window.__MAAPETIT_SESSION__`，设置页据此在 Wayland 会话下给出提示，建议改用应用内按钮或托盘菜单。鼠标侧键/中键仅 Windows 可用（`set_mouse_hotkeys` 整体在 `#[cfg(windows)]` 内）。
 - 控制器选型、Flatpak 启动器配合 Gamescope 包装以及 Portal 权限排错见[连接、画面与 HDR](../manual/connection.md#linuxgnome-wayland连接与验证)与[常见问题与排障](../manual/faq.md#linuxgnome-wayland常见问题)。
 
 ## 使用 `scripts/build.ps1` 构建

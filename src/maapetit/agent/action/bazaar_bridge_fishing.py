@@ -81,7 +81,6 @@ from maapetit.agent.fishing_vision import (
     dismiss_fishing_blocking_popup,
     has_fishing_blocking_popup_cue,
     ensure_fishing_rod_equipped,
-    extract_catch_name,
     format_harvest_summary,
     inspect_catch_toast_rarity,
     is_cast_line_active,
@@ -90,7 +89,6 @@ from maapetit.agent.fishing_vision import (
     make_pre_eat_ready_fn,
     finish_catch_dialogue,
     recognize_catch_info,
-    recognize_catch_name,
     retract_cast_and_wait,
     retract_if_line_still_active,
     run_reel_loop,
@@ -1413,6 +1411,8 @@ class BazaarBridgeFishingAction(BaseFishingAction):
                 return False
             if startup_net.status == "stopped" or runtime.stopped:
                 return False
+            if startup_net.recovered:
+                try_bind_tracker_account(stats_tracker, runtime)
 
             if not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
                 return False
@@ -1532,6 +1532,7 @@ class BazaarBridgeFishingAction(BaseFishingAction):
                     if status == "avoided":
                         avoided_spots += 1
                     if c_add > 0 or cast_add > 0:
+                        try_bind_tracker_account(stats_tracker, runtime)
                         stats_tracker.sync(
                             casts=casts,
                             catches=catches,
@@ -1621,6 +1622,8 @@ class BazaarBridgeFishingAction(BaseFishingAction):
             casts = max(casts, int(spot_stats["casts"]))
             catches = max(catches, int(spot_stats["catches"]))
             eats = max(eats, int(spot_stats["eats"]))
+            if (casts > 0 or catches > 0) and not runtime.stopped:
+                try_bind_tracker_account(stats_tracker, runtime)
             stats_tracker.finish(
                 status=(
                     "stopped"

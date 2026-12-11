@@ -114,6 +114,163 @@
           }
         }
       ]
+    },
+    "ShopBuy_Items": {
+      "type": "checkbox",
+      "label": "$option.ShopBuy_Items.label",
+      "description": "$option.ShopBuy_Items.description",
+      "default_case": [
+        "meat",
+        "egg",
+        "milk"
+      ],
+      "cases": [
+        {
+          "name": "meat",
+          "label": "$option.ShopBuy_Items.case.meat",
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "items": {
+                  "meat": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "egg",
+          "label": "$option.ShopBuy_Items.case.egg",
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "items": {
+                  "egg": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "milk",
+          "label": "$option.ShopBuy_Items.case.milk",
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "items": {
+                  "milk": true
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ShopBuy_Loops": {
+      "type": "select",
+      "label": "$option.ShopBuy_Loops.label",
+      "description": "$option.ShopBuy_Loops.description",
+      "default_case": "10",
+      "cases": [
+        {
+          "name": "5",
+          "label": "$option.ShopBuy_Loops.case.5",
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "loops": 5,
+                "use_custom_loops": false
+              }
+            }
+          }
+        },
+        {
+          "name": "10",
+          "label": "$option.ShopBuy_Loops.case.10",
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "loops": 10,
+                "use_custom_loops": false
+              }
+            }
+          }
+        },
+        {
+          "name": "20",
+          "label": "$option.ShopBuy_Loops.case.20",
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "loops": 20,
+                "use_custom_loops": false
+              }
+            }
+          }
+        },
+        {
+          "name": "30",
+          "label": "$option.ShopBuy_Loops.case.30",
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "loops": 30,
+                "use_custom_loops": false
+              }
+            }
+          }
+        },
+        {
+          "name": "50",
+          "label": "$option.ShopBuy_Loops.case.50",
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "loops": 50,
+                "use_custom_loops": false
+              }
+            }
+          }
+        },
+        {
+          "name": "custom",
+          "label": "$option.ShopBuy_Loops.case.custom",
+          "option": [
+            "ShopBuy_CustomLoops"
+          ],
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "use_custom_loops": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ShopBuy_CustomLoops": {
+      "type": "input",
+      "label": "$option.ShopBuy_CustomLoops.label",
+      "description": "$option.ShopBuy_CustomLoops.description",
+      "inputs": [
+        {
+          "name": "custom_loops",
+          "label": "$option.ShopBuy_CustomLoops.input.custom_loops.label",
+          "description": "$option.ShopBuy_CustomLoops.input.custom_loops.description",
+          "default": "15",
+          "placeholder": "15",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]{0,2}$",
+          "pattern_msg": "$option.ShopBuy_CustomLoops.input.custom_loops.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_ShopBulkBuy": {
+          "custom_action_param": {
+            "custom_loops": "{custom_loops}"
+          }
+        }
+      }
     }
   },
   "task": [
@@ -134,6 +291,37 @@
       "option": [
         "AutoCook_MaxQuality",
         "AutoCook_MaxRounds"
+      ]
+    },
+    {
+      "name": "shop_bulk_buy",
+      "label": "$task.shop_bulk_buy.label",
+      "description": "$task.shop_bulk_buy.description",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_ShopBulkBuy",
+      "controller": [
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
+      ],
+      "pipeline_override": {
+        "MaaPetit_ShopBulkBuy": {
+          "custom_action_param": {
+            "from_ui": true,
+            "items": {
+              "meat": false,
+              "egg": false,
+              "milk": false
+            }
+          }
+        }
+      },
+      "option": [
+        "ShopBuy_Items",
+        "ShopBuy_Loops"
       ]
     }
   ]

@@ -9,6 +9,7 @@ import {
   RefreshCw,
   PackageCheck,
   Bug,
+  Info,
 } from 'lucide-react';
 import clsx from 'clsx';
 
@@ -21,6 +22,7 @@ import {
   cancelDownload,
   MIRRORCHYAN_ERROR_CODES,
   isDebugVersion,
+  platformHasInstallableUpdate,
 } from '@/services/updateService';
 import { createProxySettings } from '@/services/proxyService';
 import { resolveI18nText } from '@/services/contentResolver';
@@ -515,6 +517,8 @@ export function UpdateSection() {
     return null;
   }
 
+  const platformCanInstall = platformHasInstallableUpdate();
+
   const statusMessage = t(updateStatusTranslationKey(installStatus, downloadStatus, updateInfo), {
     version: updateInfo?.versionName ?? '',
     percent: Math.round(downloadProgress?.progress ?? 0),
@@ -523,6 +527,14 @@ export function UpdateSection() {
   return (
     <section id="section-update" className="space-y-4">
       <h2 className="text-base font-bold text-text-primary">{t('mirrorChyan.title')}</h2>
+
+      {/* Linux 目前不发布可安装的更新包：把「检查更新」的语义说清楚，别让它看起来像能一键升级 */}
+      {!platformCanInstall && (
+        <div className="flex items-start gap-2 rounded-[8px] border border-border bg-bg-secondary px-3 py-2 text-xs leading-5 text-text-secondary">
+          <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-text-muted" aria-hidden="true" />
+          <span>{t('mirrorChyan.platformNoPackage')}</span>
+        </div>
+      )}
 
       {/* #166 强制频道自动更新状态卡 */}
       <div className="mp-card">

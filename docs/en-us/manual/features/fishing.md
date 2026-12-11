@@ -37,6 +37,7 @@ Coastal Patrol is built for long AFK sessions across starter and expanded Level 
 | **Auto-Eat Food at 0 Stamina** | All 3 modes | `Enabled` (default), `Disabled` | Eats quick-slot food (`Z`) at `0` stamina before casting; stops safely when no food remains |
 | **Log Caught Fish Names** | All 3 modes | `Enabled` (default), `Disabled` | Recognizes caught species names and writes session totals to logs and the Fishing Report |
 | **Custom Stop Condition** | Coastal Patrol & Spot Auto-Fishing | `Disabled` (default), `Enabled` (Target Catches / Max Duration in minutes) | Enter one or both positive integers; whichever is reached first ends the task safely (focus-loss pause and queue wait are excluded from duration; empty casts and line snaps are excluded from catches) |
+| **Stop When No Fish Are Caught** | Coastal Patrol | Minutes (default: 5; 0 disables) | Stops the task with an error after this long without a successful catch. The timer starts with the task and resets on each catch, excluding queue time and focus-loss pauses. |
 | **Auto-Claim Loomi Footprints** | Coastal Patrol & Spot Auto-Fishing | `Disabled` (default), `Enabled` | Checks the top-right Loomi Footprints gift badge on startup and between catches, claims ready permanent/daily rewards, and restores the camera to keep fishing |
 
 ## Shared Protections

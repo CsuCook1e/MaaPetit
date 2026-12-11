@@ -256,6 +256,13 @@ class UnknownFishingOverlayTests(unittest.TestCase):
         self.assertFalse(self.recover())
         self.assertEqual([call.args for call in self.runtime.click.call_args_list], [(1134, 654)] * 5)
 
+    def test_click_blank_to_close_uses_the_confirmed_prompt_position(self) -> None:
+        self.runtime.ocr.return_value = [OCRHit("点击空白处关闭。", (540, 638, 200, 26))]
+        self.runtime.capture.return_value = self.idle
+        self.assertTrue(self.recover())
+        self.runtime.click.assert_called_once_with(640, 651, post_delay=0.45, hold_alt=True)
+        self.runtime.capture.assert_called_once_with()
+
     def test_unresolved_overlay_stops_after_five_attempts(self) -> None:
         self.runtime.ocr.return_value = [OCRHit("跳过", self.box)]
         self.assertFalse(self.recover())
@@ -264,8 +271,12 @@ class UnknownFishingOverlayTests(unittest.TestCase):
 
     def test_unsafe_or_ambiguous_words_are_never_clicked(self) -> None:
         skip = OCRHit("跳过", self.box)
+        close_prompt = OCRHit("点击空白处关闭", (540, 638, 200, 26))
         for hits in (
             [], [OCRHit("点击继续下一步", self.box)], [OCRHit("Skip", self.box, 0.4)],
+            [OCRHit("说明：点击空白处关闭后继续", close_prompt.box)],
+            [close_prompt, OCRHit("支付", (540, 110, 80, 25))],
+            [close_prompt, skip],
             [skip, OCRHit("支付", (540, 110, 80, 25))],
             [skip, OCRHit("Delete items", (540, 110, 80, 25))],
             [skip, OCRHit("继续", (620, 550, 60, 25))],

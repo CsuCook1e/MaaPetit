@@ -12,10 +12,7 @@ Detects:
    matches both the bottom-center `点击屏幕继续` prompt and the top-center
    golden `获得物品` banner (tolerating moving sparkle particles over any
    single character and translucent backdrop brightness shifts).
-3. Dish showcase & proficiency animation (`菜品名 / 熟练度 / Lv.`):
-   matches the static bottom-left decorative leaf vignette that persists across
-   both animation phases regardless of dish name, proficiency cap, or level.
-4. Cooking main-screen controls & fail-closed quality guards for auto-cooking:
+3. Cooking main-screen controls & fail-closed quality guards for auto-cooking:
    - Bottom-right `开始烹饪` button presence and active yellow state.
    - Dynamic right-column circular ingredient slot discovery & outer-ring
      rarity classification (`normal` grey / `blue` / `purple` / `gold`, fail-closed)
@@ -39,7 +36,6 @@ from maapetit.agent.daily.runtime import RESOURCE
 SKIP_ROI = (1080, 10, 195, 75)
 REWARD_TITLE_ROI = (545, 130, 195, 85)
 REWARD_CONTINUE_ROI = (530, 620, 220, 80)
-SHOWCASE_LEAVES_ROI = (0, 666, 225, 54)
 
 # Auto-cooking main screen & high-quality warning modal ROIs (1280x720).
 COOK_START_BTN_ROI = (1030, 632, 230, 72)
@@ -125,17 +121,13 @@ REWARD_TITLE_CC_THRESHOLD = 0.72
 REWARD_TITLE_CHAR_CC_THRESHOLD = 0.80
 REWARD_TITLE_GOLD_MIN_RATIO = 0.08
 
-SHOWCASE_LEAVES_CC_THRESHOLD = 0.76
-SHOWCASE_LEAVES_MIN_STD = 6.0
-
 
 @dataclass(frozen=True)
 class CookingHit:
-    kind: str  # "skip" | "reward" | "showcase"
+    kind: str  # "skip" | "reward" | "explore_menu"
     click_point: tuple[int, int]
     primary_score: float
     secondary_score: float
-    box: tuple[int, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -169,13 +161,7 @@ class CookStartButton:
 
 @dataclass(frozen=True)
 class IngredientSlotInspection:
-    center: tuple[int, int]
-    rim_score: float
     rarity: str  # "normal" | "blue" | "purple" | "gold" | "unknown"
-    normal_ratio: float
-    purple_ratio: float
-    gold_ratio: float
-    blue_ratio: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -184,11 +170,6 @@ class SlotSafetyReport:
     allowed: bool
     blocked_reason: str  # "" | "no_slots" | "purple_slot" | "gold_slot" | "unknown_slot"
     max_quality: str = DEFAULT_COOK_MAX_QUALITY
-
-    @property
-    def safe_normal_only(self) -> bool:
-        """Backward-compatible alias for `allowed`."""
-        return self.allowed
 
 
 @dataclass(frozen=True)
@@ -214,7 +195,6 @@ class CookingVision:
         self._title_gray: np.ndarray | None = None
         self._title_char_slices: list[tuple[int, np.ndarray]] = []
         self._continue_gray: np.ndarray | None = None
-        self._showcase_gray: np.ndarray | None = None
         self._start_btn_gray: np.ndarray | None = None
         self._start_btn_hq_gray: np.ndarray | None = None
         self._insufficient_btn_gray: np.ndarray | None = None
@@ -267,10 +247,6 @@ class CookingVision:
         if cont_raw is not None and cont_raw.ndim == 3:
             self._continue_gray = np.ascontiguousarray(cv2.cvtColor(cont_raw, cv2.COLOR_BGR2GRAY))
 
-        showcase_raw = self._load_image("cook_showcase_leaves.png", cv2.IMREAD_COLOR)
-        if showcase_raw is not None and showcase_raw.ndim == 3:
-            self._showcase_gray = np.ascontiguousarray(cv2.cvtColor(showcase_raw, cv2.COLOR_BGR2GRAY))
-
         start_raw = self._load_image("cook_start_btn.png", cv2.IMREAD_COLOR)
         if start_raw is not None and start_raw.ndim == 3:
             self._start_btn_gray = np.ascontiguousarray(cv2.cvtColor(start_raw, cv2.COLOR_BGR2GRAY))
@@ -307,10 +283,6 @@ class CookingVision:
     @property
     def reward_ready(self) -> bool:
         return self._title_gray is not None and self._continue_gray is not None
-
-    @property
-    def showcase_ready(self) -> bool:
-        return self._showcase_gray is not None
 
     @property
     def menu_ready(self) -> bool:
@@ -391,15 +363,11 @@ class CookingVision:
         # Click directly on `跳过` centered between `[Esc]` right edge and `⏭` left edge.
         click_x = (abs_ex + ew + abs_ix) // 2
         click_y = (abs_ey + eh // 2 + abs_iy + ih // 2) // 2
-        box_y = min(abs_ey, abs_iy)
-        box_h = max(abs_ey + eh, abs_iy + ih) - box_y
-        box = (abs_ex, box_y, (abs_ix + iw) - abs_ex, box_h)
         return CookingHit(
             kind="skip",
             click_point=(int(click_x), int(click_y)),
             primary_score=min(esc_cc, esc_sq),
             secondary_score=ico_cc,
-            box=box,
         )
 
     @staticmethod
@@ -485,56 +453,7 @@ class CookingVision:
             click_point=(int(click_x), int(click_y)),
             primary_score=title_cc,
             secondary_score=cont_cc,
-            box=(abs_cx, abs_cy, tpl_w, tpl_h),
         )
-
-    def detect_showcase(self, frame: np.ndarray | None) -> CookingHit | None:
-        """Detect bottom-left leaf vignette of the dish-showcase & proficiency screen."""
-        if not self.showcase_ready or frame is None or frame.ndim != 3:
-            return None
-        rx, ry, rw, rh = SHOWCASE_LEAVES_ROI
-        if frame.shape[0] < ry + rh or frame.shape[1] < rx + rw:
-            return None
-
-        crop_gray = cv2.cvtColor(frame[ry : ry + rh, rx : rx + rw], cv2.COLOR_BGR2GRAY)
-        cc, lx, ly = self._safe_match_max(crop_gray, self._showcase_gray)
-        if cc < SHOWCASE_LEAVES_CC_THRESHOLD:
-            return None
-
-        th, tw = self._showcase_gray.shape[:2]
-        patch = crop_gray[ly : ly + th, lx : lx + tw]
-        if float(patch.std()) < SHOWCASE_LEAVES_MIN_STD:
-            return None
-
-        abs_x, abs_y = rx + lx, ry + ly
-        return CookingHit(
-            kind="showcase",
-            click_point=(int(abs_x + tw // 2), int(abs_y + th // 2)),
-            primary_score=cc,
-            secondary_score=cc,
-            box=(abs_x, abs_y, tw, th),
-        )
-
-    def detect(
-        self,
-        frame: np.ndarray | None,
-        *,
-        allow_reward: bool = True,
-        allow_showcase: bool = True,
-    ) -> CookingHit | None:
-        """Return a `CookingHit` for cooking skip, reward, or showcase screens."""
-        if frame is None or frame.ndim != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280:
-            return None
-        hit = self.detect_skip(frame)
-        if hit is not None:
-            return hit
-        if allow_reward:
-            hit = self.detect_reward(frame)
-            if hit is not None:
-                return hit
-        if allow_showcase:
-            return self.detect_showcase(frame)
-        return None
 
     def detect_cook_button(self, frame: np.ndarray | None) -> CookStartButton | None:
         """Detect bottom-right `开始烹饪` (normal or HQ-tinted) or disabled `食材不足` button."""
@@ -641,14 +560,13 @@ class CookingVision:
             click_point=(int(abs_x + tw // 2), int(abs_y + th // 2)),
             primary_score=cc,
             secondary_score=float(teal.mean()),
-            box=(abs_x, abs_y, tw, th),
         )
 
     @staticmethod
-    def _classify_slot_bg_pixels(pts_bgr: np.ndarray) -> tuple[str, float, float, float, float]:
+    def _classify_slot_bg_pixels(pts_bgr: np.ndarray) -> str:
         """Classify opaque circular slot background pixels fail-closed into normal/blue/purple/gold/unknown."""
         if pts_bgr.size == 0:
-            return ("unknown", 0.0, 0.0, 0.0, 0.0)
+            return "unknown"
         b = pts_bgr[:, 0]
         g = pts_bgr[:, 1]
         r = pts_bgr[:, 2]
@@ -713,7 +631,7 @@ class CookingVision:
             rarity = "normal"
         else:
             rarity = "unknown"
-        return (rarity, normal_ratio, purple_ratio, gold_ratio, blue_ratio)
+        return rarity
 
     def inspect_slots(
         self,
@@ -756,27 +674,17 @@ class CookingVision:
 
         # Non-maximum suppression vertically (slots are ~93px apart).
         candidates.sort(key=lambda item: item[0], reverse=True)
-        picked: list[tuple[float, int, int]] = []
-        for score, cx, cy in candidates:
-            if all(abs(cy - py) >= SLOT_NMS_MIN_DY for _, _, py in picked):
-                picked.append((score, cx, cy))
-        picked.sort(key=lambda item: item[2])
+        picked: list[tuple[int, int]] = []
+        for _, cx, cy in candidates:
+            if all(abs(cy - py) >= SLOT_NMS_MIN_DY for _, py in picked):
+                picked.append((cx, cy))
+        picked.sort(key=lambda item: item[1])
 
         inspected: list[IngredientSlotInspection] = []
-        for score, cx, cy in picked:
+        for cx, cy in picked:
             patch = f[cy - rad : cy + rad + 1, cx - rad : cx + rad + 1]
-            rarity, n_ratio, p_ratio, g_ratio, b_ratio = self._classify_slot_bg_pixels(patch[_SLOT_BG_MASK])
-            inspected.append(
-                IngredientSlotInspection(
-                    center=(int(cx), int(cy)),
-                    rim_score=score,
-                    rarity=rarity,
-                    normal_ratio=n_ratio,
-                    purple_ratio=p_ratio,
-                    gold_ratio=g_ratio,
-                    blue_ratio=b_ratio,
-                )
-            )
+            rarity = self._classify_slot_bg_pixels(patch[_SLOT_BG_MASK])
+            inspected.append(IngredientSlotInspection(rarity=rarity))
 
         if not inspected:
             return SlotSafetyReport(slots=(), allowed=False, blocked_reason="no_slots", max_quality=tier)

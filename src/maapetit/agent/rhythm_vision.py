@@ -93,7 +93,6 @@ VK_MAP: dict[str, int] = {
 @dataclass(frozen=True)
 class BannerHit:
     phase: str  # "LISTEN" | "PLAY"
-    score: float
 
 
 @dataclass(frozen=True)
@@ -262,7 +261,7 @@ class RhythmVision:
         for phase, roi, template in candidates:
             score = self._match_masked_roi(frame, self._banner_roi(roi, scale), template)
             if score >= BANNER_MATCH_THRESHOLD:
-                return BannerHit(phase, score)
+                return BannerHit(phase)
         return None
 
     def extract_host_crop(self, frame: np.ndarray | None) -> np.ndarray | None:
@@ -303,11 +302,6 @@ class RhythmVision:
         if best_score < HOST_MIN_CONFIDENCE:
             return ("IDLE", best_score, 0.0)
         return (best_pose, best_score, margin)
-
-    def classify_host_crop(self, crop: np.ndarray) -> tuple[str, float]:
-        """Classify host 阿莱's pose from a 140x180 crop into `IDLE | A | W | D`."""
-        pose, score, _ = self.classify_host_crop_detail(crop)
-        return (pose, score)
 
 
 def parse_listen_notes(

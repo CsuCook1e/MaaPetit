@@ -107,7 +107,6 @@ from maapetit.agent.fishing_vision import (
     dismiss_fishing_blocking_popup,
     has_fishing_blocking_popup_cue,
     ensure_fishing_rod_equipped,
-    extract_catch_name,
     format_harvest_summary,
     inspect_catch_toast_rarity,
     is_cast_line_active,
@@ -117,7 +116,6 @@ from maapetit.agent.fishing_vision import (
     make_pre_eat_ready_fn,
     finish_catch_dialogue,
     recognize_catch_info,
-    recognize_catch_name,
     recover_unknown_fishing_overlay,
     retract_cast_and_wait,
     retract_if_line_still_active,
@@ -3097,6 +3095,8 @@ class CoastalFishingAction(BaseFishingAction):
             runtime.log(f"开始海岸巡逻跑图测试（仅绕海跑图、不钓鱼；规则：{profile_label}）……")
         else:
             target_note = stop_policy.startup_target_note()
+            if stop_policy.no_catch_stop_minutes > 0:
+                target_note += f"；连续 {stop_policy.no_catch_stop_minutes} 分钟未有鱼获则停止"
             quality_note = (
                 " + 仅钓金边高品质鱼"
                 if target_quality == "gold_only"
@@ -3132,6 +3132,7 @@ class CoastalFishingAction(BaseFishingAction):
         escaped = 0
         misses = 0
         stop_reason = ""
+        no_catch_stopped = False
         harvest_counts: Counter[str] = Counter()
         stats_tracker = (
             None
@@ -3206,13 +3207,26 @@ class CoastalFishingAction(BaseFishingAction):
                 walking = False
 
         def _check_stop_reached() -> str | None:
-            nonlocal stop_reason
-            reason = stop_ctrl.check(catches)
+            nonlocal stop_reason, no_catch_stopped
+            reason = stop_ctrl.catch_reason(catches)
+            if reason is None:
+                timed_stop = stop_ctrl.timed_stop()
+                if timed_stop == "no_catch_reached":
+                    no_catch_stopped = True
+                    reason = stop_ctrl.no_catch_reason_label()
+                elif timed_stop == "duration_reached":
+                    reason = stop_ctrl.duration_reason_label()
             if reason is not None:
                 _stop_walking()
                 stop_reason = reason
-                runtime.log(f"已满足停止条件（{reason}），海岸巡逻自动钓鱼安全收尾。")
+                if no_catch_stopped:
+                    runtime.log(f"海岸巡逻自动钓鱼异常停止：{reason}。")
+                else:
+                    runtime.log(f"已满足停止条件（{reason}），海岸巡逻自动钓鱼安全收尾。")
             return reason
+
+        def _timed_stop_pending() -> bool:
+            return stop_ctrl.timed_stop() is not None
 
         def _summary(ending: str) -> str:
             reason_tag = "" if ending == "已停止" else format_stop_reason_tag(stop_reason)
@@ -3310,7 +3324,7 @@ class CoastalFishingAction(BaseFishingAction):
                         if scan_frame is not None:
                             matched_startup_frame = scan_frame
                         break
-            if ocean_side is None and allow_start_map_return and not runtime.stopped and not stop_ctrl.is_duration_reached():
+            if ocean_side is None and allow_start_map_return and not runtime.stopped and not _timed_stop_pending():
                 runtime.log("开局原地 360° 未识别到深海（已显式开启开局地图返海），尝试定位并返回海边……", detail=True)
                 map_side, map_ok, updated_name = return_to_coast_via_map(
                     runtime,
@@ -3764,7 +3778,7 @@ class CoastalFishingAction(BaseFishingAction):
                             exhausted_recoveries = 0
                             recast_used = False
                             while True:
-                                if stop_ctrl.is_duration_reached():
+                                if _timed_stop_pending():
                                     outcome, recovery_frame = "duration_reached", None
                                     break
                                 aim_res = aim_and_cast_reticle(
@@ -3777,13 +3791,13 @@ class CoastalFishingAction(BaseFishingAction):
                                     ocean_side=ocean_side,
                                     target_quality=target_quality,
                                     tracker=adaptive_tracker,
-                                    abort_check=stop_ctrl.make_duration_abort_check(),
+                                    abort_check=lambda _frame, _ret: stop_ctrl.timed_stop(),
                                     verify_fish_before_release=cast_strategy.verify_fish_before_release,
                                     predictive_lead=cast_strategy.predictive_lead,
                                 )
                                 if aim_res.status == "stopped" or runtime.stopped:
                                     return False
-                                if aim_res.status == "cancelled" and aim_res.cancel_reason == "duration_reached":
+                                if aim_res.status == "cancelled" and aim_res.cancel_reason in ("duration_reached", "no_catch_reached"):
                                     outcome, recovery_frame = "duration_reached", None
                                     break
                                 if aim_res.status in ("cancelled", "stamina"):
@@ -3807,17 +3821,13 @@ class CoastalFishingAction(BaseFishingAction):
                                             if coastal_vision.reticle_ready
                                             else None
                                         ),
-                                        duration_expired_fn=(
-                                            stop_ctrl.is_duration_reached
-                                            if stop_policy.max_duration_seconds > 0.0
-                                            else None
-                                        ),
+                                        duration_expired_fn=_timed_stop_pending,
                                         network_guard=network_guard,
                                     )
                                 if outcome in ("duration_reached", "network_failed", "network_recovered"):
                                     break
                                 if outcome == "stamina":
-                                    if stop_ctrl.is_duration_reached():
+                                    if _timed_stop_pending():
                                         outcome = "duration_reached"
                                         break
                                     recovered, ate, exhausted_recoveries = self._try_fallback_eat(
@@ -3867,7 +3877,7 @@ class CoastalFishingAction(BaseFishingAction):
                                         recast_used
                                         or outcome not in ("escaped", "miss")
                                         or recovery_frame is None
-                                        or stop_ctrl.is_duration_reached()
+                                        or _timed_stop_pending()
                                     ):
                                         break
                                     refreshed = reacquire_nearby_fish(
@@ -3914,8 +3924,7 @@ class CoastalFishingAction(BaseFishingAction):
                                 stall_grace_until = task_time.monotonic() + 2.5
                                 continue
                             if outcome == "duration_reached":
-                                stop_reason = stop_ctrl.duration_reason_label()
-                                runtime.log(f"已满足停止条件（{stop_reason}），海岸巡逻自动钓鱼安全收尾。")
+                                _check_stop_reached()
                                 break
                             if outcome in ("stop", "target_lost"):
                                 if verify_yaw:
@@ -3962,6 +3971,7 @@ class CoastalFishingAction(BaseFishingAction):
                             )
                             if outcome == "caught":
                                 catches += 1
+                                stop_ctrl.note_catch()
                                 if best_fish.is_gold:
                                     gold_catches += 1
                                 try_bind_tracker_account(stats_tracker, runtime, frame=last_patrol_frame)
@@ -4844,7 +4854,7 @@ class CoastalFishingAction(BaseFishingAction):
                     status=(
                         "stopped"
                         if runtime.stopped
-                        else ("interrupted" if network_error_reason or overlay_blocked else "completed")
+                        else ("interrupted" if network_error_reason or overlay_blocked or no_catch_stopped else "completed")
                     ),
                     stop_reason=network_error_reason or stop_reason or ("手动停止" if runtime.stopped else ""),
                     casts=casts,
@@ -4884,7 +4894,7 @@ class CoastalFishingAction(BaseFishingAction):
             if runtime.stopped and not patrol_only and casts > 0:
                 runtime.log(_summary("已停止"), after_stop=True)
 
-        if network_error_reason or overlay_blocked:
+        if network_error_reason or overlay_blocked or no_catch_stopped:
             return False
 
         if pier_shuttle_test:

@@ -51,7 +51,6 @@ class CraftingHit:
     click_point: tuple[int, int]
     primary_score: float
     secondary_score: float
-    box: tuple[int, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -178,7 +177,6 @@ class CraftingVision:
             click_point=(int(abs_x + tw // 2), int(abs_y + th // 2)),
             primary_score=cc,
             secondary_score=dark_ratio,
-            box=(abs_x, abs_y, tw, th),
         )
 
     def detect_skip(self, frame: np.ndarray | None) -> CraftingHit | None:
@@ -193,7 +191,6 @@ class CraftingVision:
             click_point=hit.click_point,
             primary_score=hit.primary_score,
             secondary_score=hit.secondary_score,
-            box=hit.box,
         )
 
     def detect_complete(self, frame: np.ndarray | None) -> CraftingHit | None:
@@ -238,7 +235,6 @@ class CraftingVision:
             click_point=(int(abs_cx + ctw // 2), int(abs_cy + cth // 2)),
             primary_score=title_cc,
             secondary_score=cont_cc,
-            box=(abs_cx, abs_cy, ctw, cth),
         )
 
 

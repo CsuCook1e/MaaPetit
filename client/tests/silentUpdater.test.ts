@@ -17,6 +17,7 @@ const fixture = vi.hoisted(() => ({
   error: vi.fn(),
   download: vi.fn(),
   check: vi.fn(),
+  platformCanInstall: true,
   FallbackUpdateError: class extends Error {
     fallbackDir: string;
 
@@ -34,7 +35,13 @@ vi.mock('@/stores/appStore', () => ({
     { getState: () => fixture.state },
   ),
 }));
-vi.mock('@/utils/paths', () => ({ isTauri: () => fixture.desktop }));
+vi.mock('@/utils/paths', () => ({
+  isTauri: () => fixture.desktop,
+  detectPlatform: () => (fixture.platformCanInstall ? 'windows' : 'linux'),
+  isLinuxOS: () => !fixture.platformCanInstall,
+  isWindowsOS: () => fixture.platformCanInstall,
+  isWaylandSession: () => !fixture.platformCanInstall,
+}));
 vi.mock('@/services/explorationService', () => ({
   explorationOwnsWindow: () => fixture.busy,
   dailyWindowReserved: () => fixture.dailyReserved,
@@ -67,6 +74,7 @@ vi.mock('@/services/updateService', async importOriginal => {
     MIRRORCHYAN_ERROR_CODES: actual.MIRRORCHYAN_ERROR_CODES,
     FallbackUpdateError: fixture.FallbackUpdateError,
     checkAndPrepareDownload: fixture.check,
+    platformHasInstallableUpdate: () => fixture.platformCanInstall,
   };
 });
 vi.mock('../src/components/ui/Modal', () => ({
@@ -140,6 +148,8 @@ beforeEach(() => {
     setSettingsTargetSection: vi.fn(),
     setCurrentPage: vi.fn(),
   };
+  // 默认按「当前平台有可安装包」跑原有场景；Linux 相关的用例会自己翻转这个开关。
+  fixture.platformCanInstall = true;
   vi.stubGlobal('navigator', { userAgent: 'Windows NT 10.0' });
   fixture.install.mockResolvedValue(true);
   fixture.restart.mockResolvedValue(undefined);
@@ -246,6 +256,54 @@ describe('FQ-89-01 consistent update attention across surfaces', () => {
     expect(settings).not.toContain(info.githubError!.message);
     expect(fixture.check).not.toHaveBeenCalled();
     expect(fixture.download).not.toHaveBeenCalled();
+  });
+});
+
+describe('Linux has no installable update package', () => {
+  beforeEach(() => {
+    // 模拟 Linux：GitHub release 无 linux 资产、Mirror酱对 os=linux 返回 8001。
+    fixture.platformCanInstall = false;
+  });
+
+  const linuxInfo: UpdateInfo = {
+    hasUpdate: true,
+    versionName: '0.2.7',
+    releaseNote: '',
+    // 实测：Mirror酱对 os=linux 直接返回 code 8001；GitHub release 里也没有 linux 资产。
+    errorCode: 8001,
+    errorMessage: 'resource not found',
+  };
+
+  it('does not raise attention for “no package for this platform”', () => {
+    // 这正是修复的判据：Linux 上「该平台无资源」是常态，不该在状态栏亮黄标。
+    expect(hasActionableUpdateAttention(linuxInfo)).toBe(false);
+    expect(updateIndicatorState('idle', 'idle', linuxInfo)).toBe('hidden');
+  });
+
+  it('still raises attention for GitHub auth problems on Linux', () => {
+    // 只有平台自身的原因被吞掉；可操作的凭据问题仍要提示。
+    expect(
+      hasActionableUpdateAttention({
+        hasUpdate: false,
+        versionName: '0.2.6',
+        releaseNote: '',
+        githubError: { code: 'unauthorized', message: 'fixture auth failure' },
+      }),
+    ).toBe(true);
+  });
+
+  it('keeps the original semantics on platforms that ship packages', () => {
+    // 同一份「有更新但没有下载链接」在 Windows 上仍然需要提示 ——
+    // 说明上面那条的差异确实来自平台判断，而不是断言写宽了。
+    const windowsInfo: UpdateInfo = { hasUpdate: true, versionName: '0.2.7', releaseNote: '' };
+    try {
+      fixture.platformCanInstall = true;
+      expect(hasActionableUpdateAttention(windowsInfo)).toBe(true);
+      expect(hasActionableUpdateAttention(linuxInfo)).toBe(true);
+    } finally {
+      fixture.platformCanInstall = false;
+    }
+    expect(hasActionableUpdateAttention(windowsInfo)).toBe(false);
   });
 });
 

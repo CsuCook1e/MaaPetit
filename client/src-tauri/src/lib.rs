@@ -13,6 +13,51 @@ use tauri::Manager;
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use ws_broadcast::WsBroadcast;
 
+/// 探测当前图形会话类型（仅 Linux 有意义），返回 `x11` / `wayland` / `unknown`。
+///
+/// 判断顺序与 `mxu_actions` 里的电源实现保持一致：先看 `XDG_SESSION_TYPE`，
+/// 再退回 `WAYLAND_DISPLAY` 是否存在。两者都拿不到时返回 `unknown`，
+/// 由前端按「宁可假设 X11」处理，避免把可用的键盘快捷键误报成不可用。
+fn detect_session_type() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(value) = std::env::var("XDG_SESSION_TYPE") {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "wayland" => return "wayland",
+                "x11" => return "x11",
+                _ => {}
+            }
+        }
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return "wayland";
+        }
+        if std::env::var_os("DISPLAY").is_some() {
+            return "x11";
+        }
+        "unknown"
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "unknown"
+    }
+}
+
+/// 生成注入到 WebView 的初始化脚本，把会话类型暴露给前端。
+///
+/// 必须走 `initialization_script`（而不是等前端 invoke）—— 全局快捷键的注册发生在
+/// 首屏渲染之后，若会话类型晚到，界面会短暂显示错误的可用性提示。
+/// 非 Linux 平台不注入，返回 `None`。
+fn session_marker_json() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let kind = detect_session_type();
+    Some(format!(
+        "window.__MAAPETIT_SESSION__ = {{ type: {}, source: 'backend' }};",
+        serde_json::to_string(kind).ok()?
+    ))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 日志目录：exe 目录/debug/logs（与前端日志同目录）
@@ -220,6 +265,19 @@ pub fn run() {
                 #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
                 let mut builder =
                     tauri::WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?;
+
+                // 把会话类型（X11 / Wayland）在页面脚本执行前注入前端。
+                // 前端据此判断全局快捷键等 X11-only 能力是否可靠 —— 这类信息不能靠 UA 推断。
+                if let Some(session_json) = session_marker_json() {
+                    // 记一条日志：「没注入」和「注入了但前端没读到」从外部看是一样的，
+                    // 只有落日志才能事后分清是哪一种。
+                    log::info!(
+                        "WebView session marker injected: {}",
+                        detect_session_type()
+                    );
+                    builder = builder.initialization_script(&session_json);
+                }
+
                 #[cfg(target_os = "windows")]
                 {
                     if let Ok(data_dir) = commands::utils::get_app_data_dir() {
@@ -415,4 +473,34 @@ pub fn run() {
                 commands::system::cleanup_before_exit(app_handle);
             }
         });
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn session_marker_is_absent_off_linux() {
+        // 非 Linux 平台不注入会话提示，前端据此继续按 X11 假设处理。
+        if cfg!(target_os = "linux") {
+            return;
+        }
+        assert!(session_marker_json().is_none());
+    }
+
+    #[test]
+    fn session_marker_on_linux_is_a_valid_assignment() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let script = session_marker_json().expect("Linux should inject a session marker");
+        assert!(script.contains("window.__MAAPETIT_SESSION__"));
+        assert!(script.trim_end().ends_with(';'));
+        // type 必须是三个已知取值之一，且被引号包裹成合法的 JS 字符串。
+        let known = ["\"wayland\"", "\"x11\"", "\"unknown\""];
+        assert!(
+            known.iter().any(|value| script.contains(value)),
+            "unexpected session marker: {script}"
+        );
+    }
 }

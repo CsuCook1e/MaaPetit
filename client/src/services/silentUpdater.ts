@@ -5,6 +5,7 @@ import { useAppStore } from '@/stores/appStore';
 import type { DownloadStatus, InstallStatus, UpdateInfo } from '@/stores/types';
 import { normalizeAutoUpdateInterval } from '@/types/config';
 import { isTauri } from '@/utils/paths';
+import { loggers } from '@/utils/logger';
 import { dailyWindowReserved, explorationOwnsWindow } from './explorationService';
 import { fishingBusy } from './fishingService';
 import { proxySettingsForUpdateDownload } from './proxyService';
@@ -18,6 +19,7 @@ import {
   isActionableGitHubError,
   isDebugVersion,
   isExecutableInstaller,
+  platformHasInstallableUpdate,
   restartApp,
   savePendingUpdateInfo,
   saveUpdateCompleteInfo,
@@ -49,6 +51,13 @@ export function setAutoTaskLaunchPending(pending: boolean): void {
 }
 
 export function hasActionableUpdateAttention(updateInfo?: UpdateInfo | null): boolean {
+  // Linux 没有可安装的更新包（GitHub 无 linux 资产、Mirror酱对 os=linux 返回 8001），
+  // “检查不到下载链接 / 该平台无资源”在这个平台是**常态**而不是需要用户处理的异常。
+  // 否则每次自动检查都会在状态栏亮一个黄标，把用户引向一个并不存在的修复动作。
+  // 其余（GitHub 限流、Token 无效）仍然可操作，照常提示。
+  if (!platformHasInstallableUpdate()) {
+    return Boolean(isActionableGitHubError(updateInfo?.githubError));
+  }
   return Boolean(
     updateInfo?.errorCode
     || isActionableGitHubError(updateInfo?.githubError)
@@ -166,6 +175,10 @@ export async function checkForSilentUpdate(force = false): Promise<void> {
     current.setUpdateInfo(result);
     if (result.hasUpdate && result.downloadUrl) {
       await startUpdateDownload(result);
+    } else if (!platformHasInstallableUpdate()) {
+      // Linux：查得到的只是「上游有新版本」这件事本身。没有可安装包，就不要走下载/安装链路，
+      // 也不要在界面上暗示可以一键升级（见 updateService.platformHasInstallableUpdate）。
+      loggers.app.info('当前平台没有可安装的更新包，仅记录上游版本信息');
     }
   } catch { /* background failures are visible in settings, never as an unsolicited popup */ }
   finally {

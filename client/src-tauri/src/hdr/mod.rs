@@ -574,7 +574,5 @@ mod tests {
             .expect("cached_tonemap_shader 第二次调用应命中 OnceLock 缓存");
         assert!(first.len() > 64, "DXBC 字节码异常过短: {}", first.len());
         assert_eq!(first.as_ptr(), second.as_ptr(), "DXBC 字节码应复用同一静态缓存");
-        let copied = shader::compile_tonemap_shader().expect("compile_tonemap_shader 兼容封装");
-        assert_eq!(copied.as_slice(), first);
     }
 }

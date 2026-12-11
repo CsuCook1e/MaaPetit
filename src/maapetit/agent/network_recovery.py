@@ -66,10 +66,6 @@ NETWORK_GENERIC_RECONNECT_BUTTON_KEYWORDS = (
     "重新登录",
     "重试",
 )
-NETWORK_RECONNECT_BUTTON_KEYWORDS = (
-    *NETWORK_EXPLICIT_RECONNECT_BUTTON_KEYWORDS,
-    *NETWORK_GENERIC_RECONNECT_BUTTON_KEYWORDS,
-)
 NETWORK_CONFIRM_FALLBACK_KEYWORDS = ("确定", "确认")
 PAYMENT_KEYWORDS = (
     "购买",
@@ -627,11 +623,6 @@ class NetworkReconnectGuard:
     def _prune_window(self, now: float) -> None:
         cutoff = now - max(1.0, float(self.config.window_seconds))
         self._retry_timestamps = [ts for ts in self._retry_timestamps if ts >= cutoff]
-
-    @property
-    def recent_retry_count(self) -> int:
-        self._prune_window(float(self._now_fn()))
-        return len(self._retry_timestamps)
 
     def _fail(
         self,

@@ -4,7 +4,6 @@ from contextvars import ContextVar
 from datetime import datetime
 import json
 import os
-from pathlib import Path
 from threading import Lock
 
 

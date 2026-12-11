@@ -88,12 +88,6 @@ def measure(name):
         profile.record(name, time.perf_counter()-started)
 
 
-def checkpoint():
-    profile = _ACTIVE.get()
-    if profile is not None and time.perf_counter()-profile.last_saved >= 60:
-        profile.save()
-
-
 @contextmanager
 def action_profile(action):
     if _ACTIVE.get() is not None:

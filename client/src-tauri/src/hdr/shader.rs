@@ -87,11 +87,6 @@ pub fn cached_tonemap_shader() -> Result<&'static [u8], String> {
         .as_slice())
 }
 
-/// 动态加载 `d3dcompiler_47.dll` 编译 `hdr_tonemap.hlsl` 为 `cs_5_0` DXBC 字节码（复用进程缓存）。
-pub fn compile_tonemap_shader() -> Result<Vec<u8>, String> {
-    cached_tonemap_shader().map(|b| b.to_vec())
-}
-
 fn compile_tonemap_shader_uncached() -> Result<Vec<u8>, String> {
     let lib = unsafe { libloading::Library::new("d3dcompiler_47.dll") }
         .map_err(|e| format!("无法加载 d3dcompiler_47.dll: {e}"))?;

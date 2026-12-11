@@ -304,10 +304,6 @@ def choice_menu_roi(
 class PickupHit:
     kind: str  # "template" | "ocr"
     label: str
-    y: int
-    cc_score: float = 1.0
-    sq_score: float = 1.0
-    box: tuple[int, int, int, int] | None = None
 
 
 class PickupDetector:
@@ -488,14 +484,7 @@ class PickupDetector:
                 and not self._has_trailing_pill_text(crop, lx_p, ly_p, self._pickup_tpl.shape[0])
             ):
                 self.reset_cache()
-                return PickupHit(
-                    "template",
-                    PICKUP_LABEL_PICK,
-                    fy,
-                    cc_score=cc_p,
-                    sq_score=sq_p,
-                    box=(PICKUP_PILL_X, ry, PICKUP_PILL_W, rh),
-                )
+                return PickupHit("template", PICKUP_LABEL_PICK)
 
         # Safe OCR fallback ONLY when `[F]` badge is confirmed and pill changed since last rejected prompt.
         if f_matched and runtime is not None:
@@ -534,7 +523,7 @@ class PickupDetector:
                 return None
             if combined_label and self.is_whitelisted(combined_label):
                 self.reset_cache()
-                return PickupHit("ocr", combined_label, fy, box=pill_hits[0].box if pill_hits else None)
+                return PickupHit("ocr", combined_label)
             self._last_rejected_sig = sig
             self._last_rejected_at = now
         return None
@@ -1348,6 +1337,19 @@ class Exploration(Runtime):
             self._assist_pause(post_delay)
         return ok
 
+    def _assist_press_key(self, adapter: ForegroundInput, key: int, post_delay: float = 0.65) -> bool:
+        if self.stopped or not adapter.foreground():
+            return False
+        code = int(key)
+        ok = (
+            self._press_escape(adapter, True)
+            if code == 27
+            else bool(self.controller.post_click_key(code).wait().succeeded)
+        )
+        if ok and post_delay > 0:
+            self._assist_pause(post_delay)
+        return ok
+
     def _assist_swipe(
         self,
         adapter: ForegroundInput,
@@ -1803,6 +1805,7 @@ class Exploration(Runtime):
         choice_blocks = 0
         pickups = 0
         reels = 0
+        assist_session_reels = 0
         assist_bg_reels = 0
         assist_fishing_timeouts = 0
         assist_fishing_tracker = None
@@ -1856,7 +1859,7 @@ class Exploration(Runtime):
 
         def _loop() -> bool:
             nonlocal advances, choice_blocks, pickups, reels, eats, jumps, sprints, catches, bugs, rhythm_runs, cooking_clicks, crafting_clicks
-            nonlocal assist_bg_reels, assist_fishing_timeouts, assist_fishing_tracker
+            nonlocal assist_session_reels, assist_bg_reels, assist_fishing_timeouts, assist_fishing_tracker
             nonlocal footprints_claims, encyclopedia_claims
             nonlocal eat_stall_streak, eat_pending_verify, eat_started_from_zero
             nonlocal last_eat_at, eat_confirmed_at, eat_cooldown_until, last_dialogue_seen_at
@@ -2369,6 +2372,7 @@ class Exploration(Runtime):
                         if bite is not None:
                             fishing_acted = True
                             reels += 1
+                            assist_session_reels += 1
                             result = self._run_auto_reel(adapter, self._fishing_vision)
                             if result.used_background:
                                 assist_bg_reels += 1
@@ -2423,12 +2427,20 @@ class Exploration(Runtime):
                                         if callable(bind_fn) and bind_fn(detected_account_key):
                                             current_key = detected_account_key
                                     if current_key != detected_account_key:
+                                        prev_casts = max(0, assist_session_reels - 1)
+                                        prev_bg_reels = max(0, assist_bg_reels - (1 if result.used_background else 0))
+                                        stop_reason = "识别到账号" if current_key == "default" else "切换账号"
                                         assist_fishing_tracker.finish(
                                             status="completed",
-                                            stop_reason="切换账号",
+                                            stop_reason=stop_reason,
+                                            casts=prev_casts,
+                                            timeouts=assist_fishing_timeouts,
+                                            meta={"background_reels": prev_bg_reels},
                                         )
+                                        if current_key != "default":
+                                            self.log("检测到游戏账号切换，已自动拆分常驻渔获统计场次。", detail=True)
                                         assist_fishing_tracker = None
-                                        reels = 1
+                                        assist_session_reels = 1
                                         assist_fishing_timeouts = 0
                                         assist_bg_reels = 1 if result.used_background else 0
                                 if assist_fishing_tracker is None:
@@ -2443,7 +2455,7 @@ class Exploration(Runtime):
                                     is_radiant=caught_radiant,
                                     is_new=(result.outcome == "new_catch"),
                                     red_pauses=result.red_events,
-                                    casts=reels,
+                                    casts=assist_session_reels,
                                     timeouts=assist_fishing_timeouts,
                                     meta={"background_reels": assist_bg_reels},
                                 )
@@ -2451,7 +2463,7 @@ class Exploration(Runtime):
                                 assist_fishing_timeouts += 1
                                 if assist_fishing_tracker is not None:
                                     assist_fishing_tracker.sync(
-                                        casts=reels,
+                                        casts=assist_session_reels,
                                         timeouts=assist_fishing_timeouts,
                                         meta={"background_reels": assist_bg_reels},
                                     )
@@ -2818,6 +2830,7 @@ class Exploration(Runtime):
                                         swipe_fn=lambda x1, y1, x2, y2, dur, d: self._assist_swipe(
                                             adapter, x1, y1, x2, y2, dur, d
                                         ),
+                                        press_key_fn=lambda k, d: self._assist_press_key(adapter, k, d),
                                         sleep_fn=self._assist_pause,
                                         now_fn=wall_time.monotonic,
                                         is_stopped=lambda: self.stopped or not adapter.foreground(),
@@ -2829,6 +2842,7 @@ class Exploration(Runtime):
                                         return_to_main=False,
                                         capture_fn=self._capture_assist,
                                         click_fn=lambda x, y, d: self._assist_click(adapter, x, y, d),
+                                        press_key_fn=lambda k, d: self._assist_press_key(adapter, k, d),
                                         sleep_fn=self._assist_pause,
                                         now_fn=wall_time.monotonic,
                                         is_stopped=lambda: self.stopped or not adapter.foreground(),
@@ -2846,6 +2860,7 @@ class Exploration(Runtime):
                                         swipe_fn=lambda x1, y1, x2, y2, dur, d: self._assist_swipe(
                                             adapter, x1, y1, x2, y2, dur, d
                                         ),
+                                        press_key_fn=lambda k, d: self._assist_press_key(adapter, k, d),
                                         sleep_fn=self._assist_pause,
                                         is_stopped=lambda: self.stopped or not adapter.foreground(),
                                     )
@@ -2877,7 +2892,7 @@ class Exploration(Runtime):
                 try:
                     assist_fishing_tracker.finish(
                         status="completed",
-                        casts=reels,
+                        casts=assist_session_reels,
                         timeouts=assist_fishing_timeouts,
                         meta={"background_reels": assist_bg_reels},
                     )
