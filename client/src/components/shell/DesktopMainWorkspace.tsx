@@ -442,7 +442,7 @@ export function DesktopMainWorkspace() {
   };
 
   const handleCreateBlankFlow = () => {
-    const id = createInstance(undefined, false, { blank: true });
+    const id = createInstance(t('instance.defaultName'), false, { blank: true });
     setActiveInstance(id);
     setAddFlowOpen(false);
   };
