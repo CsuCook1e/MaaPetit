@@ -84,6 +84,37 @@ class TestDisplayProfiles(unittest.TestCase):
             640, 660, assist._assist_pause, seconds=0.05, ref_size=(1280, 800),
         )
 
+    def test_fullscreen_letterbox_tolerates_corner_and_center_hud_overlay(self):
+        for hud_slice in (slice(0, 220), slice(930, 1152), slice(450, 680)):
+            capture = np.zeros((720, 1152, 3), dtype=np.uint8)
+            capture[36:684] = 80
+            # Simulate bright GPU/FPS HUD text drawn over part of the top letterbox bar.
+            capture[4:30, hud_slice] = 220
+            viewport = require_game_frame(capture, DisplayProfile.FULLSCREEN)
+            self.assertEqual(viewport.top, 36)
+            self.assertEqual(viewport.height, 648)
+            self.assertAlmostEqual(viewport.vertical_scale, 1.0)
+
+    def test_fullscreen_letterbox_rejects_wide_or_scattered_bright_content_in_bars(self):
+        # Wide bright region (>30% width) in the top bar must stay native 16:10.
+        wide_top = np.zeros((720, 1152, 3), dtype=np.uint8)
+        wide_top[36:684] = 80
+        wide_top[0:35, 0:460] = 180
+        vp_wide = require_game_frame(wide_top, DisplayProfile.FULLSCREEN)
+        self.assertEqual(vp_wide.top, 0)
+        self.assertEqual(vp_wide.height, 720)
+        self.assertAlmostEqual(vp_wide.vertical_scale, 0.9)
+
+        # Scattered bright markers across the entire top bar must not pass as a letterbox bar.
+        scattered = np.zeros((720, 1152, 3), dtype=np.uint8)
+        scattered[36:684] = 80
+        for x in range(40, 1120, 120):
+            scattered[10:24, x : x + 24] = 200
+        vp_scattered = require_game_frame(scattered, DisplayProfile.FULLSCREEN)
+        self.assertEqual(vp_scattered.top, 0)
+        self.assertEqual(vp_scattered.height, 720)
+        self.assertAlmostEqual(vp_scattered.vertical_scale, 0.9)
+
     def test_fullscreen_accepts_reference_capture_and_rejects_unrelated_aspect(self):
         reference_frame = np.full((720, 1280, 3), 60, dtype=np.uint8)
         self.assertIs(require_game_frame(reference_frame, DisplayProfile.FULLSCREEN).normalize(reference_frame),

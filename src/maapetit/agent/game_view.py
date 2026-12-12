@@ -98,7 +98,19 @@ def scale_vertical_roi(
 def _dark_bar(band: Frame) -> bool:
     height, width = band.shape[:2]
     sample = band[::max(1, height // 8), ::max(1, width // 48), :3]
-    return np.count_nonzero(np.any(sample > 16, axis=2)) <= sample.shape[0] * sample.shape[1] // 100
+    bright = np.any(sample > 16, axis=2)
+    if np.count_nonzero(bright) <= bright.size // 100:
+        return True
+    # 兼容落在黑边局部的 FPS/显卡驱动叠层（如 DXVK/Mesa/MangoHUD）：
+    # 绝大多数采样列整列全黑（>= 70%）且存在连续纯黑段（>= 1/3 宽）时，仍视为黑边。
+    dark_cols = ~np.any(bright, axis=0)
+    total_cols = int(dark_cols.size)
+    if total_cols == 0 or int(np.count_nonzero(dark_cols)) * 10 < total_cols * 7:
+        return False
+    padded = np.concatenate(([False], dark_cols, [False]))
+    changes = np.flatnonzero(padded[1:] != padded[:-1])
+    max_dark_run = int((changes[1::2] - changes[::2]).max()) if changes.size else 0
+    return max_dark_run * 3 >= total_cols
 
 
 def parse_game_frame(
