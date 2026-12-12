@@ -1085,8 +1085,7 @@ class TestCoastalOnlineAdaptation(unittest.TestCase):
         ocean = cv_mod.segment_open_ocean(frame, use_ai=False)
         self.assertEqual(len(cv_mod.detect_fish_shadows(frame, ocean_mask=ocean, use_ai=False, tracker=cv_mod.CoastalAdaptiveTracker())), 0)
 
-        tracker = cv_mod.CoastalAdaptiveTracker()
-        tracker.global_scale = 0.80
+        tracker = cv_mod.CoastalAdaptiveTracker(global_scale=0.80)
         found = cv_mod.detect_fish_shadows(frame, ocean_mask=ocean, tracker=tracker, use_ai=False)
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].source, "day_neutral")

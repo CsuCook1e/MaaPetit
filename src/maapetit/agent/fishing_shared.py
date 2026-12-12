@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar, assert_never, cast
 
 from maapetit.agent import debug_hud, fishing_vision as _fv, food_vision as _food_v
@@ -57,6 +58,8 @@ class _FinishCatchDialogueFn(Protocol):
         dialogue_frame: Frame | None = None,
         toast_frames: Sequence[Frame] = (),
         recognize_name: bool = False,
+        screenshot_dir: Path | None = None,
+        mask_screenshot_uid: bool = True,
     ) -> CatchOcrResult: ...
 
 
@@ -92,6 +95,8 @@ class _RecognizeCatchInfoFn(Protocol):
         dialogue_frame: Frame | None = None,
         toast_frames: Sequence[Frame] = (),
         live_fallback: bool = True,
+        screenshot_dir: Path | None = None,
+        mask_screenshot_uid: bool = True,
     ) -> CatchOcrResult: ...
 
 
@@ -899,6 +904,8 @@ def settle_catch_outcome(
     dialogue_frame: Frame | None = None,
     toast_frames: Sequence[Frame] = (),
     new_catch_log_suffix: str = "",
+    screenshot_dir: Path | None = None,
+    mask_screenshot_uid: bool = True,
     incomplete_reel_log_fmt: str | None = None,
     hooks: FishingRuntimeHooks = DEFAULT_HOOKS,
 ) -> SettleCatchOutcome:
@@ -912,6 +919,8 @@ def settle_catch_outcome(
             dialogue_frame=dialogue_frame,
             toast_frames=toast_frames,
             recognize_name=record_harvest,
+            screenshot_dir=screenshot_dir,
+            mask_screenshot_uid=mask_screenshot_uid,
         )
         caught_name, caught_radiant = catch_info.name, catch_info.is_radiant
         name_tag = f"「{caught_name}」" if caught_name else ""
@@ -932,15 +941,18 @@ def settle_catch_outcome(
     if reel_outcome == "caught":
         catch_rarity, catch_badge_bgr = hooks.inspect_catch_toast_rarity(toast_frames)
         caught_name, caught_radiant = None, False
-        if record_harvest:
+        if record_harvest or screenshot_dir is not None:
             if not toast_frames:
                 runtime.sleep(0.25)
             catch_info = hooks.recognize_catch_info(
                 runtime,
                 toast_frames=toast_frames,
                 live_fallback=not bool(toast_frames),
+                screenshot_dir=screenshot_dir,
+                mask_screenshot_uid=mask_screenshot_uid,
             )
-            caught_name, caught_radiant = catch_info.name, catch_info.is_radiant
+            caught_name = catch_info.name if record_harvest else None
+            caught_radiant = catch_info.is_radiant
         name_tag = f"（{caught_name}）" if caught_name else ""
         radiant_tag = "【焕彩】" if caught_radiant else ""
         runtime.log(
@@ -978,6 +990,8 @@ def finish_cast_and_reel(
     cast_idx: int,
     detect_reticle: Callable[[Frame], CastReticle | None] | None = None,
     duration_expired_fn: Callable[[], bool] = _never_expired,
+    screenshot_dir: Path | None = None,
+    mask_screenshot_uid: bool = True,
     network_guard: NetworkReconnectGuard | None = None,
     check_escape: Callable[[Frame, float, float], bool] = _never_escaped,
     reset_escape: Callable[[], None] = _noop,
@@ -1104,6 +1118,8 @@ def finish_cast_and_reel(
         record_harvest=record_harvest,
         dialogue_frame=dialogue_catch_frame,
         toast_frames=toast_catch_frames,
+        screenshot_dir=screenshot_dir,
+        mask_screenshot_uid=mask_screenshot_uid,
         incomplete_reel_log_fmt=policy.incomplete_reel_log_fmt,
         hooks=hooks,
     )

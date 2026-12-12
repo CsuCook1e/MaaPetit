@@ -516,10 +516,14 @@ export function FirstRunSetup() {
                   {presets.map((preset) => {
                     const checked = Boolean(selectedPresets[preset.name]);
                     const title = resolveI18nText(preset.label, langKey) || preset.name;
+                    // 预设自带的说明（interface.json 里写的）以前在引导页被丢掉了，
+                    // 新用户只看得到名字，不知道「自动做菜」到底干什么（#271）。
+                    const description = resolveI18nText(preset.description, langKey);
                     const iconSrc = resolvePresetBundledIcon(preset);
                     return (
                       <label
                         key={preset.name}
+                        title={description || title}
                         className={clsx(
                           'flex items-center gap-3 rounded-[8px] border px-3.5 py-3 cursor-pointer transition-colors',
                           checked
@@ -552,13 +556,20 @@ export function FirstRunSetup() {
                             className="w-[18px] h-[18px] object-contain"
                           />
                         </span>
-                        <span
-                          className={clsx(
-                            'flex-1 min-w-0 text-sm text-text-primary truncate',
-                            checked ? 'font-semibold' : 'font-medium',
+                        <span className="flex-1 min-w-0">
+                          <span
+                            className={clsx(
+                              'block text-sm text-text-primary truncate',
+                              checked ? 'font-semibold' : 'font-medium',
+                            )}
+                          >
+                            {title}
+                          </span>
+                          {description && (
+                            <span className="mt-0.5 text-[11.5px] leading-snug text-text-muted line-clamp-2">
+                              {description}
+                            </span>
                           )}
-                        >
-                          {title}
                         </span>
                       </label>
                     );

@@ -59,5 +59,6 @@ Add these from **Add Task -> Game Control** (or **Pre-tasks**) for end-to-end un
 - [Daily Claims & Auto-Navigation](daily.md): Mailbox, Event Center, Loomi Footprints, Encyclopedia, Galactic Bazaar social claims, gift codes, and 3D beacon navigation.
 - [Auto-Fishing](fishing.md): Coastal Patrol, Bazaar Bridge, and Spot fishing modes, golden-rim filters, radiant catch tracking, and safe auto-eat.
 - [Auto-Cooking](cooking.md): Batch stovetop cooking with configurable ingredient quality ranges and confirmation handling.
+- [Auto Tree Chopping](tree-chopping.md): Chops trees along a white-line route; route layout and options.
 - [Resident Assist (11 Items)](resident-assist.md): Lightweight helpers for manual exploration, global hotkeys, dialogue menu protection, and pickup filters.
 - [Planning Workbenches](workbenches.md): Offline calculators and trackers for crops & N-P-K compost, flower hybridizing, and all 165 cooking recipes.

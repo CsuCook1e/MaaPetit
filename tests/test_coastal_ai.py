@@ -1571,9 +1571,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
         # Step 1 (far, uncalibrated) capped <= 360; step 2 (near dist=60px) finely damped << step 1!
         self.assertEqual(moves_1[0][0], 360)
         self.assertLess(moves_1[1][0], 110)
-        self.assertIsNotNone(tracker.reticle_gain_x)
-        assert tracker.reticle_gain_x is not None
-        self.assertLess(tracker.reticle_gain_x, 2.8)
+        self.assertIsNotNone(tracker.reticle_gain)
+        assert tracker.reticle_gain is not None
+        self.assertLess(tracker.reticle_gain[0], 2.8)
 
         # Cast 2: reuses persisted gain_x from tracker immediately on step 1 -> smaller, accurate coarse step!
         moves_2: list[tuple[int, int]] = []
@@ -1595,7 +1595,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
 
         self.assertEqual(res2.status, "hit_cast")
         self.assertEqual(len(moves_2), 1)
-        expected_dx = int(round(200.0 * tracker.reticle_gain_x * 0.92))
+        expected_dx = int(round(200.0 * tracker.reticle_gain[0] * 0.92))
         self.assertLessEqual(abs(moves_2[0][0] - expected_dx), 35)
 
     def test_aim_reticle_ai_center_nudge_rolls_back_immediately_when_slipping_off_solid(self) -> None:

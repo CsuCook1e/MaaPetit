@@ -8,10 +8,12 @@ from __future__ import annotations
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 import math
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Literal, Protocol
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -19,6 +21,7 @@ import numpy as np
 from maapetit.agent.img_types import Frame
 from maapetit.agent.daily.runtime import FULL_ROI, OCRHit, RESOURCE
 from maapetit.agent import debug_hud
+from maapetit.agent.diagnostics import save_image
 from maapetit.agent.fish_rarity import (
     ALL_KNOWN_FISH_NAMES,
     CHINESE_FISH_ALIASES,
@@ -29,6 +32,7 @@ from maapetit.agent.fish_rarity import (
     resolve_truncated_fish_name,
 )
 from maapetit.agent.game_view import scale_bottom_anchored_roi
+from maapetit.paths import app_root
 
 if TYPE_CHECKING:
     from maapetit.agent.coastal_vision import CastReticle
@@ -54,6 +58,7 @@ class _CatchOcrRuntime(_OcrRuntime, Protocol):
     @property
     def capture_vertical_scale(self) -> float: ...
     def capture(self) -> Frame: ...
+    def log(self, text: str) -> None: ...
 
 
 class _DialogueSettleRuntime(Protocol):
@@ -715,18 +720,52 @@ def _read_catch_dialogue(runtime: _CatchOcrRuntime, frame: Frame) -> CatchOcrRes
     return extract_catch_info(texts, dialogue_only=True)
 
 
+DEFAULT_RADIANT_SCREENSHOT_DIR = Path("config/fishing_screenshots")
+
+
+def radiant_screenshot_dir(value: object) -> Path:
+    configured = value.strip() if isinstance(value, str) else ""
+    directory = Path(configured).expanduser() if configured else DEFAULT_RADIANT_SCREENSHOT_DIR
+    return directory if directory.is_absolute() else app_root() / directory
+
+
+def _save_radiant_screenshot(runtime: _CatchOcrRuntime, frame: Frame | None, directory: Path, *, mask_uid: bool = True) -> None:
+    """Save the OCR evidence frame without taking a new capture or interrupting the task."""
+    if not isinstance(frame, np.ndarray) or not frame.size:
+        return
+    try:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        path = directory / f"{stamp}-{uuid4().hex[:8]}.png"
+        save_image(path, frame, full_frame=mask_uid)
+    except Exception as exc:
+        runtime.log(f"焕彩截图保存失败，继续钓鱼（{type(exc).__name__}）。")
+    else:
+        runtime.log(f"已保存焕彩截图：{path.name}")
+
+
 def recognize_catch_info(
     runtime: _CatchOcrRuntime,
     *,
     dialogue_frame: Frame | None = None,
     toast_frames: Sequence[Frame] = (),
     live_fallback: bool = True,
+    screenshot_dir: Path | None = None,
+    mask_screenshot_uid: bool = True,
 ) -> CatchOcrResult:
-    """Recognize fish name & radiant (`焕彩`) flag from new-catch dialogue or buffered toast frames."""
+    """Recognize catch text, optionally saving the first frame with a radiant marker."""
+    is_radiant = False
+
+    def note_radiant(info: CatchOcrResult, frame: Frame | None) -> None:
+        nonlocal is_radiant
+        if info.is_radiant and not is_radiant:
+            is_radiant = True
+            if screenshot_dir is not None:
+                _save_radiant_screenshot(runtime, frame, screenshot_dir, mask_uid=mask_screenshot_uid)
+
     dialogue_info = _read_catch_dialogue(runtime, dialogue_frame) if dialogue_frame is not None else CatchOcrResult()
-    best_name: str | None = dialogue_info.name
-    is_radiant = dialogue_info.is_radiant
-    if _is_known_fish_name(best_name):
+    best_name = dialogue_info.name
+    note_radiant(dialogue_info, dialogue_frame)
+    if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
         return CatchOcrResult(name=best_name, is_radiant=is_radiant)
 
     for frame in toast_frames:
@@ -743,9 +782,9 @@ def recognize_catch_info(
             single_line=True,
         )
         info = extract_catch_info(t_texts, observed_rarity=frame_rarity)
-        is_radiant = is_radiant or info.is_radiant
+        note_radiant(info, frame)
         best_name = _pick_better_catch_name(best_name, info.name)
-        if _is_known_fish_name(best_name):
+        if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
             return CatchOcrResult(name=best_name, is_radiant=is_radiant)
 
     # Secondary check on wider stacked-toast ROI (top buffered frame only) in case a 2nd item
@@ -759,9 +798,9 @@ def recognize_catch_info(
             single_line=True,
         )
         info = extract_catch_info(s_texts)
-        is_radiant = is_radiant or info.is_radiant
+        note_radiant(info, toast_frames[0])
         best_name = _pick_better_catch_name(best_name, info.name)
-        if _is_known_fish_name(best_name):
+        if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
             return CatchOcrResult(name=best_name, is_radiant=is_radiant)
 
     if live_fallback and best_name is None:
@@ -774,7 +813,7 @@ def recognize_catch_info(
             single_line=True,
         )
         info = extract_catch_info(l_texts)
-        is_radiant = is_radiant or info.is_radiant
+        note_radiant(info, live)
         if _is_known_fish_name(info.name):
             return CatchOcrResult(name=info.name, is_radiant=is_radiant)
     return CatchOcrResult(name=best_name, is_radiant=is_radiant)
@@ -845,6 +884,8 @@ def finish_catch_dialogue(
     dialogue_frame: Frame | None = None,
     toast_frames: Sequence[Frame] = (),
     recognize_name: bool = False,
+    screenshot_dir: Path | None = None,
+    mask_screenshot_uid: bool = True,
 ) -> CatchOcrResult:
     """Read every catch page before dismissing it and return a single catch result without mutating external counters."""
     frame = dialogue_frame if dialogue_frame is not None else runtime.capture()
@@ -860,7 +901,10 @@ def finish_catch_dialogue(
             break
         info = _read_catch_dialogue(runtime, frame)
         name = _pick_better_catch_name(name, info.name)
-        radiant |= info.is_radiant
+        if info.is_radiant and not radiant:
+            radiant = True
+            if screenshot_dir is not None:
+                _save_radiant_screenshot(runtime, frame, screenshot_dir, mask_uid=mask_screenshot_uid)
 
         runtime.press_key("skip", post_delay=0.45)
         if runtime.stopped:
@@ -874,16 +918,20 @@ def finish_catch_dialogue(
         if hit is None:
             break
 
-    if not recognize_name:
-        return CatchOcrResult(is_radiant=radiant)
-    if not runtime.stopped and (name is None or (toast_frames and not _is_known_fish_name(name))):
+    needs_name = recognize_name and (name is None or (bool(toast_frames) and not _is_known_fish_name(name)))
+    needs_radiant = screenshot_dir is not None and not radiant and bool(toast_frames)
+    if not runtime.stopped and (needs_name or needs_radiant):
         fallback = recognize_catch_info(
             runtime,
             toast_frames=toast_frames,
-            live_fallback=(name is None),
+            live_fallback=(needs_name and name is None),
+            screenshot_dir=None if radiant else screenshot_dir,
+            mask_screenshot_uid=mask_screenshot_uid,
         )
         name = _pick_better_catch_name(name, fallback.name)
         radiant |= fallback.is_radiant
+    if not recognize_name:
+        return CatchOcrResult(is_radiant=radiant)
     return CatchOcrResult(name=name, is_radiant=radiant)
 
 

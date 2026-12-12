@@ -515,6 +515,68 @@
         }
       ]
     },
+    "CoastalFishing_AutoRadiantScreenshot": {
+      "type": "switch",
+      "label": "$option.CoastalFishing_AutoRadiantScreenshot.label",
+      "description": "$option.CoastalFishing_AutoRadiantScreenshot.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "option": ["CoastalFishing_RadiantScreenshotDir", "CoastalFishing_RadiantScreenshotMaskUid"],
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": { "custom_action_param": { "auto_radiant_screenshot": true } }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": { "custom_action_param": { "auto_radiant_screenshot": false } }
+          }
+        }
+      ]
+    },
+    "CoastalFishing_RadiantScreenshotDir": {
+      "type": "input",
+      "label": "$option.CoastalFishing_RadiantScreenshotDir.label",
+      "description": "$option.CoastalFishing_RadiantScreenshotDir.description",
+      "inputs": [
+        {
+          "name": "directory",
+          "default": "",
+          "placeholder": "config/fishing_screenshots",
+          "input_type": "directory",
+          "pipeline_type": "string"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_CoastalFishing": { "custom_action_param": { "radiant_screenshot_dir": "{directory}" } }
+      }
+    },
+    "CoastalFishing_RadiantScreenshotMaskUid": {
+      "type": "switch",
+      "label": "$option.CoastalFishing_RadiantScreenshotMaskUid.label",
+      "description": "$option.CoastalFishing_RadiantScreenshotMaskUid.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": { "custom_action_param": { "radiant_screenshot_mask_uid": true } }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": { "custom_action_param": { "radiant_screenshot_mask_uid": false } }
+          }
+        }
+      ]
+    },
     "CoastalFishing_AutoClaimFootprints": {
       "type": "switch",
       "label": "$option.Fishing_AutoClaimFootprints.label",
@@ -1075,6 +1137,7 @@
         "CoastalFishing_SprintMode",
         "CoastalFishing_AutoEat",
         "CoastalFishing_RecordHarvest",
+        "CoastalFishing_AutoRadiantScreenshot",
         "CoastalFishing_AutoClaimFootprints"
       ]
     },

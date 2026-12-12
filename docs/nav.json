@@ -86,6 +86,15 @@
               }
             },
             {
+              "slug": "manual/features/tree-chopping",
+              "file": "manual/features/tree-chopping.md",
+              "title": { "zh-cn": "自动砍树", "en-us": "Auto Tree Chopping" },
+              "description": {
+                "zh-cn": "沿白线路线自动砍树：路线铺法、灌木让掉落物落在路边、参数选项与排障。",
+                "en-us": "Line-route tree chopping: route layout, shrubs that keep logs on the road side, options, and troubleshooting."
+              }
+            },
+            {
               "slug": "manual/features/resident-assist",
               "file": "manual/features/resident-assist.md",
               "title": { "zh-cn": "常驻辅助（12 项）", "en-us": "Resident Assist (12 Items)" },

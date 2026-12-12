@@ -36,6 +36,7 @@ import maapetit.agent.action.fishing
 import maapetit.agent.action.game_key
 import maapetit.agent.action.shop_bulk_buy
 import maapetit.agent.action.start_game
+import maapetit.agent.action.tree_chopping
 import maapetit.agent.recognition.ui_template
 
 

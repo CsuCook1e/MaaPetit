@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  canToggleMultiRecipe,
   computeEffectiveBreedingRate,
   estimateYieldDistribution,
   evaluateGarden,
+  getFamilyRecipes,
+  getMultiRecipeByproductColors,
+  getMultiRecipeTopology,
+  solveMultiRecipeFlowerLayout,
   solveOptimalFlowerLayout,
   type FlowerColorId,
   type FlowerFamilyId,
@@ -232,5 +237,255 @@ describe('flowerHybrid 8-neighbor (3x3) spawn and blocking rules', () => {
     expect(evStrict.byproductJudgments).toBe(0);
     expect(evStrict.blockedCount).toBe(0);
     expect(evStrict.targetJudgments).toBeGreaterThanOrEqual(20);
+  });
+
+  it('does not regress on larger canvases (16x16 vs 16x15/15x16/11x11) for max_expected and max_judgments', () => {
+    const rate = computeEffectiveBreedingRate(0.08, 4, 0);
+
+    const solveCase = (
+      rows: number,
+      cols: number,
+      objective: 'max_expected' | 'max_judgments',
+      countA = 11,
+      countB = 22,
+      family: FlowerFamilyId = 'winter_adonis',
+      parentA: FlowerColorId = 'orange',
+      parentB: FlowerColorId = 'white',
+      targetColor: FlowerColorId = 'cream',
+    ) => {
+      const res = solveOptimalFlowerLayout({
+        family,
+        parentA,
+        parentB,
+        targetColor,
+        spaceMode: 'custom',
+        rows,
+        cols,
+        boundaryMode: 'open_grass',
+        quantityMode: 'fixed_pair',
+        countA,
+        countB,
+        totalCount: countA + countB,
+        strictNoByproduct: false,
+        objective,
+        effectiveRate: rate,
+      });
+      const ev = evaluateGarden(res.rows, res.cols, res.cells, {
+        obstacles: res.obstacles,
+        boundaryMode: res.boundaryMode,
+        targetFamily: family,
+        targetColor,
+      });
+      const est = estimateYieldDistribution(res.rows, res.cols, res.cells, {
+        obstacles: res.obstacles,
+        boundaryMode: res.boundaryMode,
+        targetFamily: family,
+        targetColor,
+        baseRate: 0.08,
+        guestWaterCount: 4,
+        npcWaterCount: 0,
+      });
+      return { res, ev, est };
+    };
+
+    // Skewed 1:2 budget (11 orange + 22 white winter_adonis): larger canvases must not lose to smaller ones.
+    const exp11x11 = solveCase(11, 11, 'max_expected');
+    const exp14x14 = solveCase(14, 14, 'max_expected');
+    const exp15x16 = solveCase(15, 16, 'max_expected');
+    const exp16x15 = solveCase(16, 15, 'max_expected');
+    const exp16x16 = solveCase(16, 16, 'max_expected');
+
+    for (const item of [exp11x11, exp14x14, exp15x16, exp16x15, exp16x16]) {
+      expect(item.ev.blockedCount).toBe(0);
+      expect(item.ev.byproductJudgments).toBe(0);
+    }
+    expect(exp16x16.est.expectedTargetYield).toBeGreaterThanOrEqual(10.5);
+    expect(exp16x16.est.expectedTargetYield).toBeGreaterThanOrEqual(
+      exp11x11.est.expectedTargetYield - 1e-6,
+    );
+    expect(exp16x16.est.expectedTargetYield).toBeGreaterThanOrEqual(
+      exp16x15.est.expectedTargetYield - 1e-6,
+    );
+    expect(exp16x16.est.expectedTargetYield).toBeGreaterThanOrEqual(
+      exp15x16.est.expectedTargetYield - 1e-6,
+    );
+    expect(exp16x15.est.expectedTargetYield).toBeCloseTo(exp15x16.est.expectedTargetYield, 4);
+
+    // max_judgments transpose symmetry & monotonicity on large canvases.
+    const jdg15x16 = solveCase(15, 16, 'max_judgments');
+    const jdg16x15 = solveCase(16, 15, 'max_judgments');
+    const jdg16x16 = solveCase(16, 16, 'max_judgments');
+    expect(jdg16x16.ev.targetJudgments).toBeGreaterThanOrEqual(120);
+    expect(jdg16x16.ev.targetJudgments).toBeGreaterThanOrEqual(jdg15x16.ev.targetJudgments);
+    expect(jdg16x16.ev.targetJudgments).toBeGreaterThanOrEqual(jdg16x15.ev.targetJudgments);
+    expect(jdg15x16.ev.targetJudgments).toBe(jdg16x15.ev.targetJudgments);
+
+    // Balanced 15+15 and 20+20 budgets must also not drop past 13x13.
+    const bal11 = solveCase(11, 11, 'max_expected', 15, 15, 'moon_rose', 'pink', 'blue', 'mauve');
+    const bal16 = solveCase(16, 16, 'max_expected', 15, 15, 'moon_rose', 'pink', 'blue', 'mauve');
+    expect(bal16.est.expectedTargetYield).toBeGreaterThanOrEqual(
+      bal11.est.expectedTargetYield - 1e-6,
+    );
+
+    // Self-cross budget (25 teal) must stay consistent on 11x11, 14x14, 16x15, and 16x16.
+    const self11 = solveCase(11, 11, 'max_expected', 25, 0, 'moon_rose', 'teal', 'teal', 'cream');
+    const self16 = solveCase(16, 16, 'max_expected', 25, 0, 'moon_rose', 'teal', 'teal', 'cream');
+    expect(self16.est.expectedTargetYield).toBeGreaterThanOrEqual(
+      self11.est.expectedTargetYield - 1e-6,
+    );
+  });
+
+  it('supports shared-hub multi-color stars (3-5 colors) and 4-color chains with per-target yields', () => {
+    const rate = computeEffectiveBreedingRate(0.08, 4, 0);
+
+    // 1. Winter Adonis 5-color full star (all 4 recipes share white)
+    const winterRecs = getFamilyRecipes('winter_adonis');
+    const starTopo = getMultiRecipeTopology(winterRecs);
+    expect(starTopo.kind).toBe('star');
+    expect(starTopo.hubColor).toBe('white');
+    expect(starTopo.parentColors).toHaveLength(5);
+    expect(starTopo.targetColors).toHaveLength(4);
+
+    const starRes = solveMultiRecipeFlowerLayout({
+      family: 'winter_adonis',
+      recipes: winterRecs,
+      spaceMode: 'custom',
+      rows: 14,
+      cols: 14,
+      boundaryMode: 'open_grass',
+      quantityMode: 'fixed_pair',
+      colorCounts: { white: 12, orange: 6, red: 6, cream: 6, sky_blue: 6 },
+      totalCount: 36,
+      strictNoByproduct: false,
+      objective: 'max_expected',
+      effectiveRate: rate,
+    });
+    const starEv = evaluateGarden(starRes.rows, starRes.cols, starRes.cells, {
+      obstacles: starRes.obstacles,
+      boundaryMode: starRes.boundaryMode,
+      targetFamily: 'winter_adonis',
+      targetColors: starTopo.targetColors,
+    });
+    const starEst = estimateYieldDistribution(starRes.rows, starRes.cols, starRes.cells, {
+      obstacles: starRes.obstacles,
+      boundaryMode: starRes.boundaryMode,
+      targetFamily: 'winter_adonis',
+      targetColors: starTopo.targetColors,
+      baseRate: 0.08,
+      guestWaterCount: 4,
+      npcWaterCount: 0,
+    });
+    expect(starEv.blockedCount).toBe(0);
+    expect(starEv.byproductJudgments).toBe(0);
+    expect(starEst.perTargetYields).toHaveLength(4);
+    const starSum = starEst.perTargetYields.reduce((s, item) => s + item.expectedYield, 0);
+    expect(starSum).toBeCloseTo(starEst.expectedTargetYield, 6);
+    for (const item of starEst.perTargetYields) {
+      expect(item.expectedYield).toBeGreaterThan(2.0);
+    }
+
+    // 2. Violet 4-color chain (teal - pink - purple - fuchsia)
+    const violetRecs = getFamilyRecipes('violet');
+    const chainRecs = [violetRecs[1], violetRecs[0], violetRecs[2]];
+    const chainTopo = getMultiRecipeTopology(chainRecs);
+    expect(chainTopo.kind).toBe('chain');
+    expect(chainTopo.parentColors).toHaveLength(4);
+    expect(canToggleMultiRecipe([violetRecs[1], violetRecs[0]], violetRecs[2])).toBe(true);
+    // Removing the middle bridge recipe would disconnect teal+pink from purple+fuchsia.
+    expect(canToggleMultiRecipe(chainRecs, violetRecs[0])).toBe(false);
+
+    const chainRes = solveMultiRecipeFlowerLayout({
+      family: 'violet',
+      recipes: chainRecs,
+      spaceMode: 'custom',
+      rows: 14,
+      cols: 14,
+      boundaryMode: 'open_grass',
+      quantityMode: 'fixed_pair',
+      colorCounts: { teal: 6, pink: 8, purple: 8, fuchsia: 6 },
+      totalCount: 28,
+      strictNoByproduct: false,
+      objective: 'max_expected',
+      effectiveRate: rate,
+    });
+    const chainEv = evaluateGarden(chainRes.rows, chainRes.cols, chainRes.cells, {
+      obstacles: chainRes.obstacles,
+      boundaryMode: chainRes.boundaryMode,
+      targetFamily: 'violet',
+      targetColors: chainTopo.targetColors,
+    });
+    const chainEst = estimateYieldDistribution(chainRes.rows, chainRes.cols, chainRes.cells, {
+      obstacles: chainRes.obstacles,
+      boundaryMode: chainRes.boundaryMode,
+      targetFamily: 'violet',
+      targetColors: chainTopo.targetColors,
+      baseRate: 0.08,
+      guestWaterCount: 4,
+      npcWaterCount: 0,
+    });
+    expect(chainEv.blockedCount).toBe(0);
+    expect(chainEv.byproductJudgments).toBe(0);
+    expect(chainEst.perTargetYields).toHaveLength(3);
+    expect(chainEst.expectedTargetYield).toBeGreaterThanOrEqual(9.5);
+    const chainSum = chainEst.perTargetYields.reduce((s, item) => s + item.expectedYield, 0);
+    expect(chainSum).toBeCloseTo(chainEst.expectedTargetYield, 6);
+
+    // 3. Portulaca 3-color star with byproduct-risk secondary color under strictNoByproduct
+    const portRecs = getFamilyRecipes('portulaca');
+    const portStar = [portRecs[1], portRecs[3]]; // purple+yellow->tangerine, yellow+blush->sunset (blush+blush->pink_sunset)
+    expect(getMultiRecipeByproductColors(portStar)).toContain('pink_sunset');
+    const portRes = solveMultiRecipeFlowerLayout({
+      family: 'portulaca',
+      recipes: portStar,
+      spaceMode: 'custom',
+      rows: 14,
+      cols: 14,
+      boundaryMode: 'open_grass',
+      quantityMode: 'fixed_pair',
+      colorCounts: { yellow: 10, purple: 8, blush: 8 },
+      totalCount: 26,
+      strictNoByproduct: true,
+      objective: 'max_expected',
+      effectiveRate: rate,
+    });
+    const portEv = evaluateGarden(portRes.rows, portRes.cols, portRes.cells, {
+      obstacles: portRes.obstacles,
+      boundaryMode: portRes.boundaryMode,
+      targetFamily: 'portulaca',
+      targetColors: ['tangerine', 'sunset'],
+    });
+    expect(portEv.byproductJudgments).toBe(0);
+    expect(portEv.blockedCount).toBe(0);
+    expect(portEv.outcomeCounts.filter((o) => o.isTarget)).toHaveLength(2);
+
+    // 4. 5-color star in auto_split with small totalCount (5 and 6) must still include every selected color
+    for (const smallTotal of [5, 6]) {
+      const smallStar = solveMultiRecipeFlowerLayout({
+        family: 'winter_adonis',
+        recipes: winterRecs,
+        spaceMode: 'unbounded',
+        rows: 7,
+        cols: 7,
+        boundaryMode: 'open_grass',
+        quantityMode: 'auto_split',
+        colorCounts: {},
+        totalCount: smallTotal,
+        strictNoByproduct: false,
+        objective: 'max_expected',
+        effectiveRate: rate,
+      });
+      expect(smallStar.totalUsed).toBe(smallTotal);
+      for (const col of starTopo.parentColors) {
+        expect(smallStar.usedByColor[col]).toBeGreaterThanOrEqual(1);
+        expect(smallStar.bestSplitByColor?.[col]).toBeGreaterThanOrEqual(1);
+      }
+      const smallEv = evaluateGarden(smallStar.rows, smallStar.cols, smallStar.cells, {
+        obstacles: smallStar.obstacles,
+        boundaryMode: smallStar.boundaryMode,
+        targetFamily: 'winter_adonis',
+        targetColors: starTopo.targetColors,
+      });
+      expect(smallEv.outcomeCounts.filter((o) => o.isTarget)).toHaveLength(4);
+    }
   });
 });

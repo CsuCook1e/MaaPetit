@@ -403,7 +403,7 @@ export function FileInput({
 }: FileInputProps) {
   const { t } = useTranslation();
 
-  const handleSelectFile = async () => {
+  const handleBrowse = async () => {
     if (!isTauri() || disabled) return;
 
     try {
@@ -433,7 +433,7 @@ export function FileInput({
       {isTauri() && (
         <button
           type="button"
-          onClick={handleSelectFile}
+          onClick={handleBrowse}
           disabled={disabled}
           className={clsx(
             'px-2.5 py-1.5 rounded-lg border border-border',

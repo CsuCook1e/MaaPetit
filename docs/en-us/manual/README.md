@@ -34,6 +34,7 @@ Read the first two pages once during initial setup, then jump straight to the fe
 | [Daily Claims & Auto-Navigation](features/daily.md) | Mailbox, Event Center, Loomi Footprints, Encyclopedia, Galactic Bazaar daily social, gift codes, and 3D navigation |
 | [Auto-Fishing](features/fishing.md) | Coastal patrol, Bazaar bridge, and spot fishing modes, golden-rim filtering, radiant catches, and auto-eat |
 | [Auto-Cooking](features/cooking.md) | Continuous stovetop cooking with configurable ingredient quality ranges and confirmation handling |
+| [Auto Tree Chopping](features/tree-chopping.md) | Chops trees along a white-line route; route layout and options |
 | [Resident Assist (11 Items)](features/resident-assist.md) | Background helpers for manual play, global hotkeys, Neighbor menu protection, and 3-toggle pickup filters |
 | [Planning Workbenches](features/workbenches.md) | 17 crops & N-P-K compost calculator, 13 flower families & layout solver, and 165 cooking recipes & pantry matcher |
 | [Settings, Themes & Updates](settings.md) | UI languages, 8 accent colors, game keybinds, local web server (`12701`), incremental updates, and diagnostics |

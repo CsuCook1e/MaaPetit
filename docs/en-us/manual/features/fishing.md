@@ -49,6 +49,8 @@ Coastal Patrol is built for long AFK sessions across starter and expanded Level 
 
 MaaPetit parses both standard catch toasts and descriptive dialogue bubbles shown on first-time catches or **Radiant** specimens, recording exact species names alongside purple, gold, golden-rim, and **Radiant** flags.
 
+In **Coastal Patrol Fishing**, enable **Auto-save Radiant Catch Screenshots (experimental)** to save one PNG per detected Radiant catch before fishing resumes, even when species-name tracking is off. **Hide UID in Screenshots** is on by default; turn it off to keep the original frame. Use the folder picker to change the destination, or leave it blank to use `config/fishing_screenshots/` under the MaaPetit project folder. The option is off by default.
+
 Click **Statistics & Fishing Report** (bar-chart icon in the top-right title bar) to inspect:
 
 - **06:00 Game-Day Calendar & Trends**: Monthly catch heatmaps, rarity dots, and daily haul charts across Spot, Coastal Patrol, Bazaar Bridge, and Resident Auto-Reel sessions.
