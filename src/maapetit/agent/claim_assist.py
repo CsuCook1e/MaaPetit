@@ -1328,7 +1328,7 @@ def _settle_encyclopedia_value_intro(driver: _ClaimDriver, *, max_wait: float = 
 
     frame = driver.capture()
     while not driver.stopped() and frame is not None:
-        if is_encyclopedia_main_header(driver.runtime, frame) or is_encyclopedia_value_header(driver.runtime, frame):
+        if _encyclopedia_header_text(driver.runtime, frame) is not None:
             return frame
         if has_reward_popup(driver.runtime, frame):
             _dismiss_encyclopedia_reward(driver)
@@ -1459,25 +1459,35 @@ def _claim_encyclopedia_collection_value_page(
     claimed = 0
     resettle_count = 0
     post_claim_settle_left = 0
-    prev_post_claim_frame: Frame | None = None
+    entry_anim_waits_left = 8
+    quiet_empty_polls = 0
+    prev_frame: Frame | None = None
+    left_page = False
     frame = _settle_encyclopedia_value_intro(driver, max_wait=max_settle_wait)
-    for step in range(16):
+    for step in range(28):
         if driver.stopped():
             break
         if step > 0:
             frame = driver.capture()
-        if frame is None or is_encyclopedia_main_header(driver.runtime, frame):
+        if frame is None:
+            break
+        header_text = _encyclopedia_header_text(driver.runtime, frame)
+        if header_text is not None and "收藏值" not in header_text:
             break
         if has_reward_popup(driver.runtime, frame):
             _dismiss_encyclopedia_reward(driver)
+            prev_frame = None
             continue
-        if not is_encyclopedia_value_header(driver.runtime, frame):
+        in_value_hdr = header_text is not None and "收藏值" in header_text
+        if not in_value_hdr:
             confirm_hit = _find_encyclopedia_settle_confirm(driver.runtime, frame)
             if confirm_hit is not None:
                 driver.click_box(confirm_hit.box, 0.9)
                 frame = _settle_encyclopedia_value_intro(driver, max_wait=max_settle_wait)
+                prev_frame = None
+                quiet_empty_polls = 0
                 continue
-            if resettle_count < 2 and (
+            is_settle_screen = (
                 _find_encyclopedia_settle_skip(driver.runtime, frame) is not None
                 or _find_encyclopedia_settle_card(driver.runtime, frame) is not None
                 or driver.find_text(
@@ -1486,10 +1496,23 @@ def _claim_encyclopedia_collection_value_page(
                     frame=frame,
                 )
                 is not None
-            ):
-                resettle_count += 1
-                frame = _settle_encyclopedia_value_intro(driver, max_wait=max_settle_wait)
+            )
+            if is_settle_screen:
+                if resettle_count < 2:
+                    resettle_count += 1
+                    frame = _settle_encyclopedia_value_intro(driver, max_wait=max_settle_wait)
+                    prev_frame = None
+                    quiet_empty_polls = 0
+                    continue
+                break
+            if post_claim_settle_left > 0:
+                post_claim_settle_left -= 1
+                prev_frame = frame
+                if not driver.sleep(0.35):
+                    break
                 continue
+            left_page = True
+            break
         fh, fw = frame.shape[:2]
         claim_roi = (100, 90, max(100, fw - 200), max(100, fh - 120))
         badge_roi = (80, 90, max(100, fw - 160), max(100, fh - 120))
@@ -1504,7 +1527,8 @@ def _claim_encyclopedia_collection_value_page(
             _dismiss_encyclopedia_reward(driver)
             claimed += 1
             post_claim_settle_left = 2
-            prev_post_claim_frame = frame
+            quiet_empty_polls = 0
+            prev_frame = frame
             continue
         badges = find_gift_badges_roi(frame, badge_tpl, badge_roi, threshold=0.76)
         if badges:
@@ -1513,19 +1537,39 @@ def _claim_encyclopedia_collection_value_page(
             _dismiss_encyclopedia_reward(driver)
             claimed += 1
             post_claim_settle_left = 2
-            prev_post_claim_frame = frame
+            quiet_empty_polls = 0
+            prev_frame = frame
             continue
         if post_claim_settle_left > 0 and (
-            post_claim_settle_left == 2 or _frame_animating(prev_post_claim_frame, frame)
+            post_claim_settle_left == 2 or _frame_animating(prev_frame, frame)
         ):
             post_claim_settle_left -= 1
-            prev_post_claim_frame = frame
+            prev_frame = frame
             if not driver.sleep(0.35):
                 break
             continue
+        if claimed == 0:
+            # Right after skipping the new-record breakdown intro, the 万象收藏值 header
+            # can appear before the milestone cards and 领取 button finish fading/sliding in.
+            animating = prev_frame is None or _frame_animating(prev_frame, frame)
+            if animating:
+                quiet_empty_polls = 0
+                if entry_anim_waits_left > 0:
+                    entry_anim_waits_left -= 1
+                    prev_frame = frame
+                    if not driver.sleep(0.35):
+                        break
+                    continue
+            else:
+                quiet_empty_polls += 1
+                if quiet_empty_polls < 2:
+                    prev_frame = frame
+                    if not driver.sleep(0.35):
+                        break
+                    continue
         break
 
-    if return_to_main:
+    if return_to_main and not left_page:
         _return_to_encyclopedia_main(driver, return_delay=0.75, handle_settle_confirm=True)
     return claimed
 

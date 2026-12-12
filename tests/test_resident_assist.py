@@ -748,6 +748,195 @@ class TestResidentCollectionClaimAssist(unittest.TestCase):
         self.assertEqual(stage[0], "main")
         self.assertEqual(clicks, [(1614, 34), (1595, 34), (1622, 40)])
 
+    def test_collection_value_page_waits_for_milestone_cards_after_header_appears(self) -> None:
+        from maapetit.agent.claim_assist import (
+            ENCYCLOPEDIA_SETTLE_SKIP_ROI,
+            REWARD_POPUP_PROMPT_ROI,
+        )
+
+        # Reproduce real log where 万象收藏值 header & subtitle appear immediately after Esc skips
+        # the per-record breakdown, while milestone cards and the 领取 button fade/slide in ~0.7s later.
+        card_screen = np.full((720, 1280, 3), (75, 195, 230), dtype=np.uint8)
+        header_only_0 = np.full((720, 1280, 3), (120, 195, 235), dtype=np.uint8)
+        header_only_1 = header_only_0.copy()
+        header_only_1[260:600, 480:780] = (90, 150, 190)  # cards fading in
+        cards_ready = header_only_0.copy()
+        cards_ready[260:600, 480:780] = (50, 60, 75)  # 5800 milestone card rendered
+
+        stage = ["record_card"]
+        clock = [0.0]
+        clicks: list[tuple[int, int]] = []
+        keys: list[int] = []
+
+        def _capture():
+            st = stage[0]
+            if st == "record_card":
+                return card_screen
+            if st == "header_only_0":
+                return header_only_0
+            if st == "header_only_1":
+                return header_only_1
+            return cards_ready
+
+        def _sleep(sec: float) -> bool:
+            clock[0] += max(0.0, float(sec))
+            if stage[0] == "header_only_0":
+                stage[0] = "header_only_1"
+            elif stage[0] == "header_only_1":
+                stage[0] = "value_claimable"
+            return True
+
+        class _DelayedCardsRuntime:
+            stopped = False
+
+            def find_text(self, keywords, *, roi=None, frame=None, exact=False):
+                del frame
+                kws = (keywords,) if isinstance(keywords, str) else tuple(keywords)
+                st = stage[0]
+                if roi == ENCYCLOPEDIA_HEADER_ROI:
+                    if st == "main":
+                        text = "万象收藏"
+                    elif st in ("header_only_0", "header_only_1", "value_claimable", "value_done"):
+                        text = "万象收藏值"
+                    else:
+                        return None
+                    for kw in kws:
+                        if (text == kw) if exact else (kw in text):
+                            return SimpleNamespace(text=text, box=(73, 29, 106, 24))
+                    return None
+                if roi == ENCYCLOPEDIA_SETTLE_SKIP_ROI and st == "record_card":
+                    if "跳过" in kws:
+                        return SimpleNamespace(text="跳过", box=(1167, 25, 84, 27))
+                    return None
+                if roi == REWARD_POPUP_PROMPT_ROI and st == "reward_popup":
+                    for kw in kws:
+                        if kw in "点击屏幕继续":
+                            return SimpleNamespace(text="点击屏幕继续", box=(588, 647, 102, 22))
+                    return None
+                if st == "value_claimable" and "领取" in kws and exact:
+                    return SimpleNamespace(text="领取", box=(599, 542, 52, 31))
+                return None
+
+        def _click(x: int, y: int, delay: float) -> bool:
+            clock[0] += max(0.0, float(delay))
+            clicks.append((x, y))
+            if stage[0] == "value_claimable" and 590 <= x <= 660 and 535 <= y <= 580:
+                stage[0] = "reward_popup"
+            elif stage[0] == "reward_popup":
+                stage[0] = "value_done"
+            return True
+
+        def _press_key(code: int, delay: float) -> bool:
+            clock[0] += max(0.0, float(delay))
+            keys.append(code)
+            if code == 27 and stage[0] == "record_card":
+                stage[0] = "header_only_0"
+            elif code == 27 and stage[0] == "value_done":
+                stage[0] = "main"
+            return True
+
+        got = claim_encyclopedia_collection_value_page(
+            _DelayedCardsRuntime(),
+            None,
+            return_to_main=True,
+            capture_fn=_capture,
+            click_fn=_click,
+            press_key_fn=_press_key,
+            sleep_fn=_sleep,
+            now_fn=lambda: clock[0],
+            is_stopped=lambda: False,
+        )
+        self.assertEqual(got, 1)
+        self.assertEqual(stage[0], "main")
+        self.assertEqual(keys, [27, 27])
+        self.assertEqual(clicks, [(625, 557), (640, 675)])
+
+    def test_collection_value_page_stops_without_clicking_badges_when_user_leaves_to_phone(self) -> None:
+        # Place a real orange gift badge on a non-encyclopedia screen (e.g. Phone menu) and verify
+        # leaving 万象收藏值 aborts cleanly without clicking the badge or sending Esc.
+        badge_tpl = cv2.imread(str(ROOT / "resource" / "image" / "ui" / "gift_badge.png"))
+        self.assertIsNotNone(badge_tpl)
+        phone_screen = np.full((720, 1280, 3), (235, 240, 245), dtype=np.uint8)
+        bh, bw = badge_tpl.shape[:2]
+        phone_screen[284 : 284 + bh, 177 : 177 + bw] = badge_tpl
+
+        clock = [0.0]
+        clicks: list[tuple[int, int]] = []
+        keys: list[int] = []
+
+        class _PhoneRuntime:
+            stopped = False
+
+            def find_text(self, *_a, **_kw):
+                return None
+
+        got = claim_encyclopedia_collection_value_page(
+            _PhoneRuntime(),
+            badge_tpl,
+            return_to_main=True,
+            capture_fn=lambda: phone_screen,
+            click_fn=lambda x, y, d: (clicks.append((x, y)), True)[1],
+            press_key_fn=lambda k, d: (keys.append(k), True)[1],
+            sleep_fn=lambda s: (clock.__setitem__(0, clock[0] + s), True)[1],
+            now_fn=lambda: clock[0],
+            is_stopped=lambda: False,
+        )
+        self.assertEqual(got, 0)
+        self.assertEqual(clicks, [])
+        self.assertEqual(keys, [])
+
+    def test_collection_value_page_does_not_click_phone_badge_after_leaving_post_claim(self) -> None:
+        # Reproduce real log (19:32:55-19:32:58): after claiming one milestone on 万象收藏值,
+        # user exits to the Phone menu while post_claim_settle_left > 0. Must not click the
+        # Phone's orange gift badge or double-count claimed.
+        badge_tpl = cv2.imread(str(ROOT / "resource" / "image" / "ui" / "gift_badge.png"))
+        self.assertIsNotNone(badge_tpl)
+        value_screen = np.full((720, 1280, 3), (120, 195, 235), dtype=np.uint8)
+        phone_screen = np.full((720, 1280, 3), (235, 240, 245), dtype=np.uint8)
+        bh, bw = badge_tpl.shape[:2]
+        phone_screen[284 : 284 + bh, 177 : 177 + bw] = badge_tpl
+
+        stage = ["value_claimable"]
+        clock = [0.0]
+        clicks: list[tuple[int, int]] = []
+        keys: list[int] = []
+
+        class _PostClaimLeaveRuntime:
+            stopped = False
+
+            def find_text(self, keywords, *, roi=None, frame=None, exact=False):
+                del frame
+                kws = (keywords,) if isinstance(keywords, str) else tuple(keywords)
+                if stage[0] != "value_claimable":
+                    return None
+                if roi == ENCYCLOPEDIA_HEADER_ROI and "万象收藏" in kws:
+                    return SimpleNamespace(text="万象收藏值", box=(73, 29, 106, 24))
+                if "领取" in kws and exact:
+                    return SimpleNamespace(text="领取", box=(599, 542, 52, 31))
+                return None
+
+        def _click(x: int, y: int, delay: float) -> bool:
+            clock[0] += max(0.0, float(delay))
+            clicks.append((x, y))
+            if stage[0] == "value_claimable" and 590 <= x <= 660 and 535 <= y <= 580:
+                stage[0] = "phone"
+            return True
+
+        got = claim_encyclopedia_collection_value_page(
+            _PostClaimLeaveRuntime(),
+            badge_tpl,
+            return_to_main=True,
+            capture_fn=lambda: value_screen if stage[0] == "value_claimable" else phone_screen,
+            click_fn=_click,
+            press_key_fn=lambda k, d: (keys.append(k), True)[1],
+            sleep_fn=lambda s: (clock.__setitem__(0, clock[0] + s), True)[1],
+            now_fn=lambda: clock[0],
+            is_stopped=lambda: False,
+        )
+        self.assertEqual(got, 1)
+        self.assertEqual(clicks, [(625, 557)])
+        self.assertEqual(keys, [])
+
     def test_footprints_and_encyclopedia_options_wired(self) -> None:
         exp_opts = json.loads((ROOT / "tasks" / "Exploration.json").read_text(encoding="utf-8"))
         exp_pipe = json.loads((ROOT / "resource" / "pipeline" / "exploration.json").read_text(encoding="utf-8"))

@@ -2868,6 +2868,15 @@ class Exploration(Runtime):
                                 fp_reject_sig = hdr_sig
                             else:
                                 fp_reject_sig = None
+                                fp_aborted = False
+
+                                def _fp_stopped() -> bool:
+                                    nonlocal fp_aborted
+                                    if self.stopped or not adapter.foreground():
+                                        fp_aborted = True
+                                        return True
+                                    return False
+
                                 perm_got, daily_got = claim_helpers.claim_footprints_current_page(
                                     self,
                                     self._collection_vision.badge_template,
@@ -2882,7 +2891,7 @@ class Exploration(Runtime):
                                     ),
                                     sleep_fn=self._assist_pause,
                                     now_fn=wall_time.monotonic,
-                                    is_stopped=lambda: self.stopped or not adapter.foreground(),
+                                    is_stopped=_fp_stopped,
                                 )
                                 total_fp = perm_got + daily_got
                                 if total_fp > 0:
@@ -2899,7 +2908,8 @@ class Exploration(Runtime):
                                         detail=True,
                                     )
                                 else:
-                                    fp_stalled_sig = body_sig
+                                    if not fp_aborted and not _fp_stopped():
+                                        fp_stalled_sig = body_sig
                     schedule.checked("footprints", wall_time.monotonic(), acted=fp_acted)
                     if fp_acted:
                         now_fp = wall_time.monotonic()
@@ -2968,7 +2978,15 @@ class Exploration(Runtime):
                                     adapter, x1, y1, x2, y2, dur, d
                                 )
                                 enc_press_key = lambda k, d: self._assist_press_key(adapter, k, d)
-                                enc_stopped = lambda: self.stopped or not adapter.foreground()
+                                enc_aborted = False
+
+                                def _enc_stopped() -> bool:
+                                    nonlocal enc_aborted
+                                    if self.stopped or not adapter.foreground():
+                                        enc_aborted = True
+                                        return True
+                                    return False
+
                                 if in_main:
                                     got = claim_helpers.claim_encyclopedia_main_page(
                                         self,
@@ -2981,7 +2999,7 @@ class Exploration(Runtime):
                                         press_key_fn=enc_press_key,
                                         sleep_fn=self._assist_pause,
                                         now_fn=wall_time.monotonic,
-                                        is_stopped=enc_stopped,
+                                        is_stopped=_enc_stopped,
                                     )
                                 elif in_value_page:
                                     got = claim_helpers.claim_encyclopedia_collection_value_page(
@@ -2993,7 +3011,7 @@ class Exploration(Runtime):
                                         press_key_fn=enc_press_key,
                                         sleep_fn=self._assist_pause,
                                         now_fn=wall_time.monotonic,
-                                        is_stopped=enc_stopped,
+                                        is_stopped=_enc_stopped,
                                     )
                                 else:
                                     got = claim_helpers.claim_encyclopedia_category_page(
@@ -3006,7 +3024,7 @@ class Exploration(Runtime):
                                         swipe_fn=enc_swipe,
                                         press_key_fn=enc_press_key,
                                         sleep_fn=self._assist_pause,
-                                        is_stopped=enc_stopped,
+                                        is_stopped=_enc_stopped,
                                     )
                                 if got > 0:
                                     enc_acted = True
@@ -3017,14 +3035,15 @@ class Exploration(Runtime):
                                         detail=True,
                                     )
                                 else:
-                                    post_frame = self._capture_assist()
-                                    enc_stalled_sig = (
-                                        self._collection_vision.header_signature(
-                                            post_frame, claim_helpers.BADGE_SCAN_ROI
+                                    if not enc_aborted and not _enc_stopped():
+                                        post_frame = self._capture_assist()
+                                        enc_stalled_sig = (
+                                            self._collection_vision.header_signature(
+                                                post_frame, claim_helpers.BADGE_SCAN_ROI
+                                            )
+                                            if post_frame is not None
+                                            else body_sig
                                         )
-                                        if post_frame is not None
-                                        else body_sig
-                                    )
                     schedule.checked("encyclopedia", wall_time.monotonic(), acted=enc_acted)
             return True
 
