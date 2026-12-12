@@ -5,6 +5,7 @@ import { NotificationSection } from '@/components/settings/NotificationSection';
 import { defaultExternalNotificationSettings } from '@/types/config';
 
 const settings = vi.hoisted(() => ({
+  markdown: false,
   detailLevel: 'detailed' as 'detailed' | 'compact',
 }));
 
@@ -23,7 +24,9 @@ vi.mock('@/stores/appStore', async () => {
     useAppStore: (select: (state: unknown) => unknown) => select({
       notificationDeliveryHistory: { generation: 0, pendingTests: new Map(), channels: {}, latest: null },
       externalNotification: {
-        configs: [],
+        configs: settings.markdown ? [
+          { id: 'sample', type: 'qqBot', appId: '', appSecret: '', userOpenid: '', format: 'markdown' },
+        ] : [],
         delivery: { ...defaultExternalNotificationSettings.delivery, detailLevel: settings.detailLevel },
       },
     }),
@@ -62,4 +65,16 @@ it('keeps fishing statistics enabled in both detail modes', () => {
   expect(detailedToggle).toContain('aria-checked="true"');
   expect(detailedToggle).not.toContain('disabled=""');
   expect(activeDetailLabel(detailed)).toBe('notificationReport.detailDetailed');
+});
+
+it('marks the chosen QQ format and shows its experimental preview', () => {
+  settings.markdown = true;
+  try {
+    const markup = renderToStaticMarkup(createElement(NotificationSection));
+    expect(markup).toMatch(/aria-pressed="true"[^>]*>Markdown [(]β[)]/);
+    expect(markup).toContain('notification.qqExperiment');
+    expect(markup).toContain('🎣');
+  } finally {
+    settings.markdown = false;
+  }
 });

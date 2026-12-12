@@ -255,6 +255,9 @@ pub struct NotificationConfig {
     pub app_secret: Option<String>,
     #[serde(rename = "userOpenid")]
     pub user_openid: Option<String>,
+    pub format: Option<String>,
+    #[serde(rename = "qqMarkdown")]
+    pub qq_markdown: Option<String>,
 }
 
 /// 单个渠道的发送结果
@@ -1274,6 +1277,78 @@ fn invalidate_qq_token(app_id: &str, token: &str) {
     }
 }
 
+// Local UTF-16 budget, independent of the plain text limit. Keep complete
+// lines together so inline formatting and escape sequences never span requests.
+const QQ_MARKDOWN_LIMIT: usize = 1800;
+
+fn markdown_chunks(body: &str) -> Result<Vec<String>, Failure> {
+    let mut chunks = split_markdown_lines(body, QQ_MARKDOWN_LIMIT)?;
+    if chunks.len() == 1 {
+        return Ok(chunks);
+    }
+
+    // Reserve the longest prefix before sending anything. Repacking can
+    // increase the total across a digit boundary (e.g. 9 -> 10).
+    let prefix = |index, total| format!("（{index}/{total}）  \n");
+    loop {
+        let total = chunks.len();
+        let reserved = prefix(total, total).encode_utf16().count();
+        chunks = split_markdown_lines(body, QQ_MARKDOWN_LIMIT - reserved)?;
+        let total = chunks.len();
+        if prefix(total, total).encode_utf16().count() <= reserved {
+            for (index, chunk) in chunks.iter_mut().enumerate() {
+                chunk.insert_str(0, &prefix(index + 1, total));
+            }
+            return Ok(chunks);
+        }
+    }
+}
+
+fn split_markdown_lines(body: &str, budget: usize) -> Result<Vec<String>, Failure> {
+    let mut chunks = Vec::new();
+    let mut chunk = String::new();
+    let mut used = 0;
+    let mut paragraph = false;
+    for line in body.lines() {
+        if line.is_empty() {
+            paragraph = true;
+            continue;
+        }
+        let size = line.encode_utf16().count();
+        if size > budget {
+            return Err((DeliveryCode::InvalidConfig, "QQ Markdown 单行过长".into()));
+        }
+        // Keep a paragraph break only when both lines fit in this message.
+        let separator = if paragraph { "\n\n" } else { "  \n" };
+        if !chunk.is_empty() {
+            if used + separator.len() + size > budget {
+                chunks.push(std::mem::take(&mut chunk));
+                used = 0;
+            } else {
+                chunk.push_str(separator);
+                used += separator.len();
+            }
+        }
+        chunk.push_str(line);
+        used += size;
+        paragraph = false;
+    }
+    if chunk.is_empty() {
+        return Err((DeliveryCode::InvalidConfig, "QQ Markdown 内容为空".into()));
+    }
+    chunks.push(chunk);
+    Ok(chunks)
+}
+
+fn qq_payload(markdown: bool, text: String) -> serde_json::Value {
+    let seq = next_qq_msg_seq();
+    if markdown {
+        serde_json::json!({"markdown": {"content": text}, "msg_type": 2, "msg_seq": seq})
+    } else {
+        serde_json::json!({"content": text, "msg_type": 0, "msg_seq": seq})
+    }
+}
+
 async fn send_qq_bot(
     config: &NotificationConfig,
     title: &str,
@@ -1306,7 +1381,12 @@ async fn send_qq_bot(
                 ),
             )
         })?;
-    let chunks = chunk_text(&format!("{title}\n{content}"), QQ_TEXT_CHUNK_LIMIT - 16);
+    let markdown = config.format.as_deref() == Some("markdown");
+    let chunks = if markdown {
+        markdown_chunks(config.qq_markdown.as_deref().unwrap_or_default())?
+    } else {
+        chunk_text(&format!("{title}\n{content}"), QQ_TEXT_CHUNK_LIMIT - 16)
+    };
     let total = chunks.len();
     progress.lock().unwrap().total = Some(total);
     let url = format!(
@@ -1331,17 +1411,19 @@ async fn send_qq_bot(
                 "无法获取 QQ 令牌，请检查绑定和网络".into(),
             )
         })?;
-        let text = if total > 1 {
+        let text = if !markdown && total > 1 {
             format!("[{index}/{total}]\n{chunk}")
         } else {
             chunk
         };
-        let request = client.post(&url)
+        let request = client
+            .post(&url)
             .header("Authorization", format!("QQBot {token}"))
             .header("X-Union-Appid", app_id)
             .header("User-Agent", QQ_USER_AGENT)
-            .json(&serde_json::json!({ "content": text, "msg_type": 0, "msg_seq": next_qq_msg_seq() }))
-            .build().map_err(|_| (DeliveryCode::InvalidConfig, "QQ 请求配置无效".into()))?;
+            .json(&qq_payload(markdown, text))
+            .build()
+            .map_err(|_| (DeliveryCode::InvalidConfig, "QQ 请求配置无效".into()))?;
         progress.lock().unwrap().phase = DeliveryPhase::Connect;
         let request_end = request_deadline(deadline);
         let response = send_request(
@@ -1524,29 +1606,50 @@ pub async fn test_external_notification_v2(
     config: NotificationConfig,
     locale: Option<String>,
 ) -> ChannelDeliveryResult {
-    let (title, content) = match locale.as_deref() {
+    let mut config = config;
+    let (title, content) = test_message(&mut config, locale.as_deref());
+    deliver_test(config, title, content).await
+}
+
+fn test_message(config: &mut NotificationConfig, locale: Option<&str>) -> (String, String) {
+    let (title, content) = match locale {
         Some("en-US") => (
-            "MaaPetit · Test notification",
+            "Test notification",
             "This sample notification checks delivery for the current channel.",
         ),
         Some("ja-JP") => (
-            "MaaPetit · テスト通知",
+            "テスト通知",
             "この通知は現在のチャネルの配信を確認するためのテストです。",
         ),
         Some("ko-KR") => (
-            "MaaPetit · 테스트 알림",
+            "테스트 알림",
             "현재 채널의 알림 전송을 확인하는 테스트 메시지입니다.",
         ),
-        Some("zh-TW") => (
-            "MaaPetit · 測試通知",
-            "這是一條示意通知，用於檢查目前管道的投遞狀態。",
-        ),
-        _ => (
-            "MaaPetit · 测试通知",
-            "这是一条示意通知，用于检查当前渠道的投递状态。",
-        ),
+        Some("zh-TW") => ("測試通知", "這是一條示意通知，用於檢查目前管道的投遞狀態。"),
+        _ => ("测试通知", "这是一条示意通知，用于检查当前渠道的投递状态。"),
     };
-    deliver_test(config, title.into(), content.into()).await
+    let separator = match locale {
+        Some("en-US" | "ko-KR") => ": ",
+        _ => "：",
+    };
+    let title = format!("{}{separator}{title}", chrono::Local::now().format("%m-%d"));
+    let sign_off = match locale {
+        Some("en-US") => "Regards, MaaPetit",
+        Some("ja-JP") => "MaaPetit より",
+        Some("ko-KR") => "MaaPetit 드림",
+        _ => "MaaPetit敬上",
+    };
+    if config.kind == "qqBot" && config.format.as_deref() == Some("markdown") {
+        let sample = match locale {
+            Some("en-US") => "🎣 Fishing summary\n⏱️ Duration 10 min\n1 session · 12 casts · 8 caught · 2 escaped · 2 timed out\n🟨Gold 1 · 🟪Purple 2 · Gold edge 1 · New 1\nRare catches · 🟨Gold ×1 · 🟪Purple ×2\nStop reason · Completed",
+            Some("zh-TW") => "🎣 釣魚小結\n⏱️ 釣魚用時 10 分鐘\n1 場 · 拋竿 12 · 漁獲 8 · 逃脫 2 · 超時 2\n🟨金色 1 · 🟪紫色 2 · 金邊 1 · 新魚種 1\n稀有漁獲 · 🟨金色 ×1 · 🟪紫色 ×2\n停止原因 · 已完成",
+            Some("ja-JP") => "🎣 釣りのまとめ\n⏱️ 釣り時間 10 分\n1 回 · 投げ 12 · 釣果 8 · 逃げ 2 · 時間切れ 2\n🟨金 1 · 🟪紫 2 · 金枠 1 · 新種 1\nレア釣果 · 🟨金 ×1 · 🟪紫 ×2\n終了理由 · 完了",
+            Some("ko-KR") => "🎣 낚시 요약\n⏱️ 낚시 시간 10분\n1회 · 투척 12 · 어획 8 · 도주 2 · 시간 초과 2\n🟨금색 1 · 🟪보라색 2 · 금테 1 · 신규 1\n희귀 어획 · 🟨금색 ×1 · 🟪보라색 ×2\n종료 사유 · 완료",
+            _ => "🎣 钓鱼小结\n⏱️ 钓鱼用时 10 分钟\n1 场 · 抛竿 12 · 渔获 8 · 逃脱 2 · 超时 2\n🟨金色 1 · 🟪紫色 2 · 金边 1 · 新鱼种 1\n稀有渔获 · 🟨金色 ×1 · 🟪紫色 ×2\n停止原因 · 已完成",
+        };
+        config.qq_markdown = Some(format!("**{title}**\n\n{sample}\n\n{sign_off}"));
+    }
+    (title, format!("{content}\n\n{sign_off}"))
 }
 
 #[tauri::command]
@@ -1565,6 +1668,85 @@ pub async fn test_external_notification(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_test_notifications_keep_the_source_in_every_locale() {
+        for locale in ["zh-CN", "zh-TW", "en-US", "ja-JP", "ko-KR"] {
+            for kind in ["legacyWebhook", "customWebhook", "qqBot"] {
+                let mut config = delivery_config(kind);
+                let before = chrono::Local::now().format("%m-%d").to_string();
+                let (title, body) = test_message(&mut config, Some(locale));
+                let after = chrono::Local::now().format("%m-%d").to_string();
+                assert!(title.starts_with(&before) || title.starts_with(&after));
+                assert!(body.contains("MaaPetit"));
+                assert!(config.qq_markdown.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_keeps_paragraphs_inside_messages_only() {
+        let body = "\n标题\n\n🎣 钓鱼小结\n用时\n\nMaaPetit敬上\n";
+        assert_eq!(
+            markdown_chunks(body).unwrap(),
+            ["标题\n\n🎣 钓鱼小结  \n用时\n\nMaaPetit敬上"]
+        );
+        let full = "x".repeat(1800);
+        assert_eq!(markdown_chunks(&full).unwrap(), [full.as_str()]);
+        assert!(markdown_chunks(&format!("{full}\n\n🎣 钓鱼小结")).is_err());
+        let first = "🐟".repeat(896);
+        let chunks = markdown_chunks(&format!("{first}\n\n🎣 钓鱼小结")).unwrap();
+        assert_eq!(
+            chunks,
+            [
+                format!("（1/2）  \n{first}"),
+                "（2/2）  \n🎣 钓鱼小结".into()
+            ]
+        );
+        assert_eq!(
+            markdown_chunks(&format!("{}\n\nA", "x".repeat(1797)))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn qq_formats_and_line_boundaries() {
+        let plain = qq_payload(false, "test".into());
+        assert_eq!(plain["msg_type"], 0);
+        assert_eq!(plain["content"], "test");
+        assert!(plain.get("markdown").is_none());
+        let body = format!("**{}**\n{}", "🐟".repeat(800), "x".repeat(201));
+        let chunks = markdown_chunks(&body).unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], format!("（1/2）  \n**{}**", "🐟".repeat(800)));
+        assert_eq!(chunks[1], format!("（2/2）  \n{}", "x".repeat(201)));
+        let md = qq_payload(true, chunks[0].clone());
+        assert_eq!(md["msg_type"], 2);
+        assert_eq!(md["markdown"]["content"], chunks[0]);
+        assert!(md.get("content").is_none());
+        assert!(markdown_chunks(&"🐟".repeat(901)).is_err());
+    }
+
+    #[test]
+    fn markdown_recounts_prefixes_when_nine_segments_become_ten() {
+        let mut lines = vec!["🐟".repeat(895); 8];
+        lines.extend(["a".repeat(900), "b".repeat(897)]);
+        let body = lines.join("\n");
+        assert_eq!(
+            split_markdown_lines(&body, QQ_MARKDOWN_LIMIT)
+                .unwrap()
+                .len(),
+            9
+        );
+        let chunks = markdown_chunks(&body).unwrap();
+        assert_eq!(chunks.len(), 10);
+        for (i, chunk) in chunks.iter().enumerate() {
+            assert!(chunk.encode_utf16().count() <= QQ_MARKDOWN_LIMIT);
+            assert_eq!(*chunk, format!("（{}/10）  \n{}", i + 1, lines[i]));
+        }
+    }
 
     fn delivery_config(kind: &str) -> NotificationConfig {
         serde_json::from_value(serde_json::json!({ "id": "channel", "type": kind })).unwrap()
@@ -1722,7 +1904,10 @@ mod tests {
             ("url", 400, br#"{"code":40054010}"#, DeliveryStatus::Unknown),
             ("token_failure", 403, b"", DeliveryStatus::Failed),
         ];
-        for &(case, status, body, expected) in cases {
+        for (markdown, &(case, status, body, expected)) in [false, true]
+            .into_iter()
+            .flat_map(|md| cases.iter().map(move |case| (md, case)))
+        {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let server = std::thread::spawn(move || {
@@ -1747,6 +1932,19 @@ mod tests {
                         .expect("message request");
                     let message = read_full_http_request(&mut request);
                     assert!(message.starts_with(b"POST /v2/users/mock-user/messages "));
+                    let raw = std::str::from_utf8(&message)
+                        .unwrap()
+                        .split_once("\r\n\r\n")
+                        .unwrap()
+                        .1;
+                    let payload: serde_json::Value = serde_json::from_str(raw).unwrap();
+                    assert_eq!(payload["msg_type"], if markdown { 2 } else { 0 });
+                    if markdown {
+                        let text = payload["markdown"]["content"].as_str().unwrap();
+                        assert!(text.encode_utf16().count() <= QQ_MARKDOWN_LIMIT);
+                        assert!(text.ends_with(if index == 0 { "first" } else { "second" }));
+                        assert!(payload.get("content").is_none());
+                    }
                     let (status, body) = if case == "friend_after_receipt" && index == 0 {
                         (
                             200,
@@ -1771,7 +1969,9 @@ mod tests {
                 api_url: &url,
             };
             let config = NotificationConfig {
-                app_id: Some(format!("mock-{case}")),
+                format: markdown.then(|| "markdown".into()),
+                qq_markdown: markdown.then(|| format!("{}first\nsecond", "x".repeat(1787))),
+                app_id: Some(format!("mock-{case}-{markdown}")),
                 app_secret: Some("mock-secret".into()),
                 user_openid: Some("mock-user".into()),
                 ..delivery_config("qqBot")
@@ -2066,7 +2266,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match listener.accept() {
-                Ok((stream, _)) => return Some(stream),
+                Ok((stream, _)) => {
+                    // Windows can inherit the listener's nonblocking mode.
+                    stream.set_nonblocking(false).ok()?;
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+                    return Some(stream);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
                         return None;

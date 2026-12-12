@@ -265,6 +265,7 @@ export interface CustomWebhookNotificationConfig {
 export interface QqBotNotificationConfig {
   id: string;
   type: 'qqBot';
+  format?: 'plain' | 'markdown';
   appId: string;
   /** 机器人 ClientSecret（落盘混淆存储） */
   appSecret: string;

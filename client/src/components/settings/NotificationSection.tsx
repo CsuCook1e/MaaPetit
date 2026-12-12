@@ -13,7 +13,7 @@ import { isTauri } from '@/utils/paths';
 import { SwitchButton } from '@/components/FormControls';
 import { HelpTip } from '@/components/ui/HelpTip';
 import { buildNotificationPreview } from '@/utils/notificationReport';
-import { renderPlain } from '@/utils/notificationRenderers';
+import { renderPlain, renderQqMarkdown } from '@/utils/notificationRenderers';
 import { legacyWebhookPreviewLength } from '@/utils/legacyWebhookPreview';
 
 import type { ChannelDeliveryResult, DeliveryStatus } from '@/stores/types';
@@ -149,6 +149,7 @@ export function NotificationSection() {
     const config: ExternalNotificationConfig = {
       id,
       type: 'qqBot',
+      format: 'plain',
       appId: '',
       appSecret: '',
       userOpenid: '',
@@ -292,9 +293,14 @@ export function NotificationSection() {
   const channelName = (config: ExternalNotificationConfig) => channelLabelByType(config.type);
 
   // 预览依赖当前语言与投递设置，跟随它们重算即可，避免每次渲染重新生成示例数据。
+  const sample = useMemo(() => buildNotificationPreview(), [t]);
   const preview = useMemo(
-    () => renderPlain(buildNotificationPreview(), delivery),
-    [delivery, t],
+    () => renderPlain(sample, delivery),
+    [delivery, sample],
+  );
+  const markdownPreview = useMemo(
+    () => renderQqMarkdown(sample, delivery),
+    [delivery, sample],
   );
 
   // 通知发送依赖桌面端命令，Web UI 下整个分区不渲染（导航项在 SettingsPage 同步门控）
@@ -517,7 +523,7 @@ export function NotificationSection() {
                     className="mp-btn mp-btn-sm disabled:opacity-60"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    <span>{t('notification.sendTest')}</span>
+                    <span>{t('notification.sendTest')}{config.type === 'qqBot' && config.format === 'markdown' && ' · Markdown'}</span>
                   </button>
                 )}
                 {expanded && (
@@ -607,6 +613,28 @@ export function NotificationSection() {
                   const bound = Boolean(config.appId && config.userOpenid);
                   return (
                     <div className="space-y-3">
+                      <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t('notification.qqFormat')}>
+                        <span className="text-xs text-text-secondary">{t('notification.qqFormat')}</span>
+                        {(['plain', 'markdown'] as const).map((format) => (
+                          <button
+                            key={format}
+                            type="button"
+                            aria-pressed={(config.format ?? 'plain') === format}
+                            className="mp-btn mp-btn-sm aria-pressed:text-accent aria-pressed:border-accent"
+                            onClick={() => updateExternalNotificationConfig(config.id, { ...config, format })}
+                          >
+                            {format === 'plain' ? t('notification.qqPlain') : 'Markdown (β)'}
+                          </button>
+                        ))}
+                      </div>
+                      {config.format === 'markdown' && (
+                        <>
+                          <p className="text-xs leading-5 text-text-secondary">{t('notification.qqExperiment')}</p>
+                          <pre className="whitespace-pre-wrap break-words rounded-lg bg-black/5 p-3 font-sans text-xs leading-5">
+                            {markdownPreview}
+                          </pre>
+                        </>
+                      )}
                       {!bindState && (
                         <>
                           <p className="text-xs leading-5 text-text-secondary">

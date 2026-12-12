@@ -1,7 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useAppStore } from '@/stores/appStore';
 import type { ChannelDeliveryResult, DeliverySource } from '@/stores/types';
-import type { ExternalNotificationConfig } from '@/types/config';
+import type { ExternalNotificationConfig, ExternalNotificationDeliverySettings } from '@/types/config';
+import { withFieldDefaults } from '@/utils/notificationConfig';
+import type { NotificationReport } from '@/utils/notificationReport';
+import { escapeQqLine, renderQqMarkdown } from '@/utils/notificationRenderers';
+import { notificationSecrets, sanitizeNotificationText } from '@/utils/notificationText';
 import i18n from '@/i18n';
 import { loggers } from '@/utils/logger';
 import { normalizeDeliveryResult, type LegacyChannelResult } from '@/utils/notificationDeliveryHistory';
@@ -31,15 +35,26 @@ export function dispatchExternalNotification(
   title: string,
   content: string,
   source: DeliverySource = 'run',
+  context?: { report: NotificationReport; delivery: ExternalNotificationDeliverySettings },
 ): Promise<void> {
-  return deliver(configs, source, () =>
-    invoke<ChannelDeliveryResult[]>('send_external_notifications_v2', { configs, title, content }),
-  );
+  return deliver(configs, source, () => {
+    let markdown: string | undefined;
+    const channels = configs.map((raw) => {
+      const config = withFieldDefaults(raw);
+      if (config.type !== 'qqBot' || config.format !== 'markdown') return config;
+      markdown ??= context
+        ? renderQqMarkdown(context.report, context.delivery)
+        : [title, content].map((line) =>
+            escapeQqLine(sanitizeNotificationText(line, 256, notificationSecrets(configs)))).join('\n');
+      return { ...config, qqMarkdown: markdown };
+    });
+    return invoke<ChannelDeliveryResult[]>('send_external_notifications_v2', { configs: channels, title, content });
+  });
 }
 
 export async function testExternalNotification(config: ExternalNotificationConfig, locale?: string): Promise<void> {
   if (useAppStore.getState().notificationDeliveryHistory.pendingTests.has(config.id)) return;
   return deliver([config], 'test', async () => [
-    await invoke<ChannelDeliveryResult>('test_external_notification_v2', { config, locale }),
+    await invoke<ChannelDeliveryResult>('test_external_notification_v2', { config: withFieldDefaults(config), locale }),
   ]);
 }

@@ -221,6 +221,7 @@ function startNotifier(): void {
 }
 
 beforeEach(() => {
+  vi.setSystemTime(new Date(2026, 11, 12, 12));
   h.callback = null;
   h.stopRequests.clear();
   h.manualStop = false;
@@ -258,7 +259,7 @@ describe('结算前回调归属与冲突', () => {
 
     expect(h.dispatch).toHaveBeenCalledTimes(1);
     const { title, content } = firstReport();
-    expect(title).toBe('MaaPetit：主账号，1个任务结果待确认。');
+    expect(title).toBe('12-12：主账号，1个任务结果待确认。');
     expect(content).toContain('状态冲突，结果待确认：一条龙');
     expect(content).toContain('已确认成功 0 项');
     expect(content).not.toContain('任务已完成');
@@ -279,7 +280,7 @@ describe('结算前回调归属与冲突', () => {
 
     expect(h.dispatch).toHaveBeenCalledTimes(1);
     const { title, content } = firstReport();
-    expect(title).toBe('MaaPetit：主账号，运行结束，未记录失败。');
+    expect(title).toBe('12-12：主账号，运行结束，未记录失败。');
     expect(content).toContain('已完成：一条龙');
     expect(content).not.toContain('状态冲突，结果待确认');
     expect(content).not.toContain('失败：');
@@ -299,7 +300,7 @@ describe('结算前回调归属与冲突', () => {
     await flush();
 
     const { title, content } = firstReport();
-    expect(title).toBe('MaaPetit：主账号，运行结束，未记录失败。');
+    expect(title).toBe('12-12：主账号，运行结束，未记录失败。');
     expect(content).toContain('已完成：一条龙');
     expect(content).not.toContain('状态冲突，结果待确认');
   });
@@ -318,17 +319,19 @@ describe('结算前回调归属与冲突', () => {
     await flush();
 
     const { title, content } = firstReport();
-    expect(title).toBe('MaaPetit：主账号，1个任务结果待确认。');
+    expect(title).toBe('12-12：主账号，1个任务结果待确认。');
     expect(content).toContain('状态冲突，结果待确认：一条龙');
   });
 
-  it('停止后宽限期内映射就绪：整组回放并发送', async () => {
+  it('停止后跨午夜回放映射，仍以停止日发送', async () => {
+    vi.setSystemTime(new Date(2026, 11, 12, 23, 59, 59, 900));
     setNotification();
     setTaskNames({ 101: '一条龙' });
     startNotifier();
     startInstances();
     fire(FAILED, 101);
     stopInstances();
+    vi.setSystemTime(new Date(2026, 11, 13, 0, 0, 0, 100));
     await flush();
     expect(h.dispatch).not.toHaveBeenCalled();
 
@@ -337,7 +340,7 @@ describe('结算前回调归属与冲突', () => {
 
     expect(h.dispatch).toHaveBeenCalledTimes(1);
     const { title, content } = firstReport();
-    expect(title).toBe('MaaPetit：主账号，1个任务未完成。');
+    expect(title).toBe('12-12：主账号，1个任务未完成。');
     expect(content).toContain('失败：一条龙');
   });
 
@@ -390,7 +393,7 @@ describe('发送开关与停止边界', () => {
     await flush();
 
     expect(h.dispatch).toHaveBeenCalledTimes(1);
-    expect(firstReport().title).toBe('MaaPetit：主账号，运行结束，未记录失败。');
+    expect(firstReport().title).toBe('12-12：主账号，运行结束，未记录失败。');
   });
 
   it('仅开启「有任务失败时」：只有成功时不发送', async () => {
@@ -414,7 +417,7 @@ describe('发送开关与停止边界', () => {
     await flush();
 
     expect(h.dispatch).toHaveBeenCalledTimes(1);
-    expect(firstReport().title).toBe('MaaPetit：主账号，1个任务未完成。');
+    expect(firstReport().title).toBe('12-12：主账号，1个任务未完成。');
   });
 
   it('两个随任务结果发送的开关都关闭时不发送', async () => {
@@ -508,8 +511,8 @@ describe('多实例、迟到事件与新轮', () => {
     await flush();
 
     expect(h.dispatch).toHaveBeenCalledTimes(2);
-    expect(firstReport().title).toBe('MaaPetit：主账号，运行结束，未记录失败。');
-    expect(String(h.dispatch.mock.calls[1][1])).toBe('MaaPetit：主账号，1个任务未完成。');
+    expect(firstReport().title).toBe('12-12：主账号，运行结束，未记录失败。');
+    expect(String(h.dispatch.mock.calls[1][1])).toBe('12-12：主账号，1个任务未完成。');
   });
 });
 
@@ -624,7 +627,7 @@ describe('通知正文的自定义字段与失败原因', () => {
 
     expect(h.dispatch).toHaveBeenCalledTimes(1);
     const { title, content } = firstReport();
-    expect(title).toBe('MaaPetit：主账号，2个任务未完成。');
+    expect(title).toBe('12-12：主账号，2个任务未完成。');
     expect(content).toContain('失败：一条龙（一条龙执行中断：请确认游戏窗口处于可识别状态');
     expect(content).toContain('失败：手动任务（具体原因请查看本地运行日志。）');
     expect(content).not.toContain('raw secret');
@@ -642,7 +645,8 @@ describe('自定义通知', () => {
     stopInstances();
     await flush();
     expect(h.dispatch).toHaveBeenCalledTimes(1);
-    expect(firstReport().title).toContain('任务已手动停止');
+    expect(firstReport().title).toBe('12-12：主账号 · 任务已手动停止');
+    expect(h.dispatch.mock.calls[0][4]).toMatchObject({ report: { status: 'stopped' } });
   });
 
   it.each([true, false])('读取渔获时重启，丢弃旧轮结算（手动停止 %s）', async (manual) => {
@@ -715,7 +719,9 @@ describe('自定义通知', () => {
     status('running');
     await vi.advanceTimersByTimeAsync(120_001);
     expect(h.dispatch).toHaveBeenCalledTimes(2);
-    expect(firstReport().title).toContain('海岸巡逻钓鱼中');
+    expect(firstReport().title).toBe('12-12：主账号 · 海岸巡逻钓鱼中');
+    expect(firstReport().content).not.toContain('无法确认本轮所有任务');
+    expect(h.dispatch.mock.calls[0][4]).toMatchObject({ report: { status: 'progress' } });
     status('succeeded');
     await vi.advanceTimersByTimeAsync(180_000);
     expect(h.dispatch).toHaveBeenCalledTimes(2);

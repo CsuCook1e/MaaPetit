@@ -20,5 +20,5 @@ export async function notifyScheduleStartFailure(
     source: { kind: 'schedule', policyName, slotLabel },
   }, notificationSecrets(configs));
   const { title, content } = renderPlain(report, delivery);
-  await dispatchExternalNotification(configs, title, content);
+  await dispatchExternalNotification(configs, title, content, 'run', { report, delivery });
 }

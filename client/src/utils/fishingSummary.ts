@@ -414,15 +414,18 @@ function formatDurationValue(metric: NumericAggregate): string {
   return formatDuration(metric.total);
 }
 
-function formatRareList(aggregate: FishingAggregate): string {
-  const shown = aggregate.rareFish.slice(0, 10).map((fish) =>
-    i18n.t(
-      fish.rarity === 'gold'
-        ? 'taskRuntime.notifyFishingGoldFish'
-        : 'taskRuntime.notifyFishingPurpleFish',
-      { name: sanitizeNotificationText(fish.name) || i18n.t('notificationReport.reportHidden'), count: fish.count },
-    ),
-  );
+function formatRareList(aggregate: FishingAggregate, markdown = false): string {
+  const shown = aggregate.rareFish.slice(0, 10).map((fish) => {
+    const name = sanitizeNotificationText(fish.name, markdown ? 36 : undefined) || i18n.t('notificationReport.reportHidden');
+    const count = fish.count;
+    if (fish.rarity === 'gold') {
+      return (markdown ? '🟨' : '') + i18n.t('taskRuntime.notifyFishingGoldFish', { name, count });
+    }
+    if (fish.rarity === 'purple') {
+      return (markdown ? '🟪' : '') + i18n.t('taskRuntime.notifyFishingPurpleFish', { name, count });
+    }
+    return name + '×' + count;
+  });
   if (aggregate.rareFish.length > 10) {
     shown.push(i18n.t('notificationReport.reportMoreFish', { count: aggregate.rareFish.length - 10 }));
   }
@@ -485,6 +488,16 @@ export function formatFishingSummary(aggregate: FishingAggregate, compact = fals
     }),
   );
 
+  lines.push(...fishNameNotes(aggregate));
+  const rare = rareLine(aggregate);
+  if (rare) lines.push(rare);
+  if (aggregate.stopReason) lines.push(stopLine(aggregate));
+  lines.push(i18n.t('taskRuntime.notifyFishingOverlapNote'));
+  return lines.join('\n');
+}
+
+function fishNameNotes(aggregate: FishingAggregate): string[] {
+  const lines: string[] = [];
   const names = aggregate.fishNames;
   if (names.status === 'disabled') {
     lines.push(i18n.t('taskRuntime.notifyFishingNamesDisabled'));
@@ -507,35 +520,63 @@ export function formatFishingSummary(aggregate: FishingAggregate, compact = fals
     lines.push(i18n.t('taskRuntime.notifyFishingNamesUnknown'));
   }
 
-  if (names.status === 'complete') {
-    if (aggregate.rareFish.length > 0) {
-      lines.push(
-        i18n.t('taskRuntime.notifyFishingRareList', { fish: formatRareList(aggregate) }),
-      );
-    } else if (hasCompleteEmptyRareList(aggregate)) {
-      lines.push(i18n.t('taskRuntime.notifyFishingRareNone'));
-    } else {
-      lines.push(i18n.t('taskRuntime.notifyFishingRareUnknown'));
-    }
-  } else if (names.status === 'partial' && aggregate.rareFish.length > 0) {
-    // 覆盖率未知时不能同时标注“鱼名不完整”，列表标题只说明是已记录的部分。
-    const key = names.coverageUnknown
-      ? 'taskRuntime.notifyFishingRareListRecorded'
-      : 'taskRuntime.notifyFishingRareListPartial';
-    lines.push(
-      i18n.t(key, {
-        fish: formatRareList(aggregate),
-      }),
-    );
-  }
+  return lines;
+}
 
-  if (aggregate.stopReason) {
-    lines.push(
-      i18n.t('taskRuntime.notifyFishingStopReason', { reason: sanitizeNotificationText(aggregate.stopReason) || i18n.t('notificationReport.reportHidden') }),
-    );
+function rareLine(aggregate: FishingAggregate, markdown = false): string | undefined {
+  const names = aggregate.fishNames;
+  if (names.status === 'complete' && !aggregate.rareFish.length) {
+    return i18n.t(hasCompleteEmptyRareList(aggregate)
+      ? 'taskRuntime.notifyFishingRareNone' : 'taskRuntime.notifyFishingRareUnknown');
   }
-  lines.push(i18n.t('taskRuntime.notifyFishingOverlapNote'));
-  return lines.join('\n');
+  if ((names.status === 'complete' || names.status === 'partial') && aggregate.rareFish.length) {
+    const key = names.status === 'complete' ? 'taskRuntime.notifyFishingRareList'
+      : names.coverageUnknown ? 'taskRuntime.notifyFishingRareListRecorded'
+        : 'taskRuntime.notifyFishingRareListPartial';
+    return i18n.t(key, { fish: formatRareList(aggregate, markdown) });
+  }
+}
+
+function stopLine(aggregate: FishingAggregate): string {
+  const reason = aggregate.stopReason
+    ? sanitizeNotificationText(aggregate.stopReason) || i18n.t('notificationReport.reportHidden')
+    : i18n.t('taskRuntime.notifyFishingUnrecorded');
+  return i18n.t('taskRuntime.notifyFishingStopReason', { reason });
+}
+
+export function qqFishingLines(a: FishingAggregate, compact: boolean): string[] {
+  const core = [a.casts, a.catches, a.durationSecs];
+  const partial = core.some((m) => m.status !== 'complete') && core.some((m) => m.status !== 'missing');
+  const header = [
+    '🎣 ' + i18n.t('notification.qqFishing'),
+    '⏱️ ' + i18n.t('notification.qqDuration', { value: formatDurationValue(a.durationSecs) }),
+  ];
+  const notes = [i18n.t('taskRuntime.notifyFishingOverlapNote')];
+  if (partial) notes.push(i18n.t('notification.qqPartial'));
+  const quality = { gold: formatValue(a.goldRarity), purple: formatValue(a.purple) };
+  if (compact) {
+    return [
+      ...header,
+      i18n.t('notificationReport.fishingCompactCatches', { value: formatValue(a.catches) }),
+      i18n.t('notification.qqCompactQuality', quality),
+      ...notes,
+    ];
+  }
+  return [
+    ...header,
+    i18n.t('notification.qqCounts', {
+      sessions: a.sessions, casts: formatValue(a.casts), catches: formatValue(a.catches),
+      escaped: formatValue(a.escaped), timeouts: formatValue(a.timeouts),
+    }),
+    i18n.t('notification.qqQuality', {
+      ...quality,
+      edge: formatValue(a.goldEdge), fresh: formatValue(a.newFish),
+    }),
+    rareLine(a, true) ?? i18n.t('taskRuntime.notifyFishingRareUnknown'),
+    stopLine(a),
+    ...notes,
+    ...fishNameNotes(a),
+  ];
 }
 
 function hasRecordedFishingData(aggregate: FishingAggregate): boolean {

@@ -1,6 +1,6 @@
 import i18n from '@/i18n';
 import { defaultExternalNotificationSettings, type ExternalNotificationDeliverySettings } from '@/types/config';
-import { formatFishingSummary } from '@/utils/fishingSummary';
+import { formatFishingSummary, qqFishingLines } from '@/utils/fishingSummary';
 import type { NotificationReport } from '@/utils/notificationReport';
 
 export interface PlainNotification {
@@ -32,12 +32,37 @@ function formatDuration(startMs: number, endMs: number): string {
   return i18n.t('taskRuntime.notifyDurationUnderMinute');
 }
 
+// Escape ASCII punctuation after report privacy filtering, before adding markup.
+export function escapeQqLine(value: string): string {
+  return value.replace(/[!-/:-@\x5b-\x60{-~]/g, '\\$&');
+}
+
+export function renderQqMarkdown(
+  report: NotificationReport,
+  settings: Partial<ExternalNotificationDeliverySettings> = defaultExternalNotificationSettings.delivery,
+): string {
+  const { title, content } = renderReport(report, settings, true);
+  // The generated MM-DD prefix is safe as-is, including in the source preview.
+  const date = title.match(/^\d{2}-\d{2}/)?.[0] ?? '';
+  return ['**' + date + escapeQqLine(title.slice(date.length)) + '**', ...content.split('\n').map(escapeQqLine)].join('\n');
+}
+
 export function renderPlain(
   report: NotificationReport,
   settings: Partial<ExternalNotificationDeliverySettings> = defaultExternalNotificationSettings.delivery,
 ): PlainNotification {
+  return renderReport(report, settings, false);
+}
+
+function renderReport(
+  report: NotificationReport,
+  settings: Partial<ExternalNotificationDeliverySettings>,
+  markdown: boolean,
+): PlainNotification {
   const t = i18n.t.bind(i18n);
   const isCompact = settings.detailLevel === 'compact';
+  const end = new Date(report.occurredAt);
+  const date = [end.getMonth() + 1, end.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
   const name = report.instanceName;
   const lines: string[] = [];
   const finish = (title: string): PlainNotification => ({
@@ -61,10 +86,10 @@ export function renderPlain(
     const titleKey = name
       ? 'notificationReport.reportNamedScheduleFailedTitle'
       : 'taskRuntime.notifyScheduleStartFailedTitle';
-    return finish(t(titleKey, { name }));
+    return finish(t(titleKey, { date, name }));
   }
 
-  if (report.time) {
+  if (report.time?.startedAt !== undefined) {
     const { startedAt, endedAt } = report.time;
     const crossesDay = new Date(startedAt).toDateString() !== new Date(endedAt).toDateString();
     lines.push(t('notificationReport.reportTaskTime', {
@@ -81,20 +106,23 @@ export function renderPlain(
   let title: string;
   if (report.status) {
     const status = t(report.status === 'progress' ? 'notification.progressTitle' : 'notification.stoppedTitle');
-    title = name ? name + ' · ' + status : status;
+    title = t('notificationReport.reportDateTitle', {
+      date,
+      title: name ? name + ' · ' + status : status,
+    });
     lines.unshift(status);
   } else if (failed > 0 && conflicts > 0) {
     title = t(name ? 'notificationReport.reportNamedMixedTitle' : 'taskRuntime.notifyMixedTitle',
-      { name, failed, conflicts });
+      { date, name, failed, conflicts });
   } else if (failed > 0) {
     title = t(name ? 'notificationReport.reportNamedFailedTitle' : 'taskRuntime.notifyFailedTitle',
-      { name, count: failed });
+      { date, name, count: failed });
   } else if (conflicts > 0) {
     title = t(name ? 'notificationReport.reportNamedConflictTitle' : 'taskRuntime.notifyConflictTitle',
-      { name, count: conflicts });
+      { date, name, count: conflicts });
   } else {
     title = t(name ? 'notificationReport.reportNamedNoFailureTitle' : 'notificationReport.reportNoFailureTitle',
-      { name });
+      { date, name });
   }
 
   if (!isCompact && report.status !== 'progress') {
@@ -117,6 +145,8 @@ export function renderPlain(
   }
   if (!isCompact && report.status !== 'progress') {
     if (failures.length > 0) lines.push(t('notificationReport.reportFailureAdvice'));
+  }
+  if (report.status !== 'progress' && (!isCompact || markdown)) {
     lines.push(t('notificationReport.reportCompletenessUnknown'));
   }
 
@@ -129,7 +159,9 @@ export function renderPlain(
     }
   }
   if (report.fishing && settings.includeFishingStats !== false) {
-    lines.push('', formatFishingSummary(report.fishing, isCompact));
+    lines.push('');
+    if (markdown) lines.push(...qqFishingLines(report.fishing, isCompact));
+    else lines.push(formatFishingSummary(report.fishing, isCompact));
   }
   return finish(title);
 }

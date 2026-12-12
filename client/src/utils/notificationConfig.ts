@@ -77,14 +77,23 @@ function asString(value: unknown): string {
 }
 
 /** 给运行时字段补默认值并做类型校验，保证 UI 与发送层拿到的都是类型正确的完整对象。 */
-function withFieldDefaults(config: ExternalNotificationConfig): ExternalNotificationConfig {
+export function withFieldDefaults(config: ExternalNotificationConfig): ExternalNotificationConfig {
+  // Only persist and dispatch fields belonging to this channel. In particular,
+  // qqMarkdown is a per-send payload, never part of the saved configuration.
+  const { id } = config;
   switch (config.type) {
     case 'customWebhook':
-      return { ...config, url: asString(config.url), headers: asString(config.headers), body: asString(config.body) };
+      return { id, type: config.type, url: asString(config.url), headers: asString(config.headers), body: asString(config.body) };
     case 'qqBot':
-      return { ...config, appId: asString(config.appId), appSecret: asString(config.appSecret), userOpenid: asString(config.userOpenid) };
+      return {
+        id, type: config.type,
+        format: config.format === 'markdown' ? 'markdown' : 'plain',
+        appId: asString(config.appId),
+        appSecret: asString(config.appSecret),
+        userOpenid: asString(config.userOpenid),
+      };
     case 'legacyWebhook':
-      return { ...config, url: asString(config.url) };
+      return { id, type: config.type, url: asString(config.url) };
   }
 }
 
