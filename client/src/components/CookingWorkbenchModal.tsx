@@ -378,6 +378,7 @@ export function CookingWorkbenchModal({
   const [pantryQualityMode, setPantryQualityMode] = useState<PantryQualityMode>('normal_only');
   const [pantryAppliance, setPantryAppliance] = useState<CookingApplianceId | 'all'>('all');
   const [pantrySort, setPantrySort] = useState<RecipeSortMode>('stamina_desc');
+  const [pantryExactOnly, setPantryExactOnly] = useState(false);
   const [showAllAlmostReady, setShowAllAlmostReady] = useState(false);
 
   // Tab 3: 图鉴收集进度状态
@@ -510,7 +511,7 @@ export function CookingWorkbenchModal({
     [buffFamily],
   );
 
-  const pantryResult = useMemo(
+  const rawPantryResult = useMemo(
     () =>
       findCraftableRecipes(
         selectedPantry,
@@ -521,6 +522,30 @@ export function CookingWorkbenchModal({
       ),
     [selectedPantry, pantryQualityMode, pantrySort, pantryAppliance, cuisineCustom.dishes],
   );
+
+  const concreteSelectedPantry = useMemo(() => {
+    const categoryIds = new Set(PANTRY_OPTIONS.filter((o) => o.isCategory).map((o) => o.id));
+    return new Set([...selectedPantry].filter((id) => !categoryIds.has(id)));
+  }, [selectedPantry]);
+
+  const pantryResult = useMemo(() => {
+    if (concreteSelectedPantry.size === 0) return rawPantryResult;
+    const hasExplicitMatch = (recipe: CuisineRecipe) =>
+      recipe.ingredients.some((slot) => !slot.isCategory && slot.accepts.some((id) => concreteSelectedPantry.has(id)));
+    const process = <T extends { recipe?: CuisineRecipe } | CuisineRecipe>(
+      list: readonly T[],
+      getRecipe: (item: T) => CuisineRecipe,
+    ) => {
+      const filtered = pantryExactOnly ? list.filter((it) => hasExplicitMatch(getRecipe(it))) : list;
+      return [...filtered].sort(
+        (a, b) => Number(hasExplicitMatch(getRecipe(b))) - Number(hasExplicitMatch(getRecipe(a))),
+      );
+    };
+    return {
+      craftable: process(rawPantryResult.craftable, (r) => r),
+      almostReady: process(rawPantryResult.almostReady, (entry) => entry.recipe),
+    };
+  }, [rawPantryResult, concreteSelectedPantry, pantryExactOnly]);
 
   const togglePantryItem = (id: IngredientId) => {
     setSelectedPantry((prev) => {
@@ -1032,11 +1057,13 @@ export function CookingWorkbenchModal({
                               {getRecipeName(recipe)}
                             </button>
                             <div className="mp-dex-card-meta">
-                              <span className="mp-pill neutral">{getCategoryLabel(recipe.category)}</span>
+                              <span className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-bg-secondary px-1.5 py-0.5 text-[11px] font-semibold text-text-primary">
+                                {getApplianceLabel(recipe.appliance)}
+                              </span>
                               <span className={clsx('mp-pill', qualityTone)}>
                                 {getQualityLabel(recipe.quality)}
                               </span>
-                              <span>{getApplianceLabel(recipe.appliance)}</span>
+                              <span className="text-[11px] text-text-muted">{getCategoryLabel(recipe.category)}</span>
                             </div>
                           </div>
                           <div className="relative z-10">
@@ -1048,30 +1075,53 @@ export function CookingWorkbenchModal({
                           </div>
                         </div>
 
-                        <div className="mp-dex-card-meta !justify-between">
-                          <span className="font-bold text-text-primary">
-                            {recipe.stamina !== null
-                              ? `+${recipe.stamina} 力气`
-                              : t('cookingWorkbench.staminaTbd')}
-                          </span>
-                          {eff !== null && (
-                            <strong className="font-bold text-accent tabular-nums">
-                              {formatStaminaPerCoin(eff)} 力气/碎钱
-                            </strong>
-                          )}
-                        </div>
-
-                        <div className="flex items-center justify-between gap-1">
+                        {/* 一级主信息：核心 Buff 高亮胶囊 + 体力/性价比 */}
+                        <div className="flex items-center justify-between gap-1.5 flex-wrap">
                           <div className="flex items-center gap-1 min-w-0 flex-wrap">
-                            <span className={clsx('mp-pill', hasBuff ? 'accent' : 'neutral text-text-secondary')}>
+                            <span className={clsx('mp-pill font-semibold', hasBuff ? 'accent' : 'neutral text-text-secondary')}>
                               {buffText}
                             </span>
-                            {isCustom && <span className="mp-pill accent">已自定义</span>}
+                            {isCustom && <span className="mp-pill accent">{t('cookingWorkbench.customizedBadge')}</span>}
                           </div>
-                          {cost !== null && (
-                            <span className="text-xs text-text-secondary tabular-nums whitespace-nowrap shrink-0">
-                              材料价 {formatMaterialCost(cost)} 碎钱
-                            </span>
+                          <span className="text-xs font-bold text-text-primary tabular-nums shrink-0">
+                            {recipe.stamina !== null
+                              ? t('cookingWorkbench.staminaTooltip', { stamina: recipe.stamina })
+                              : t('cookingWorkbench.staminaTbd')}
+                          </span>
+                        </div>
+
+                        {/* 二级核心信息：直接展示所需食材与品质底色，无需点进详情 */}
+                        {recipe.ingredients.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            {recipe.ingredients.map((slot, idx) => (
+                              <span
+                                key={`${recipe.id}-gslot-${idx}`}
+                                className={clsx(
+                                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-tight',
+                                  slot.quality === 'gold'
+                                    ? 'mp-ing-chip-gold'
+                                    : slot.quality === 'purple'
+                                      ? 'mp-ing-chip-purple'
+                                      : 'border border-border bg-bg-secondary text-text-secondary',
+                                )}
+                              >
+                                <span>{getSlotLabel(slot)}</span>
+                                {slot.quality === 'gold' && <span className="text-[10px] font-bold">{t('cookingWorkbench.goldShort')}</span>}
+                                {slot.quality === 'purple' && <span className="text-[10px] font-bold">{t('cookingWorkbench.purpleShort')}</span>}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* 三级降噪辅助信息：性价比与材料价 */}
+                        <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/50 text-[11px] text-text-muted tabular-nums">
+                          <span>
+                            {cost !== null ? t('cookingWorkbench.ingredientCost', { price: formatMaterialCost(cost) }) : ''}
+                          </span>
+                          {eff !== null && (
+                            <strong className="font-semibold text-accent">
+                              {t('cookingWorkbench.staminaPerCoin', { ratio: formatStaminaPerCoin(eff) })}
+                            </strong>
                           )}
                         </div>
                       </article>
@@ -1290,11 +1340,24 @@ export function CookingWorkbenchModal({
                           })}
                         </h3>
                       </div>
-                      {pantryQualityMode === 'normal_only' && pantryResult.craftable.length > 0 && (
-                        <span className="text-xs text-text-secondary">
-                          {t('cookingWorkbench.normalSupplyNote')}
-                        </span>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        {concreteSelectedPantry.size > 0 && (
+                          <label className="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-bg-elevated px-2.5 py-1 text-xs font-medium text-text-primary cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={pantryExactOnly}
+                              onChange={(e) => setPantryExactOnly(e.target.checked)}
+                              className="accent-accent h-3.5 w-3.5"
+                            />
+                            <span>{t('cookingWorkbench.pantryExactOnly')}</span>
+                          </label>
+                        )}
+                        {pantryQualityMode === 'normal_only' && pantryResult.craftable.length > 0 && (
+                          <span className="text-xs text-text-secondary">
+                            {t('cookingWorkbench.normalSupplyNote')}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     {selectedPantry.size === 0 ? (

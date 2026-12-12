@@ -1421,6 +1421,9 @@ export function CropWorkbenchModal({
                         {t('cropWorkbench.recommendedCombosTitle', { bags: effectiveTargetBags })}
                       </h3>
                     </div>
+                    <p className="text-xs leading-relaxed text-text-secondary">
+                      {t('cropWorkbench.recommendationSafetyNote')}
+                    </p>
 
                     <div className="space-y-2.5">
                       {recommendedCombos.map((combo) => (

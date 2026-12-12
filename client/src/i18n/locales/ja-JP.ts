@@ -1,5 +1,7 @@
 export default {
   handbook: {
+    advancedIslet: "上級",
+    notVisited: "未訪問",
     "candidateFormula": "候補レシピ",
     "freeCooking": "自由調理",
     "isletTierEstimate": "この島の比率は未確認です。図は一般的な比率です。",
@@ -278,6 +280,14 @@ export default {
       "gotIt": "確認しました"
   },
   aggregator: {
+    reportRiskAction: "通報時の注意",
+    reportRiskBannerTitle: "価格投稿・通報の注意",
+    reportRiskBannerBody: "誤報や虚偽の通報を避けるため、投稿・通報前にゲーム内の最新価格をご確認ください。",
+    reportRiskDialogTitle: "価格通報の注意事項",
+    reportRiskDialogBody: "ここでは注意事項のみを表示し、通報の送信・記録は行いません。異常な価格を通報する際は確認のうえ元サイトの規則に従ってください。",
+    reportRiskTarget: "対象の投稿",
+    reportRiskOpenSite: "元のサイトを開く",
+    reportRiskAcknowledge: "確認しました",
     "tabTitle": "コミュニティ市場",
     "channelsLabel": "市場チャンネル",
     "channels": {
@@ -2124,6 +2134,10 @@ export default {
 
   // 花の交配ワークベンチ
   flowerWorkbench: {
+    capacityReferenceTitle: "16×16 区画の花の上限目安（{{cap}} 株）",
+    capacityReferenceLoad: "負荷 {{load}} / {{limit}}",
+    capacityReferenceFlowers: "{{total}} / {{cap}} 株",
+    capacityReferenceExceeded: "この配置は {{total}} 株で、一区画の目安 {{cap}} 株を超えています。実際の位置を確認し、複数の区画に分けてください。",
     title: '花の交配ワークベンチ',
     subtitle: '全花種の多世代レシピ検索 · 空間＋株数デュアル制約最適配置 · 期待分布試算 · 収集進捗',
     closeAria: '花の交配ワークベンチを閉じる',
@@ -2260,6 +2274,7 @@ export default {
 
   // 作物・堆肥プランナーワークベンチ
   cropWorkbench: {
+    recommendationSafetyNote: "推奨配合には余裕分のスコアを加えています。表示閾値と推計には従来の段階ルールを使うため、実際のゲーム内出力をご確認ください。",
     exactFertilizerTier: '目標の袋数にぴったり一致',
     fertilizerTierDiffers: '実際の袋数が目標の {{count}} 袋と異なります',
     title: '作物・堆肥プランナーワークベンチ',
@@ -2356,6 +2371,9 @@ export default {
 
   // 料理レシピワークベンチ
   cookingWorkbench: {
+    pantryExactOnly: "この食材が明示されたレシピのみ",
+    customizedBadge: "カスタマイズ済み",
+    ingredientCost: "材料費 {{price}} コイン",
     title: '料理レシピワークベンチ',
     subtitle: '全 {{count}} 品の料理スタミナ＆バフ検索 · 手持ち食材逆引き · 図鑑収集トラッカー',
     closeAria: '料理レシピワークベンチを閉じる',

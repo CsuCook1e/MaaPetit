@@ -1,5 +1,7 @@
 export default {
   handbook: {
+    advancedIslet: "進階",
+    notVisited: "未探訪",
     "candidateFormula": "候選配方",
     "freeCooking": "自由烹飪",
     "isletTierEstimate": "該島檔次未核實，圖中為常見比例。",
@@ -278,6 +280,14 @@ export default {
       "gotIt": "知道了"
   },
   aggregator: {
+    reportRiskAction: "虛假舉報須知",
+    reportRiskBannerTitle: "菜價上報與舉報提示",
+    reportRiskBannerBody: "提交或回報前請核對遊戲內即時菜價，避免誤報或虛假舉報。",
+    reportRiskDialogTitle: "菜價舉報須知",
+    reportRiskDialogBody: "此處僅提供風險提示，不會提交或記錄舉報。如需回報異常菜價，請核實後前往原站依其規則操作。",
+    reportRiskTarget: "目前條目",
+    reportRiskOpenSite: "前往原站",
+    reportRiskAcknowledge: "我知道了",
     "tabTitle": "聚合站",
     "channelsLabel": "聚合站頻道",
     "channels": {
@@ -2080,6 +2090,10 @@ export default {
 
   // 花朵雜交工作台
   flowerWorkbench: {
+    capacityReferenceTitle: "16×16 區塊花朵承載參考（上限 {{cap}} 朵）",
+    capacityReferenceLoad: "負載 {{load}} / {{limit}}",
+    capacityReferenceFlowers: "{{total}} / {{cap}} 朵",
+    capacityReferenceExceeded: "目前排陣共 {{total}} 朵，超過單區塊參考上限 {{cap}} 朵，請依實際位置檢查並分散擺放。",
     title: '花朵雜交工作台',
     subtitle: '全花系多代配方反查 · 空間＋數量雙約束最佳排陣 · 期望分佈估算 · 收集追蹤',
     closeAria: '關閉花朵雜交工作台',
@@ -2216,6 +2230,7 @@ export default {
 
   // 農作物與堆肥規劃工作台
   cropWorkbench: {
+    recommendationSafetyNote: "推薦配方額外預留分數餘量；下拉門檻與估算仍沿用現有分檔規則，請以遊戲實際產出為準。",
     exactFertilizerTier: '恰好達到目標檔位',
     fertilizerTierDiffers: '實際產量與目標 {{count}} 袋不同',
     title: '農作物與堆肥規劃工作台',
@@ -2312,6 +2327,9 @@ export default {
 
   // 料理食譜工作台
   cookingWorkbench: {
+    pantryExactOnly: "僅看明確指定該食材",
+    customizedBadge: "已自訂",
+    ingredientCost: "材料價 {{price}} 碎錢",
     title: '料理食譜工作台',
     subtitle: '全 {{count}} 道料理體力與 Buff 速查 · 手邊食材反查 · 圖鑑收集追蹤',
     closeAria: '關閉料理食譜工作台',

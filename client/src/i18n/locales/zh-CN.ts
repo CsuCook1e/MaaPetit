@@ -1,5 +1,7 @@
 export default {
   handbook: {
+    advancedIslet: "进阶",
+    notVisited: "未探访",
     "candidateFormula": "候选配方",
     "freeCooking": "自由烹饪",
     "isletTierEstimate": "该岛档次未核实，图中为常见比例。",
@@ -278,6 +280,14 @@ export default {
       "gotIt": "知道了"
   },
   aggregator: {
+    reportRiskAction: "虚假举报须知",
+    reportRiskBannerTitle: "菜价上报与举报提示",
+    reportRiskBannerBody: "提交或反馈前请核对游戏内实时菜价，避免误报或虚假举报。",
+    reportRiskDialogTitle: "菜价举报须知",
+    reportRiskDialogBody: "此处仅提供风险提示，不会提交或记录举报。如需反馈异常菜价，请核实后前往原站按其规则操作。",
+    reportRiskTarget: "当前条目",
+    reportRiskOpenSite: "前往原站",
+    reportRiskAcknowledge: "我知道了",
     "tabTitle": "聚合站",
     "channelsLabel": "聚合站频道",
     "channels": {
@@ -2092,6 +2102,10 @@ export default {
 
   // 花朵杂交工作台
   flowerWorkbench: {
+    capacityReferenceTitle: "16×16 区块花朵承载参考（上限 {{cap}} 朵）",
+    capacityReferenceLoad: "负载 {{load}} / {{limit}}",
+    capacityReferenceFlowers: "{{total}} / {{cap}} 朵",
+    capacityReferenceExceeded: "当前排阵共 {{total}} 朵，超过单区块参考上限 {{cap}} 朵，请结合实际位置检查并分散摆放。",
     title: '花朵杂交工作台',
     subtitle: '全花系多代配方反查 · 空间+数量双约束最优排阵 · 期望分布估算 · 收集追踪',
     closeAria: '关闭花朵杂交工作台',
@@ -2231,6 +2245,7 @@ export default {
 
   // 农作物与堆肥规划工作台
   cropWorkbench: {
+    recommendationSafetyNote: "推荐配方额外预留分数余量；下拉门槛与估算仍沿用现有分档规则，请以游戏实际产出为准。",
     exactFertilizerTier: '恰好达到目标档位',
     fertilizerTierDiffers: '实际产量与目标 {{count}} 袋不同',
     title: '农作物与堆肥规划工作台',
@@ -2327,6 +2342,9 @@ export default {
 
   // 料理食谱工作台
   cookingWorkbench: {
+    pantryExactOnly: "仅看明确指定该食材",
+    customizedBadge: "已自定义",
+    ingredientCost: "材料价 {{price}} 碎钱",
     title: '料理食谱工作台',
     subtitle: '全 {{count}} 道料理体力与 Buff 速查 · 手头食材反查 · 图鉴收集追踪',
     closeAria: '关闭料理食谱工作台',

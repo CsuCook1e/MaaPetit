@@ -8,6 +8,7 @@ import {
   isValidStarCode,
   nextVegetableResetMs,
   normalizeStarCode,
+  parseCropsData,
   splitShopItemNames,
 } from '@/services/aggregatorService';
 import type {
@@ -17,6 +18,12 @@ import type {
   AggregatorMutateResponse,
 } from '@/types/aggregator';
 import { isTauri } from '@/utils/paths';
+
+/** Price listings store their crop names separately from other aggregator items. */
+export function getVegetableReportTarget(item: AggregatorItem, fallback: string): string {
+  const crops = parseCropsData(item.crops_data).map(entry => entry.crop);
+  return crops.length ? [...new Set(crops)].join('、') : String(item.related_name ?? '').trim() || fallback;
+}
 
 export const AGGREGATOR_CHANNELS: readonly AggregatorChannel[] = [
   'shop',

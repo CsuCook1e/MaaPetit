@@ -27,6 +27,7 @@ import { useIsMobile } from '@/hooks/useIsMobile';
 import { MobileSheet } from './shell/MobileSheet';
 import {
   HandbookCard,
+  HandbookMark,
   HandbookChoice,
   HandbookLink,
   HandbookModal,
@@ -810,28 +811,112 @@ export function StarseaWorkbenchModal({
                 onGate={changeRegion}
               />
             ) : visible.length ? (
-              <div className={effectiveView === 'grid' ? handbookGrid : 'space-y-2'}>
-                {visible.map((item) => (
-                  <HandbookCard
-                    key={item.id}
-                    name={handbookName(item.names, locale)}
-                    icon={starItems[item.specialties[0]?.itemId]?.['zh-CN'] ?? item.names['zh-CN']}
-                    layout={effectiveView === 'list' ? 'list' : 'grid'}
-                    badge={
-                      highlighted.has(item.id)
-                        ? t('handbook.highlightMap')
-                        : t(`handbook.labels.${item.type}`, { defaultValue: item.type })
-                    }
-                    subtitle={t('handbook.creatureCount', { count: getIsletCreatureCount(item) })}
-                    onOpen={() => setSelected(item.id)}
-                    mark={{
-                      checked: owned.has(item.id),
-                      label: `${t('handbook.markVisited')} · ${handbookName(item.names, locale)}`,
-                      onToggle: () => toggle(item.id),
-                    }}
-                  />
-                ))}
-              </div>
+              effectiveView === 'grid' ? (
+                <div className={handbookGrid}>
+                  {visible.map((item) => {
+                    const displayName = handbookName(item.names, locale);
+                    const iconName = starItems[item.specialties[0]?.itemId]?.['zh-CN'] ?? item.names['zh-CN'];
+                    const isVisited = owned.has(item.id);
+                    const isHl = highlighted.has(item.id);
+                    const creatureCount = getIsletCreatureCount(item);
+                    const typeLabel = isHl
+                      ? t('handbook.highlightMap')
+                      : t(`handbook.labels.${item.type}`, { defaultValue: item.type });
+
+                    return (
+                      <article
+                        key={item.id}
+                        className={clsx(
+                          'mp-dex-card mp-starsea-aurora',
+                          isHl && '!border-accent ring-1 ring-accent/35',
+                        )}
+                        onMouseMove={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
+                          e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
+                        }}
+                      >
+                        <div className="mp-dex-card-top">
+                          <div className="mp-dex-thumb !bg-bg-tertiary/80 ring-1 ring-border">
+                            <HandbookItemIcon name={iconName} size={40} className="!bg-transparent" />
+                          </div>
+                          <div className="mp-dex-card-info">
+                            <button
+                              type="button"
+                              onClick={() => setSelected(item.id)}
+                              className="mp-dex-card-title text-left after:absolute after:inset-0 after:rounded-[8px]"
+                            >
+                              {displayName}
+                            </button>
+                            <div className="mp-dex-card-meta">
+                              <span className={clsx('mp-pill', isHl ? 'accent' : 'neutral')}>
+                                {typeLabel}
+                              </span>
+                              {item.plus && <span className="mp-pill gold">{t('handbook.advancedIslet')}</span>}
+                            </div>
+                          </div>
+                          <div className="relative z-10">
+                            <HandbookMark
+                              checked={isVisited}
+                              label={`${t('handbook.markVisited')} · ${displayName}`}
+                              onToggle={() => toggle(item.id)}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 pt-1 text-xs text-text-secondary">
+                          <span>{t('handbook.creatureCount', { count: creatureCount })}</span>
+                          <span
+                            className={clsx(
+                              'rounded-full px-2 py-0.5 text-[11px] font-semibold',
+                              isVisited
+                                ? 'bg-success/15 text-success'
+                                : 'bg-bg-tertiary text-text-muted',
+                            )}
+                          >
+                            {isVisited ? t('handbook.visited') : t('handbook.notVisited')}
+                          </span>
+                        </div>
+
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-bg-tertiary">
+                          <div
+                            className="h-full rounded-full transition-all duration-300"
+                            style={{
+                              width: isVisited ? '100%' : '18%',
+                              background: isVisited
+                                ? 'var(--color-success, #10b981)'
+                                : 'linear-gradient(90deg, var(--color-accent), #a855f7)',
+                            }}
+                          />
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {visible.map((item) => (
+                    <HandbookCard
+                      key={item.id}
+                      name={handbookName(item.names, locale)}
+                      icon={starItems[item.specialties[0]?.itemId]?.['zh-CN'] ?? item.names['zh-CN']}
+                      layout="list"
+                      badge={
+                        highlighted.has(item.id)
+                          ? t('handbook.highlightMap')
+                          : t(`handbook.labels.${item.type}`, { defaultValue: item.type })
+                      }
+                      subtitle={t('handbook.creatureCount', { count: getIsletCreatureCount(item) })}
+                      onOpen={() => setSelected(item.id)}
+                      mark={{
+                        checked: owned.has(item.id),
+                        label: `${t('handbook.markVisited')} · ${handbookName(item.names, locale)}`,
+                        onToggle: () => toggle(item.id),
+                      }}
+                    />
+                  ))}
+                </div>
+              )
             ) : (
               <div className="flex-1 min-h-[200px] flex items-center justify-center rounded-[8px] border border-dashed border-border bg-bg-elevated text-sm text-text-secondary">
                 {t('handbook.noResults')}

@@ -1,5 +1,7 @@
 export default {
   handbook: {
+    advancedIslet: "Advanced",
+    notVisited: "Not Visited",
     "candidateFormula": "Candidate formula",
     "freeCooking": "Free cooking",
     "isletTierEstimate": "This islet’s rates are unverified. The chart shows the usual distribution.",
@@ -278,6 +280,14 @@ export default {
       "gotIt": "Got it"
   },
   aggregator: {
+    reportRiskAction: "Report Notice",
+    reportRiskBannerTitle: "Price Posting & Reporting Notice",
+    reportRiskBannerBody: "Check current in-game prices before posting or reporting to avoid incorrect or false reports.",
+    reportRiskDialogTitle: "Price Reporting Notice",
+    reportRiskDialogBody: "This notice does not submit or record a report. To report an unusual price, verify it and follow the rules on the original site.",
+    reportRiskTarget: "Listing",
+    reportRiskOpenSite: "Open Original Site",
+    reportRiskAcknowledge: "Got It",
     "tabTitle": "Community market",
     "channelsLabel": "Market channels",
     "channels": {
@@ -2149,6 +2159,10 @@ export default {
 
   // Flower Hybridization Workbench
   flowerWorkbench: {
+    capacityReferenceTitle: "16×16 flower capacity reference ({{cap}} flowers)",
+    capacityReferenceLoad: "Load {{load}} / {{limit}}",
+    capacityReferenceFlowers: "{{total}} / {{cap}} flowers",
+    capacityReferenceExceeded: "This layout has {{total}} flowers, above the per-block reference of {{cap}}. Check their actual positions and spread them across blocks.",
     title: 'Flower Hybrid Workbench',
     subtitle: 'Multi-generation recipes · Dual space & quantity solver · Yield distribution · Collection tracker',
     closeAria: 'Close Flower Hybrid Workbench',
@@ -2294,6 +2308,7 @@ export default {
 
   // Crop & Compost Workbench
   cropWorkbench: {
+    recommendationSafetyNote: "Presets include extra score headroom. Displayed thresholds and estimates keep the existing tier rules; actual in-game output takes precedence.",
     exactFertilizerTier: 'Exact target tier',
     fertilizerTierDiffers: 'Yield differs from the target of {{count}} bags',
     title: 'Crop & Compost Workbench',
@@ -2390,6 +2405,9 @@ export default {
 
   // Cooking Recipe Workbench
   cookingWorkbench: {
+    pantryExactOnly: "Only recipes explicitly requiring this ingredient",
+    customizedBadge: "Customized",
+    ingredientCost: "Ingredient cost: {{price}} Dough",
     title: 'Cooking Recipe Workbench',
     subtitle: 'All {{count}} dishes stamina & buff lookup · Pantry matcher · Collection tracker',
     closeAria: 'Close Cooking Recipe Workbench',

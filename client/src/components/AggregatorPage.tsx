@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
-import { Search, RefreshCw, Plus, ExternalLink, LayoutGrid, List, UserRound, Heart, Copy, ChevronLeft, ChevronRight, Download, X, HandHeart, EyeOff, Check, MoreHorizontal } from 'lucide-react';
+import { Search, RefreshCw, Plus, ExternalLink, LayoutGrid, List, UserRound, Heart, Copy, ChevronLeft, ChevronRight, Download, X, HandHeart, EyeOff, Check, MoreHorizontal, ShieldAlert, Flag } from 'lucide-react';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { MobileNavTrigger } from './shell/MobileNavTrigger';
 import { MobileSheet } from './shell/MobileSheet';
@@ -14,9 +14,9 @@ import { useAggregatorFeed, responseBelongsToWindow } from './aggregator/useAggr
 import { resolveAggregatorItemIcons } from './aggregator/aggregatorIcons';
 import { AggregatorItemVisual } from './aggregator/AggregatorItemVisual';
 import { SelectDropdown } from './ui/SelectDropdown';
-import { getAggregatorErrorKey } from './aggregator/aggregatorUtils';
+import { getAggregatorErrorKey, getVegetableReportTarget } from './aggregator/aggregatorUtils';
 
-type Overlay = { type: 'identity' } | { type: 'publish' } | { type: 'confirm'; item: AggregatorItem; action: AggregatorMutateRequest } | { type: 'help'; item: AggregatorItem } | { type: 'offers'; item: AggregatorItem } | { type: 'matches'; items: AggregatorItem[] } | null;
+type Overlay = { type: 'identity' } | { type: 'publish' } | { type: 'confirm'; item: AggregatorItem; action: AggregatorMutateRequest } | { type: 'help'; item: AggregatorItem } | { type: 'offers'; item: AggregatorItem } | { type: 'matches'; items: AggregatorItem[] } | { type: 'report_risk'; item: AggregatorItem } | null;
 const activeStatus = (item: AggregatorItem) => !['closed', 'fulfilled', 'sold_out', 'sold', 'completed'].includes(String(item.status ?? 'active'));
 
 export default function AggregatorPage() {
@@ -76,7 +76,11 @@ export default function AggregatorPage() {
     const closeAction = channel === 'shop' ? 'close_shop_item' : channel === 'vegetable_price' ? 'delete_vegetable_price' : channel === 'consignment' ? 'delete_consignment_item' : 'close_wanted_item';
     return <div className="flex flex-wrap items-center gap-1.5">
       {channel === 'featured_flower' && activeStatus(item) && <span className="text-xs text-text-muted">{t('aggregator.flowerCopyHint')}</span>}
-      {channel !== 'featured_flower' && <button type="button" className={`${buttonClass} !px-2 !py-1 !min-h-8 text-xs`} disabled={isBusy || liked.current.has(`like:${channel}:${id}`)} onClick={() => void like(item)} aria-label={`${t('aggregator.like')} ${String(item.item_name ?? item.title ?? '')}`}><Heart className="w-3.5 h-3.5" />{getItemLikes(item)}</button>}
+      {channel !== 'featured_flower' && (() => {
+        const isLiked = liked.current.has(`like:${channel}:${id}`);
+        return <button type="button" className={`${buttonClass} mp-heart-btn ${isLiked ? 'is-liked' : ''} !px-2.5 !py-1 !min-h-8 text-xs font-semibold tabular-nums`} disabled={isBusy || isLiked} onClick={() => void like(item)} aria-label={`${t('aggregator.like')} ${String(item.item_name ?? item.title ?? '')}`}><Heart className={`w-3.5 h-3.5 ${isLiked ? 'fill-rose-500 text-rose-500' : ''}`} />{getItemLikes(item)}</button>;
+      })()}
+      {channel === 'vegetable_price' && !ownerToken && activeStatus(item) && <button type="button" className={`${buttonClass} !px-2 !py-1 !min-h-8 text-xs text-text-muted hover:text-warning hover:border-warning/50`} onClick={() => setOverlay({ type: 'report_risk', item })} title={t('aggregator.reportRiskAction')}><Flag className="w-3 h-3" /><span>{t('aggregator.reportRiskAction')}</span></button>}
       {ownerToken && channel !== 'featured_flower' && activeStatus(item) && <button className={`${buttonClass} !px-2 !py-1 !min-h-8 text-xs`} onClick={() => setOverlay({ type: 'confirm', item, action: { action: closeAction, id, data: { ownerToken } } })}>{channel === 'vegetable_price' || channel === 'consignment' ? t('common.delete') : t('aggregator.closePost')}</button>}
       {channel === 'consignment' && <>
         {activeStatus(item) && <button disabled={isBusy} className={`${buttonClass} !px-2 !py-1 !min-h-8 text-xs`} onClick={() => setOverlay({ type: 'confirm', item, action: { action: 'mark_consignment_sold_out', id, data: { clientToken: getAggregatorClientToken() } } })}>{t('aggregator.soldOut')}</button>}
@@ -185,6 +189,18 @@ export default function AggregatorPage() {
       </div>
       )}
 
+      {channel === 'vegetable_price' && (
+        <div role="note" className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-[10px] border border-warning/40 bg-warning/10 text-xs text-text-primary">
+          <div className="flex items-center gap-2 min-w-0">
+            <ShieldAlert className="w-4 h-4 shrink-0 text-warning" />
+            <span className="leading-relaxed">
+              <strong className="font-semibold text-warning mr-1.5">{t('aggregator.reportRiskBannerTitle')}</strong>
+              {t('aggregator.reportRiskBannerBody')}
+            </span>
+          </div>
+        </div>
+      )}
+
       {((feed.reset && items.length > 0) || feed.error || response?.stale) && (
         <div role={feed.error ? 'alert' : 'status'} className="shrink-0 flex items-center justify-between gap-3 px-3 py-2 rounded-[8px] border border-[#fcd34d] bg-[#fffbeb] text-[#92400e] dark:border-warning/35 dark:bg-warning/12 dark:text-warning text-xs font-medium">
           <span className="min-w-0">
@@ -262,6 +278,47 @@ export default function AggregatorPage() {
     )}
     {overlay?.type === 'identity' && <IdentityDialog onClose={() => setOverlay(null)} />}
     {overlay?.type === 'publish' && <PublishDialog key={channel} channel={channel} onClose={() => setOverlay(null)} onPublished={published} />}
+    {overlay?.type === 'report_risk' && (
+      <AggregatorDialog
+        title={t('aggregator.reportRiskDialogTitle')}
+        busy={false}
+        onClose={() => setOverlay(null)}
+        footer={
+          <>
+            <button type="button" className={buttonClass} onClick={() => setOverlay(null)}>{t('aggregator.reportRiskAcknowledge')}</button>
+            <button
+              type="button"
+              className="mp-btn mp-btn-sm border-warning/50 bg-warning text-slate-950 font-semibold hover:brightness-95"
+              onClick={() => {
+                setOverlay(null);
+                void openExternalUrl(CHANNEL_SITE_URLS.vegetable_price).catch(() => toast.error(t('aggregator.operationFailed')));
+              }}
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>{t('aggregator.reportRiskOpenSite')}</span>
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-xs leading-relaxed">
+          <div className="rounded-xl border border-warning/40 bg-warning/12 p-3 text-warning space-y-1">
+            <div className="font-semibold flex items-center gap-1.5">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>{t('aggregator.reportRiskDialogTitle')}</span>
+            </div>
+            <p className="text-text-primary/90">
+              {t('aggregator.reportRiskDialogBody')}
+            </p>
+          </div>
+          <p className="text-text-secondary">
+            <span>{t('aggregator.reportRiskTarget')}</span>
+            <span className="mx-1 text-text-muted">·</span>
+            <strong className="text-text-primary">{getVegetableReportTarget(overlay.item, itemName(overlay.item))}</strong>
+            <span className="ml-1.5 text-text-muted">({getItemAuthorName(overlay.item) || t('aggregator.anonymous')})</span>
+          </p>
+        </div>
+      </AggregatorDialog>
+    )}
     {overlay?.type === 'confirm' && <AggregatorDialog title={t('aggregator.confirmTitle')} busy={busyKeys.length > 0} onClose={() => setOverlay(null)} footer={<><button className={buttonClass} disabled={busyKeys.length > 0} onClick={() => setOverlay(null)}>{t('common.cancel')}</button><button className={primaryClass} disabled={busyKeys.length > 0} onClick={async () => { const id = String(overlay.item.id); if (await run(`confirm:${id}`, overlay.action)) { if (overlay.action.action !== 'mark_consignment_sold_out') setAggregatorOwnerToken(CHANNEL_OWNER_ENDPOINT[channel], id, null); setOverlay(null); } }}>{t('common.confirm')}</button></>}><p className="text-sm text-text-secondary">{t('aggregator.confirmMessage', { name: itemName(overlay.item) })}</p></AggregatorDialog>}
     {overlay?.type === 'help' && <HelpDialog item={overlay.item} onClose={() => setOverlay(null)} onSuccess={id => { setOfferIds(setMyWantedOfferId(id, true)); setOverlay(null); void feed.load(true); }} />}
     {overlay?.type === 'offers' && <OffersDialog item={overlay.item} ownerToken={owners[String(overlay.item.id)]} onClose={() => setOverlay(null)} onClaimed={() => { setOverlay(null); void feed.load(true); }} />}
