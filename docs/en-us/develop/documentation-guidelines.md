@@ -50,7 +50,7 @@ Use standard GitHub Flavored Markdown constructs instead:
 
 ## Screenshot Conventions (`docs/images/`)
 
-- Store all documentation images once in `docs/images/` using lowercase kebab-case PNG filenames (for example, `fishing-coastal.png`, `crop-workbench.png`, `settings-appearance.png`).
+- Store all documentation images once in `docs/images/` using lowercase kebab-case PNG filenames (for example, `fishing-coastal.png`, `crop-workbench.png`, `settings-appearance.png`). Pages with five or more figures get their own subdirectory `docs/images/<feature>/`, where filenames may drop the feature prefix (for example, `docs/images/tree-chopping/legend.png`). Exception: diagrams with text baked into the image (legend, route layout, wrong-layout examples) must ship one file per language, unsuffixed for Chinese and `-en` for English (for example, `tree-chopping/legend.png` and `tree-chopping/legend-en.png`), since a Chinese-labelled diagram cannot serve English readers.
 - Reference images with exact relative paths from the current Markdown file:
   - From `docs/{zh-cn,en-us}/README.md`: `../images/<name>.png`
   - From `docs/{zh-cn,en-us}/manual/*.md`: `../../images/<name>.png`

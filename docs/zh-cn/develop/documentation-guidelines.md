@@ -89,7 +89,7 @@ docs/
 
 ## 截图规范（`docs/images/`）
 
-1. **共享目录与命名**：所有截图统一存放在 `docs/images/`，采用全小写英文加连字符的 `.png` 文件名（如 `overview-light.png`、`fishing-coastal.png`、`cooking-workbench.png`）。中英文文档通过相对路径（如 `../../images/xxx.png` 或 `../../../images/xxx.png`）引用同一张图，不按语种重复拷贝图片。
+1. **共享目录与命名**：所有截图统一存放在 `docs/images/`，采用全小写英文加连字符的 `.png` 文件名（如 `overview-light.png`、`fishing-coastal.png`、`cooking-workbench.png`）。中英文文档通过相对路径（如 `../../images/xxx.png` 或 `../../../images/xxx.png`）引用同一张图，不按语种重复拷贝图片。同一个功能页的插图达到 5 张以上时，在 `docs/images/<功能名>/` 下建子目录集中存放，文件名可省去功能名前缀（如 `docs/images/tree-chopping/legend.png`）。例外：图内直接写有文字的示意图（图例、路线铺法、错误示例等）必须按语种各出一版，中文不加后缀、英文加 `-en` 后缀（如 `tree-chopping/legend.png` 与 `tree-chopping/legend-en.png`），因为同一张带中文标注的图无法直接给英文读者使用。
 2. **隐私脱敏**：凡包含游戏客户端画面的截图，入库前必须彻底裁掉或涂黑遮挡右下角玩家 UID 以及聊天框/头顶的个人昵称。
 3. **亮暗主题适配**：官网会自动把图片包裹为支持点击放大灯箱的图框，并对非暗色总览图标记 `data-light-capture`，在暗色主题下配合护眼柔光开关降低刺眼眩光。截图应保持原始清晰比例，不加多余的外部阴影边框或花哨涂鸦箭头。
 
