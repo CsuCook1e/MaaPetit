@@ -884,6 +884,7 @@ def finish_catch_dialogue(
     dialogue_frame: Frame | None = None,
     toast_frames: Sequence[Frame] = (),
     recognize_name: bool = False,
+    detect_radiant: bool = False,
     screenshot_dir: Path | None = None,
     mask_screenshot_uid: bool = True,
 ) -> CatchOcrResult:
@@ -919,7 +920,7 @@ def finish_catch_dialogue(
             break
 
     needs_name = recognize_name and (name is None or (bool(toast_frames) and not _is_known_fish_name(name)))
-    needs_radiant = screenshot_dir is not None and not radiant and bool(toast_frames)
+    needs_radiant = (screenshot_dir is not None or detect_radiant) and not radiant and bool(toast_frames)
     if not runtime.stopped and (needs_name or needs_radiant):
         fallback = recognize_catch_info(
             runtime,

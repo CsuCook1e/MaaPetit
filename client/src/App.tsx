@@ -93,7 +93,9 @@ import {
 } from '@/utils/windowUtils';
 import { LoadingScreen } from './components/app';
 import { useRunResultNotifier } from '@/utils/useRunResultNotifier';
+import { useRadiantCatchNotifier } from '@/utils/useRadiantCatchNotifier';
 import { DebugOverlaySyncBridge } from '@/components/DebugOverlaySyncBridge';
+import { RadiantCatchAurora } from '@/components/RadiantCatchAurora';
 
 /** Keep in step with SETUP_VERSION in FirstRunSetup, which stays lazily loaded. */
 const SETUP_VERSION = 1;
@@ -208,6 +210,7 @@ function App() {
   // 启用 MAA 回调日志监听
   useMaaCallbackLogger();
   useRunResultNotifier();
+  useRadiantCatchNotifier();
   useMaaAgentLogger();
 
   useEffect(() => {
@@ -1868,6 +1871,7 @@ function App() {
         </Suspense>
       )}
 
+      <RadiantCatchAurora />
       <DebugOverlaySyncBridge ready={loadingState === 'success'} />
     </>
   );

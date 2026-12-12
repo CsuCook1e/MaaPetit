@@ -32,6 +32,25 @@ describe('external notification config migration and normalization', () => {
     const s = loadExternalNotificationSettings({});
     expect(s.configs).toHaveLength(0);
     expect(s.delivery.enable).toBe(false);
+    expect(s.delivery.sendOnRadiantCatch).toBe(true);
+  });
+
+  it('defaults missing radiant catch delivery to enabled and preserves an explicit opt-out', () => {
+    const missing = loadExternalNotificationSettings({
+      externalNotification: {
+        delivery: { enable: true },
+        configs: [],
+      } as unknown as ExternalNotificationSettings,
+    });
+    expect(missing.delivery.sendOnRadiantCatch).toBe(true);
+
+    const optedOut = loadExternalNotificationSettings({
+      externalNotification: {
+        delivery: { enable: true, sendOnRadiantCatch: false },
+        configs: [],
+      } as unknown as ExternalNotificationSettings,
+    });
+    expect(optedOut.delivery.sendOnRadiantCatch).toBe(false);
   });
 
   it('prefers valid externalNotification over legacy runResultWebhook', () => {

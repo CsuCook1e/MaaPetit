@@ -58,6 +58,7 @@ class _FinishCatchDialogueFn(Protocol):
         dialogue_frame: Frame | None = None,
         toast_frames: Sequence[Frame] = (),
         recognize_name: bool = False,
+        detect_radiant: bool = False,
         screenshot_dir: Path | None = None,
         mask_screenshot_uid: bool = True,
     ) -> CatchOcrResult: ...
@@ -901,6 +902,7 @@ def settle_catch_outcome(
     cast_idx: int,
     red_pauses: int,
     record_harvest: bool,
+    detect_radiant: bool = False,
     dialogue_frame: Frame | None = None,
     toast_frames: Sequence[Frame] = (),
     new_catch_log_suffix: str = "",
@@ -919,6 +921,7 @@ def settle_catch_outcome(
             dialogue_frame=dialogue_frame,
             toast_frames=toast_frames,
             recognize_name=record_harvest,
+            detect_radiant=detect_radiant,
             screenshot_dir=screenshot_dir,
             mask_screenshot_uid=mask_screenshot_uid,
         )
@@ -941,7 +944,7 @@ def settle_catch_outcome(
     if reel_outcome == "caught":
         catch_rarity, catch_badge_bgr = hooks.inspect_catch_toast_rarity(toast_frames)
         caught_name, caught_radiant = None, False
-        if record_harvest or screenshot_dir is not None:
+        if record_harvest or screenshot_dir is not None or detect_radiant:
             if not toast_frames:
                 runtime.sleep(0.25)
             catch_info = hooks.recognize_catch_info(
@@ -988,6 +991,7 @@ def finish_cast_and_reel(
     reel_timeout: float,
     record_harvest: bool,
     cast_idx: int,
+    detect_radiant: bool = False,
     detect_reticle: Callable[[Frame], CastReticle | None] | None = None,
     duration_expired_fn: Callable[[], bool] = _never_expired,
     screenshot_dir: Path | None = None,
@@ -1116,6 +1120,7 @@ def finish_cast_and_reel(
         cast_idx=cast_idx,
         red_pauses=red_pauses,
         record_harvest=record_harvest,
+        detect_radiant=detect_radiant,
         dialogue_frame=dialogue_catch_frame,
         toast_frames=toast_catch_frames,
         screenshot_dir=screenshot_dir,

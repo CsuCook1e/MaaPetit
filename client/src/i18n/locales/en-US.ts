@@ -2009,6 +2009,11 @@ export default {
 
   // Runtime Task Messages & Hints
   // External notification settings
+  radiantCatch: {
+    notificationTitle: '✨ Radiant Catch ✨',
+    notificationFish: '{{name}} · Coastal Patrol',
+    notificationFallback: 'Radiant fish · Coastal Patrol',
+  },
   notificationReport: {
     detailLevel: 'Notification detail',
     detailCompact: 'Compact',

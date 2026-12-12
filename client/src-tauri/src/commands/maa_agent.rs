@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use chrono::Local;
+use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
 use crate::hdr::{BoundAgentClient, BoundTasker, ManagedController};
@@ -98,6 +99,85 @@ pub struct AgentOutputEvent {
     pub instance_id: String,
     pub stream: String,
     pub line: String,
+}
+
+const CLIENT_EVENT_PREFIX: &str = "__MAAPETIT_EVENT_V1__";
+const MAX_CLIENT_EVENT_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct RadiantCatchData {
+    pub mode: String,
+    pub fish_name: Option<String>,
+    pub cast_index: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct AgentEventPayload {
+    pub v: u8,
+    pub event_id: String,
+    pub kind: String,
+    pub occurred_at: String,
+    pub instance_id: String,
+    pub data: RadiantCatchData,
+}
+
+#[derive(Deserialize)]
+struct RawAgentEvent {
+    v: u8,
+    event_id: String,
+    kind: String,
+    occurred_at: String,
+    data: RadiantCatchData,
+}
+
+fn parse_agent_event_line(line: &str) -> Result<Option<AgentEventPayload>, String> {
+    let Some(encoded) = line.strip_prefix(CLIENT_EVENT_PREFIX) else {
+        return Ok(None);
+    };
+    if encoded.len() > MAX_CLIENT_EVENT_BYTES {
+        return Err("client event exceeds size limit".to_string());
+    }
+
+    let raw: RawAgentEvent =
+        serde_json::from_str(encoded).map_err(|err| format!("invalid client event JSON: {err}"))?;
+    if raw.v != 1 {
+        return Err(format!("unsupported client event version: {}", raw.v));
+    }
+    if raw.kind != "fishing.radiant_catch" {
+        return Err(format!("unsupported client event kind: {}", raw.kind));
+    }
+    if raw.data.mode != "coastal" {
+        return Err(format!("unsupported radiant-catch mode: {}", raw.data.mode));
+    }
+    if raw.event_id.is_empty()
+        || raw.event_id.len() > 64
+        || !raw
+            .event_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err("invalid client event id".to_string());
+    }
+    if raw.occurred_at.is_empty() || raw.occurred_at.len() > 64 {
+        return Err("invalid client event timestamp".to_string());
+    }
+    if raw
+        .data
+        .fish_name
+        .as_ref()
+        .is_some_and(|name| name.chars().count() > 40)
+    {
+        return Err("client event fish name is too long".to_string());
+    }
+
+    Ok(Some(AgentEventPayload {
+        v: raw.v,
+        event_id: raw.event_id,
+        kind: raw.kind,
+        occurred_at: raw.occurred_at,
+        instance_id: String::new(),
+        data: raw.data,
+    }))
 }
 
 struct AgentOutputBatchState {
@@ -250,6 +330,16 @@ fn emit_agent_output(app: &tauri::AppHandle, instance_id: &str, stream: &str, li
     };
     if let Err(e) = app.emit("maa-agent-output", event) {
         log::error!("[agent_output] Failed to emit event: {}", e);
+    }
+}
+
+fn emit_agent_event(app: &tauri::AppHandle, event: AgentEventPayload) {
+    if let Some(ws) = app.try_state::<Arc<crate::ws_broadcast::WsBroadcast>>() {
+        ws.send(crate::ws_broadcast::WsEvent::AgentEvent(event.clone()));
+    }
+
+    if let Err(err) = app.emit("maa-agent-event", event) {
+        log::error!("[agent_event] Failed to emit event: {}", err);
     }
 }
 
@@ -866,6 +956,8 @@ async fn start_single_agent(
         let log_file: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
         let output_batcher = AgentOutputBatcher::new(app.clone(), instance_id.clone());
         let recent_output = recent_output_new();
+        let event_app = app.clone();
+        let event_instance_id = instance_id.clone();
 
         // 在单独线程中读取 stdout
         if let Some(stdout) = child.stdout.take() {
@@ -894,6 +986,17 @@ async fn start_single_agent(
                                 if let Some(file) = guard.as_mut() {
                                     let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
                                     let _ = writeln!(file, "{} [stdout] {}", timestamp, clean_line);
+                                }
+                            }
+                            match parse_agent_event_line(clean_line) {
+                                Ok(Some(mut event)) => {
+                                    event.instance_id = event_instance_id.clone();
+                                    emit_agent_event(&event_app, event);
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    debug!("[agent#{}] Ignored client event: {}", agent_index, err);
                                 }
                             }
                             info!(target: "agent", "[agent#{}][stdout] {}", agent_index, clean_line);
@@ -1570,6 +1673,41 @@ mod agent_job_tests {
 #[cfg(test)]
 mod agent_runtime_tests {
     use super::*;
+
+    #[test]
+    fn parses_structured_radiant_catch_event() {
+        let line = concat!(
+            "__MAAPETIT_EVENT_V1__",
+            r#"{"v":1,"event_id":"1d8ee7b79ce34f92bbf2281c64ec93ab","kind":"fishing.radiant_catch","occurred_at":"2026-12-12T16:08:01.284+08:00","data":{"mode":"coastal","fish_name":"青鱼","cast_index":12}}"#
+        );
+        let event = parse_agent_event_line(line)
+            .expect("parse client event")
+            .expect("recognized client event");
+        assert_eq!(event.v, 1);
+        assert_eq!(event.kind, "fishing.radiant_catch");
+        assert_eq!(event.instance_id, "");
+        assert_eq!(event.data.mode, "coastal");
+        assert_eq!(event.data.fish_name.as_deref(), Some("青鱼"));
+        assert_eq!(event.data.cast_index, Some(12));
+    }
+
+    #[test]
+    fn ignores_plain_output_and_rejects_malformed_client_events() {
+        assert!(parse_agent_event_line("normal agent output")
+            .expect("plain output")
+            .is_none());
+        assert!(parse_agent_event_line("__MAAPETIT_EVENT_V1__not-json").is_err());
+        assert!(parse_agent_event_line(concat!(
+            "__MAAPETIT_EVENT_V1__",
+            r#"{"v":2,"event_id":"1d8ee7b79ce34f92bbf2281c64ec93ab","kind":"fishing.radiant_catch","occurred_at":"now","data":{"mode":"coastal","fish_name":null,"cast_index":null}}"#
+        ))
+        .is_err());
+        assert!(parse_agent_event_line(concat!(
+            "__MAAPETIT_EVENT_V1__",
+            r#"{"v":1,"event_id":"bad id","kind":"fishing.radiant_catch","occurred_at":"now","data":{"mode":"coastal","fish_name":null,"cast_index":null}}"#
+        ))
+        .is_err());
+    }
 
     #[test]
     fn connect_timeout_defaults_to_bounded_value() {

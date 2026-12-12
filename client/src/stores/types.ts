@@ -155,7 +155,7 @@ export interface GlobalHotkeyError {
 export type DeliveryStatus = 'accepted' | 'failed' | 'partial' | 'unknown' | 'not_attempted';
 export type DeliveryPhase = 'validation' | 'token' | 'connect' | 'send' | 'response' | 'finished';
 export type SegmentState = 'not_started' | 'in_flight' | 'accepted' | 'rejected' | 'unknown';
-export type DeliverySource = 'run' | 'test';
+export type DeliverySource = 'run' | 'test' | 'radiant';
 
 export interface ChannelDeliveryResult {
   id: string;

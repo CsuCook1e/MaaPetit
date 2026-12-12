@@ -46,6 +46,7 @@ from maapetit.agent.claim_assist import (
     maybe_claim_hud_footprints,
 )
 from maapetit.agent.client_config import parse_custom_param
+from maapetit.agent.client_events import emit_radiant_catch
 from maapetit.agent.coastal_ai import PierAbsent, PierDetected, PierObstacle, analyze_pier_obstacle
 from maapetit.agent.coastal_pier_pose import (
     CoastalPierLocalizer,
@@ -882,7 +883,7 @@ class CoastalFishingAction(CustomAction):
             no_nearby_fish_streak = 0
             return False
 
-        return finish_cast_and_reel(
+        outcome = finish_cast_and_reel(
             runtime,
             adapter,
             vision,
@@ -893,6 +894,7 @@ class CoastalFishingAction(CustomAction):
             reel_timeout=reel_timeout,
             record_harvest=record_harvest,
             cast_idx=cast_idx,
+            detect_radiant=True,
             screenshot_dir=screenshot_dir,
             mask_screenshot_uid=mask_screenshot_uid,
             detect_reticle=detect_reticle,
@@ -902,6 +904,13 @@ class CoastalFishingAction(CustomAction):
             reset_escape=_reset_escape,
             hooks=_runtime_hooks(),
         )
+        if (
+            isinstance(outcome, CastCaught)
+            and outcome.is_radiant
+            and not outcome.stopped
+        ):
+            emit_radiant_catch(fish_name=outcome.name, cast_index=cast_idx)
+        return outcome
 
     @staticmethod
     def _hold_keys_timed(

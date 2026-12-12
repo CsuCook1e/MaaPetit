@@ -1991,6 +1991,11 @@ export default {
 
   // タスク実行状態・通知
   // 外部通知設定
+  radiantCatch: {
+    notificationTitle: '✨ 輝く魚獲 ✨',
+    notificationFish: '{{name}} · 海岸巡回',
+    notificationFallback: '輝く魚 · 海岸巡回',
+  },
   notificationReport: {
     detailLevel: '通知の詳細度',
     detailCompact: '簡潔',

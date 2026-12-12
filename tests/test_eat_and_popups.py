@@ -1145,6 +1145,10 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
             def find_text(self, *_args, **_kwargs):
                 return None
 
+            def ocr(self, *, roi=None, frame=None):
+                del roi, frame
+                return []
+
         class _FakeVision:
             tool_tab_ready = False
 
@@ -1313,6 +1317,10 @@ class TestMonthlyCardAndBlockingPopupRecovery(unittest.TestCase):
 
             def find_text(self, *_args, **_kwargs):
                 return None
+
+            def ocr(self, *, roi=None, frame=None):
+                del roi, frame
+                return []
 
         class _FakeVision:
             tool_tab_ready = True

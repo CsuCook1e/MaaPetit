@@ -6,6 +6,8 @@
 use serde::Serialize;
 use tokio::sync::broadcast;
 
+use crate::commands::maa_agent::AgentEventPayload;
+
 /// 通过 WebSocket 推送给浏览器客户端的事件类型
 ///
 /// 使用带标签的 JSON 格式：`{ "type": "maa-callback", "payload": { ... } }`
@@ -23,6 +25,10 @@ pub enum WsEvent {
         stream: String,
         line: String,
     },
+
+    /// Structured business event emitted by the Python agent.
+    #[serde(rename = "maa-agent-event")]
+    AgentEvent(AgentEventPayload),
 
     /// 配置被某个客户端修改，其它客户端需重新拉取
     #[serde(rename = "config-changed")]
@@ -57,5 +63,30 @@ impl WsBroadcast {
     pub fn send(&self, event: WsEvent) {
         // 没有活跃订阅者时 send 返回 Err(SendError)，这是正常情况，忽略即可
         let _ = self.sender.send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::maa_agent::RadiantCatchData;
+
+    #[test]
+    fn agent_event_has_a_single_payload_layer() {
+        let event = AgentEventPayload {
+            v: 1,
+            event_id: "catch-1".into(),
+            kind: "fishing.radiant_catch".into(),
+            occurred_at: "2026-12-12T16:08:01+08:00".into(),
+            instance_id: "maapetit".into(),
+            data: RadiantCatchData {
+                mode: "coastal".into(),
+                fish_name: Some("青鱼".into()),
+                cast_index: Some(12),
+            },
+        };
+        let expected = serde_json::json!({ "type": "maa-agent-event", "payload": event });
+        let actual = serde_json::to_value(WsEvent::AgentEvent(event)).unwrap();
+        assert_eq!(actual, expected);
     }
 }

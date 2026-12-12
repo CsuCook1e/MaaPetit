@@ -51,6 +51,12 @@ MaaPetit parses both standard catch toasts and descriptive dialogue bubbles show
 
 In **Coastal Patrol Fishing**, enable **Auto-save Radiant Catch Screenshots (experimental)** to save one PNG per detected Radiant catch before fishing resumes, even when species-name tracking is off. **Hide UID in Screenshots** is on by default; turn it off to keep the original frame. Use the folder picker to change the destination, or leave it blank to use `config/fishing_screenshots/` under the MaaPetit project folder. The option is off by default.
 
+Each confirmed Radiant catch during Coastal Patrol also plays a brief decorative aurora pulse across the MaaPetit window. When external notifications are enabled, MaaPetit sends a compact Radiant Catch alert through the configured channels; this behavior is part of the normal external-notification master switch and does not add a separate settings-page control.
+
+| Light theme | Dark theme |
+| --- | --- |
+| ![Radiant catch aurora in the light theme](../../../images/radiant-catch-aurora-light.png) | ![Radiant catch aurora in the dark theme](../../../images/radiant-catch-aurora-dark.png) |
+
 Click **Statistics & Fishing Report** (bar-chart icon in the top-right title bar) to inspect:
 
 - **06:00 Game-Day Calendar & Trends**: Monthly catch heatmaps, rarity dots, and daily haul charts across Spot, Coastal Patrol, Bazaar Bridge, and Resident Auto-Reel sessions.

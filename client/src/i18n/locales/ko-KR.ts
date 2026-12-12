@@ -1977,6 +1977,11 @@ export default {
 
   // 작업 실행 상태 및 알림
   // 외부 알림 설정
+  radiantCatch: {
+    notificationTitle: '✨ 빛나는 어획 ✨',
+    notificationFish: '{{name}} · 해안 순찰',
+    notificationFallback: '빛나는 물고기 · 해안 순찰',
+  },
   notificationReport: {
     detailLevel: '알림 상세 수준',
     detailCompact: '간결',

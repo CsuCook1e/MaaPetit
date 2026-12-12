@@ -290,6 +290,8 @@ export interface ExternalNotificationDeliverySettings {
   sendWhenComplete: boolean; // 运行结束且未记录失败证据时发送
   sendWhenStopped: boolean;
   sendWhenError: boolean; // 有任务失败时发送
+  /** Include coastal radiant catches in external notifications. Missing legacy values default to true. */
+  sendOnRadiantCatch?: boolean;
   detailLevel: 'compact' | 'detailed';
   includeFishingStats: boolean;
 }
@@ -304,8 +306,9 @@ export const defaultExternalNotificationSettings: ExternalNotificationSettings =
   delivery: {
     enable: false,
     sendWhenComplete: true,
-    sendWhenError: true,
     sendWhenStopped: false,
+    sendWhenError: true,
+    sendOnRadiantCatch: true,
     detailLevel: 'detailed',
     includeFishingStats: true,
   },

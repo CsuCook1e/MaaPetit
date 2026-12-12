@@ -1956,6 +1956,11 @@ export default {
   },
 
   // 外部通知设置
+  radiantCatch: {
+    notificationTitle: '✨ 焕彩鱼获 ✨',
+    notificationFish: '{{name}} · 海岸巡逻',
+    notificationFallback: '焕彩鱼 · 海岸巡逻',
+  },
   notificationReport: {
     detailLevel: '通知详略',
     detailCompact: '简洁',
