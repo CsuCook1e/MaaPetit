@@ -849,6 +849,7 @@ export function DesktopMainWorkspace() {
                         className={clsx(
                           'group mp-rail-tab max-w-[168px]',
                           isActive && 'active',
+                          !isEditing && instances.length > 1 && !inst.isRunning && 'mp-rail-tab-closable',
                         )}
                       >
                         {isEditing ? (
@@ -875,7 +876,14 @@ export function DesktopMainWorkspace() {
                             {inst.isRunning && (
                               <span className="w-2 h-2 rounded-full bg-accent task-running-indicator shrink-0" />
                             )}
-                            <span className="truncate">{inst.name}</span>
+                            <span
+                              className={clsx(
+                                'truncate',
+                                instances.length > 1 && !inst.isRunning && 'mp-rail-tab-label',
+                              )}
+                            >
+                              {inst.name}
+                            </span>
                             {instances.length > 1 && !inst.isRunning && (
                               <button
                                 type="button"
@@ -885,7 +893,7 @@ export function DesktopMainWorkspace() {
                                 }}
                                 aria-label={t('common.close')}
                                 title={t('common.close')}
-                                className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-0.5 -mr-1.5 rounded text-text-muted hover:text-error hover:bg-error/10 transition-opacity"
+                                className="mp-rail-tab-close w-4 h-4 inline-flex items-center justify-center rounded text-text-muted hover:text-error hover:bg-error/10"
                               >
                                 <X className="w-3 h-3" />
                               </button>
