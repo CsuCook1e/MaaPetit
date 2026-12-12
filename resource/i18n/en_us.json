@@ -318,7 +318,7 @@
   "option.AutoCook_MaxQuality.case.purple": "Purple & Below",
   "option.AutoCook_MaxQuality.case.gold": "Gold & Below",
   "option.AutoCook_MiracleFeastScreenshot.label": "Auto-save Miracle Feast Screenshots (experimental)",
-  "option.AutoCook_MiracleFeastScreenshot.description": "Off by default. Uses OCR during rapid cooking results and pauses for 0.5 s before capturing a Miracle Feast. OCR may slow down results or miss the title.",
+  "option.AutoCook_MiracleFeastScreenshot.description": "Off by default. Uses OCR during rapid cooking results and pauses for 1.5 s before capturing a Miracle Feast. OCR may slow down results or miss the title.",
   "option.AutoCook_MiracleFeastScreenshotDir.label": "Screenshot Folder",
   "option.AutoCook_MiracleFeastScreenshotDir.description": "Leave blank to use config/cooking_screenshots/miracle_feast under the project folder.",
   "option.AutoCook_MiracleFeastScreenshotMaskUid.label": "Hide UID in Screenshots",

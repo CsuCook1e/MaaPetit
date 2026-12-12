@@ -492,7 +492,7 @@ class TestCookingVision(unittest.TestCase):
                 self.assertEqual(len(ocr_calls), int(enabled))
                 files = list(directory.glob("*.png"))
                 self.assertEqual(len(files), int(enabled))
-                self.assertEqual(sleeps.count(0.5), int(enabled))
+                self.assertEqual(sleeps.count(1.5), int(enabled))
                 if enabled:
                     saved = cv2.imdecode(np.fromfile(files[0], np.uint8), cv2.IMREAD_COLOR)
                     np.testing.assert_array_equal(saved[:600], screenshot[:600])

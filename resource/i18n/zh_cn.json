@@ -318,7 +318,7 @@
   "option.AutoCook_MaxQuality.case.purple": "紫色及以下",
   "option.AutoCook_MaxQuality.case.gold": "金色及以下",
   "option.AutoCook_MiracleFeastScreenshot.label": "奇迹盛宴自动截图(可能导致问题)",
-  "option.AutoCook_MiracleFeastScreenshot.description": "默认关闭。开启后会在快速推进烹饪结算时尝试识别「奇迹的盛宴」，命中后暂停 0.5 秒再截图。OCR 可能拖慢结算，也可能漏识别。",
+  "option.AutoCook_MiracleFeastScreenshot.description": "默认关闭。开启后会在快速推进烹饪结算时尝试识别「奇迹的盛宴」，命中后暂停 1.5 秒再截图。OCR 可能拖慢结算，也可能漏识别。",
   "option.AutoCook_MiracleFeastScreenshotDir.label": "截图保存文件夹",
   "option.AutoCook_MiracleFeastScreenshotDir.description": "留空时使用项目目录下的 config/cooking_screenshots/miracle_feast。",
   "option.AutoCook_MiracleFeastScreenshotMaskUid.label": "遮挡截图中的 UID",
