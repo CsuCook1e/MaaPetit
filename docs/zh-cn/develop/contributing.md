@@ -38,10 +38,11 @@
 
 ```powershell
 uv run --frozen python scripts/release.py check
+uv run --frozen ty check
 uv run --frozen pytest
 ```
 
-若改动涉及 `client/src/` 前端代码，额外运行 `pnpm --dir client run build` 与 `pnpm --dir client test`，并在 PR 描述中**务必附上打包构建后的实际界面截图**；若涉及 `client/src-tauri/` Rust 代码，额外运行 `cargo check --manifest-path client/src-tauri/Cargo.toml --locked` 与 `cargo test`。为新增的复杂识别逻辑、过滤规则或状态机补充对应的 `tests/test_*.py` 离线单测能显著加快合入速度。
+若改动涉及 `client/src/` 前端代码，额外运行 `pnpm --dir client test` 与 `pnpm --dir client run build`，并在 PR 描述中**务必附上打包构建后的实际界面截图**；若涉及 `client/src-tauri/` Rust 代码，额外运行 `cargo check --manifest-path client/src-tauri/Cargo.toml --locked` 与 `cargo test`。为新增的复杂识别逻辑、过滤规则或状态机补充对应的 `tests/test_*.py` 离线单测能显著加快合入速度。
 
 ### 游戏内实机运行验收
 

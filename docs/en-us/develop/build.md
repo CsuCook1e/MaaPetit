@@ -15,7 +15,7 @@ This guide covers setting up a Windows x64 build machine, compiling the Tauri de
 
 ## Linux Development & Runtime (Experimental)
 
-Linux supports compiling and running the Tauri 2 (`WebKitGTK`) desktop client, connecting Linux controllers, and executing Python Agent tasks. Linux release archives and CI packaging are not yet generated, and `scripts/build.ps1` for Windows remains unchanged.
+Linux supports compiling and running the Tauri 2 (`WebKitGTK`) desktop client, connecting Linux controllers, and executing Python Agent tasks. The release workflow packages Linux separately from the Windows build script.
 
 ### System dependencies
 
@@ -80,7 +80,7 @@ pnpm run build:app                                      # release: client/src-ta
 - **Linux walkthrough for the redesigned UI (#297)** (2026-12-11, Fedora 45 / GNOME Shell 51.1 / Wayland / WebKitGTK 2.54.3 / 3072×1920 @2x):
   - Verified: `:has()`, `color-mix()`, `backdrop-filter`, `@container`, `dvh`, `light-dark()`, `oklch()`, `accent-color`, `scrollbar-width` all supported; the system dark mode (`gsettings color-scheme prefer-dark`) is picked up by WebKit; CJK glyphs render correctly with no tofu; 850 / 1024 / 1280 window widths show no horizontal overflow (`scrollWidth == innerWidth`); with native decorations `--mp-titlebar-height` stays 0 so onboarding and overlay layers align correctly.
   - **Not covered**: X11 sessions untested; tray icon visibility on GNOME without the AppIndicator extension untested; the real Portal screen-capture consent dialog untested.
-- **Linux ships no installable update package yet**: GitHub Releases contain Windows artifacts only (`.github/workflows/build-linux.yml` is manual), and MirrorChyan answers `os=linux` with `code 8001`. “Check for updates” therefore only compares versions on Linux and offers no download/install entry point; flip `platformHasInstallableUpdate()` in `client/src/services/updateService.ts` back to `true` once Linux packages are published.
+- **Linux packages and updates**: After publication, `build-windows.yml` automatically calls `build-linux.yml` to attach `MaaPetit-*-linux-x86_64.tar.gz` from the same commit to that GitHub Release. Extract it and run `./MaaPetit.sh`. In-app update checks still compare versions only; `platformHasInstallableUpdate()` in `client/src/services/updateService.ts` keeps download and installation disabled.
 - **Global shortcuts are unreliable under Wayland**: the Linux backend of `tauri-plugin-global-shortcut` is an X11 `XGrabKey`, which cannot see Wayland-native windows — registration “succeeds” while nothing fires. The backend injects the session type into `window.__MAAPETIT_SESSION__` and the settings page warns accordingly, pointing at in-app buttons or the tray menu. Mouse side/middle buttons are Windows-only (`set_mouse_hotkeys` is entirely inside `#[cfg(windows)]`).
 - For controller selection, wrapping Flatpak launchers in host `gamescope`, and Portal permissions, see [Connection, Display & HDR](../manual/connection.md#linux-gnome-wayland-connection--verification) and [FAQ & Troubleshooting](../manual/faq.md#linux-gnome-wayland-troubleshooting).
 
@@ -109,7 +109,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -Action Package
 
 1. Verifies host Python `>= 3.11` and runs `python scripts/release.py check` (lockfiles, three-file client version parity, OCR model byte sizes and SHA-256 hashes, `interface.json` imports/locales, JSON syntax, Python `compile()` syntax, and GitHub `< 100 MiB` file limit).
 2. Verifies Node `v24.13.0` and `pnpm@10.28.0`, runs `pnpm install --frozen-lockfile`, and compiles the frontend (`client/dist`) plus Tauri release executable (`client/src-tauri/target/release/mxu.exe`) via `pnpm build:app`.
-3. Downloads CPython `3.12.10` into `.build/downloads/` (SHA-256 verified against `build/runtime.lock.json`), installs the 6 locked Windows x64 wheels via `uv export --frozen --no-default-groups` + `uv pip install --target --require-hashes`, and moves MaaFramework native libraries and `MaaAgentBinary` directly from the installed wheels into `maafw/`.
+3. Downloads CPython `3.12.10` into `.build/downloads/` (SHA-256 verified against `build/runtime.lock.json`), installs the locked Windows x64 wheels via `uv export --frozen --no-default-groups` + `uv pip install --target --require-hashes`, and moves MaaFramework native libraries and `MaaAgentBinary` directly from the installed wheels into `maafw/`.
 4. Assembles a clean runtime staging tree, generates `maafw/integrity.json`, collects third-party npm and Cargo dependency licenses, and runs two isolated embedded-Python verification subprocesses (MaaFramework CPU bundle load + `agent/main.py` custom action/recognition registration).
 5. Emits release archives, optional installer and checksums under `artifacts/` (where `{version}` comes from `interface.json`):
    - `artifacts/MaaPetit-v{version}-win-x86_64.zip`: portable Windows x64 runtime package.
@@ -145,14 +145,12 @@ Optional parameters on `scripts/build.ps1`:
 
 - **Embedded CPython** (`python_embed_sha256`): `python-{version}-embed-amd64.zip` from `.python-version`, configured with `python312._pth` enabling `Lib/site-packages` and `import site`.
 
-`pyproject.toml` and `uv.lock` are the single source of truth for Python dependencies and MaaFramework native libraries (6 runtime packages under `[project].dependencies`; release/dev tools such as `pillow` stay isolated in `[dependency-groups]` and never enter the shipped runtime):
+`pyproject.toml` and `uv.lock` are the single source of truth for Python dependencies and MaaFramework native libraries (runtime packages under `[project].dependencies`; release/dev tools such as `pillow` stay isolated in `[dependency-groups]` and never enter the shipped runtime):
 
 - `maafw==5.14.2` (`maa/bin/` native libraries moved directly into `maafw/`)
-- `MaaAgentBinary==1.0.1` (moved into `maafw/MaaAgentBinary/`)
+- `maaagentbinary==1.0.1` (moved into `maafw/MaaAgentBinary/`)
 - `numpy==1.26.4`
 - `opencv-python==4.10.0.84`
-- `scipy==1.13.1`
-- `StrEnum==0.4.15`
 
 `scripts/release.py` (Windows) and `scripts/package_linux.py` (Linux) export the locked runtime dependencies with `uv export --frozen --no-default-groups`, install verified binary wheels plus `maapetit` (`src/maapetit/`) via `uv pip install --target --require-hashes`, and promote `site-packages/maa/bin` and `MaaAgentBinary` into `maafw/` with `maafw/integrity.json` and `licenses/MaaFramework-LGPL-3.0.md` — no separate SDK archive download is needed.
 

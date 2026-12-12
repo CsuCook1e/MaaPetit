@@ -32,10 +32,11 @@ Run all applicable automated checks locally before opening your pull request:
 ```powershell
 # Always run manifest, hash, i18n, docs, and unit tests
 uv run --frozen python scripts/release.py check
+uv run --frozen ty check
 uv run --frozen pytest
 
 # Run when modifying client/src/ (attach screenshots of the built UI in the PR)
-cd client && pnpm install --frozen-lockfile && pnpm run build && pnpm test
+cd client && pnpm install --frozen-lockfile && pnpm test && pnpm run build
 
 # Run when modifying client/src-tauri/
 cd client/src-tauri && cargo check --locked && cargo test --locked
