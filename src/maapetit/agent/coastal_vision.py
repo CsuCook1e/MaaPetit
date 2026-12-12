@@ -3478,8 +3478,8 @@ class _TrackedFish:
             vx=vx,
             vy=vy,
             vel_samples=samples,
-            first_live_snap=False,
-            first_snap_miss_streak=0,
+            first_live_snap=self.first_live_snap if preserve_metadata else False,
+            first_snap_miss_streak=self.first_snap_miss_streak if preserve_metadata else 0,
             live_synced=self.live_synced if preserve_metadata else True,
         )
 
@@ -4083,6 +4083,8 @@ def _compute_steering_step(
         return _SteeringMove(phase=_WaterSweep(step=phase.step + 1), move=move)
 
     if isinstance(phase, _AwaitingTarget):
+        if not strict:
+            return _SteeringMove(phase=_WaterSweep(step=0), move=None)
         return _ExitNeedCancelPull(reason="target_lost", abort_triggered=False, target=None)
 
     active: _ApproachTarget | _MicroProbing = phase

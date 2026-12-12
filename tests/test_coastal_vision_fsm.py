@@ -149,6 +149,94 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertEqual(res.status, "cancelled")
         self.assertEqual(res.cancel_reason, "target_lost")
 
+    def test_gold_only_first_frame_flicker_preserves_first_live_snap_for_camera_shift_reanchor(self) -> None:
+        initial_gold = cv_mod.FishShadow(
+            260.0, 220.0, 420, 80.0, (240, 200, 40, 40), 380.0, is_gold=True, source="ai_gold",
+        )
+        nearby_ordinary = cv_mod.FishShadow(
+            290.0, 235.0, 320, 50.0, (270, 220, 40, 30), 360.0, is_gold=False, source="ai_fish",
+        )
+        shifted_gold = cv_mod.FishShadow(
+            620.0, 260.0, 430, 82.0, (600, 240, 40, 40), 260.0, is_gold=True, source="ai_gold",
+        )
+        ret = cv_mod.CastReticle("miss", 500, 320, 0.9, 0.4, 8, 50)
+        logs: list[str] = []
+        rt = SimpleNamespace(log=lambda msg, **_kw: logs.append(str(msg)))
+
+        # Frame 1: gold fish flickers out while an ordinary fish sits within 75px of the pre-aim
+        # coordinates. `preserve_metadata=True` must keep `first_live_snap=True` and
+        # `first_snap_miss_streak=1` (while `live_synced` stays False).
+        phase0 = cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_initial(initial_gold, 0.0))
+        phase1 = cv_mod._refresh_phase_from_scan(
+            phase0,
+            ret,
+            [nearby_ordinary],
+            0.12,
+            strict=True,
+            track_coastal_target=True,
+            quality_policy="gold_only",
+            runtime=rt,  # type: ignore[arg-type]
+        )
+        self.assertIsInstance(phase1, cv_mod._ApproachTarget)
+        assert isinstance(phase1, cv_mod._ApproachTarget)
+        self.assertTrue(phase1.target.first_live_snap)
+        self.assertEqual(phase1.target.first_snap_miss_streak, 1)
+        self.assertFalse(phase1.target.live_synced)
+        self.assertTrue(phase1.target.is_gold)
+
+        # Frame 2: the real gold fish appears ~331px away (>210px snap radius, <=460px re-anchor
+        # radius). Because `first_live_snap` and `first_snap_miss_streak=1` were preserved, frame 2
+        # hits `next_miss >= 2` and re-anchors cleanly onto the shifted gold fish.
+        phase2 = cv_mod._refresh_phase_from_scan(
+            phase1,
+            ret,
+            [shifted_gold],
+            0.24,
+            strict=True,
+            track_coastal_target=True,
+            quality_policy="gold_only",
+            runtime=rt,  # type: ignore[arg-type]
+        )
+        self.assertIsInstance(phase2, cv_mod._ApproachTarget)
+        assert isinstance(phase2, cv_mod._ApproachTarget)
+        self.assertAlmostEqual(phase2.target.x, shifted_gold.cx)
+        self.assertAlmostEqual(phase2.target.y, shifted_gold.cy)
+        self.assertFalse(phase2.target.first_live_snap)
+        self.assertEqual(phase2.target.first_snap_miss_streak, 0)
+        self.assertTrue(phase2.target.live_synced)
+        self.assertTrue(any("已重锚" in m for m in logs))
+
+    def test_awaiting_target_steering_step_enters_water_sweep_in_non_strict_mode(self) -> None:
+        servo = cv_mod._ReticleServo(cv_mod.CoastalAdaptiveTracker(), vertical_scale=1.0)
+        ret = cv_mod.CastReticle("miss", 500, 320, 0.9, 0.4, 8, 50)
+        evidence = cv_mod._AimEvidence(last_frame=np.zeros((720, 1280, 3), dtype=np.uint8))
+        rt = SimpleNamespace(log=lambda *_a, **_kw: None)
+
+        non_strict = cv_mod._compute_steering_step(
+            cv_mod._AwaitingTarget(),
+            ret,
+            servo,
+            strict=False,
+            predictive_lead=False,
+            evidence=evidence,
+            runtime=rt,  # type: ignore[arg-type]
+        )
+        self.assertEqual(non_strict, cv_mod._SteeringMove(phase=cv_mod._WaterSweep(step=0), move=None))
+
+        strict_res = cv_mod._compute_steering_step(
+            cv_mod._AwaitingTarget(),
+            ret,
+            servo,
+            strict=True,
+            predictive_lead=False,
+            evidence=evidence,
+            runtime=rt,  # type: ignore[arg-type]
+        )
+        self.assertEqual(
+            strict_res,
+            cv_mod._ExitNeedCancelPull(reason="target_lost", abort_triggered=False, target=None),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
