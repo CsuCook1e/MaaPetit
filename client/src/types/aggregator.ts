@@ -41,6 +41,8 @@ export type AggregatorAction = 'create_shop_items_batch' | 'close_shop_item' | '
 export interface AggregatorMutateRequest { action: AggregatorAction; id?: string; data: Record<string, unknown> }
 export interface AggregatorMutateResponse<T = unknown> { action: AggregatorAction; data: T; upstreamStatus: number; ownerToken: string | null }
 export interface AggregatorIdentity { starCode: string; authorName: string; authorUid: string }
+export interface AggregatorIdentityProfile extends AggregatorIdentity { id: string; label: string }
+export interface AggregatorIdentityStore { profiles: AggregatorIdentityProfile[]; defaultId: string | null }
 export interface ShopHotData {
   searched: { keyword: string; count: number }[];
   copied: { itemName: string; starCode: string; count: number }[];

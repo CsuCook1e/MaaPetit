@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { apiGet, apiPost } from '@/utils/backendApi';
 import { isTauri } from '@/utils/paths';
-import type { AggregatorCacheStatus, AggregatorEndpoint, AggregatorFetchRequest, AggregatorFetchResponse, AggregatorItem, AggregatorIdentity, AggregatorMutateRequest, AggregatorMutateResponse } from '@/types/aggregator';
+import type { AggregatorCacheStatus, AggregatorEndpoint, AggregatorFetchRequest, AggregatorFetchResponse, AggregatorItem, AggregatorIdentity, AggregatorIdentityProfile, AggregatorIdentityStore, AggregatorMutateRequest, AggregatorMutateResponse } from '@/types/aggregator';
 
 const paths: Record<AggregatorEndpoint, string> = {
   shop_items: '/shop/shop/items', shop_hot: '/shop/shop/items/hot',
@@ -395,15 +395,153 @@ export function getAggregatorClientToken(): string {
   transientClientToken ??= typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, '0')).join('');
   writeLocal('clientToken', transientClientToken); return transientClientToken;
 }
-export function getAggregatorIdentity(): AggregatorIdentity {
-  const raw = readLocal<unknown>('identity', {});
-  if (!raw || typeof raw !== 'object') return { starCode: '', authorName: '', authorUid: '' };
-  const v = raw as Record<string, unknown>;
-  return { starCode: typeof v.starCode === 'string' ? normalizeStarCode(v.starCode) : '', authorName: typeof v.authorName === 'string' ? Array.from(v.authorName).slice(0, 15).join('') : '', authorUid: typeof v.authorUid === 'string' && isValidGameUid(v.authorUid) ? v.authorUid : '' };
+const MAX_IDENTITY_PROFILES = 20;
+const MAX_IDENTITY_LABEL_LEN = 20;
+const SAFE_PROFILE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const EMPTY_IDENTITY: AggregatorIdentity = { starCode: '', authorName: '', authorUid: '' };
+
+function hasAnyIdentityField(identity: AggregatorIdentity): boolean {
+  return Boolean(identity.starCode || identity.authorName || identity.authorUid);
 }
+
+function sanitizeLegacyIdentity(raw: unknown): AggregatorIdentity {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...EMPTY_IDENTITY };
+  const v = raw as Record<string, unknown>;
+  const starCode = typeof v.starCode === 'string' ? normalizeStarCode(v.starCode) : '';
+  return {
+    starCode: isValidStarCode(starCode) ? starCode : '',
+    authorName: typeof v.authorName === 'string' ? Array.from(v.authorName.trim()).slice(0, 15).join('') : '',
+    authorUid: typeof v.authorUid === 'string' && isValidGameUid(v.authorUid.trim()) ? v.authorUid.trim() : '',
+  };
+}
+
+function sanitizeStoredProfile(raw: unknown, fallbackIndex: number): AggregatorIdentityProfile | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const v = raw as Record<string, unknown>;
+  const id = typeof v.id === 'string' && SAFE_PROFILE_ID_RE.test(v.id) ? v.id : `id-${fallbackIndex + 1}`;
+  const label = typeof v.label === 'string' ? Array.from(v.label.trim()).slice(0, MAX_IDENTITY_LABEL_LEN).join('') : '';
+  const identity = sanitizeLegacyIdentity(v);
+  if (!label && !hasAnyIdentityField(identity)) return null;
+  return { id, label, ...identity };
+}
+
+export function createAggregatorIdentityProfileId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `id-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function formatAggregatorIdentityLabel(
+  profile: Pick<AggregatorIdentityProfile, 'label' | 'starCode' | 'authorName' | 'authorUid'>,
+  fallback: string,
+): string {
+  const label = profile.label.trim();
+  const name = profile.authorName.trim();
+  const code = normalizeStarCode(profile.starCode);
+  const uid = profile.authorUid.trim();
+  const main = label || name || code || (uid ? `UID ${uid}` : '') || fallback;
+  const details: string[] = [];
+  if (name && name !== main) details.push(name);
+  if (code && code !== main) details.push(code);
+  else if (!code && uid && `UID ${uid}` !== main) details.push(`UID ${uid}`);
+  return details.length ? `${main} (${details.join(' · ')})` : main;
+}
+
+/** 读取本机保存的聚合站多身份配置；尚未迁移时自动兼容旧版单身份。 */
+export function getAggregatorIdentityStore(): AggregatorIdentityStore {
+  const stored = readLocal<unknown>('identities', null);
+  if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+    const rec = stored as Record<string, unknown>;
+    const rawList = Array.isArray(rec.profiles) ? rec.profiles.slice(0, MAX_IDENTITY_PROFILES) : [];
+    const profiles: AggregatorIdentityProfile[] = [];
+    const seenIds = new Set<string>();
+    for (let i = 0; i < rawList.length; i++) {
+      const profile = sanitizeStoredProfile(rawList[i], i);
+      if (!profile || seenIds.has(profile.id)) continue;
+      seenIds.add(profile.id);
+      profiles.push(profile);
+    }
+    const rawDefault = typeof rec.defaultId === 'string' ? rec.defaultId : null;
+    const defaultId = rawDefault && seenIds.has(rawDefault) ? rawDefault : (profiles[0]?.id ?? null);
+    return { profiles, defaultId };
+  }
+
+  const legacy = sanitizeLegacyIdentity(readLocal<unknown>('identity', {}));
+  if (!hasAnyIdentityField(legacy)) {
+    return { profiles: [], defaultId: null };
+  }
+  return {
+    profiles: [{ id: 'default', label: '', ...legacy }],
+    defaultId: 'default',
+  };
+}
+
+/** 保存聚合站多身份配置，并同步将默认身份回写到旧键 `identity` 保持兼容。 */
+export function saveAggregatorIdentityStore(store: AggregatorIdentityStore): AggregatorIdentityStore {
+  if (!store || !Array.isArray(store.profiles) || store.profiles.length > MAX_IDENTITY_PROFILES) {
+    throw new Error('Invalid identity');
+  }
+  const profiles: AggregatorIdentityProfile[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < store.profiles.length; i++) {
+    const item = store.profiles[i];
+    const starCode = normalizeStarCode(item.starCode ?? '');
+    const authorName = (item.authorName ?? '').trim();
+    const authorUid = (item.authorUid ?? '').trim();
+    const label = (item.label ?? '').trim();
+    if (!label && !starCode && !authorName && !authorUid) continue;
+    if (
+      (starCode && !isValidStarCode(starCode)) ||
+      !isValidGameUid(authorUid) ||
+      Array.from(authorName).length > 15 ||
+      Array.from(label).length > MAX_IDENTITY_LABEL_LEN
+    ) {
+      throw new Error('Invalid identity');
+    }
+    const rawId = typeof item.id === 'string' && SAFE_PROFILE_ID_RE.test(item.id) ? item.id : `id-${i + 1}`;
+    const id = seenIds.has(rawId) ? `${rawId}-${i + 1}` : rawId;
+    seenIds.add(id);
+    profiles.push({ id, label, starCode, authorName, authorUid });
+  }
+  const defaultId = store.defaultId && seenIds.has(store.defaultId) ? store.defaultId : (profiles[0]?.id ?? null);
+  const normalizedStore: AggregatorIdentityStore = { profiles, defaultId };
+  writeLocal('identities', normalizedStore);
+  const defaultProfile = profiles.find(p => p.id === defaultId);
+  writeLocal(
+    'identity',
+    defaultProfile
+      ? { starCode: defaultProfile.starCode, authorName: defaultProfile.authorName, authorUid: defaultProfile.authorUid }
+      : { ...EMPTY_IDENTITY },
+  );
+  return normalizedStore;
+}
+
+export function getAggregatorIdentity(): AggregatorIdentity {
+  const { profiles, defaultId } = getAggregatorIdentityStore();
+  const active = profiles.find(p => p.id === defaultId) ?? profiles[0];
+  return active
+    ? { starCode: active.starCode, authorName: active.authorName, authorUid: active.authorUid }
+    : { ...EMPTY_IDENTITY };
+}
+
 export function setAggregatorIdentity(identity: AggregatorIdentity): AggregatorIdentity {
   const normalized = { starCode: normalizeStarCode(identity.starCode), authorName: identity.authorName.trim(), authorUid: identity.authorUid.trim() };
   if (normalized.starCode && !isValidStarCode(normalized.starCode) || !isValidGameUid(normalized.authorUid) || Array.from(normalized.authorName).length > 15) throw new Error('Invalid identity');
+  const existing = readLocal<unknown>('identities', null);
+  if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+    const store = getAggregatorIdentityStore();
+    const targetId = store.defaultId ?? store.profiles[0]?.id ?? null;
+    if (targetId) {
+      const nextProfiles = store.profiles.map(p => p.id === targetId ? { ...p, ...normalized } : p);
+      saveAggregatorIdentityStore({ profiles: nextProfiles, defaultId: targetId });
+    } else if (hasAnyIdentityField(normalized)) {
+      saveAggregatorIdentityStore({ profiles: [{ id: 'default', label: '', ...normalized }], defaultId: 'default' });
+    } else {
+      saveAggregatorIdentityStore({ profiles: [], defaultId: null });
+    }
+    return normalized;
+  }
   writeLocal('identity', normalized); return normalized;
 }
 type OwnerChannel = Exclude<AggregatorEndpoint, 'shop_hot' | 'vegetable_preset' | 'vegetable_export' | 'wanted_offers'>;
