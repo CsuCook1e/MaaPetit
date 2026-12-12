@@ -1134,6 +1134,47 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
         self.assertEqual((res_miss, n_miss, len(y_miss)), ((None, False), 12, 11))
         self.assertEqual(sum(abs(x) for x in y_miss), 11 * 240)
 
+    def test_npc_fallback_unexpected_error_cancels_tracking_without_reclosing_map(self) -> None:
+        inland_map = np.full((720, 1280, 3), (92, 152, 96), dtype=np.uint8)
+        _draw_map_arrow(inland_map, 540, 260, "north")
+        empty_oc = np.zeros((720, 1280), dtype=np.uint8)
+        ad = _FakeTurnAdapter()
+        rt = SimpleNamespace(
+            stopped=False,
+            controller=object(),
+            capture=lambda: inland_map,
+            sleep=lambda _s: None,
+            log=lambda *a, **kw: None,
+            find_text=lambda kw, roi=None, frame=None: (950, 40) if "区域负荷" in str(kw) else None,
+            press_key=lambda *a, **kw: None,
+            click=lambda *a, **kw: None,
+            ocr=lambda *a, **kw: (),
+        )
+
+        class _CrashNav:
+            def __init__(self, _rt) -> None:
+                pass
+
+            def navigate_to(self, *a, **kw) -> bool:
+                ad.events.clear()
+                raise RuntimeError("unexpected cv2 failure")
+
+        with (
+            patch.object(bn_mod, "start_map_tracking", return_value=True) as m_start,
+            patch.object(bn_mod, "cancel_map_tracking", return_value=True) as m_cancel,
+            patch.object(mr_mod, "_close_map_safely", return_value=True) as m_close,
+            patch.object(bn_mod, "BeaconNavigator", _CrashNav),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "unexpected cv2 failure"):
+                mr_mod.return_to_coast_via_map(
+                    rt, ad, segment_fn=lambda _f: empty_oc, allow_npc_fallback=True
+                )
+
+        m_start.assert_called_once_with(rt, "艾莎莎尼", map_already_open=True)
+        m_cancel.assert_called_once_with(rt, target_name="艾莎莎尼")
+        m_close.assert_not_called()
+        self.assertIn(("release", None), ad.events)
+
 
 if __name__ == "__main__":
     unittest.main()
