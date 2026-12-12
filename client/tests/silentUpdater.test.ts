@@ -5,6 +5,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 const fixture = vi.hoisted(() => ({
   state: {} as Record<string, any>,
   busy: false,
+  assistEnabled: false,
+  external: false,
   dailyReserved: false,
   fishing: false,
   desktop: true,
@@ -15,6 +17,8 @@ const fixture = vi.hoisted(() => ({
   clear: vi.fn(),
   warning: vi.fn(),
   error: vi.fn(),
+  suspend: vi.fn(),
+  resume: vi.fn(),
   download: vi.fn(),
   check: vi.fn(),
   platformCanInstall: true,
@@ -44,7 +48,10 @@ vi.mock('@/utils/paths', () => ({
 }));
 vi.mock('@/services/explorationService', () => ({
   explorationOwnsWindow: () => fixture.busy,
+  explorationEnabled: () => fixture.assistEnabled,
   dailyWindowReserved: () => fixture.dailyReserved,
+  suspendExplorationForUpdate: fixture.suspend,
+  resumeExplorationAfterUpdate: fixture.resume,
 }));
 vi.mock('@/services/fishingService', () => ({ fishingBusy: () => fixture.fishing }));
 vi.mock('@/i18n', () => ({
@@ -68,7 +75,7 @@ vi.mock('@/services/updateService', async importOriginal => {
     downloadUpdate: fixture.download,
     getUpdateSavePath: async () => 'cache/update.zip',
     savePendingUpdateInfo: vi.fn(),
-    isExecutableInstaller: () => false,
+    isExecutableInstaller: () => fixture.external,
     isDebugVersion: () => false,
     isActionableGitHubError: actual.isActionableGitHubError,
     MIRRORCHYAN_ERROR_CODES: actual.MIRRORCHYAN_ERROR_CODES,
@@ -112,9 +119,19 @@ import koKR from '../src/i18n/locales/ko-KR';
 beforeEach(() => {
   vi.clearAllMocks();
   fixture.busy = false;
+  fixture.assistEnabled = false;
+  fixture.external = false;
   fixture.dailyReserved = false;
   fixture.fishing = false;
   fixture.desktop = true;
+  // 暂停常驻辅助成功后窗口就不再被它占用，用来复现真实的「暂停 → 安装」流程。
+  fixture.suspend.mockImplementation(async () => {
+    fixture.busy = false;
+    return true;
+  });
+  fixture.resume.mockImplementation(() => {
+    fixture.busy = true;
+  });
   fixture.invoke.mockImplementation(async (cmd: string) => (cmd === 'begin_update_install' ? true : undefined));
   fixture.state = {
     downloadStatus: 'completed',
@@ -310,14 +327,14 @@ describe('Linux has no installable update package', () => {
 });
 
 describe('mandatory auto-update and idle install controller', () => {
-  it.each(['task', 'exploration', 'fishing', 'dailyWindow'])('refuses to interrupt %s', async kind => {
+  it.each(['task', 'fishing', 'dailyWindow'])('refuses to interrupt %s', async kind => {
     fixture.state.instances = kind === 'task' ? [{ isRunning: true }] : [];
-    fixture.busy = kind === 'exploration';
     fixture.fishing = kind === 'fishing';
     fixture.dailyReserved = kind === 'dailyWindow';
 
     await applyUpdateAndRestart();
 
+    expect(fixture.suspend).not.toHaveBeenCalled();
     expect(fixture.warning).toHaveBeenCalledOnce();
     expect(fixture.install).not.toHaveBeenCalled();
 
@@ -325,6 +342,92 @@ describe('mandatory auto-update and idle install controller', () => {
     await expect(tryAutoInstallUpdate()).resolves.toBe(false);
     expect(fixture.warning).not.toHaveBeenCalled();
     expect(fixture.install).not.toHaveBeenCalled();
+  });
+
+  it('pre-empts the resident assist for a manual install instead of refusing', async () => {
+    // 用户点了「安装」而只有常驻辅助在跑：不该再弹「请先关闭」把请求挡回去。
+    fixture.busy = true;
+
+    await applyUpdateAndRestart();
+
+    expect(fixture.suspend).toHaveBeenCalledOnce();
+    expect(fixture.warning).not.toHaveBeenCalled();
+    expect(fixture.install).toHaveBeenCalledOnce();
+    expect(fixture.restart).toHaveBeenCalledWith({ afterUpdate: true });
+  });
+
+  it('pre-empts the resident assist for the automatic install as well', async () => {
+    fixture.busy = true;
+
+    await expect(tryAutoInstallUpdate()).resolves.toBe(true);
+
+    expect(fixture.suspend).toHaveBeenCalledOnce();
+    expect(fixture.warning).not.toHaveBeenCalled();
+    expect(fixture.install).toHaveBeenCalledOnce();
+  });
+
+  it('pre-empts the assist while it is only enabled (starting / waiting)', async () => {
+    // 还没置 needsStop：轮询随时会拉起任务，仍要先暂停再抢安装锁。
+    fixture.assistEnabled = true;
+
+    await applyUpdateAndRestart();
+
+    expect(fixture.suspend).toHaveBeenCalledOnce();
+    expect(fixture.install).toHaveBeenCalledOnce();
+  });
+
+  it('does not re-enter the install when pausing the assist notifies subscribers', async () => {
+    // 暂停会同步触发 store 订阅 → App 立刻再调一次 tryAutoInstallUpdate()，必须被 applying 挡住。
+    fixture.busy = true;
+    fixture.suspend.mockImplementationOnce(async () => {
+      fixture.busy = false;
+      void tryAutoInstallUpdate();
+      return true;
+    });
+
+    await applyUpdateAndRestart();
+
+    expect(fixture.suspend).toHaveBeenCalledOnce();
+    expect(fixture.invoke.mock.calls.filter(([cmd]) => cmd === 'begin_update_install')).toHaveLength(1);
+    expect(fixture.install).toHaveBeenCalledOnce();
+    // 第二次调用提前返回，绝不能把安装中途的辅助恢复回去。
+    expect(fixture.resume).not.toHaveBeenCalled();
+  });
+
+  it('retries begin_update_install only while a suspended task settles', async () => {
+    fixture.busy = true;
+    fixture.invoke.mockImplementation(async (cmd: string) => (cmd === 'begin_update_install' ? false : undefined));
+
+    await expect(applyUpdateAndRestart()).resolves.toBe(false);
+
+    const beginCalls = () => fixture.invoke.mock.calls.filter(([cmd]) => cmd === 'begin_update_install');
+    expect(beginCalls()).toHaveLength(3);
+
+    fixture.invoke.mockClear();
+    fixture.suspend.mockClear();
+    fixture.busy = false;
+    await expect(applyUpdateAndRestart()).resolves.toBe(false);
+    expect(beginCalls()).toHaveLength(1);
+  });
+
+  it('hands the window back when the install fails', async () => {
+    fixture.busy = true;
+    fixture.install.mockResolvedValueOnce(false);
+
+    await expect(applyUpdateAndRestart()).resolves.toBe(false);
+
+    expect(fixture.resume).toHaveBeenCalledOnce();
+    expect(fixture.restart).not.toHaveBeenCalled();
+  });
+
+  it('hands the window back when an external installer takes over', async () => {
+    fixture.busy = true;
+    fixture.external = true;
+
+    await expect(applyUpdateAndRestart()).resolves.toBe(true);
+
+    expect(fixture.resume).toHaveBeenCalledOnce();
+    expect(fixture.restart).not.toHaveBeenCalled();
   });
 
   it('serializes duplicate install triggers and restarts with afterUpdate guard', async () => {

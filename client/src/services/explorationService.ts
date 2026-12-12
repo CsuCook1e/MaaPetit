@@ -44,6 +44,8 @@ let resourceKey = '';
 let revision = 0;
 // Portal ScreenCast 会弹授权框：只允许在用户显式启用或日常暂停后复用连接池时发起。
 let portalConnectArmed = false;
+// 更新安装前主动暂停辅助：写入持久化的开关不动，重启后 initializeExploration 会重新拉起。
+let updateSuspended = false;
 
 function serialize<T>(work: () => Promise<T>): Promise<T> {
   const result = queue.then(work);
@@ -76,9 +78,15 @@ class Superseded extends Error {}
 
 async function reconcile() {
   const desired = useExplorationStore.getState();
+  // 用户关掉辅助优先于「更新暂停」：暂停期间关开关也要真的 stop(true) 并落到 off。
   if (!desired.enabled) {
     await stop(true);
     useExplorationStore.setState({ status: 'off' });
+    return;
+  }
+  if (updateSuspended) {
+    await stop();
+    useExplorationStore.setState({ status: 'paused' });
     return;
   }
   if (dailyBusy()) {
@@ -252,6 +260,43 @@ export function explorationOwnsWindow() {
   return needsStop;
 }
 
+/** 常驻辅助开关是否打开（含 starting / waiting：尚未占用窗口，但轮询随时会拉起任务）。 */
+export function explorationEnabled() {
+  return useExplorationStore.getState().enabled;
+}
+
+/**
+ * 暂停常驻辅助，给更新安装让出窗口。持久化的开关保持原样，
+ * 重启后由 initializeExploration 自动恢复，用户设置不会丢。
+ */
+export async function suspendExplorationForUpdate(): Promise<boolean> {
+  if (!useExplorationStore.getState().enabled) {
+    return false;
+  }
+  revision++;
+  updateSuspended = true;
+  try {
+    await serialize(async () => {
+      await stop();
+      if (useExplorationStore.getState().enabled) useExplorationStore.setState({ status: 'paused' });
+    });
+  } catch (error) {
+    updateSuspended = false;
+    throw error;
+  }
+  return true;
+}
+
+/** 安装没有走到重启（失败、外部安装器接管）时，把辅助交还回去。 */
+export function resumeExplorationAfterUpdate() {
+  if (!updateSuspended) {
+    return;
+  }
+  updateSuspended = false;
+  revision++;
+  void serialize(reconcileSafely);
+}
+
 /** Reserve the window before prerequisites, connection changes, or task submission. */
 export function dailyWindowReserved() {
   return dailyReservations > 0;
@@ -287,7 +332,7 @@ export function monitorExploration(): () => void {
   if (!isTauri()) return () => {};
   let pending = false;
   const timer = window.setInterval(() => {
-    if (pending || !useExplorationStore.getState().enabled) return;
+    if (pending || updateSuspended || !useExplorationStore.getState().enabled) return;
     pending = true;
     void serialize(reconcileSafely).finally(() => { pending = false; });
   }, 1000);
