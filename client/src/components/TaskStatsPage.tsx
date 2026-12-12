@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import clsx from 'clsx';
+import { SelectDropdown } from './ui/SelectDropdown';
 import { toast } from 'sonner';
 import {
   ArrowLeft,
@@ -466,21 +467,20 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
           </div>
 
           {!isMobile && (sortedAccounts.length > 1 ? (
-            <label className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-border-strong bg-bg-elevated px-2.5 text-xs text-text-secondary">
-              <User className="h-3.5 w-3.5 shrink-0 text-accent" />
-              <select
-                aria-label="切换统计账号"
-                value={activeAccountKey}
-                onChange={(e) => handleAccountChange(e.target.value)}
-                className="bg-transparent text-xs font-semibold text-text-primary outline-none"
-              >
-                {sortedAccounts.map((acc) => (
-                  <option key={acc.key} value={acc.key} className="bg-bg-elevated text-text-primary">
-                    {formatFishingAccountOption(acc)}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <SelectDropdown
+              ariaLabel="切换统计账号"
+              value={activeAccountKey}
+              onChange={handleAccountChange}
+              align="start"
+              minMenuWidth={200}
+              className="min-w-[168px] max-w-[260px]"
+              triggerClassName="!h-8 !rounded-[8px] !border-border-strong !bg-bg-elevated !px-2.5 !text-xs !font-semibold !text-text-primary"
+              triggerLeading={<User className="h-3.5 w-3.5 shrink-0 text-accent" />}
+              options={sortedAccounts.map((acc) => ({
+                value: acc.key,
+                label: formatFishingAccountOption(acc),
+              }))}
+            />
           ) : (
             activeAccount?.uid && (
               <span className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-border bg-bg-elevated px-2.5 text-xs font-medium text-text-secondary tabular-nums">
@@ -610,21 +610,20 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
           {(sortedAccounts.length > 1 || activeAccount?.uid || liveActive) && (
             <div className="flex items-center gap-2 min-w-0">
               {sortedAccounts.length > 1 ? (
-                <label className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-border-strong bg-bg-elevated px-2 text-xs text-text-secondary max-w-[160px]">
-                  <User className="h-3.5 w-3.5 shrink-0 text-accent" />
-                  <select
-                    aria-label="切换统计账号"
-                    value={activeAccountKey}
-                    onChange={(e) => handleAccountChange(e.target.value)}
-                    className="bg-transparent text-xs font-semibold text-text-primary outline-none min-w-0 truncate"
-                  >
-                    {sortedAccounts.map((acc) => (
-                      <option key={acc.key} value={acc.key} className="bg-bg-elevated text-text-primary">
-                        {formatFishingAccountOption(acc)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <SelectDropdown
+                  ariaLabel="切换统计账号"
+                  value={activeAccountKey}
+                  onChange={handleAccountChange}
+                  align="start"
+                  minMenuWidth={180}
+                  className="max-w-[180px] min-w-[128px]"
+                  triggerClassName="!h-8 !rounded-[8px] !border-border-strong !bg-bg-elevated !px-2 !text-xs !font-semibold !text-text-primary"
+                  triggerLeading={<User className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                  options={sortedAccounts.map((acc) => ({
+                    value: acc.key,
+                    label: formatFishingAccountOption(acc),
+                  }))}
+                />
               ) : (
                 activeAccount?.uid && (
                   <span className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-border bg-bg-elevated px-2 text-xs font-medium text-text-secondary tabular-nums truncate max-w-[150px]">

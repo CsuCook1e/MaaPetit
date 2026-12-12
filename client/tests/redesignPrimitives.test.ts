@@ -643,6 +643,27 @@ describe('syncAutoTruncateTitle', () => {
 });
 
 describe('SelectDropdown helpers', () => {
+  it('fits the menu inside a 120px viewport for both alignments', () => {
+    for (const align of ['start', 'end'] as const) {
+      const position = computeDropdownPosition({
+        triggerRect: { top: 50, bottom: 80, left: 80, right: 260, width: 180 },
+        viewportWidth: 120, viewportHeight: 300, minWidth: 200, align,
+      })!;
+      expect(position.width).toBe(104);
+      expect(position.left).toBe(8);
+      expect(position.left + position.width).toBeLessThanOrEqual(112);
+    }
+  });
+
+  it('does not announce identical label and selected text twice', () => {
+    const html = renderToStaticMarkup(createElement(SelectDropdown, {
+      value: '6', ariaLabel: '6 Rows', onChange: () => {},
+      options: [{ value: '6', label: '6 Rows' }],
+    }));
+    expect(html).toContain('aria-label="6 Rows"');
+    expect(html).not.toContain('6 Rows: 6 Rows');
+  });
+
   it('computes viewport-safe dropdown position respecting titlebar offset without artificial 120px overflow', () => {
     // Tight viewport where only 80px exists below and 40px above (below 32px titlebar)
     const tight = computeDropdownPosition({

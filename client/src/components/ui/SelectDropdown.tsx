@@ -67,7 +67,8 @@ export function computeDropdownPosition({
   const margin = 8;
   const offset = 4;
   const safeTop = Math.max(margin, viewportTopOffset + 4);
-  const targetWidth = Math.min(Math.max(triggerRect.width, minWidth), Math.max(120, viewportWidth - margin * 2));
+  const maxAllowedWidth = Math.max(0, viewportWidth - margin * 2);
+  const targetWidth = Math.min(Math.max(triggerRect.width, minWidth), maxAllowedWidth);
 
   let left = align === 'start' ? triggerRect.left : triggerRect.right - targetWidth;
   if (left < margin) {
@@ -485,7 +486,7 @@ export function SelectDropdown({
           maxHeight: position.maxHeight,
         }}
         className={clsx(
-          'mxu-overlay-surface fixed overflow-y-auto rounded-[10px] border border-border-strong bg-bg-elevated p-1 shadow-[var(--mp-shadow-popover)] outline-none animate-in fade-in zoom-in-95 duration-100',
+          'mxu-overlay-surface fixed overflow-y-auto rounded-[10px] border border-border-strong bg-bg-elevated p-1 shadow-[var(--mp-shadow-popover)] outline-none animate-in fade-in zoom-in-95 duration-100 motion-reduce:animate-none',
           portalZClass,
         )}
       >
@@ -552,7 +553,7 @@ export function SelectDropdown({
         ref={triggerRef}
         type="button"
         role="combobox"
-        aria-label={ariaLabel && triggerText ? `${ariaLabel}: ${triggerText}` : ariaLabel}
+        aria-label={ariaLabel && triggerText && ariaLabel !== triggerText ? `${ariaLabel}: ${triggerText}` : ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listboxId : undefined}

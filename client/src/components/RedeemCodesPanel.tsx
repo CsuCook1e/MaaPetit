@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
 import clsx from 'clsx';
+import { SelectDropdown } from './ui/SelectDropdown';
 import { toast } from 'sonner';
 import {
   AlertTriangle,
@@ -244,22 +245,23 @@ export function RedeemCodesPanel({
             <div className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-bg-primary px-2 py-1 text-xs">
               <User className="h-3.5 w-3.5 shrink-0 text-text-secondary" />
               {accounts.length > 1 ? (
-                <select
-                  aria-label={t('redeemCodes.accountSelectorLabel')}
+                <SelectDropdown
+                  ariaLabel={t('redeemCodes.accountSelectorLabel')}
                   value={activeKey}
-                  onChange={(e) => void selectAccount(e.target.value)}
-                  className="bg-transparent text-xs font-medium text-text-primary focus:outline-none max-w-[200px]"
-                >
-                  {accounts.map((acc) => (
-                    <option key={acc.key} value={acc.key} className="bg-bg-elevated text-text-primary">
-                      {formatRedeemAccountOption(
-                        acc,
-                        t('redeemCodes.defaultAccount'),
-                        t('redeemCodes.activeTag'),
-                      )}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => void selectAccount(val)}
+                  align="end"
+                  minMenuWidth={180}
+                  className="max-w-[200px] min-w-[120px]"
+                  triggerClassName="!h-6 !border-0 !bg-transparent !px-1 !py-0 !text-xs !font-medium !text-text-primary !shadow-none"
+                  options={accounts.map((acc) => ({
+                    value: acc.key,
+                    label: formatRedeemAccountOption(
+                      acc,
+                      t('redeemCodes.defaultAccount'),
+                      t('redeemCodes.activeTag'),
+                    ),
+                  }))}
+                />
               ) : (
                 <span className="text-xs font-medium text-text-primary">
                   {currentAccount

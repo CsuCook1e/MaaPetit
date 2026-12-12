@@ -13,6 +13,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useSaveWorkbenchProgress } from '@/hooks/useSaveWorkbenchProgress';
 import clsx from 'clsx';
+import { SelectDropdown } from './ui/SelectDropdown';
 import {
   AlertTriangle,
   ArrowRight,
@@ -1481,29 +1482,33 @@ export function FlowerWorkbenchModal({
                             </button>
                           );
                         })}
-                        <select
-                          value={customRows}
-                          onChange={(e) => handleResizeCustomGarden(Number(e.target.value), customCols)}
-                          className="rounded-lg border border-border bg-bg-secondary px-2 py-1 text-xs text-text-primary"
-                        >
-                          {CUSTOM_GARDEN_SIZE_OPTIONS.map((n) => (
-                            <option key={n} value={n}>
-                              {t('flowerWorkbench.rowsN', { n })}
-                            </option>
-                          ))}
-                        </select>
+                        <SelectDropdown
+                          ariaLabel={t('flowerWorkbench.rowsN', { n: customRows })}
+                          value={String(customRows)}
+                          onChange={(val) => handleResizeCustomGarden(Number(val), customCols)}
+                          align="start"
+                          minMenuWidth={104}
+                          className="min-w-[82px]"
+                          triggerClassName="!h-7 !rounded-lg !border-border !bg-bg-secondary !px-2 !py-0 !text-xs !text-text-primary"
+                          options={CUSTOM_GARDEN_SIZE_OPTIONS.map((n) => ({
+                            value: String(n),
+                            label: t('flowerWorkbench.rowsN', { n }),
+                          }))}
+                        />
                         <span className="text-text-secondary font-semibold">×</span>
-                        <select
-                          value={customCols}
-                          onChange={(e) => handleResizeCustomGarden(customRows, Number(e.target.value))}
-                          className="rounded-lg border border-border bg-bg-secondary px-2 py-1 text-xs text-text-primary"
-                        >
-                          {CUSTOM_GARDEN_SIZE_OPTIONS.map((n) => (
-                            <option key={n} value={n}>
-                              {t('flowerWorkbench.colsN', { n })}
-                            </option>
-                          ))}
-                        </select>
+                        <SelectDropdown
+                          ariaLabel={t('flowerWorkbench.colsN', { n: customCols })}
+                          value={String(customCols)}
+                          onChange={(val) => handleResizeCustomGarden(customRows, Number(val))}
+                          align="start"
+                          minMenuWidth={104}
+                          className="min-w-[82px]"
+                          triggerClassName="!h-7 !rounded-lg !border-border !bg-bg-secondary !px-2 !py-0 !text-xs !text-text-primary"
+                          options={CUSTOM_GARDEN_SIZE_OPTIONS.map((n) => ({
+                            value: String(n),
+                            label: t('flowerWorkbench.colsN', { n }),
+                          }))}
+                        />
                       </div>
 
                       {/* 边界模式 + 绘制工具 */}
@@ -2116,10 +2121,11 @@ export function FlowerWorkbenchModal({
                         {t('flowerWorkbench.targetRecipeTitle')}
                       </h3>
                     </div>
-                    <select
+                    <SelectDropdown
+                      ariaLabel={t('flowerWorkbench.targetRecipeTitle')}
                       value={simFamily}
-                      onChange={(e) => {
-                        const fam = e.target.value as FlowerFamilyId;
+                      onChange={(val) => {
+                        const fam = val as FlowerFamilyId;
                         setSimFamily(fam);
                         const firstRecipe = getFamilyRecipes(fam)[0];
                         if (firstRecipe) {
@@ -2130,14 +2136,15 @@ export function FlowerWorkbenchModal({
                         }
                         setManualCells(null);
                       }}
-                      className="rounded-lg border border-border bg-bg-secondary px-2.5 py-1 text-xs font-semibold text-text-primary"
-                    >
-                      {FLOWER_FAMILIES.map((f) => (
-                        <option key={f.id} value={f.id}>
-                          {getFamilyName(f.id)}
-                        </option>
-                      ))}
-                    </select>
+                      align="end"
+                      minMenuWidth={140}
+                      className="min-w-[116px]"
+                      triggerClassName="!h-7 !rounded-lg !border-border !bg-bg-secondary !px-2.5 !py-0 !text-xs !font-semibold !text-text-primary"
+                      options={FLOWER_FAMILIES.map((f) => ({
+                        value: f.id,
+                        label: getFamilyName(f.id),
+                      }))}
+                    />
                   </div>
 
                   {familySupportsMultiRecipe && (

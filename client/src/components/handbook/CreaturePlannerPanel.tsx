@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
+import { SelectDropdown } from '../ui/SelectDropdown';
 import { Check, Compass, Pin, Plus, Scale, Trash2, X } from 'lucide-react';
 import { handbookName, matchesHandbookQuery } from '@/utils/handbook';
 import {
@@ -251,74 +252,74 @@ export function CreaturePlannerPanel({
           />
         )}
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label={label('season')}
-            className={SELECT_CLASS}
+          <SelectDropdown
+            ariaLabel={label('season')}
             value={season}
-            onChange={(e) => setSeason(e.target.value)}
-          >
-            {SEASON_OPTIONS.map((value) => (
-              <option key={value} value={value}>
-                {value === 'any' ? `${label('season')}：${label(value)}` : label(value)}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label={label('time')}
-            className={SELECT_CLASS}
+            onChange={setSeason}
+            align="start"
+            minMenuWidth={132}
+            triggerClassName={SELECT_CLASS}
+            options={SEASON_OPTIONS.map((value) => ({
+              value,
+              label: value === 'any' ? `${label('season')}：${label(value)}` : label(value),
+            }))}
+          />
+          <SelectDropdown
+            ariaLabel={label('time')}
             value={time}
-            onChange={(e) => setTime(e.target.value)}
-          >
-            {TIME_OPTIONS.map((value) => (
-              <option key={value} value={value}>
-                {value === 'any' ? `${label('time')}：${label(value)}` : label(value)}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label={label('weather')}
-            className={SELECT_CLASS}
+            onChange={setTime}
+            align="start"
+            minMenuWidth={132}
+            triggerClassName={SELECT_CLASS}
+            options={TIME_OPTIONS.map((value) => ({
+              value,
+              label: value === 'any' ? `${label('time')}：${label(value)}` : label(value),
+            }))}
+          />
+          <SelectDropdown
+            ariaLabel={label('weather')}
             value={weather}
-            onChange={(e) => setWeather(e.target.value)}
-          >
-            {WEATHER_OPTIONS.map((value) => (
-              <option key={value} value={value}>
-                {value === 'any' ? `${label('weather')}：${label(value)}` : label(value)}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label={t('handbook.companionScope')}
-            className={SELECT_CLASS}
+            onChange={setWeather}
+            align="start"
+            minMenuWidth={132}
+            triggerClassName={SELECT_CLASS}
+            options={WEATHER_OPTIONS.map((value) => ({
+              value,
+              label: value === 'any' ? `${label('weather')}：${label(value)}` : label(value),
+            }))}
+          />
+          <SelectDropdown
+            ariaLabel={t('handbook.companionScope')}
             value={companionScope}
-            onChange={(e) => setCompanionScope(e.target.value as CompanionScope)}
-          >
-            {SCOPE_OPTIONS.map((value) => (
-              <option key={value} value={value}>
-                {t(value === 'same-habitat' ? 'handbook.scopeSameHabitat' : 'handbook.scopeAllKinds')}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label={t('handbook.planSort')}
-            className={SELECT_CLASS}
+            onChange={(val) => setCompanionScope(val as CompanionScope)}
+            align="start"
+            minMenuWidth={148}
+            triggerClassName={SELECT_CLASS}
+            options={SCOPE_OPTIONS.map((value) => ({
+              value,
+              label: t(value === 'same-habitat' ? 'handbook.scopeSameHabitat' : 'handbook.scopeAllKinds'),
+            }))}
+          />
+          <SelectDropdown
+            ariaLabel={t('handbook.planSort')}
             value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as PlanSortMode)}
-          >
-            {PLAN_SORT_OPTIONS.map((value) => (
-              <option key={value} value={value}>
-                {t(
-                  value === 'coverage'
-                    ? 'handbook.planSortCoverage'
-                    : value === 'missing'
-                      ? 'handbook.planSortMissing'
-                      : value === 'focused'
-                        ? 'handbook.planSortFocused'
-                        : 'handbook.planSortRare',
-                )}
-              </option>
-            ))}
-          </select>
+            onChange={(val) => setSortBy(val as PlanSortMode)}
+            align="start"
+            minMenuWidth={148}
+            triggerClassName={SELECT_CLASS}
+            options={PLAN_SORT_OPTIONS.map((value) => ({
+              value,
+              label: t(
+                value === 'coverage'
+                  ? 'handbook.planSortCoverage'
+                  : value === 'missing'
+                    ? 'handbook.planSortMissing'
+                    : value === 'focused'
+                      ? 'handbook.planSortFocused'
+                      : 'handbook.planSortRare',
+              ),
+            }))}
+          />
           <label className="ml-auto inline-flex cursor-pointer items-center gap-1.5 text-xs text-text-secondary">
             <input
               type="checkbox"

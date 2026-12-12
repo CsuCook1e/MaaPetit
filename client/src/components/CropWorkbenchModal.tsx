@@ -12,6 +12,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useSaveWorkbenchProgress } from '@/hooks/useSaveWorkbenchProgress';
 import clsx from 'clsx';
+import { SelectDropdown } from './ui/SelectDropdown';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -1107,19 +1108,21 @@ export function CropWorkbenchModal({
                     <span className="font-semibold text-text-primary">
                       {t('cropWorkbench.plantingLevelLabel')}
                     </span>
-                    <select
-                      value={plantingLevel}
-                      onChange={(e) =>
-                        setMeta((prev) => ({ ...prev, plantingLevel: Number(e.target.value) }))
+                    <SelectDropdown
+                      ariaLabel={t('cropWorkbench.plantingLevelLabel')}
+                      value={String(plantingLevel)}
+                      onChange={(val) =>
+                        setMeta((prev) => ({ ...prev, plantingLevel: Number(val) }))
                       }
-                      className="rounded-lg border border-border bg-bg-secondary px-2.5 py-1.5 text-xs font-semibold text-text-primary"
-                    >
-                      {PLANTING_LEVELS.map((lv) => (
-                        <option key={lv.level} value={lv.level}>
-                          Lv.{lv.level} ({t('cropWorkbench.maxBagsCap', { bags: lv.maxFertilizerBags })})
-                        </option>
-                      ))}
-                    </select>
+                      align="start"
+                      minMenuWidth={180}
+                      className="min-w-[152px]"
+                      triggerClassName="!h-8 !rounded-lg !border-border !bg-bg-secondary !px-2.5 !text-xs !font-semibold !text-text-primary"
+                      options={PLANTING_LEVELS.map((lv) => ({
+                        value: String(lv.level),
+                        label: `Lv.${lv.level} (${t('cropWorkbench.maxBagsCap', { bags: lv.maxFertilizerBags })})`,
+                      }))}
+                    />
                   </div>
 
                   <div className="flex items-center gap-1.5">
@@ -1148,23 +1151,25 @@ export function CropWorkbenchModal({
                   <span className="font-semibold text-text-secondary">
                     {t('cropWorkbench.targetTierLabel')}
                   </span>
-                  <select
-                    value={effectiveTargetBags}
-                    onChange={(e) => setTargetBags(Number(e.target.value))}
-                    className="rounded-lg border border-border bg-bg-secondary px-2.5 py-1.5 text-xs font-semibold text-text-primary tabular-nums"
-                  >
-                    {fertilizerTiers
+                  <SelectDropdown
+                    ariaLabel={t('cropWorkbench.targetTierLabel')}
+                    value={String(effectiveTargetBags)}
+                    onChange={(val) => setTargetBags(Number(val))}
+                    align="end"
+                    minMenuWidth={210}
+                    className="min-w-[180px]"
+                    triggerClassName="!h-8 !rounded-lg !border-border !bg-bg-secondary !px-2.5 !text-xs !font-semibold !text-text-primary tabular-nums"
+                    options={fertilizerTiers
                       .filter((tr) => tr.bags >= 10)
-                      .map((tr) => (
-                        <option key={tr.bags} value={tr.bags}>
-                          {t('cropWorkbench.tierOption', {
-                            bags: tr.bags,
-                            score: tr.scoreBar,
-                            time: formatDuration(tr.minutes, isZh),
-                          })}
-                        </option>
-                      ))}
-                  </select>
+                      .map((tr) => ({
+                        value: String(tr.bags),
+                        label: t('cropWorkbench.tierOption', {
+                          bags: tr.bags,
+                          score: tr.scoreBar,
+                          time: formatDuration(tr.minutes, isZh),
+                        }),
+                      }))}
+                  />
                 </div>
               </div>
 
