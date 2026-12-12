@@ -683,8 +683,19 @@
       "type": "select",
       "label": "$option.CoastalFishing_CastStrategy.label",
       "description": "$option.CoastalFishing_CastStrategy.description",
-      "default_case": "center_recheck",
+      "default_case": "flick_cast",
       "cases": [
+        {
+          "name": "flick_cast",
+          "label": "$option.CoastalFishing_CastStrategy.case.flick_cast",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "cast_strategy": "flick_cast"
+              }
+            }
+          }
+        },
         {
           "name": "center_recheck",
           "label": "$option.CoastalFishing_CastStrategy.case.center_recheck",
@@ -692,17 +703,6 @@
             "MaaPetit_CoastalFishing": {
               "custom_action_param": {
                 "cast_strategy": "center_recheck"
-              }
-            }
-          }
-        },
-        {
-          "name": "classic",
-          "label": "$option.CoastalFishing_CastStrategy.case.classic",
-          "pipeline_override": {
-            "MaaPetit_CoastalFishing": {
-              "custom_action_param": {
-                "cast_strategy": "classic"
               }
             }
           }

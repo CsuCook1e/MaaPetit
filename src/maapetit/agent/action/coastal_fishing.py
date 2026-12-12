@@ -3951,6 +3951,7 @@ class CoastalFishingAction(CustomAction):
                                         abort_check=lambda _frame, _ret: stop_ctrl.timed_stop(),
                                         verify_fish_before_release=cast_strategy.verify_fish_before_release,
                                         predictive_lead=cast_strategy.predictive_lead,
+                                        direct_first_move=cast_strategy.direct_first_move,
                                     )
                                     if aim_res.status == "stopped" or runtime.stopped:
                                         return False
