@@ -348,6 +348,21 @@ export function NotificationSection() {
             />
           </div>
         </div>
+        <div className="mp-set-row">
+          <div className="mp-set-row-left">
+            <div className={clsx('mp-set-row-label', !delivery.enable && '!text-text-muted')}>
+              <span>{t('notification.sendWhenStopped')}</span>
+            </div>
+          </div>
+          <div className="mp-set-row-right">
+            <SwitchButton
+              ariaLabel={t('notification.sendWhenStopped')}
+              value={delivery.sendWhenStopped}
+              onChange={(v) => setExternalNotificationDelivery({ sendWhenStopped: v })}
+              disabled={!delivery.enable}
+            />
+          </div>
+        </div>
       </div>
 
       {/* 报告详略与预览 */}

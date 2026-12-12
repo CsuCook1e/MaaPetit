@@ -239,3 +239,11 @@ describe('external notification config migration and normalization', () => {
     }
   });
 });
+
+it('keeps manual stop notifications off by default and persists opt-in', () => {
+  const settings = loadExternalNotificationSettings({});
+  expect(settings.delivery.sendWhenStopped).toBe(false);
+  settings.delivery.sendWhenStopped = true;
+  const externalNotification = serializeExternalNotificationSettings(settings);
+  expect(loadExternalNotificationSettings({ externalNotification }).delivery.sendWhenStopped).toBe(true);
+});

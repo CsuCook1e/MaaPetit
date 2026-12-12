@@ -297,18 +297,23 @@ function combineAvailability(a: NumericAggregate, b: NumericAggregate): DataAvai
   return 'partial';
 }
 
-/** 挑出与本轮重叠的已结束场次。 */
+type FishingScope = 'completed' | 'coastal_progress';
+
+/** 结束报告只取已结束场次。巡逻进度只取本次运行中的海岸钓鱼记录。 */
 export function collectFishingSessions(
   stats: FishingStatsResponse,
   runStartMs: number,
   runEndMs: number,
+  scope: FishingScope = 'completed',
 ): FishingSessionEntry[] {
   const sessions: FishingSessionEntry[] = [];
   // 账本只记录到秒，同秒结束的场次也可能属于本轮。
   const runStartSecMs = Math.floor(runStartMs / 1000) * 1000;
   for (const day of Object.values(stats.stats.days ?? {})) {
     for (const session of day.sessions ?? []) {
-      if (session.status === 'running') continue;
+      if (scope === 'coastal_progress') {
+        if (session.mode !== 'coastal' || session.status !== 'running') continue;
+      } else if (session.status === 'running') continue;
       const started = parseTime(session.started_at);
       if (started === null) continue;
       const ended =
@@ -567,13 +572,17 @@ function isProvenNoFishingActivity(aggregate: FishingAggregate): boolean {
 export async function loadFishingAggregate(
   runStartMs: number,
   runEndMs: number,
+  scope: FishingScope = 'completed',
 ): Promise<FishingAggregate | null> {
   try {
-    const first = await invoke<FishingStatsResponse>('get_fishing_stats', {
-      accountKey: useAccountStateStore.getState().data?.account_key ?? null,
-    });
-    let sessions = collectFishingSessions(first, runStartMs, runEndMs);
-    if (sessions.length === 0) {
+    const accountKey = useAccountStateStore.getState().data?.account_key ?? null;
+    // Without a key the backend selects the first ledger, which may belong to another account.
+    if (scope === 'coastal_progress' && !accountKey) return null;
+    const first = await invoke<FishingStatsResponse>('get_fishing_stats', { accountKey });
+    if (scope === 'coastal_progress' && (first.selected_key !== accountKey ||
+        useAccountStateStore.getState().data?.account_key !== accountKey)) return null;
+    let sessions = collectFishingSessions(first, runStartMs, runEndMs, scope);
+    if (scope === 'completed' && sessions.length === 0) {
       // 优先查最近有记录的账号，最后检查没有更新时间的旧账本。
       const accounts = first.accounts
         .filter(({ key }) => key !== first.selected_key)

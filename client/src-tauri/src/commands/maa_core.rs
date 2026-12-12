@@ -2351,6 +2351,13 @@ fn record_stop_request(instance_id: &str) {
     }
 }
 
+/// 新一轮在实例锁内启动，丢弃上一轮因快速重启而尚未消费的停止标记。
+pub(super) fn clear_previous_stop_request(instance_id: &str) {
+    if let Ok(mut map) = stop_requests().lock() {
+        map.remove(instance_id);
+    }
+}
+
 /// 取走一次停止请求标记：返回 true 表示本轮由用户主动停止。
 #[tauri::command]
 pub fn maa_take_stop_request(instance_id: String) -> bool {
@@ -2409,7 +2416,7 @@ pub fn stop_task_impl(state: &MaaState, instance_id: &str) -> Result<(), String>
     // 遥测：用户取消，以 cancelled 结束当前运行的 Transaction（幂等，仅首次生效）
     super::telemetry::on_run_cancelled(instance_id);
 
-    // 记录取消意图：Web 端与桌面端都从这里读取，保证「手动停止不通知」跨端一致
+    // 记录取消意图：Web 端与桌面端都从这里读取，统一判断手动停止通知条件
     record_stop_request(instance_id);
 
     tasker.post_stop().map_err(|e| e.to_string())?;
@@ -2909,6 +2916,16 @@ mod linux_controller_tests {
 #[cfg(test)]
 mod stop_request_tests {
     use super::*;
+
+    #[test]
+    fn restarting_drops_only_the_previous_stop() {
+        let id = "unit-test-restart";
+        record_stop_request(id);
+        clear_previous_stop_request(id);
+        assert!(!maa_take_stop_request(id.to_string()));
+        record_stop_request(id);
+        assert!(maa_take_stop_request(id.to_string()));
+    }
 
     #[test]
     fn stop_request_is_single_use() {

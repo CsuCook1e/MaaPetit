@@ -1079,6 +1079,7 @@ pub async fn start_tasks_impl(
         instance.start_generation = instance.start_generation.wrapping_add(1);
         let start_generation = instance.start_generation;
         if reset_state {
+            super::maa_core::clear_previous_stop_request(&instance_id);
             stale_clients = std::mem::take(&mut instance.agent_clients);
             stale_children = std::mem::take(&mut instance.agent_children);
         }

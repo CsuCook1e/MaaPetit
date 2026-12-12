@@ -631,3 +631,106 @@ describe('通知正文的自定义字段与失败原因', () => {
     expect(content).not.toContain('raw error');
   });
 });
+
+describe('自定义通知', () => {
+  it.each(['desktop', 'web'])('手动停止独立发送，无需终态回调 (%s)', async (source) => {
+    setNotification({ sendWhenStopped: true, sendWhenComplete: false, sendWhenError: false });
+    startNotifier();
+    startInstances();
+    if (source === 'desktop') h.manualStop = true;
+    else h.stopRequests.add(INSTANCE_ID);
+    stopInstances();
+    await flush();
+    expect(h.dispatch).toHaveBeenCalledTimes(1);
+    expect(firstReport().title).toContain('任务已手动停止');
+  });
+
+  it.each([true, false])('读取渔获时重启，丢弃旧轮结算（手动停止 %s）', async (manual) => {
+    setNotification({ sendWhenStopped: true });
+    startNotifier();
+    startInstances();
+    mapTasks({ 101: FIRST_TASK_SELECTED_ID });
+    fire(SUCCEEDED, 101);
+    h.manualStop = manual;
+    let finish!: () => void;
+    h.fishingSummary.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(null);
+    }));
+    stopInstances();
+    await flush();
+    expect(h.fishingSummary).toHaveBeenCalledTimes(1);
+    startInstances();
+    finish();
+    await flush();
+    expect(h.dispatch).not.toHaveBeenCalled();
+    mapTasks({ 102: FIRST_TASK_SELECTED_ID });
+    fire(SUCCEEDED, 102);
+    stopInstances();
+    await flush();
+    expect(h.dispatch).toHaveBeenCalledTimes(1);
+    expect(firstReport().title).toContain('运行结束');
+  });
+
+  function startFishing(minutes: string, enabled = true, taskName = 'fishing_coastal') {
+    setNotification();
+    startNotifier();
+    startInstances([buildInstance({ selectedTasks: [buildSelectedTask(FIRST_TASK_SELECTED_ID, {
+      taskName,
+      optionValues: {
+        CoastalFishing_IntervalNotify: { type: 'switch', value: enabled },
+        CoastalFishing_IntervalMinutes: { type: 'input', values: { minutes } },
+      },
+    })] })]);
+  }
+
+  function status(value: 'running' | 'pending' | 'succeeded') {
+    useAppStore.setState({ instanceTaskRunStatus: { [INSTANCE_ID]: { [FIRST_TASK_SELECTED_ID]: value } } });
+  }
+
+  it('读取渔获期间不重复请求，任务结束后丢弃迟到的进度', async () => {
+    vi.useFakeTimers();
+    startFishing('1');
+    let finish!: () => void;
+    h.fishingSummary.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(null);
+    }));
+    status('running');
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(h.fishingSummary).toHaveBeenCalledTimes(1);
+    expect(h.fishingSummary).toHaveBeenCalledWith(expect.any(Number), expect.any(Number), 'coastal_progress');
+    status('succeeded');
+    finish();
+    await flushFake();
+    expect(h.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('仅在海岸巡逻实际运行期间计时，切换任务后立即停止', async () => {
+    vi.useFakeTimers();
+    startFishing('2');
+    status('pending');
+    await vi.advanceTimersByTimeAsync(180_000);
+    status('running');
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(h.dispatch).not.toHaveBeenCalled();
+    status('running');
+    await vi.advanceTimersByTimeAsync(120_001);
+    expect(h.dispatch).toHaveBeenCalledTimes(2);
+    expect(firstReport().title).toContain('海岸巡逻钓鱼中');
+    status('succeeded');
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(h.dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['1', false, 'fishing_coastal'],
+    ['0', true, 'fishing_coastal'],
+    ['1.5', true, 'fishing_coastal'],
+    ['1', true, 'fishing'],
+  ] as const)('关闭、非法间隔或非巡逻任务不发送 %s %s %s', async (minutes, enabled, name) => {
+    vi.useFakeTimers();
+    startFishing(minutes, enabled, name);
+    status('running');
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(h.dispatch).not.toHaveBeenCalled();
+  });
+});

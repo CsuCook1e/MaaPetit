@@ -435,6 +435,37 @@
         }
       }
     },
+    "CoastalFishing_IntervalNotify": {
+      "type": "switch",
+      "label": "$option.CoastalFishing_IntervalNotify.label",
+      "description": "$option.CoastalFishing_IntervalNotify.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "option": ["CoastalFishing_IntervalMinutes"]
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off"
+        }
+      ]
+    },
+    "CoastalFishing_IntervalMinutes": {
+      "type": "input",
+      "label": "$option.CoastalFishing_IntervalMinutes.label",
+      "inputs": [
+        {
+          "name": "minutes",
+          "label": "$option.CoastalFishing_IntervalMinutes.label",
+          "default": "30",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]{0,3}$",
+          "pattern_msg": "$option.CoastalFishing_IntervalMinutes.error"
+        }
+      ]
+    },
     "CoastalFishing_NoCatchStop": {
       "type": "input",
       "label": "$option.CoastalFishing_NoCatchStop.label",
@@ -1131,6 +1162,7 @@
         "CoastalFishing_MaxCatches",
         "CoastalFishing_CustomStop",
         "CoastalFishing_NoCatchStop",
+        "CoastalFishing_IntervalNotify",
         "CoastalFishing_TargetQuality",
         "CoastalFishing_CastStrategy",
         "CoastalFishing_PierBypassMode",

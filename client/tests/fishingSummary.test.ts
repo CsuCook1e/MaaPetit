@@ -8,6 +8,7 @@ import {
   buildFishingSummary,
   collectFishingSessions,
   formatFishingSummary,
+  loadFishingAggregate,
 } from '@/utils/fishingSummary';
 import type { FishingSessionEntry, FishingStatsResponse } from '@/components/FishingReportPanel';
 
@@ -115,6 +116,30 @@ beforeEach(() => {
 });
 
 describe('collectFishingSessions', () => {
+  it('账号未知时不自动选择其他账号的巡逻记录', async () => {
+    mockGetState.mockReturnValue({ data: null } as never);
+    expect(await loadFishingAggregate(RUN_START, RUN_END, 'coastal_progress')).toBeNull();
+    expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it('巡逻进度只汇总当前账号运行中的海岸场次，不回查其他账号', async () => {
+    const live = rawSession({ mode: 'coastal', status: 'running', ended_at: null, catches: 7 });
+    const stats = makeStats([
+      live,
+      rawSession({ mode: 'coastal', status: 'completed' }),
+      rawSession({ mode: 'spot', status: 'running' }),
+      rawSession({ ...live, started_at: '2025-12-31T10:00:00+08:00', updated_at: '2025-12-31T11:00:00+08:00' }),
+    ]);
+    mockInvoke.mockResolvedValueOnce(stats);
+    const result = await loadFishingAggregate(RUN_START, RUN_END, 'coastal_progress');
+    expect(result?.catches.total).toBe(7);
+    mockInvoke.mockResolvedValueOnce(makeStats([], {
+      accounts: [...stats.accounts, { ...stats.accounts[0], key: 'other' }],
+    }));
+    expect(await loadFishingAggregate(RUN_START, RUN_END, 'coastal_progress')).toBeNull();
+    expect(mockInvoke).toHaveBeenCalledTimes(2);
+  });
+
   it('挑出与运行窗口重叠的已结束场次，忽略运行中与窗口外的场次', () => {
     const before = rawSession({
       id: 'before',
