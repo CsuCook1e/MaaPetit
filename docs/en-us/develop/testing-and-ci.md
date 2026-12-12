@@ -18,7 +18,7 @@ uv run --frozen python scripts/release.py check
 - `client/package.json`, `client/src-tauri/tauri.conf.json`, and `client/src-tauri/Cargo.toml` share the exact same client version string.
 - Every OCR file in `build/resource-models.lock.json` (`det.onnx`, `rec.onnx`, `keys.txt`) matches its pinned byte size and SHA-256 hash.
 - Every fragment in `interface.json` `import` and every locale dictionary in `interface.json` `languages` exists on disk.
-- Every changelog fragment in `changelog.d/` matches `<short-slug>.<feat|opt|fix|docs>.md` and contains valid single-level `- ` bullet entries.
+- Every changelog fragment in `changelog.d/` matches `<short-slug>.<feat|opt|fix|refactor|docs>.md` and contains valid single-level `- ` bullet entries.
 - Every tracked `.json` file (excluding JSONC `tsconfig*.json`) parses cleanly, every `.py` file passes `compile()`, and no tracked source file reaches GitHub's `100 MiB` limit.
 
 ### 2. Python Unit Test Suite (`pytest`)

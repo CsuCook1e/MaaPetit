@@ -31,6 +31,9 @@ class ChangelogFragmentParsingTests(unittest.TestCase):
             (frag_dir / "c-opt.opt.md").write_text(
                 "- (性能) 优化启动速度。 @dave\n", encoding="utf-8"
             )
+            (frag_dir / "e-refactor.refactor.md").write_text(
+                "- (钓鱼架构) 梳理内部状态流转结构。 @frank\n", encoding="utf-8"
+            )
             (frag_dir / "d-docs.docs.md").write_text(
                 "- (文档) 补充使用说明。 @erin\n", encoding="utf-8"
             )
@@ -39,7 +42,14 @@ class ChangelogFragmentParsingTests(unittest.TestCase):
 
             self.assertEqual(
                 [p.name for p in paths],
-                ["a-fix.fix.md", "b-fix.fix.md", "c-opt.opt.md", "d-docs.docs.md", "z-feat.feat.md"],
+                [
+                    "a-fix.fix.md",
+                    "b-fix.fix.md",
+                    "c-opt.opt.md",
+                    "d-docs.docs.md",
+                    "e-refactor.refactor.md",
+                    "z-feat.feat.md",
+                ],
             )
             expected = (
                 "### ✨ 新功能\n\n"
@@ -49,6 +59,8 @@ class ChangelogFragmentParsingTests(unittest.TestCase):
                 "### 🐛 Bug 修复\n\n"
                 "- (钓鱼) 修复第一项问题。 @alice\n"
                 "- (钓鱼) 修复第二项问题。 @bob\n\n"
+                "### ♻️ 重构\n\n"
+                "- (钓鱼架构) 梳理内部状态流转结构。 @frank\n\n"
                 "### 📚 文档\n\n"
                 "- (文档) 补充使用说明。 @erin\n\n"
             )

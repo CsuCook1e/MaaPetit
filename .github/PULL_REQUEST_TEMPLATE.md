@@ -1,6 +1,6 @@
 ## Summary
 
-<!-- 简述本次 PR 解决的问题、核心改动及设计取舍；面向用户的变更请在 changelog.d/ 添加独立碎片文件（见 changelog.d/README.md）。/ Briefly describe the problem, key changes, and trade-offs. Add a fragment under changelog.d/ for user-facing changes. -->
+<!-- 简述本次 PR 解决的问题、核心改动及设计取舍；面向用户的变更或需署名的内部重构请在 changelog.d/ 添加独立碎片文件（见 changelog.d/README.md）。/ Briefly describe the problem, key changes, and trade-offs. Add a fragment under changelog.d/ for user-facing changes or internal refactors. -->
 
 Related issue: <!-- e.g. Closes #123, or remove if none -->
 

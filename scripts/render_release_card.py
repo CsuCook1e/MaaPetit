@@ -29,6 +29,7 @@ CATEGORY_SPECS = (
     ("feature", "新功能", ("新功能", "新增", "feat", "feature", "✨"), (15, 148, 118), (232, 248, 243)),
     ("improve", "优化", ("优化", "改进", "提升", "perf", "improve", "🚀"), (37, 123, 227), (234, 243, 255)),
     ("fix", "Bug 修复", ("修复", "bug", "fix", "🐛"), (217, 102, 62), (255, 240, 234)),
+    ("refactor", "重构", ("重构", "refactor", "♻️", "♻"), (14, 116, 144), (230, 247, 250)),
     ("docs", "文档", ("文档", "doc", "📚"), (99, 102, 241), (238, 240, 255)),
     ("other", "其他变更", (), (71, 85, 105), (241, 245, 249)),
 )
@@ -357,6 +358,13 @@ def _draw_category_icon(draw, kind: str, cx: int, cy: int, color: tuple[int, int
     elif kind == "fix":
         # Crisp shield / checkmark
         draw.line([(cx - 7, cy + 1), (cx - 2, cy + 6), (cx + 7, cy - 5)], fill=color, width=3, joint="curve")
+    elif kind == "refactor":
+        # Twin curved cycle arcs
+        bbox = [cx - 7, cy - 7, cx + 7, cy + 7]
+        draw.arc(bbox, start=205, end=345, fill=color, width=2)
+        draw.polygon([(cx + 7, cy - 2), (cx + 3, cy - 5), (cx + 7, cy - 6)], fill=color)
+        draw.arc(bbox, start=25, end=165, fill=color, width=2)
+        draw.polygon([(cx - 7, cy + 2), (cx - 3, cy + 5), (cx - 7, cy + 6)], fill=color)
     else:
         # Rounded dot / document bar
         draw.rounded_rectangle([cx - 6, cy - 7, cx + 6, cy + 7], radius=2, outline=color, width=2)
