@@ -35,6 +35,7 @@ import {
   getInputMinFilled,
   normalizeInputFieldValue,
 } from '@/utils/inputOptionValidation';
+import { screenshotDirectories } from '@/utils/screenshotFolder';
 import { stripInlineRichText } from '@/utils/richText';
 import { SwitchButton, TextInput, FileInput, TimeInput, HotkeyInput } from './FormControls';
 import { GameKeyInput } from './GameKeyInput';
@@ -296,6 +297,7 @@ function OptionDescription({
 /** 输入字段组件，支持验证 */
 function InputField({
   input,
+  defaultDirectory,
   value,
   onChange,
   langKey,
@@ -309,6 +311,7 @@ function InputField({
   t,
 }: {
   input: InputItem;
+  defaultDirectory?: string;
   value: string;
   onChange: (val: string) => void;
   langKey: string;
@@ -385,6 +388,7 @@ function InputField({
         ) : input.input_type === 'file' || input.input_type === 'directory' ? (
           <FileInput
             directory={input.input_type === 'directory'}
+            defaultDirectory={defaultDirectory}
             value={value}
             onChange={onChange}
             placeholder={inputPlaceholder}
@@ -846,6 +850,7 @@ export function OptionEditor({
             <InputField
               key={input.name}
               input={input}
+              defaultDirectory={screenshotDirectories.get(optionKey)}
               labelContent={inline ? labelContent : undefined}
               value={inputValue}
               isHotkey={isHotkey}
