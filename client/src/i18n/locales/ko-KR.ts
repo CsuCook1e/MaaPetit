@@ -1209,6 +1209,12 @@ export default {
   },
 
   webserver: {
+    running: '실행 중',
+    notListening: '수신 대기 안 함',
+    addressHint: '접속할 기기와 같은 네트워크의 주소를 선택하세요. 선택은 복사 및 열기에만 적용됩니다.',
+    copy: '복사',
+    copied: '복사됨',
+    open: '열기',
     title: 'Web 서버',
     enabled: 'Web 서버 활성화',
     enabledHint: '비활성화하면 내장 Web 서버가 시작되지 않습니다 (재시작 필요)',

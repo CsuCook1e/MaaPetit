@@ -1216,6 +1216,12 @@ export default {
   },
 
   webserver: {
+    running: 'Running',
+    notListening: 'Not listening',
+    addressHint: 'Choose an address on the same network as your device. This only affects Copy and Open.',
+    copy: 'Copy',
+    copied: 'Copied',
+    open: 'Open',
     title: 'Web Server',
     enabled: 'Enable Web Server',
     enabledHint: 'When disabled, the built-in web server will not start (restart required)',

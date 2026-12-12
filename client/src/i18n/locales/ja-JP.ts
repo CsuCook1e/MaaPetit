@@ -1217,6 +1217,12 @@ export default {
   },
 
   webserver: {
+    running: '実行中',
+    notListening: '待受停止中',
+    addressHint: '接続する端末と同じネットワークのアドレスを選択してください。選択はコピーと開く操作にのみ反映されます。',
+    copy: 'コピー',
+    copied: 'コピー済み',
+    open: '開く',
     title: 'Web サーバー',
     enabled: 'Web サーバーを有効化',
     enabledHint: '無効にすると内蔵 Web サーバーは起動しません（再起動後に反映）',

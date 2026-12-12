@@ -1192,6 +1192,12 @@ export default {
   },
 
   webserver: {
+    running: '執行中',
+    notListening: '未監聽',
+    addressHint: '有多個位址時，請選擇與存取裝置位於同一網路的位址。選擇只影響複製和開啟。',
+    copy: '複製',
+    copied: '已複製',
+    open: '開啟',
     address: 'Web 服務地址',
     title: 'Web 服務',
     enabled: '啟用 Web 服務',

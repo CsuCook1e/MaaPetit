@@ -1191,6 +1191,12 @@ export default {
   },
 
   webserver: {
+    running: '运行中',
+    notListening: '未监听',
+    addressHint: '多地址时可选择与访问设备处于同一网络的地址。选择只影响复制和打开。',
+    copy: '复制',
+    copied: '已复制',
+    open: '打开',
     address: 'Web 服务地址',
     title: 'Web 服务',
     enabled: '启用 Web 服务',

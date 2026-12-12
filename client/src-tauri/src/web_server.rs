@@ -4,7 +4,7 @@
 //! 与 Tauri invoke IPC 并列，实现同一套后端状态的双通道访问。
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -49,8 +49,8 @@ const MAX_PORT_ATTEMPTS: u16 = 10;
 /// 全局存储 Web 服务器是否已启用（由配置控制，默认关闭以缩小本地攻击面）
 static WEB_SERVER_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// 全局存储 Web 服务器实际监听端口（供前端查询）
-static ACTUAL_PORT: AtomicU16 = AtomicU16::new(0);
+/// 绑定成功后同时发布实际端口和监听范围，避免混用待重启的配置。
+static LISTENER: Mutex<Option<(u16, bool)>> = Mutex::new(None);
 
 /// 获取 Web 服务器是否已启用
 pub fn is_web_server_enabled() -> bool {
@@ -64,7 +64,7 @@ pub fn set_web_server_enabled(value: bool) {
 
 /// 获取 Web 服务器实际监听端口（0 表示尚未启动或启动失败）
 pub fn get_actual_port() -> u16 {
-    ACTUAL_PORT.load(Ordering::Relaxed)
+    LISTENER.lock().unwrap().map_or(0, |(port, _)| port)
 }
 
 /// Web 服务器生命周期控制：支持在应用退出或重启前同步触发停服并等待监听套接字关闭，
@@ -124,7 +124,7 @@ impl ServerLifecycle {
                 break;
             }
         }
-        ACTUAL_PORT.store(0, Ordering::Relaxed);
+        *LISTENER.lock().unwrap() = None;
     }
 }
 
@@ -134,7 +134,7 @@ struct ServerRunningGuard<'a> {
 
 impl Drop for ServerRunningGuard<'_> {
     fn drop(&mut self) {
-        ACTUAL_PORT.store(0, Ordering::Relaxed);
+        *LISTENER.lock().unwrap() = None;
         let mut guard = self
             .lifecycle
             .state
@@ -194,15 +194,207 @@ fn disable_socket_inheritance(listener: &std::net::TcpListener) -> std::io::Resu
 /// 探测本机局域网 IP（UDP 连接不发送数据，仅通过路由表推导本地地址）
 static LOCAL_LAN_IP: OnceLock<Option<String>> = OnceLock::new();
 
-fn detect_local_ip() -> Option<String> {
+fn detect_local_ip() -> Option<Ipv4Addr> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("223.5.5.5:80").ok()?;
-    let addr = socket.local_addr().ok()?;
-    Some(addr.ip().to_string())
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
 }
 
-pub fn get_local_ip() -> Option<&'static str> {
-    LOCAL_LAN_IP.get_or_init(detect_local_ip).as_deref()
+// 仅供 Origin 校验使用，设置页单独查询当前网卡。
+fn get_local_ip() -> Option<&'static str> {
+    LOCAL_LAN_IP
+        .get_or_init(|| detect_local_ip().map(|ip| ip.to_string()))
+        .as_deref()
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebServerInfo {
+    running: bool,
+    port: Option<u16>,
+    allow_lan_access: bool,
+    lan_addresses: Vec<LanAddress>,
+}
+
+#[derive(serde::Serialize)]
+struct LanAddress {
+    ip: Ipv4Addr,
+    name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AddressTier {
+    EthernetOrWifi,
+    UnknownPrivate,
+    VirtualPrivate,
+    Other,
+    LinkLocalOrTest,
+}
+
+impl LanAddress {
+    fn tier(&self) -> AddressTier {
+        let ip = self.ip;
+        if !ip.is_private() {
+            return if ip.is_link_local()
+                || ip.is_documentation()
+                || matches!(ip.octets(), [198, 18 | 19, ..])
+            {
+                AddressTier::LinkLocalOrTest
+            } else {
+                AddressTier::Other
+            };
+        }
+
+        // sysinfo 只提供接口名，名称仅用于推荐，不据此排除任何网卡。
+        let name = self.name.trim().to_ascii_lowercase();
+        if [
+            "vethernet", "veth", "hyper-v", "wsl", "vmware", "vmnet", "vbox",
+            "virtualbox", "docker", "br-", "virbr", "tun", "tap", "wireguard",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+            || name.contains("virtual")
+        {
+            return AddressTier::VirtualPrivate;
+        }
+        if [
+            "ethernet", "以太网", "乙太網路", "wi-fi", "wifi", "wlan", "无线局域网",
+            "eth", "enp", "eno", "ens", "enx", "wlp", "wlx",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        {
+            return AddressTier::EthernetOrWifi;
+        }
+        AddressTier::UnknownPrivate
+    }
+}
+
+fn rank_addresses(mut addresses: Vec<LanAddress>, route: Option<Ipv4Addr>) -> Vec<LanAddress> {
+    // Windows 上 sysinfo 会跳过无硬件地址的网卡，补回可确认的出口地址。
+    if let Some(ip) = route.filter(|ip| !addresses.iter().any(|a| a.ip == *ip)) {
+        addresses.push(LanAddress {
+            ip,
+            name: String::new(),
+        });
+    }
+    addresses.retain(|a| !a.ip.is_loopback() && (1..224).contains(&a.ip.octets()[0]));
+    // 出口可能是 TUN。仅在同一优先级内优先选出口地址。
+    addresses.sort_by_cached_key(|a| (a.tier(), Some(a.ip) != route, a.ip, a.name.clone()));
+    // 同一 IP 出现在不同优先级时可能不相邻，只保留排名最高的接口。
+    let mut seen = std::collections::HashSet::new();
+    addresses.retain(|a| seen.insert(a.ip));
+    addresses
+}
+
+pub fn web_server_info() -> WebServerInfo {
+    let listener = *LISTENER.lock().unwrap();
+    let allow_lan_access = listener.is_some_and(|(_, lan)| lan);
+    let mut addresses = Vec::new();
+    if allow_lan_access {
+        for (name, interface) in &sysinfo::Networks::new_with_refreshed_list() {
+            for network in interface.ip_networks() {
+                if let IpAddr::V4(ip) = network.addr {
+                    addresses.push(LanAddress {
+                        ip,
+                        name: name.clone(),
+                    });
+                }
+            }
+        }
+        addresses = rank_addresses(addresses, detect_local_ip());
+    }
+    WebServerInfo {
+        running: listener.is_some(),
+        port: listener.map(|(port, _)| port),
+        allow_lan_access,
+        lan_addresses: addresses,
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    fn address(name: &str, ip: &str) -> LanAddress {
+        LanAddress {
+            name: name.to_owned(),
+            ip: ip.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn ethernet_precedes_vethernet_even_when_the_virtual_adapter_is_the_route() {
+        for route in [None, Some(Ipv4Addr::new(172, 20, 0, 1))] {
+            let ranked = rank_addresses(
+                vec![
+                    address("vEthernet (WSL)", "172.20.0.1"),
+                    address("以太网", "192.168.1.5"),
+                    address("Office", "10.0.0.1"),
+                ],
+                route,
+            );
+            let names: Vec<_> = ranked.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(names, ["以太网", "Office", "vEthernet (WSL)"]);
+        }
+    }
+
+    #[test]
+    fn physical_adapters_use_route_before_ip_and_keep_the_best_duplicate() {
+        let ranked = rank_addresses(
+            vec![
+                address("docker0", "172.18.0.5"),
+                address("enp3s0", "10.0.0.2"),
+                address("Wi-Fi", "172.18.0.5"),
+                address("VMware Network Adapter VMnet8", "192.168.0.1"),
+            ],
+            Some(Ipv4Addr::new(172, 18, 0, 5)),
+        );
+        let names: Vec<_> = ranked.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Wi-Fi", "enp3s0", "VMware Network Adapter VMnet8"]);
+    }
+
+    #[test]
+    fn recovers_missing_route_but_never_offers_loopback() {
+        let ip = Ipv4Addr::new(192, 168, 1, 2);
+        assert_eq!(rank_addresses(vec![], Some(ip))[0].ip, ip);
+        assert!(rank_addresses(vec![], Some(Ipv4Addr::LOCALHOST)).is_empty());
+        assert!(rank_addresses(vec![], None).is_empty());
+    }
+
+    #[test]
+    fn prefers_private_route_and_keeps_alternatives_in_stable_order() {
+        let ips = [
+            "198.18.0.1",
+            "10.0.0.2",
+            "192.168.0.5",
+            "10.0.0.2",
+            "127.0.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "100.64.0.2",
+        ];
+        for route in ["192.168.0.5", "198.18.0.1"] {
+            let candidates = ips
+                .iter()
+                .map(|ip| LanAddress {
+                    ip: ip.parse().unwrap(),
+                    name: ip.to_string(),
+                })
+                .collect();
+            let ranked = rank_addresses(candidates, route.parse().ok());
+            let names: Vec<_> = ranked.iter().map(|a| a.name.as_str()).collect();
+            let mut expected = ["10.0.0.2", "192.168.0.5", "100.64.0.2", "198.18.0.1"];
+            if route == "192.168.0.5" {
+                expected.swap(0, 1);
+            }
+            assert_eq!(names, expected);
+        }
+    }
 }
 
 /// 编译时嵌入的前端构建产物（../dist 目录）
@@ -667,7 +859,7 @@ pub async fn start_web_server(
         return;
     };
 
-    ACTUAL_PORT.store(actual_port, Ordering::Relaxed);
+    *LISTENER.lock().unwrap() = Some((actual_port, allow_lan_access));
     if actual_port != port {
         log::info!(
             "Web server listening on http://{}:{} (fallback from default port {})",
