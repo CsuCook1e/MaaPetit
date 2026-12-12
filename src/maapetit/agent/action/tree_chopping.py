@@ -2454,6 +2454,17 @@ class TreeChoppingAction(CustomAction):
         chop_hits = max(1, int(params.get("chop_hits", DEFAULT_CHOP_HITS)))
         chop_interval_s = _parse_chop_interval_s(params.get("chop_interval_s"))
         chop_hold_s = _parse_chop_hold_s(params.get("chop_hold_s"))
+        line_kwargs: dict[str, Any] = {}
+        if route_style == ROUTE_STYLE_LINE:
+            from maapetit.agent.tree_chopping_line import parse_sun_hours
+
+            sunrise, sunset, sun_ok = parse_sun_hours(params.get("sunrise"), params.get("sunset"))
+            if not sun_ok:
+                runtime.log(
+                    f"游戏日照设置无效（日出 {params.get('sunrise')!s}，日落 {params.get('sunset')!s}；"
+                    "日落要晚于日出，白昼和夜晚都至少 6 小时），按游戏默认日出 07:00、日落 16:00 识别。"
+                )
+            line_kwargs = {"sunrise_h": sunrise, "sunset_h": sunset}
         pickup_hold_s = max(0.20, float(params.get("pickup_hold_s", DEFAULT_PICKUP_HOLD_S)))
         walk_step_s = max(0.08, float(params.get("walk_step_s", DEFAULT_WALK_STEP_S)))
         auto_eat = bool(params.get("auto_eat", True))
@@ -2486,5 +2497,6 @@ class TreeChoppingAction(CustomAction):
             max_grid_steps=max_grid_steps,
             dialogue_detector=dialogue_detector,
             reconnect_guard=reconnect_guard,
+            **line_kwargs,
         )
         return result.succeeded

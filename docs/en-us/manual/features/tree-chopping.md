@@ -3,7 +3,7 @@
 Walks forward along a soil road printed with a white line, chops the trees on both sides one by one and picks up the logs, then stops at the end of the line. The line is read the same way by day and at night, with no color settings. Lay out the road and trees as described below and the task will run cleanly.
 
 > [!IMPORTANT]
-> Each row reads, from left to right: **shrub → tree → chopping spot → white-line road → chopping spot → tree → shrub** (one side only is fine too). The road is one tile wide and unbroken; chopping spots sit against the road; trees sit against the chopping spots; three shrubs go behind each tree.
+> Each row reads, from left to right: **shrub → tree → chopping spot → white-line road → chopping spot → tree → shrub** (one side only is fine too). The road is one tile wide and unbroken; chopping spots sit against the road; trees sit against the chopping spots; three shrubs go behind each tree (or dig a water channel there instead).
 
 ## Legend
 
@@ -25,7 +25,7 @@ One row with a tree on each side (top-down). The trunk is exactly 1 tile from th
 | **White-line road** | Build → Road "Tilled Soil Road", plus Build → Print "Green Field" | Pave the tilled soil road first, then print Green Field on every road tile so the line runs unbroken down the middle. The white line is required, since the task follows it. |
 | **Chopping spot** | Build → Road "Raw Dirt Road" | One tile per tree to chop, placed between the road and the trunk. |
 | **Tree** | The tree to chop | Planted on the outer side of the chopping spot, right against it. |
-| **Shrub** | Shrub | Three tiles behind each tree to keep logs from rolling away (recommended, see below). |
+| **Shrub** | Shrub, or a dug water channel | Three tiles behind each tree to keep logs from rolling away (recommended, see below). Digging those three tiles into a water channel works too. |
 | **On the character** | Axe, portable food | The axe is equipped through the `Tab` tool wheel automatically; keep food in the quick bar so it is eaten when stamina runs out. |
 
 ## Full Example
@@ -51,9 +51,10 @@ When the road runs to the right of a tree, the shrubs go in the three tiles of t
 ![Road below the tree: shrubs in the three tiles of the row above it](../../../images/tree-chopping/shrub-row.png)
 
 > [!TIP]
-> A felled tree scatters logs around it. With open ground behind the tree, logs tend to roll behind it where the character cannot reach them from the chopping spot. Placing shrubs on the back-left, back and back-right tiles keeps the logs on the road side, so pickup is more reliable.
+> A felled tree scatters logs around it. With open ground behind the tree, logs tend to roll behind it where the character cannot reach them from the chopping spot. Placing shrubs (or digging a water channel) on the back-left, back and back-right tiles keeps the logs on the road side, so pickup is more reliable.
 
 - "Behind" means away from the road, and all three tiles must touch the tree: the tile directly behind plus the two beside it.
+- A water channel can stand in for the shrubs: dig those three tiles into a channel and it stops the logs as well.
 - Two neighbouring trees on the same side can share the middle shrub tile.
 - Shrubs go behind trees only, never on a chopping spot or the white-line road.
 
@@ -137,8 +138,18 @@ The task stops when it reaches the end of the line, when the game reports multip
 | Option | Default | Description |
 | --- | --- | --- |
 | **Route Layout** | `Tilled Soil Road + Green Field Line (Recommended)` | The layout described on this page. The other choice, **Colored Tiles (Old)**, will be removed later. |
+| **In-game Daylight (Sunrise / Sunset)** | `07:00` / `16:00` | The sunrise and sunset set in the game's Weather Clock → Daylight, in server time. Keep the default if you never changed it; see [Setting the Daylight Hours](#setting-the-daylight-hours). |
 | **Swing Hold Time (s)** | `3.5` | Seconds the attack button is held at each tree, about one swing per 0.95 s, so 3.5 s gives 4 swings. Raise it if pickup starts before the tree falls; lower it if the axe keeps swinging after the tree is down. Accepts 1 to 15. |
 | **Auto-Eat Food at 0 Stamina** | `On` | Presses `Z` to eat quick-bar food when out of stamina, then finishes the remaining swing time; stops safely when no food is left. |
+
+### Setting the Daylight Hours
+
+The white line and the sand tiles change color with the game's light: more orange in the afternoon, pink and then grey after sunset, bluish at night. The task decides between day, dusk and night by **server time (Beijing time, UTC+8)**, whatever time zone your computer uses.
+
+- The color ranges were measured on the game's default daylight setting: **sunrise 07:00, sunset 16:00** (9 hours of day, 15 of night). On that setting the sun is fully down around 17:00, dusk is read from 16:30 to 19:00, and night after that.
+- Each player can change sunrise and sunset (Weather Clock → Daylight). If you did, enter your own pair, e.g. sunrise `06:00` and sunset `18:00`. The daytime is scaled onto the default 07:00–16:00, and the hours after sunset shift along with the sunset.
+- A change in the game only takes effect **after 06:00 the next day**. On the day you change it, keep the old pair.
+- The game keeps day and night each at least 6 hours. If the pair is invalid (sunset before sunrise, a day or night shorter than 6 hours, or a mistyped time), the log says so and the default 07:00 / 16:00 is used.
 
 ## Troubleshooting
 
@@ -147,7 +158,8 @@ The task stops when it reaches the end of the line, when the game reports multip
 | The log says no white line was found under the character (未在角色脚下找到白线) | Stand on the white line at the start and turn the camera so the line runs up the screen before starting. The line is not recognized when the camera is turned too far. |
 | The task stops halfway | Check whether the line is broken or missing a print there, and whether furniture or decorations block the road. |
 | A tree is not chopped | Check that its chopping spot is flush against the road, is not too close to a corner, and has at least one empty tile between it and the previous spot on the same side. |
-| Logs are not all picked up | Place shrubs on the three tiles behind the tree, see [Shrubs Behind Trees](#shrubs-behind-trees). |
+| Logs are not all picked up | Place shrubs or dig a water channel on the three tiles behind the tree, see [Shrubs Behind Trees](#shrubs-behind-trees). |
+| Trees are missed in the evening or at night | Check that **In-game Daylight** matches the Weather Clock setting in the game; see [Setting the Daylight Hours](#setting-the-daylight-hours). |
 | The character leaves before the tree falls, or keeps swinging after it is down | Raise or lower **Swing Hold Time**. |
 | Missed chops, wrong turns and similar problems | Turn on **Developer Mode** under **Settings → Debug** and run again (each step's view is saved), then pack the logs with **Settings → Debug → Export Logs** and send them in. |
 
@@ -157,6 +169,6 @@ The task stops when it reaches the end of the line, when the game reports multip
 - [ ] Every road tile is printed with Green Field, so the line is one continuous strip that also turns at corners.
 - [ ] Every chopping spot (Raw Dirt Road) is flush against the road, at least 1 tile from the previous spot on the same side, and not beside a corner.
 - [ ] Every tree is flush against the outer side of its chopping spot, trunk exactly 1 tile from the road.
-- [ ] Every tree has shrubs on the back-left, back and back-right tiles.
+- [ ] Every tree has shrubs (or a water channel) on the back-left, back and back-right tiles.
 - [ ] No furniture, decorations or white objects on or beside the road.
 - [ ] An axe is equipped and the quick bar holds food.

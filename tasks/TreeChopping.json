@@ -9,6 +9,9 @@
         {
           "name": "line",
           "label": "$option.TreeChopping_Route.case.line",
+          "option": [
+            "TreeChopping_SunHours"
+          ],
           "pipeline_override": {
             "MaaPetit_TreeChopping": {
               "custom_action_param": {
@@ -176,6 +179,37 @@
         "MaaPetit_TreeChopping": {
           "custom_action_param": {
             "chop_hold_s": "{seconds}"
+          }
+        }
+      }
+    },
+    "TreeChopping_SunHours": {
+      "type": "input",
+      "label": "$option.TreeChopping_SunHours.label",
+      "description": "$option.TreeChopping_SunHours.description",
+      "inputs": [
+        {
+          "name": "sunrise",
+          "label": "$option.TreeChopping_SunHours.input.sunrise.label",
+          "default": "07:00",
+          "placeholder": "07:00",
+          "verify": "^\\s*([01]?[0-9]|2[0-3])(:[0-5][0-9])?\\s*$",
+          "pattern_msg": "$option.TreeChopping_SunHours.pattern_msg"
+        },
+        {
+          "name": "sunset",
+          "label": "$option.TreeChopping_SunHours.input.sunset.label",
+          "default": "16:00",
+          "placeholder": "16:00",
+          "verify": "^\\s*([01]?[0-9]|2[0-3])(:[0-5][0-9])?\\s*$",
+          "pattern_msg": "$option.TreeChopping_SunHours.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_TreeChopping": {
+          "custom_action_param": {
+            "sunrise": "{sunrise}",
+            "sunset": "{sunset}"
           }
         }
       }
