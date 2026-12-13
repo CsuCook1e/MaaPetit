@@ -24,6 +24,7 @@ from maapetit.agent.creature_catalog import (
     match_known_creature_in_text,
     resolve_truncated_creature_name,
 )
+from maapetit.agent.daily.runtime import OCRHit
 from maapetit.agent.fishing_vision import (
     CATCH_TOAST_MIN_OCR_SCORE,
     CATCH_TOAST_STACK_ROI,
@@ -67,21 +68,16 @@ _ENGLISH_CATCH_CUE_RE = re.compile(
 _ENGLISH_NEW_CUE_RE = re.compile(r"\b(?:my first|first time)\b")
 
 
-class _HarvestOcrHit(Protocol):
-    text: str
-    score: float
-    box: tuple[int, int, int, int]
-
-
 class _HarvestOcrRuntime(Protocol):
-    capture_vertical_scale: float
+    @property
+    def capture_vertical_scale(self) -> float: ...
 
     def ocr(
         self,
         *,
-        roi: Sequence[int],
+        roi: Sequence[int] = ...,
         frame: Frame | None = None,
-    ) -> Sequence[_HarvestOcrHit]: ...
+    ) -> Sequence[OCRHit]: ...
 
 
 @dataclass(frozen=True)
@@ -150,7 +146,7 @@ def _match_toast_line_to_creature(
 
 
 def extract_creature_toast_rows(
-    hits: Sequence[_HarvestOcrHit],
+    hits: Sequence[OCRHit],
     *,
     roi: tuple[int, int, int, int] = CATCH_TOAST_STACK_ROI,
     min_score: float = CATCH_TOAST_MIN_OCR_SCORE,
