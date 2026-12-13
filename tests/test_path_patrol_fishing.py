@@ -1411,6 +1411,33 @@ class PathFishingIntegrationTests(unittest.TestCase):
         kept_xs = sorted(round(f.cx) for f in kept)
         self.assertEqual(kept_xs, [365, 835])
 
+    def test_foreground_wall_occlusion_guard_and_upcoming_corner_prearm(self) -> None:
+        preset = ptv.build_path_preset(path_tile="urban_asphalt")
+
+        # 1) Foreground cliff/wall hiding road under player's feet (`uf=0.00`), while TWO distant
+        #    parallel roads sit at `x=280..360` and `x=920..1000` across open river ahead:
+        #    Must return `ahead_road_ok=False`, `steer_err_x=None`, `need_pivot=False` (zero left-right wobble!).
+        wall_occ = np.full((720, 1280, 3), (88, 146, 84), dtype=np.uint8)
+        wall_occ[:, 235:405] = (58, 184, 112)
+        wall_occ[:, 875:1045] = (58, 184, 112)
+        wall_occ[80:430, 280:360] = (95, 109, 105)
+        wall_occ[80:430, 920:1000] = (95, 109, 105)
+        wall_occ[430:, :] = (58, 184, 112)  # tall raised foreground wall hiding the horizontal road under feet
+        pp_wall = ptv.observe_path_pure_pursuit(wall_occ, preset=preset)
+        self.assertEqual(pp_wall.under_foot_ratio, 0.0)
+        self.assertFalse(pp_wall.ahead_road_ok)
+        self.assertIsNone(pp_wall.steer_err_x)
+        self.assertFalse(pp_wall.need_pivot)
+
+        # 2) Approaching a 90° right L-corner ~1.8 tiles ahead (`y=220..310`):
+        #    Must pre-arm `upcoming_corner_dir == +1` while keeping `need_pivot == False` until corner arrival.
+        pre_f = _make_grass_canvas(night=False)
+        _draw_road_rect(pre_f, 590, 220, 690, 680, style="urban_asphalt", night=False, with_inner_border=False)
+        _draw_road_rect(pre_f, 590, 220, 1080, 315, style="urban_asphalt", night=False, with_inner_border=False)
+        pp_pre = ptv.observe_path_pure_pursuit(pre_f, preset=preset)
+        self.assertEqual(pp_pre.upcoming_corner_dir, 1)
+        self.assertFalse(pp_pre.need_pivot)
+
 
 if __name__ == "__main__":
     unittest.main()

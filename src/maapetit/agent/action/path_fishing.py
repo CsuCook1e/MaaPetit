@@ -1298,6 +1298,7 @@ class PathFishingAction(CustomAction):
         *,
         steps: int | None = None,
         dy_step: int | None = None,
+        settle_s: float | None = None,
     ) -> None:
         pitch_to_top_down(
             runtime,
@@ -1305,6 +1306,7 @@ class PathFishingAction(CustomAction):
             _PATH_MODE_CONFIG,
             steps=steps,
             dy_step=dy_step,
+            settle_s=settle_s,
             hooks=_runtime_hooks(),
         )
 
@@ -1897,6 +1899,9 @@ class PathFishingAction(CustomAction):
             stall_streak = 0
             lost_road_streak = 0
             lost_scan_dir = 0
+            armed_corner_dir = 0
+            armed_corner_hits = 0
+            armed_corner_at = 0.0
             turn_cooldown_steps = 0
             steps_since_turn = 99
             last_turn_deg = 0.0
@@ -2081,6 +2086,21 @@ class PathFishingAction(CustomAction):
                     approaching_bend_now = pp.approaching_bend
                     at_dead_end_now = pp.at_dead_end
                     far_straight_now = pp.far_straight_px
+                    # Advance pre-arming: lock upcoming 90° L-corner direction while still approaching
+                    # 1.5~2.5 tiles away so arrival commits a single crisp 1-shot 90° turn with zero flip!
+                    if pp.upcoming_corner_dir != 0 and steps_since_turn >= 2:
+                        if pp.upcoming_corner_dir == armed_corner_dir:
+                            armed_corner_hits += 1
+                            armed_corner_at = now_m
+                        else:
+                            armed_corner_dir = pp.upcoming_corner_dir
+                            armed_corner_hits = 1
+                            armed_corner_at = now_m
+                    elif armed_corner_dir != 0 and (
+                        (now_m - armed_corner_at) > 2.5 or (pp.far_straight_px >= 1400 and not pp.approaching_bend)
+                    ):
+                        armed_corner_dir = 0
+                        armed_corner_hits = 0
                 else:
                     path_mask, view = _observe_route(
                         frame, obs_back=active_back_side, obs_steps=eff_steps_since_turn
@@ -2132,10 +2152,16 @@ class PathFishingAction(CustomAction):
                             f"（光照={light_now}, pm={pm_px_now}），路径自动钓鱼安全停止。"
                         )
                         break
-                    # If the road IS still clearly visible beside the player (e.g. stepped slightly off
-                    # a 1-wide road onto grass), sidestep back toward it instead of spinning in place.
+                    # If the road IS still clearly visible right beside the player (stepped slightly off
+                    # a 1-wide road onto grass, NOT occluded behind a foreground wall with distant roads),
+                    # sidestep back toward it instead of spinning in place.
                     sidestepped_back = False
-                    if pm_px_now >= 2200 and lost_road_streak <= 3:
+                    wall_occluded = bool(
+                        pp is not None
+                        and pp.under_foot_ratio < 0.03
+                        and (pp.foot_err_x is None or abs(pp.foot_err_x) > 170.0)
+                    )
+                    if pm_px_now >= 2200 and lost_road_streak <= 3 and not wall_occluded:
                         side_mask = (
                             segment_path_for_steering(
                                 frame,
@@ -2252,84 +2278,67 @@ class PathFishingAction(CustomAction):
                                 prev_motion_frame = None
                                 continue
 
-                        cand_dir = (
-                            (pp_b.pivot_dir if pp_b is not None else 0)
-                            or pp.pivot_dir
-                            or (1 if (pp.steer_err_x or 0.0) >= 0.0 else -1)
-                        )
+                        # Commit turn direction from pre-armed upcoming corner (when locked on >=2 ticks)
+                        # or pre-brake `pp.pivot_dir` — NEVER let a noisy post-brake `pp_b` flip sign!
+                        if armed_corner_dir != 0 and armed_corner_hits >= 2:
+                            cand_dir = armed_corner_dir
+                        elif pp.pivot_dir != 0:
+                            cand_dir = pp.pivot_dir
+                        elif pp_b is not None and pp_b.pivot_dir != 0:
+                            cand_dir = pp_b.pivot_dir
+                        else:
+                            cand_dir = 1 if (pp.steer_err_x or 0.0) >= 0.0 else -1
                         pivot_sign = 1 if cand_dir >= 0 else -1
                         next_back_side = "right" if pivot_sign > 0 else "left"
                         dir_word = "右转" if pivot_sign > 0 else "左转"
-                        est_deg = 90 if (pp.corner_bar_dy is not None or not pp.ahead_road_ok) else 45
+                        is_90_corner = bool(
+                            (armed_corner_dir != 0 and armed_corner_hits >= 2)
+                            or pp.corner_bar_dy is not None
+                            or (not pp.ahead_road_ok)
+                        )
+                        est_deg = 90 if is_90_corner else 45
+                        pre_tag = "预判" if (armed_corner_dir != 0 and armed_corner_hits >= 2) else "实时"
                         runtime.log(
-                            f"检测到路径拐角（err={pp.steer_err_x if pp.steer_err_x is not None else 0.0:+.0f}px, "
+                            f"检测到路径拐角（{pre_tag}锁弯, err={pp.steer_err_x if pp.steer_err_x is not None else 0.0:+.0f}px, "
                             f"宽={pp.lane_width_px:.0f}px, "
                             f"cdy={f'{pp.corner_bar_dy:+.0f}' if pp.corner_bar_dy is not None else 'None'}），"
-                            f"执行{dir_word}约 {est_deg}° 闭环平顺过弯。",
+                            f"执行一次性{dir_word} {est_deg}° 平顺过弯。",
                             detail=True,
                         )
+                        # 1-Shot Continuous Smooth Turn (~0.14s at 60 Hz): eliminates 2-3x mid-corner pauses!
+                        one_shot_deg = 88.0 if is_90_corner else 45.0
+                        adapter.check()
+                        self._send_smooth_yaw_chunks(
+                            runtime,
+                            int(round(pivot_sign * one_shot_deg * YAW_PX_PER_DEG)),
+                            max_chunk=PIVOT_CHUNK_MAX_DX,
+                            step_s=0.013,
+                        )
                         cur_pp = pp_b if pp_b is not None else pp
-                        is_90_corner = est_deg >= 80
-                        swept_dx = 0
-                        for piv_i in range(PIVOT_MAX_TICKS):
-                            if runtime.stopped:
-                                break
-                            piv_err = cur_pp.steer_err_x
-                            if (
-                                (is_90_corner and swept_dx < PIVOT_MIN_90_SWEEP_DX)
-                                or piv_err is None
-                                or (piv_i == 0 and piv_err * pivot_sign <= 0.0)
-                                or (cur_pp.need_pivot and (cur_pp.pivot_dir == pivot_sign or cur_pp.pivot_dir == 0))
-                            ):
-                                piv_dx = pivot_sign * (2 * PIVOT_CHUNK_MAX_DX)
-                            else:
-                                # Fine closed-loop convergence once past the first ~61° of a 90° corner.
-                                piv_dx = int(max(-220, min(220, round(float(piv_err) * 0.85))))
-                                if abs(piv_dx) < 32:
-                                    piv_dx = 32 if float(piv_err) >= 0.0 else -32
-                            adapter.check()
-                            self._send_smooth_yaw_chunks(
-                                runtime, piv_dx, max_chunk=PIVOT_CHUNK_MAX_DX, step_s=0.013
-                            )
-                            swept_dx += abs(piv_dx)
-                            if runtime.stopped:
-                                break
-                            runtime.sleep(0.025)
-                            piv_f = runtime.capture()
-                            if runtime.stopped:
-                                break
-                            cur_pp = _observe_pp(
-                                piv_f,
-                                obs_back=next_back_side,
-                                obs_steps=0,
-                                now_ts=task_time.monotonic(),
-                            )
-                            # Complete 90° corner cleanly in ONE fluid sweep (~0.3s) instead of exiting
-                            # halfway at ~45° and stuttering into 2-3 separate stops!
-                            dead_center_straight = (
-                                cur_pp.ahead_road_ok
-                                and (not cur_pp.need_pivot)
-                                and cur_pp.far_straight_px >= 900
-                                and cur_pp.steer_err_x is not None
-                                and abs(cur_pp.steer_err_x) <= 35.0
-                            )
-                            min_sweep_ok = (not is_90_corner) or (swept_dx >= PIVOT_MIN_90_SWEEP_DX) or dead_center_straight
-                            exit_tol = (
-                                PIVOT_EXIT_ERR_PX
-                                if (is_90_corner or cur_pp.lane_width_px < 148.0)
-                                else PIVOT_WIDE_EXIT_ERR_PX
-                            )
-                            if (
-                                min_sweep_ok
-                                and cur_pp.ahead_road_ok
-                                and (not cur_pp.need_pivot)
-                                and cur_pp.steer_err_x is not None
-                                and abs(cur_pp.steer_err_x) <= exit_tol
-                            ):
-                                break
+                        if not runtime.stopped:
+                            runtime.sleep(0.045)
+                            post_f = runtime.capture()
+                            if post_f is not None and not runtime.stopped:
+                                cur_pp = _observe_pp(
+                                    post_f,
+                                    obs_back=next_back_side,
+                                    obs_steps=0,
+                                    now_ts=task_time.monotonic(),
+                                )
+                                # Single fine residual trim ONLY if post-turn alignment is >55 px off.
+                                if cur_pp.steer_err_x is not None and abs(cur_pp.steer_err_x) > 55.0:
+                                    trim_dx = int(max(-240, min(240, round(cur_pp.steer_err_x * 0.80))))
+                                    if abs(trim_dx) >= 24:
+                                        adapter.check()
+                                        self._send_smooth_yaw_chunks(
+                                            runtime, trim_dx, max_chunk=PIVOT_CHUNK_MAX_DX, step_s=0.013
+                                        )
+                                        runtime.sleep(0.03)
                         corners_turned += 1
                         last_turn_deg = float(pivot_sign * est_deg)
                         back_side = next_back_side
+                        armed_corner_dir = 0
+                        armed_corner_hits = 0
                         steps_since_turn = 0
                         turn_cooldown_steps = 4
                         stall_streak = 0
@@ -2605,6 +2614,8 @@ class PathFishingAction(CustomAction):
                         school_catches = 0
                         recast_used = False
                         need_post_catch_realign = False
+                        pitch_already_restored = False
+                        post_catch_frame: Frame | None = None
                         break_main_loop = False
                         fatal_return_false = False
                         continue_main_loop = False
@@ -2759,10 +2770,13 @@ class PathFishingAction(CustomAction):
                                 # Stop chaining immediately if target catches / duration limit was reached!
                                 if _check_stop_reached() is not None or school_catches >= MAX_CHAINED_SCHOOL_CATCHES:
                                     break
-                                # Chained school catch (PR #447): check if another fish is still right beside us.
-                                runtime.sleep(0.28)
-                                self._pitch_to_top_down(runtime, adapter, steps=3, dy_step=180)
+                                # Single fast pitch restore (~0.10s) + school check; reused for immediate
+                                # walk resume if no adjacent fish remains (eliminates ~1.6s dead pause!).
+                                runtime.sleep(0.08)
+                                self._pitch_to_top_down(runtime, adapter, steps=2, dy_step=200, settle_s=0.04)
+                                pitch_already_restored = True
                                 after_f = runtime.capture()
+                                post_catch_frame = after_f
                                 if after_f is None or runtime.stopped:
                                     break
                                 next_fishes = _scan_nearby_school_fishes(after_f)
@@ -2770,6 +2784,7 @@ class PathFishingAction(CustomAction):
                                     break
                                 best_fish = next_fishes[0]
                                 recast_used = False
+                                pitch_already_restored = False
                                 runtime.log("同水域发现相邻鱼影，原地继续连钓。", detail=True)
                                 continue
                             elif isinstance(attempt_out, _PathAimCancelled):
@@ -2822,27 +2837,33 @@ class PathFishingAction(CustomAction):
                             continue
 
                         if need_post_catch_realign:
-                            # Restore top-down pitch, refresh Lab calibration, and re-align camera
-                            # parallel to the travel corridor before resuming continuous walking.
-                            runtime.sleep(0.35)
-                            self._pitch_to_top_down(runtime, adapter, steps=4, dy_step=180)
+                            # Fast resume (~0.15s total instead of ~1.9s): reuse the already-restored pitch
+                            # and frame from the school check, refresh Lab anchor without extra sleeps, and
+                            # let ~15 Hz Pure-Pursuit align seamlessly as W immediately resumes!
+                            if not pitch_already_restored:
+                                runtime.sleep(0.08)
+                                self._pitch_to_top_down(runtime, adapter, steps=2, dy_step=200, settle_s=0.04)
                             if route_style == ROUTE_STYLE_TILES:
-                                post_catch_cal = calibrate_path_lab_anchor(runtime.capture(), preset=path_preset)
-                                if post_catch_cal is not None:
-                                    calibration = post_catch_cal
-                                    steps_since_recal = 0
-                            self._align_parallel_to_path(
-                                runtime,
-                                adapter,
-                                route_style=route_style,
-                                preset=path_preset,
-                                calibration=calibration,
-                                max_iters=1,
-                                tol_deg=5.5,
-                            )
+                                cal_f = post_catch_frame if post_catch_frame is not None else runtime.capture()
+                                if cal_f is not None:
+                                    post_catch_cal = calibrate_path_lab_anchor(cal_f, preset=path_preset)
+                                    if post_catch_cal is not None:
+                                        calibration = post_catch_cal
+                                        steps_since_recal = 0
+                            else:
+                                self._align_parallel_to_path(
+                                    runtime,
+                                    adapter,
+                                    route_style=route_style,
+                                    preset=path_preset,
+                                    calibration=calibration,
+                                    max_iters=1,
+                                    tol_deg=5.5,
+                                )
                             cached_light = None
                             last_fish_scan_at = 0.0
-                            last_toast_check_at = 0.0
+                            armed_corner_dir = 0
+                            armed_corner_hits = 0
                             prev_motion_frame = None
                             stall_streak = 0
                             last_heading_err_deg = 0.0

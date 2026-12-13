@@ -2485,6 +2485,7 @@ class PurePursuitView:
     road_px: int                    # Normalized total road pixels inside steering ROI (canonical 1280x720)
     lighting_mode: str              # Detected or cached ambient lighting mode
     side_bias_dir: int = 0          # Side (`-1` left / `+1` right) with more visible road pixels for lost-road scan
+    upcoming_corner_dir: int = 0    # Pre-armed upcoming 90° L-corner direction (`-1` left, `+1` right, `0` none)
 
 
 def _match_range_fast(
@@ -2800,16 +2801,48 @@ def observe_path_pure_pursuit(
     allowance_640 = float(np.clip(base_w_640 * 1.65, 56.0, 215.0))
     anchor_x = foot_x_640 if foot_x_640 is not None else STEER_ORIGIN_X
     ax_i = int(round(anchor_x))
+    # Clamp ahead-continuity probes to player corridor (`±75 px` at 640p = `±150 px` in 1280p) so a
+    # distant parallel road 300px away can NEVER fake `ahead_road_ok=True` when a foreground wall
+    # hides the player's own road and open river sits directly ahead!
+    probe_x = int(round(max(STEER_ORIGIN_X - 75.0, min(STEER_ORIGIN_X + 75.0, anchor_x))))
 
     # 2. Universal ahead-continuity & cliff/grass/water wall-protection probes.
     ahead_hw = int(round(max(24.0, min(65.0, 0.45 * base_w_640))))
-    ax0 = max(STEER_ROI_X0, ax_i - ahead_hw)
-    ax1 = min(STEER_ROI_X1, ax_i + ahead_hw)
+    ax0 = max(STEER_ROI_X0, probe_x - ahead_hw)
+    ax1 = min(STEER_ROI_X1, probe_x + ahead_hw)
     # Near-ahead strip (`y_720 = 300..404`, ~0.5..1.5 tiles ahead) & mid-ahead strip (`y_720 = 240..330`).
     near_ahead_px = int(np.count_nonzero(active[150:202, ax0:ax1])) * 4 if ax1 > ax0 else 0
     mid_ahead_px = int(np.count_nonzero(active[120:165, ax0:ax1])) * 4 if ax1 > ax0 else 0
     far_straight_px = int(np.count_nonzero(active[75:122, ax0:ax1])) * 4 if ax1 > ax0 else 0
     horizon_px = int(np.count_nonzero(active[50:97, ax0:ax1])) * 4 if ax1 > ax0 else 0
+
+    # Foreground-wall occlusion guard: when ZERO road is visible under the player's feet (`uf < 0.03`)
+    # AND the nearest detected strip is a distant parallel road (`> 170 px` away in 1280p) with no
+    # road directly ahead of the player (`near_ahead_px < 450`), return `steer_err_x=None` so steering
+    # NEVER ping-pongs wildly between two distant parallel roads across a river!
+    foot_err_preview = 2.0 * (foot_x_640 - STEER_ORIGIN_X) if foot_x_640 is not None else None
+    if (
+        under_foot_ratio < 0.03
+        and near_ahead_px < 450
+        and (foot_err_preview is None or abs(foot_err_preview) > 170.0)
+    ):
+        return PurePursuitView(
+            steer_err_x=None,
+            foot_err_x=round(foot_err_preview, 1) if foot_err_preview is not None else None,
+            lane_width_px=round(lane_width_px, 1),
+            under_foot_ratio=round(under_foot_ratio, 3),
+            ahead_road_ok=False,
+            approaching_bend=True,
+            need_pivot=False,
+            pivot_dir=side_bias_dir,
+            at_dead_end=False,
+            corner_bar_dy=None,
+            far_straight_px=0,
+            road_px=road_px_norm,
+            lighting_mode=eff_light,
+            side_bias_dir=side_bias_dir,
+            upcoming_corner_dir=0,
+        )
 
     # Side arm detection (`left` / `right` outgoing branches, excluding rear incoming leg after turn).
     side_m = max(48, int(round(0.5 * base_w_640 + 12.0)))
@@ -2981,6 +3014,18 @@ def observe_path_pure_pursuit(
             steer_err_x = float(pivot_dir) * 250.0
 
     foot_err_x = round(2.0 * (foot_x_640 - STEER_ORIGIN_X), 1) if foot_x_640 is not None else None
+    upcoming_corner_dir = (
+        dom_arm_dir
+        if (
+            dom_arm_dir != 0
+            and dom_arm_px >= 1600
+            and dom_arm_horiz
+            and horizon_px < 1200
+            and dom_arm_dy is not None
+            and -260.0 <= dom_arm_dy <= -60.0
+        )
+        else 0
+    )
 
     return PurePursuitView(
         steer_err_x=steer_err_x,
@@ -2997,4 +3042,5 @@ def observe_path_pure_pursuit(
         road_px=road_px_norm,
         lighting_mode=eff_light,
         side_bias_dir=side_bias_dir,
+        upcoming_corner_dir=upcoming_corner_dir,
     )
