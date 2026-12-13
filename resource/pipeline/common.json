@@ -271,6 +271,25 @@
     },
     "timeout": 7200000
   },
+  "MaaPetit_PathFishing": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.path_fishing",
+    "custom_action_param": {
+      "route_style": "tiles",
+      "path_tile": "urban_asphalt",
+      "max_catches": 0,
+      "bite_timeout": 20.0,
+      "reel_timeout": 45.0,
+      "auto_eat": true,
+      "target_quality": "all",
+      "cast_strategy": "flick_cast",
+      "turn_mode": "shuttle",
+      "record_harvest": true,
+      "auto_claim_footprints": false
+    },
+    "timeout": 7200000
+  },
   "MaaPetit_AutoCook": {
     "recognition": "DirectHit",
     "action": "Custom",
