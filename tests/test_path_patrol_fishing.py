@@ -1376,6 +1376,41 @@ class PathFishingIntegrationTests(unittest.TestCase):
         self.assertFalse(watch.stalled(bob_frame, 109.6, 100.0))  # streak 3
         self.assertTrue(watch.stalled(bob_frame, 110.1, 100.0))   # streak 4 -> stalled!
 
+    def test_sunlit_green_river_ai_fish_detection_and_second_road_barrier(self) -> None:
+        # Sunlit daytime green river (`BGR=(88, 146, 84)`, same green hue as grass so HSV water = 0 px)
+        # flanked by bright sunlit grass banks (`BGR=(58, 184, 112)`) and TWO parallel midday asphalt roads:
+        # direct `FishDetectorAI.detect` must catch adjacent river fish while rejecting fish beyond the
+        # second parallel paved road (`x=960..1040`)!
+        frame = np.full((720, 1280, 3), (88, 146, 84), dtype=np.uint8)
+        frame[:, 545:735] = (58, 184, 112)    # grass strip around player road
+        frame[:, 930:1070] = (58, 184, 112)   # grass strip around second parallel road
+        frame[80:680, 595:685] = (95, 109, 105)    # player's midday asphalt road
+        frame[80:680, 960:1040] = (95, 109, 105)   # second parallel midday asphalt road
+        pm, _, _ = ptv.segment_path_and_markers(frame, ptv.build_path_preset(path_tile="urban_asphalt"))
+        self.assertGreater(int(np.count_nonzero(pm[:, 595:685])), 30000)
+        self.assertGreater(int(np.count_nonzero(pm[:, 960:1040])), 30000)
+
+        adj_left = SimpleNamespace(
+            cx=365.0, cy=330.0, area_px=420, confidence=0.90, box=(345, 310, 40, 40), dist_to_player=300.0, is_gold=False
+        )
+        adj_right = SimpleNamespace(
+            cx=835.0, cy=280.0, area_px=410, confidence=0.89, box=(815, 260, 40, 40), dist_to_player=259.0, is_gold=False
+        )
+        beyond_road_near = SimpleNamespace(
+            cx=1095.0, cy=450.0, area_px=400, confidence=0.88, box=(1075, 430, 40, 40), dist_to_player=455.0, is_gold=False
+        )
+
+        class _FakeFishAI:
+            def detect(self, _bgr, **kw):
+                # Must pass `water_mask=None` when inland_seg is absent (never zero-gating sunlit green rivers!).
+                assert kw.get("water_mask") is None
+                return [adj_left, adj_right, beyond_road_near]
+
+        with patch.object(pf_mod, "get_fish_detector", return_value=_FakeFishAI()):
+            kept = pf_mod.detect_pathside_fish_shadows(frame, pm, target_quality="all", use_ai=True)
+        kept_xs = sorted(round(f.cx) for f in kept)
+        self.assertEqual(kept_xs, [365, 835])
+
 
 if __name__ == "__main__":
     unittest.main()

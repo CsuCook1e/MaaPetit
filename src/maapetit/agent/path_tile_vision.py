@@ -2912,17 +2912,22 @@ def observe_path_pure_pursuit(
                 aim_640 = 0.30 * foot_r + 0.70 * mid_r
         steer_err_x = round(2.0 * (aim_640 - STEER_ORIGIN_X), 1)
     else:
-        # Big-blob L-corner fallback (`red_path` trick): read upper road rows directly so we never go blind!
-        upper_xs: list[float] = []
-        for yr in (96, 114, 132, 150):
-            runs = _row_runs(yr, STEER_ROI_X0, STEER_ROI_X1, min_w=10, max_w=420)
-            if runs:
-                best_r = max(runs, key=lambda item: item[1])
-                upper_xs.append(_rect_x(best_r[0], float(yr)))
-        if upper_xs:
-            steer_err_x = round(2.0 * (float(np.median(upper_xs)) - STEER_ORIGIN_X), 1)
-        elif dom_arm_dir != 0:
-            steer_err_x = float(dom_arm_dir) * 260.0
+        # Big-blob L-corner fallback (`red_path` trick): read upper road rows directly so we never go blind,
+        # EXCEPT while still approaching a distant narrow 90° corner (`dom_arm_dy < -135` with road still ahead),
+        # where keeping `foot_x_640` prevents premature +300px swerving into the grass before the corner mouth!
+        if is_narrow_road and corner_bar_dy_720 is not None and corner_bar_dy_720 < -135.0 and near_ahead_px >= 950:
+            steer_err_x = round(2.0 * (anchor_x - STEER_ORIGIN_X), 1)
+        else:
+            upper_xs: list[float] = []
+            for yr in (96, 114, 132, 150):
+                runs = _row_runs(yr, STEER_ROI_X0, STEER_ROI_X1, min_w=10, max_w=420)
+                if runs:
+                    best_r = max(runs, key=lambda item: item[1])
+                    upper_xs.append(_rect_x(best_r[0], float(yr)))
+            if upper_xs:
+                steer_err_x = round(2.0 * (float(np.median(upper_xs)) - STEER_ORIGIN_X), 1)
+            elif dom_arm_dir != 0:
+                steer_err_x = float(dom_arm_dir) * 260.0
 
     # 5. Universal road-ahead continuity & smooth corner-pivot trigger (blocks wall/cliff/water slam).
     ahead_road_ok = bool(near_ahead_px >= 950 and (mid_ahead_px >= 750 or far_straight_px >= 700))
@@ -2942,9 +2947,10 @@ def observe_path_pure_pursuit(
     )
 
     # Trigger brief smooth closed-loop pivot ONLY when:
-    # - A perpendicular L-corner wall is within braking distance (`dom_arm_dy >= -120` & `far_straight_px < 420`), OR
+    # - A perpendicular L-corner wall is within braking distance (`dom_arm_dy >= -130` & `far_straight_px < 420`), OR
     # - Straight road ahead is blocked while a clear left/right outgoing branch exists, OR
-    # - Pure-pursuit aim error exceeds the drivable rolling-arc cone (`|steer_err_x| > 185 px`).
+    # - Pure-pursuit aim error exceeds the drivable rolling-arc cone AND we are not still 1.5+ tiles
+    #   away from a distant corner mouth (`corner_bar_dy < -140` with road still open straight ahead).
     perp_pivot_ready = bool(
         is_perp_l_corner
         and dom_arm_dy is not None
@@ -2952,7 +2958,13 @@ def observe_path_pure_pursuit(
         and far_straight_px < 420
     )
     blocked_with_arm = bool((not ahead_road_ok) and dom_arm_dir != 0 and far_straight_px < 500)
-    wide_err_pivot = bool(steer_err_x is not None and abs(steer_err_x) > 185.0 and (not ahead_road_ok or far_straight_px < 700))
+    distant_corner_ahead = bool(ahead_road_ok and corner_bar_dy_720 is not None and corner_bar_dy_720 < -140.0)
+    wide_err_pivot = bool(
+        (not distant_corner_ahead)
+        and steer_err_x is not None
+        and abs(steer_err_x) > 185.0
+        and (not ahead_road_ok or far_straight_px < 500)
+    )
 
     need_pivot = bool((not at_dead_end) and (perp_pivot_ready or blocked_with_arm or wide_err_pivot))
     pivot_dir = 0

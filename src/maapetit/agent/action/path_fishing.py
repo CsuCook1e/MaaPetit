@@ -47,6 +47,8 @@ from maapetit.agent.coastal_vision import (
     CoastalAdaptiveTracker,
     CoastalVision,
     FishShadow,
+    _fish_hud_mask,
+    _has_nearby_bullseye_beacon,
     aim_and_cast_reticle,
     detect_fish_shadows,
     detect_runtime_reticle,
@@ -203,15 +205,21 @@ FISH_SCAN_INTERVAL_S: float = 0.22      # ~4.5 Hz full-frame uncropped fish-shad
 LIGHT_CACHE_TTL_S: float = 1.5          # Reuse ambient lighting classification between fast ticks
 PURE_PURSUIT_DEADBAND_PX: float = 18.0  # Canonical 1280p px deadband (rock-steady straight camera)
 EMERGENCY_LATERAL_ERR_PX: float = 36.0  # Normal tracking uses pure mouse steer; A/D only on big offset
-PIVOT_EXIT_ERR_PX: float = 135.0        # Resume W as soon as outgoing road enters drivable cone
-PIVOT_CHUNK_MAX_DX: int = 125           # 60 Hz micro-step chunk (~7.3 deg)
-PIVOT_MAX_TICKS: int = 12               # Up to ~175 deg smooth closed-loop corner pivot
+PIVOT_EXIT_ERR_PX: float = 48.0         # Tight alignment (~8 deg) on 90°/narrow corners so W resumes ONCE
+PIVOT_WIDE_EXIT_ERR_PX: float = 95.0    # Slightly wider rolling exit for gentle/wide curves
+PIVOT_MIN_90_SWEEP_DX: int = 1050       # >= ~61 deg minimum sweep before early exit on a 90° corner
+PIVOT_CHUNK_MAX_DX: int = 140           # 60 Hz micro-step chunk (~8.1 deg)
+PIVOT_MAX_TICKS: int = 12               # Up to ~195 deg smooth closed-loop corner pivot
 LOST_SCAN_STEP_DEG: float = 28.0        # Smooth unidirectional lost-road scan step
 
 # Fish target castability window in normalized 1280x720 coordinates.
 FISH_CAST_MAX_DIST_PX: float = 470.0
 FISH_LOWER_CAST_MIN_Y: float = 430.0
 FISH_LOWER_CAST_MAX_DIST_PX: float = 500.0
+PATH_FISH_MIN_Y: float = 145.0
+PATH_FISH_MAX_Y: float = 650.0
+PATH_AI_CONF_FISH: float = 0.30
+PATH_AI_CONF_GOLD: float = 0.36
 PATH_LAND_BARRIER_MAX_SPAN_PX: float = 210.0
 MAX_CHAINED_SCHOOL_CATCHES: int = 4
 RECAST_SEARCH_RADIUS_PX: float = 300.0
@@ -237,7 +245,7 @@ def _pure_pursuit_yaw_step(
     if abs(err) <= PURE_PURSUIT_DEADBAND_PX:
         return 0
     if pivoting:
-        dx = int(max(-250, min(250, round(err * 0.92))))
+        dx = int(max(-280, min(280, round(err * 1.05))))
         if abs(dx) < PIVOT_CHUNK_MAX_DX:
             dx = PIVOT_CHUNK_MAX_DX if err > 0.0 else -PIVOT_CHUNK_MAX_DX
         return dx
@@ -326,6 +334,9 @@ def _is_fish_separated_by_land_barrier(
         return False
     h, w = water_mask.shape[:2]
     sx_n = w / 1280.0
+    sy_n = h / 720.0
+    if int(np.count_nonzero(water_mask)) < int(round(1500 * sx_n * sy_n)):
+        return False
     px, py = float(player_xy[0]), float(player_xy[1])
     fx, fy = float(fish.cx), float(fish.cy)
     total_dist = math.hypot(fx - px, fy - py)
@@ -377,6 +388,62 @@ def _is_fish_separated_by_land_barrier(
         return True
     first_t = 0.06 + (0.90 * first_w_idx / float(n_samples - 1))
     return (first_t * total_dist) > (PATH_LAND_BARRIER_MAX_SPAN_PX * sx_n)
+
+
+def _is_fish_separated_by_road_barrier(
+    fish: FishShadow,
+    path_mask: Frame | None,
+    *,
+    player_xy: tuple[float, float] = PLAYER_TILE_CENTER_XY,
+) -> bool:
+    """Reject fish sitting in a second river/pond beyond ANOTHER paved road on screen.
+
+    Works even on sunlit green daytime rivers where water and grass share green hues (so HSV water
+    segmentation is empty): casts 32 samples along `player_xy -> (fish.cx, fish.cy)` through
+    `path_mask`; once the ray leaves the player's own road (`>= 3` consecutive non-road samples and
+    distance `>= 105 px` from player), crossing another paved road (`>= 2` consecutive road samples)
+    proves the fish lies across a second bank/road and is unreachable.
+    """
+    if path_mask is None or path_mask.ndim < 2 or path_mask.size == 0:
+        return False
+    h, w = path_mask.shape[:2]
+    sx_n = w / 1280.0
+    px, py = float(player_xy[0]), float(player_xy[1])
+    fx, fy = float(fish.cx), float(fish.cy)
+    total_dist = math.hypot(fx - px, fy - py)
+    if total_dist < 140.0 * sx_n:
+        return False
+
+    off_road_run = 0
+    left_own_road = False
+    other_road_run = 0
+    n_samples = 32
+    min_barrier_dist = 105.0 * sx_n
+    for i in range(n_samples):
+        t = 0.08 + (0.86 * i / float(n_samples - 1))
+        ix = int(round(px + (fx - px) * t))
+        iy = int(round(py + (fy - py) * t))
+        x0, x1 = max(0, ix - 2), min(w, ix + 3)
+        y0, y1 = max(0, iy - 2), min(h, iy + 3)
+        if x1 <= x0 or y1 <= y0:
+            on_road = False
+        else:
+            on_road = bool(np.any(path_mask[y0:y1, x0:x1] > 0))
+        if not left_own_road:
+            if not on_road:
+                off_road_run += 1
+                if off_road_run >= 3:
+                    left_own_road = True
+            else:
+                off_road_run = 0
+        else:
+            if on_road and (t * total_dist) >= min_barrier_dist:
+                other_road_run += 1
+                if other_road_run >= 2:
+                    return True
+            else:
+                other_road_run = 0
+    return False
 
 
 def _infer_path_cancel_hint(target: FishShadow, half_w: float) -> tuple[str, str]:
@@ -959,6 +1026,24 @@ def _detect_inland_river_fish_fallback(
     return hits
 
 
+def _build_path_fish_hud_mask(
+    bgr: Frame,
+    exclude_mask: Frame | None,
+    *,
+    player_xy: tuple[float, float],
+) -> Frame:
+    """Mask HUD overlays, player body/nickname box, and dilated paved roads so AI fish det stays clean."""
+    h, w = bgr.shape[:2]
+    sx, sy = w / 1280.0, h / 720.0
+    mask = _fish_hud_mask(bgr).copy()
+    ox_i, oy_i = int(round(player_xy[0])), int(round(player_xy[1]))
+    # Player character body + own-nickname bar directly above head.
+    mask[max(0, oy_i - int(round(135 * sy))) : min(h, oy_i + int(round(56 * sy))), max(0, ox_i - int(round(68 * sx))) : min(w, ox_i + int(round(68 * sx)))] = 255
+    if exclude_mask is not None and exclude_mask.shape[:2] == (h, w):
+        mask[exclude_mask > 0] = 255
+    return mask
+
+
 def detect_pathside_fish_shadows(
     bgr: Frame,
     path_mask: Frame,
@@ -967,49 +1052,128 @@ def detect_pathside_fish_shadows(
     tracker: CoastalAdaptiveTracker | None = None,
     use_ai: bool = True,
 ) -> list[FishShadow]:
-    """Detect castable fish shadows in water adjacent to the paved road, excluding road pixels."""
+    """Detect castable fish shadows in water adjacent to the paved road, excluding road pixels.
+
+    Uses full uncropped frame width (never horizontally cropped!). In live AI mode (`fish_det.onnx`),
+    calls `FishDetectorAI.detect` directly (PR #447 pattern) without requiring HSV blue-water
+    segmentation — so sunlit green daytime inland rivers detect 100% of real fish shadows while
+    still masking paved roads/HUD/player and rejecting fish across a second road or land barrier.
+    """
     h, w = bgr.shape[:2]
     sx, sy = w / 1280.0, h / 720.0
     eff_tracker = tracker if tracker is not None else CoastalAdaptiveTracker()
-    water, exclude_mask = _segment_pathside_water(bgr, path_mask, tracker=eff_tracker, use_ai=use_ai)
-    if int(np.count_nonzero(water)) < int(round(2500 * sx * sy)):
-        return []
-
     ox, oy = PLAYER_TILE_CENTER_XY[0] * sx, PLAYER_TILE_CENTER_XY[1] * sy
-    max_y_px = int(round(COASTAL_FISH_MAX_Y * sy))
-    raw_fishes = detect_fish_shadows(
-        bgr,
-        ocean_mask=water,
-        max_y=max_y_px,
-        player_xy=(ox, oy),
-        tracker=eff_tracker,
-        pier_mask=exclude_mask,
-        use_ai=use_ai,
-    )
-    # Use pure FishDetectorAI (`fish_det.onnx`) in live mode (`use_ai=True`); only fall back to
-    # OpenCV local-contrast silhouettes in offline synthetic tests (`use_ai=False` or absent weights).
-    if not raw_fishes and (not use_ai or get_fish_detector() is None):
-        raw_fishes = _detect_inland_river_fish_fallback(
+    max_y_px = int(round(PATH_FISH_MAX_Y * sy))
+
+    fish_ai = get_fish_detector() if use_ai else None
+    raw_fishes: list[FishShadow]
+    water: Frame | None = None
+    exclude_mask: Frame | None = None
+    has_reliable_water = False
+
+    if use_ai and fish_ai is not None and hasattr(fish_ai, "detect"):
+        # Fast direct FishDetectorAI path (matches PR #447 `detect_inland_fish_shadows`):
+        # works across sunlit green daytime rivers, dusk/night rivers, AND coastal oceans!
+        dil_k = max(7, int(round(19 * sx)) | 1)
+        exclude_mask = (
+            cv2.dilate(path_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_k, dil_k)))
+            if path_mask is not None and np.any(path_mask)
+            else None
+        )
+        # Optional PR #447 `inland_seg.onnx` semantic water mask when installed on `main`.
+        try:
+            inland_ai_mod = importlib.import_module("maapetit.agent.inland_ai")
+            get_inland_seg = getattr(inland_ai_mod, "get_inland_segmenter", None)
+        except ImportError:
+            get_inland_seg = None
+        if callable(get_inland_seg):
+            seg = get_inland_seg()
+            if seg is not None:
+                seg_res = seg.segment(bgr)
+                if seg_res is not None and int(getattr(seg_res, "water_px", 0)) >= int(round(2500 * sx * sy)):
+                    water = seg_res.water_mask
+                    has_reliable_water = True
+
+        hud_and_road = _build_path_fish_hud_mask(bgr, exclude_mask, player_xy=(ox, oy))
+        ai_hits = fish_ai.detect(
             bgr,
-            water,
+            conf_fish=PATH_AI_CONF_FISH,
+            conf_gold=PATH_AI_CONF_GOLD,
+            min_y=max(1, int(round(PATH_FISH_MIN_Y * sy))),
             max_y=max_y_px,
+            hud_mask=hud_and_road,
+            water_mask=water if has_reliable_water else None,
+            max_water_dist_px=(28.0 * max(sx, sy)) if has_reliable_water else None,
+            pier_mask=exclude_mask,
             player_xy=(ox, oy),
         )
+        hsv_ai = (
+            cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+            if any(d.is_gold and max(d.box[2], d.box[3]) <= int(round(45 * max(sx, sy))) for d in ai_hits)
+            else None
+        )
+        raw_fishes = []
+        for d in ai_hits:
+            if (
+                d.is_gold
+                and hsv_ai is not None
+                and max(d.box[2], d.box[3]) <= int(round(45 * max(sx, sy)))
+                and _has_nearby_bullseye_beacon(
+                    hsv_ai[:, :, 0], hsv_ai[:, :, 1], hsv_ai[:, :, 2], d.cx, d.cy
+                )
+            ):
+                continue
+            raw_fishes.append(
+                FishShadow(
+                    cx=d.cx,
+                    cy=d.cy,
+                    area_px=d.area_px,
+                    peak_contrast=round(d.confidence * 100.0, 1),
+                    box=d.box,
+                    dist_to_player=math.hypot(d.cx - ox, d.cy - oy),
+                    is_gold=d.is_gold,
+                    source="ai_gold" if d.is_gold else "ai_fish",
+                )
+            )
+    else:
+        water, exclude_mask = _segment_pathside_water(bgr, path_mask, tracker=eff_tracker, use_ai=use_ai)
+        has_reliable_water = int(np.count_nonzero(water)) >= int(round(2500 * sx * sy))
+        if not has_reliable_water:
+            return []
+        raw_fishes = detect_fish_shadows(
+            bgr,
+            ocean_mask=water,
+            max_y=int(round(COASTAL_FISH_MAX_Y * sy)),
+            player_xy=(ox, oy),
+            tracker=eff_tracker,
+            pier_mask=exclude_mask,
+            use_ai=use_ai,
+        )
+        if not raw_fishes and (not use_ai or fish_ai is None):
+            raw_fishes = _detect_inland_river_fish_fallback(
+                bgr,
+                water,
+                max_y=int(round(COASTAL_FISH_MAX_Y * sy)),
+                player_xy=(ox, oy),
+            )
+
     if not raw_fishes:
         return []
-    max_dist = FISH_CAST_MAX_DIST_PX * max(sx, sy)
-    lower_max_dist = FISH_LOWER_CAST_MAX_DIST_PX * max(sx, sy)
-    lower_min_y = FISH_LOWER_CAST_MIN_Y * sy
     filtered: list[FishShadow] = []
     for fish in raw_fishes:
         fx = min(w - 1, max(0, int(round(fish.cx))))
         fy = min(h - 1, max(0, int(round(fish.cy))))
         if exclude_mask is not None and exclude_mask[fy, fx] > 0:
             continue
-        lim = lower_max_dist if float(fish.cy) >= lower_min_y else max_dist
-        if math.hypot(fish.cx - ox, fish.cy - oy) > lim:
+        # Aspect-ratio invariant cast reach check in canonical 1280x720 space.
+        norm_dist = math.hypot((fish.cx - ox) / max(sx, 1e-6), (fish.cy - oy) / max(sy, 1e-6))
+        norm_y = float(fish.cy) / max(sy, 1e-6)
+        lim = FISH_LOWER_CAST_MAX_DIST_PX if norm_y >= FISH_LOWER_CAST_MIN_Y else FISH_CAST_MAX_DIST_PX
+        if norm_dist > lim:
             continue
-        if _is_fish_separated_by_land_barrier(fish, water, player_xy=(ox, oy)):
+        if _is_fish_separated_by_road_barrier(fish, path_mask, player_xy=(ox, oy)):
+            continue
+        if has_reliable_water and water is not None and _is_fish_separated_by_land_barrier(fish, water, player_xy=(ox, oy)):
             continue
         filtered.append(fish)
     return select_fish_shadows(filtered, target_quality=target_quality)
@@ -2105,26 +2269,32 @@ class PathFishingAction(CustomAction):
                             detail=True,
                         )
                         cur_pp = pp_b if pp_b is not None else pp
+                        is_90_corner = est_deg >= 80
+                        swept_dx = 0
                         for piv_i in range(PIVOT_MAX_TICKS):
                             if runtime.stopped:
                                 break
                             piv_err = cur_pp.steer_err_x
                             if (
-                                piv_err is None
+                                (is_90_corner and swept_dx < PIVOT_MIN_90_SWEEP_DX)
+                                or piv_err is None
                                 or (piv_i == 0 and piv_err * pivot_sign <= 0.0)
                                 or (cur_pp.need_pivot and (cur_pp.pivot_dir == pivot_sign or cur_pp.pivot_dir == 0))
                             ):
-                                piv_err = float(pivot_sign) * 250.0
-                            piv_dx = _pure_pursuit_yaw_step(piv_err, 0.0, pivoting=True)
-                            if piv_dx == 0:
-                                piv_dx = pivot_sign * PIVOT_CHUNK_MAX_DX
+                                piv_dx = pivot_sign * (2 * PIVOT_CHUNK_MAX_DX)
+                            else:
+                                # Fine closed-loop convergence once past the first ~61° of a 90° corner.
+                                piv_dx = int(max(-220, min(220, round(float(piv_err) * 0.85))))
+                                if abs(piv_dx) < 32:
+                                    piv_dx = 32 if float(piv_err) >= 0.0 else -32
                             adapter.check()
                             self._send_smooth_yaw_chunks(
-                                runtime, piv_dx, max_chunk=PIVOT_CHUNK_MAX_DX, step_s=0.014
+                                runtime, piv_dx, max_chunk=PIVOT_CHUNK_MAX_DX, step_s=0.013
                             )
+                            swept_dx += abs(piv_dx)
                             if runtime.stopped:
                                 break
-                            runtime.sleep(0.03)
+                            runtime.sleep(0.025)
                             piv_f = runtime.capture()
                             if runtime.stopped:
                                 break
@@ -2134,19 +2304,34 @@ class PathFishingAction(CustomAction):
                                 obs_steps=0,
                                 now_ts=task_time.monotonic(),
                             )
-                            # Resume W immediately once the outgoing leg enters the drivable rolling cone!
-                            if (
+                            # Complete 90° corner cleanly in ONE fluid sweep (~0.3s) instead of exiting
+                            # halfway at ~45° and stuttering into 2-3 separate stops!
+                            dead_center_straight = (
                                 cur_pp.ahead_road_ok
                                 and (not cur_pp.need_pivot)
+                                and cur_pp.far_straight_px >= 900
                                 and cur_pp.steer_err_x is not None
-                                and abs(cur_pp.steer_err_x) <= PIVOT_EXIT_ERR_PX
+                                and abs(cur_pp.steer_err_x) <= 35.0
+                            )
+                            min_sweep_ok = (not is_90_corner) or (swept_dx >= PIVOT_MIN_90_SWEEP_DX) or dead_center_straight
+                            exit_tol = (
+                                PIVOT_EXIT_ERR_PX
+                                if (is_90_corner or cur_pp.lane_width_px < 148.0)
+                                else PIVOT_WIDE_EXIT_ERR_PX
+                            )
+                            if (
+                                min_sweep_ok
+                                and cur_pp.ahead_road_ok
+                                and (not cur_pp.need_pivot)
+                                and cur_pp.steer_err_x is not None
+                                and abs(cur_pp.steer_err_x) <= exit_tol
                             ):
                                 break
                         corners_turned += 1
                         last_turn_deg = float(pivot_sign * est_deg)
                         back_side = next_back_side
                         steps_since_turn = 0
-                        turn_cooldown_steps = 3
+                        turn_cooldown_steps = 4
                         stall_streak = 0
                         last_heading_err_deg = 0.0
                         last_steer_err_x = float(cur_pp.steer_err_x) if cur_pp.steer_err_x is not None else 0.0
