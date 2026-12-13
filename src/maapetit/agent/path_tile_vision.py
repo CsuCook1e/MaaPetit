@@ -2449,3 +2449,540 @@ def choose_initial_path_quarter_turns(
     if abs(ang) >= 145.0:
         return 2
     return 1 if ang > 0.0 else -1
+
+
+# ---------------------------------------------------------------------------
+# High-frequency (~14 Hz) cropped half-resolution Pure-Pursuit path tracking
+# ---------------------------------------------------------------------------
+# Crops ONLY the path-steering ROI horizontally to `[15%..85%]` (`x in [96..544]` at 640x360 =
+# `x in [192..1088]` in canonical 1280p, `±448 px` / ~4 tiles left & right), while fish-shadow
+# detection (`detect_pathside_fish_shadows`) always keeps the FULL uncropped viewport.
+STEER_CANONICAL_W: int = 640
+STEER_CANONICAL_H: int = 360
+STEER_ROI_X0: int = 96
+STEER_ROI_X1: int = 544
+STEER_ROI_Y0: int = 36
+STEER_ROI_Y1: int = 342
+STEER_ORIGIN_X: float = 320.0
+STEER_ORIGIN_Y: float = 225.0
+
+
+@dataclass(frozen=True)
+class PurePursuitView:
+    """High-frequency (`~14 Hz`) cropped pure-pursuit road steering & corner-arc observation."""
+
+    steer_err_x: float | None       # Lookahead aim offset in canonical 1280p px (`-` left, `+` right)
+    foot_err_x: float | None        # Standing-row road center offset (`foot_x - 640`, canonical 1280p px)
+    lane_width_px: float            # Estimated road width near player boots (canonical 1280p px)
+    under_foot_ratio: float         # Road coverage inside player standing cell `[0..1]`
+    ahead_road_ok: bool             # True while road continues directly ahead (blocks cliff/grass/water slam)
+    approaching_bend: bool          # True 1.5~3 tiles before a bend or dead end (triggers early sprint downshift)
+    need_pivot: bool                # True when `W` should briefly pause for smooth closed-loop corner pivot
+    pivot_dir: int                  # Suggested pivot direction (`-1` left, `+1` right, `0` none)
+    at_dead_end: bool               # True when road ends ahead with no left/right outgoing branch
+    corner_bar_dy: float | None     # Signed vertical offset (720p px, negative = ahead) to perpendicular corner arm
+    far_straight_px: int            # Normalized straight road area 2~3 tiles ahead (for sprint auto-restore)
+    road_px: int                    # Normalized total road pixels inside steering ROI (canonical 1280x720)
+    lighting_mode: str              # Detected or cached ambient lighting mode
+    side_bias_dir: int = 0          # Side (`-1` left / `+1` right) with more visible road pixels for lost-road scan
+
+
+def _match_range_fast(
+    hsv: Frame,
+    g_minus_r: Frame,
+    b_minus_r: Frame,
+    b_minus_g: Frame,
+    rng: TileColorRange,
+) -> MaskBool:
+    """SIMD `cv2.inRange` + precomputed BGR diffs (~8x faster than repeated int16 casts)."""
+    if rng.h_min <= rng.h_max:
+        lo = np.array((rng.h_min, rng.s_min, rng.v_min), dtype=np.uint8)
+        hi = np.array((rng.h_max, rng.s_max, rng.v_max), dtype=np.uint8)
+        mask = cv2.inRange(hsv, lo, hi) > 0
+    else:
+        lo1 = np.array((rng.h_min, rng.s_min, rng.v_min), dtype=np.uint8)
+        hi1 = np.array((179, rng.s_max, rng.v_max), dtype=np.uint8)
+        lo2 = np.array((0, rng.s_min, rng.v_min), dtype=np.uint8)
+        hi2 = np.array((rng.h_max, rng.s_max, rng.v_max), dtype=np.uint8)
+        m1 = cv2.inRange(hsv, lo1, hi1)
+        m2 = cv2.inRange(hsv, lo2, hi2)
+        mask = cv2.bitwise_or(m1, m2) > 0
+    if rng.min_g_minus_r is not None:
+        mask &= g_minus_r >= int(rng.min_g_minus_r)
+    if rng.max_g_minus_r is not None:
+        mask &= g_minus_r <= int(rng.max_g_minus_r)
+    if rng.min_b_minus_r is not None:
+        mask &= b_minus_r >= int(rng.min_b_minus_r)
+    if rng.max_b_minus_r is not None:
+        mask &= b_minus_r <= int(rng.max_b_minus_r)
+    if rng.min_b_minus_g is not None:
+        mask &= b_minus_g >= int(rng.min_b_minus_g)
+    if rng.max_b_minus_g is not None:
+        mask &= b_minus_g <= int(rng.max_b_minus_g)
+    return mask
+
+
+def _match_style_roi_fast(
+    bgr_roi: Frame,
+    hsv_roi: Frame,
+    lab_roi: Frame | None,
+    g_minus_r: Frame,
+    b_minus_r: Frame,
+    b_minus_g: Frame,
+    style: SingleTileStyle,
+    calibration: PathLabCalibration | None,
+    lighting_mode: str,
+) -> Frame:
+    """Fast `640x360`-scaled color + Lab + border segmentation on the cropped steering ROI."""
+    rh, rw = bgr_roi.shape[:2]
+    core_bool: MaskBool = np.zeros((rh, rw), dtype=bool)
+    for rng in style.ranges:
+        if _range_applies_to_lighting(rng, lighting_mode):
+            core_bool |= _match_range_fast(hsv_roi, g_minus_r, b_minus_r, b_minus_g, rng)
+
+    if calibration is not None and calibration.style_name == style.name and lab_roi is not None:
+        l_ch = lab_roi[:, :, 0].astype(np.int16)
+        a_ch = lab_roi[:, :, 1].astype(np.int16)
+        b_ch = lab_roi[:, :, 2].astype(np.int16)
+        hh_u8 = hsv_roi[:, :, 0]
+        ss_u8 = hsv_roi[:, :, 1]
+        active_ranges = [rng for rng in style.ranges if _range_applies_to_lighting(rng, lighting_mode)]
+        active_s_max = max((rng.s_max for rng in active_ranges), default=255)
+        active_s_min = min((rng.s_min for rng in active_ranges), default=0)
+        core_bool &= np.abs(b_ch - int(calibration.b_ref)) <= int(style.lab_b_gate)
+        non_water_or_grass = ~(
+            ((hh_u8 >= 35) & (hh_u8 <= 102) & (ss_u8 >= 115))
+            | (b_minus_g <= -8)
+        )
+        lab_ext = (
+            (np.abs(a_ch - int(calibration.a_ref)) <= int(style.lab_a_tol))
+            & (np.abs(b_ch - int(calibration.b_ref)) <= int(style.lab_b_tol))
+            & (np.abs(l_ch - int(calibration.l_ref)) <= int(style.lab_l_tol))
+            & (a_ch >= 126)
+            & (ss_u8 >= active_s_min)
+            & (ss_u8 <= min(255, active_s_max + 8))
+            & non_water_or_grass
+        )
+        core_bool |= lab_ext
+
+    k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    core_u8 = cv2.morphologyEx(core_bool.astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open)
+
+    n0, lab0, st0, _ = cv2.connectedComponentsWithStats(core_u8)
+    clean_core = np.zeros_like(core_u8)
+    if n0 > 1:
+        keep0 = np.zeros(n0, dtype=np.bool_)
+        keep0[1:] = st0[1:, cv2.CC_STAT_AREA] >= 65
+        if np.any(keep0):
+            clean_core[keep0[lab0]] = 255
+
+    if style.border_ranges and np.any(clean_core):
+        border_bool: MaskBool = np.zeros((rh, rw), dtype=bool)
+        for rng in style.border_ranges:
+            if _range_applies_to_lighting(rng, lighting_mode):
+                border_bool |= _match_range_fast(hsv_roi, g_minus_r, b_minus_r, b_minus_g, rng)
+        rad = max(7, int(round(style.border_attach_radius_px * 0.5)) | 1)
+        # Separable rectangular dilate is ~15x faster than a 19x19 2D ellipse kernel in OpenCV.
+        near_core = cv2.dilate(clean_core, cv2.getStructuringElement(cv2.MORPH_RECT, (rad, rad))) > 0
+        combined = ((clean_core > 0) | (border_bool & near_core)).astype(np.uint8) * 255
+    else:
+        combined = clean_core
+
+    combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+    n1, lab1, st1, _ = cv2.connectedComponentsWithStats(combined)
+    out = np.zeros_like(combined)
+    if n1 > 1:
+        keep1 = np.zeros(n1, dtype=np.bool_)
+        keep1[1:] = st1[1:, cv2.CC_STAT_AREA] >= 380
+        if np.any(keep1):
+            out[keep1[lab1]] = 255
+
+    if style.fill_holes and np.any(out):
+        out = _fill_enclosed_holes(out, max_hole_area=2100)
+    return out
+
+
+def segment_path_for_steering(
+    frame: Frame,
+    preset: PathTilePreset | str | Mapping[str, Any] | None = None,
+    *,
+    calibration: PathLabCalibration | None = None,
+    lighting_mode: str | None = None,
+) -> tuple[Frame, str]:
+    """Segment paved path mask inside the horizontally narrowed `640x360` steering ROI (`< 5 ms`).
+
+    Slices `[15%..85%]` width and `[10%..95%]` height directly from `frame` BEFORE resizing, so
+    path steering processes ~7.5x fewer pixels than full `1280x800` while leaving fish-shadow
+    detection completely uncropped. Returns `(mask_640x360, lighting_mode)`.
+    """
+    resolved = resolve_path_preset(preset)
+    h, w = frame.shape[:2]
+    src_x0 = max(0, int(round(w * (STEER_ROI_X0 / float(STEER_CANONICAL_W)))))
+    src_x1 = min(w, int(round(w * (STEER_ROI_X1 / float(STEER_CANONICAL_W)))))
+    src_y0 = max(0, int(round(h * (STEER_ROI_Y0 / float(STEER_CANONICAL_H)))))
+    src_y1 = min(h, int(round(h * (STEER_ROI_Y1 / float(STEER_CANONICAL_H)))))
+    roi_w = STEER_ROI_X1 - STEER_ROI_X0
+    roi_h = STEER_ROI_Y1 - STEER_ROI_Y0
+    if src_x1 <= src_x0 or src_y1 <= src_y0:
+        return (np.zeros((STEER_CANONICAL_H, STEER_CANONICAL_W), dtype=np.uint8), lighting_mode or "day_dusk")
+
+    crop = frame[src_y0:src_y1, src_x0:src_x1, :3]
+    bgr_roi = (
+        crop
+        if (crop.shape[1] == roi_w and crop.shape[0] == roi_h)
+        else cv2.resize(crop, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
+    )
+    hsv_roi = cv2.cvtColor(bgr_roi, cv2.COLOR_BGR2HSV)
+    eff_light = lighting_mode if lighting_mode is not None else detect_ambient_lighting_mode(bgr_roi, hsv_roi)
+    lab_roi = cv2.cvtColor(bgr_roi, cv2.COLOR_BGR2LAB) if calibration is not None else None
+    b_i16 = bgr_roi[:, :, 0].astype(np.int16)
+    g_i16 = bgr_roi[:, :, 1].astype(np.int16)
+    r_i16 = bgr_roi[:, :, 2].astype(np.int16)
+    g_minus_r = g_i16 - r_i16
+    b_minus_r = b_i16 - r_i16
+    b_minus_g = b_i16 - g_i16
+
+    roi_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
+    for style in resolved.path_styles:
+        roi_mask = cv2.bitwise_or(
+            roi_mask,
+            _match_style_roi_fast(
+                bgr_roi,
+                hsv_roi,
+                lab_roi,
+                g_minus_r,
+                b_minus_r,
+                b_minus_g,
+                style,
+                calibration,
+                eff_light,
+            ),
+        )
+
+    # Clear the tiny HUD corner overlap that may protrude into the top-left quest list or bottom-right Tab wheel.
+    full_mask = np.zeros((STEER_CANONICAL_H, STEER_CANONICAL_W), dtype=np.uint8)
+    full_mask[STEER_ROI_Y0:STEER_ROI_Y1, STEER_ROI_X0:STEER_ROI_X1] = roi_mask
+    full_mask[:102, :118] = 0
+    full_mask[274:, 540:] = 0
+    return (full_mask, eff_light)
+
+
+def observe_path_pure_pursuit(
+    frame: Frame,
+    preset: PathTilePreset | str | Mapping[str, Any] | None = None,
+    *,
+    calibration: PathLabCalibration | None = None,
+    lighting_mode: str | None = None,
+    ignore_back_side: str | None = None,
+    steps_since_turn: int = 99,
+    precomputed_steer_mask: Frame | None = None,
+) -> PurePursuitView:
+    """Compute high-frequency (`~14 Hz`) stair-step pure-pursuit steering & corner-arc state.
+
+    Combines:
+    - Cropped half-resolution (`640x360`, `x in [96..544]`) multi-style road segmentation (`< 5 ms`);
+    - Dynamic lane-width estimation + upward stair-step centerline tracking (`bend_error` style)
+      with perspective rectification (`y_vp = -450` at 640x360) so straight walking, gentle curves,
+      and wide-road/45° Z-bend arcs flow smoothly with `W` continuously held;
+    - Narrow-road (1-wide) anti-cut-corner guard + universal road-ahead-ends cliff/grass/water
+      protection: triggers a brief smooth closed-loop pivot ONLY when the road straight ahead ends
+      or curves sharply (`|err| > pivot_thresh`), resuming `W` as soon as the outgoing leg enters
+      the drivable cone instead of waiting through a rigid full-stop 90° sequence.
+    """
+    if precomputed_steer_mask is not None:
+        raw_mask = (
+            precomputed_steer_mask
+            if precomputed_steer_mask.shape[:2] == (STEER_CANONICAL_H, STEER_CANONICAL_W)
+            else cv2.resize(
+                precomputed_steer_mask,
+                (STEER_CANONICAL_W, STEER_CANONICAL_H),
+                interpolation=cv2.INTER_NEAREST,
+            )
+        )
+        eff_light = lighting_mode or "day_dusk"
+    else:
+        raw_mask, eff_light = segment_path_for_steering(
+            frame,
+            preset=preset,
+            calibration=calibration,
+            lighting_mode=lighting_mode,
+        )
+
+    road_px_norm = int(np.count_nonzero(raw_mask)) * 4
+    ox = int(STEER_ORIGIN_X)
+    oy = int(STEER_ORIGIN_Y)
+
+    left_vis = int(np.count_nonzero(raw_mask[70:290, STEER_ROI_X0:ox]))
+    right_vis = int(np.count_nonzero(raw_mask[70:290, ox:STEER_ROI_X1]))
+    side_bias_dir = 0 if (left_vis + right_vis) < 120 else (1 if right_vis >= left_vis else -1)
+
+    if road_px_norm < 800:
+        return PurePursuitView(
+            steer_err_x=None,
+            foot_err_x=None,
+            lane_width_px=0.0,
+            under_foot_ratio=0.0,
+            ahead_road_ok=False,
+            approaching_bend=True,
+            need_pivot=False,
+            pivot_dir=side_bias_dir,
+            at_dead_end=False,
+            corner_bar_dy=None,
+            far_straight_px=0,
+            road_px=road_px_norm,
+            lighting_mode=eff_light,
+            side_bias_dir=side_bias_dir,
+        )
+
+    # Isolate the road component under/nearest the player's boots and bridge 1-wide sprite occlusion.
+    active = isolate_active_road_component(raw_mask, origin_xy=PLAYER_TILE_CENTER_XY)
+    active = _bridge_player_sprite_gap(active, origin_xy=PLAYER_TILE_CENTER_XY)
+
+    # Trim the old rear incoming side leg right after a turn (`steps_since_turn <= 1`).
+    if steps_since_turn <= 1 and ignore_back_side in ("left", "right"):
+        active = active.copy()
+        y_cut = max(0, oy - (24 if steps_since_turn <= 0 else 6))
+        if ignore_back_side == "right":
+            active[y_cut:, min(STEER_CANONICAL_W, ox + 32) :] = 0
+        else:
+            active[y_cut:, : max(0, ox - 32)] = 0
+
+    # Light closing heals small 1-wide edge notches & marker cutouts without puffing walls outward.
+    active = cv2.morphologyEx(active, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+
+    foot_box = active[oy - 17 : oy + 17, ox - 23 : ox + 23]
+    under_foot_ratio = float(np.count_nonzero(foot_box)) / float(max(1, foot_box.size))
+
+    # 1. Measure standing-row road center `foot_x_640` and dynamic lane width `base_w_640`.
+    def _row_runs(y_row: int, x_lo: int, x_hi: int, min_w: int = 12, max_w: int = 230) -> list[tuple[float, float]]:
+        band = active[max(0, y_row - 2) : min(STEER_CANONICAL_H, y_row + 3), x_lo:x_hi]
+        if band.size == 0:
+            return []
+        cols = np.flatnonzero(band.mean(axis=0) > 105.0)
+        if cols.size < min_w:
+            return []
+        splits = np.flatnonzero(np.diff(cols) > 4) + 1
+        out_runs: list[tuple[float, float]] = []
+        for run in np.split(cols, splits):
+            rw = float(run[-1] - run[0] + 1)
+            if min_w <= rw <= max_w:
+                rc = float(x_lo) + 0.5 * float(run[0] + run[-1])
+                out_runs.append((rc, rw))
+        return out_runs
+
+    near_samples: list[tuple[float, float, float]] = []
+    for yr in range(oy - 32, min(STEER_ROI_Y1 - 4, oy + 52), 5):
+        runs = _row_runs(yr, STEER_ROI_X0, STEER_ROI_X1, min_w=14, max_w=240)
+        if runs:
+            rc, rw = min(runs, key=lambda item: abs(item[0] - STEER_ORIGIN_X))
+            near_samples.append((float(yr), rc, rw))
+
+    foot_x_640: float | None = None
+    base_w_640 = 54.0
+    if len(near_samples) >= 2:
+        ws = np.array([s[2] for s in near_samples], dtype=np.float32)
+        base_w_640 = float(np.percentile(ws, 35))
+        uni = [s for s in near_samples if s[2] <= max(base_w_640 * 1.42, base_w_640 + 18.0)]
+        if len(uni) < 2:
+            uni = near_samples
+        above = [(y, x) for y, x, _ in uni if y <= STEER_ORIGIN_Y - 3.0]
+        below = [(y, x) for y, x, _ in uni if y >= STEER_ORIGIN_Y + 3.0]
+        if len(above) >= 1 and len(below) >= 1:
+            ya, xa = float(np.median([p[0] for p in above])), float(np.median([p[1] for p in above]))
+            yb, xb = float(np.median([p[0] for p in below])), float(np.median([p[1] for p in below]))
+            if (yb - ya) >= 8.0 and abs(xb - xa) <= 65.0:
+                foot_x_640 = xa + (xb - xa) * ((STEER_ORIGIN_Y - ya) / (yb - ya))
+        if foot_x_640 is None:
+            foot_x_640 = float(np.median([s[1] for s in uni]))
+
+    lane_width_px = 2.0 * base_w_640 if near_samples else 0.0
+    is_narrow_road = lane_width_px < 148.0
+    allowance_640 = float(np.clip(base_w_640 * 1.65, 56.0, 215.0))
+    anchor_x = foot_x_640 if foot_x_640 is not None else STEER_ORIGIN_X
+    ax_i = int(round(anchor_x))
+
+    # 2. Universal ahead-continuity & cliff/grass/water wall-protection probes.
+    ahead_hw = int(round(max(24.0, min(65.0, 0.45 * base_w_640))))
+    ax0 = max(STEER_ROI_X0, ax_i - ahead_hw)
+    ax1 = min(STEER_ROI_X1, ax_i + ahead_hw)
+    # Near-ahead strip (`y_720 = 300..404`, ~0.5..1.5 tiles ahead) & mid-ahead strip (`y_720 = 240..330`).
+    near_ahead_px = int(np.count_nonzero(active[150:202, ax0:ax1])) * 4 if ax1 > ax0 else 0
+    mid_ahead_px = int(np.count_nonzero(active[120:165, ax0:ax1])) * 4 if ax1 > ax0 else 0
+    far_straight_px = int(np.count_nonzero(active[75:122, ax0:ax1])) * 4 if ax1 > ax0 else 0
+    horizon_px = int(np.count_nonzero(active[50:97, ax0:ax1])) * 4 if ax1 > ax0 else 0
+
+    # Side arm detection (`left` / `right` outgoing branches, excluding rear incoming leg after turn).
+    side_m = max(48, int(round(0.5 * base_w_640 + 12.0)))
+    sy0 = max(STEER_ROI_Y0, oy - 134)
+    sy1_full = min(STEER_ROI_Y1, oy + 45)
+    sy1_back = max(sy0, oy - (24 if steps_since_turn <= 0 else 6)) if steps_since_turn <= 1 else sy1_full
+    sy1_r = sy1_back if ignore_back_side == "right" else sy1_full
+    sy1_l = sy1_back if ignore_back_side == "left" else sy1_full
+    rx0, rx1 = min(STEER_ROI_X1, ax_i + side_m), min(STEER_ROI_X1, ax_i + side_m + 145)
+    lx0, lx1 = max(STEER_ROI_X0, ax_i - side_m - 145), max(STEER_ROI_X0, ax_i - side_m)
+    r_patch = active[sy0:sy1_r, rx0:rx1] if rx1 > rx0 and sy1_r > sy0 else None
+    l_patch = active[sy0:sy1_l, lx0:lx1] if lx1 > lx0 and sy1_l > sy0 else None
+    r_arm_px = (int(np.count_nonzero(r_patch)) * 4) if r_patch is not None else 0
+    l_arm_px = (int(np.count_nonzero(l_patch)) * 4) if l_patch is not None else 0
+
+    def _arm_geom(patch: Frame | None) -> tuple[float | None, bool]:
+        if patch is None or int(np.count_nonzero(patch)) < 90:
+            return (None, False)
+        pys, pxs = np.nonzero(patch)
+        dy_720 = 2.0 * (float(np.median(pys)) + float(sy0) - STEER_ORIGIN_Y)
+        span_x = float(int(pxs.max()) - int(pxs.min()) + 1)
+        span_y = float(int(pys.max()) - int(pys.min()) + 1)
+        return (dy_720, span_x >= 1.32 * max(1.0, span_y))
+
+    r_arm_dy, r_arm_horiz = _arm_geom(r_patch)
+    l_arm_dy, l_arm_horiz = _arm_geom(l_patch)
+    dom_right = r_arm_px >= l_arm_px
+    dom_arm_px = r_arm_px if dom_right else l_arm_px
+    dom_arm_dy = r_arm_dy if dom_right else l_arm_dy
+    dom_arm_horiz = r_arm_horiz if dom_right else l_arm_horiz
+    dom_arm_dir = (1 if dom_right else -1) if dom_arm_px >= 1400 else 0
+    is_perp_l_corner = bool(dom_arm_px >= 2200 and dom_arm_horiz and horizon_px < 480)
+
+    # 3. Upward stair-step centerline chase (`bend_error` adapted to 1/2/3-wide roads).
+    stair_pts: list[tuple[float, float]] = []
+    corner_bar_dy_720: float | None = (
+        dom_arm_dy if (is_perp_l_corner or (dom_arm_dir != 0 and far_straight_px < 420)) else None
+    )
+    corner_bar_dir: int = dom_arm_dir if (is_perp_l_corner or (dom_arm_dir != 0 and far_straight_px < 420)) else 0
+    prev_x = anchor_x
+    for idx_y, yr in enumerate((212, 190, 168, 146, 124, 102)):
+        win_hw = 135 if is_narrow_road else 175
+        wx0 = max(STEER_ROI_X0, int(round(prev_x)) - win_hw)
+        wx1 = min(STEER_ROI_X1, int(round(prev_x)) + win_hw)
+        runs = _row_runs(yr, wx0, wx1, min_w=12, max_w=360)
+        if not runs:
+            if stair_pts:
+                break
+            continue
+        lane_runs = [r for r in runs if r[1] <= allowance_640]
+        if lane_runs:
+            rc, _ = min(lane_runs, key=lambda item: abs(item[0] - prev_x))
+            step_tol = 52.0 if idx_y == 0 else (62.0 if is_narrow_road else 86.0)
+            if abs(rc - prev_x) <= step_tol:
+                stair_pts.append((float(yr), rc))
+                prev_x = rc
+                continue
+        # Wide horizontal L-corner blob (`w > allowance_640`): record turn bias instead of going blind!
+        wide_runs = [r for r in runs if r[1] > allowance_640]
+        if wide_runs:
+            wrc, _ = min(wide_runs, key=lambda item: abs(item[0] - prev_x))
+            if corner_bar_dy_720 is None:
+                corner_bar_dy_720 = 2.0 * (float(yr) - STEER_ORIGIN_Y)
+            if corner_bar_dir == 0 and abs(wrc - prev_x) >= 12.0:
+                corner_bar_dir = 1 if wrc > prev_x else -1
+        break
+
+    # Perspective-rectify x around screen center (`y_vp = -450` at 640x360) so lateral offset stays true.
+    def _rect_x(x_640: float, y_640: float) -> float:
+        return STEER_ORIGIN_X + (x_640 - STEER_ORIGIN_X) * (675.0 / max(120.0, y_640 + 450.0))
+
+    # 4. Compute continuous Pure-Pursuit lookahead aim error `steer_err_x` (canonical 1280p px).
+    steer_err_x: float | None = None
+    if stair_pts:
+        near_y, near_x = stair_pts[min(1, len(stair_pts) - 1)]
+        mid_y, mid_x = stair_pts[min(3, len(stair_pts) - 1)]
+        far_y, far_x = stair_pts[-1]
+        near_r = _rect_x(near_x, near_y)
+        mid_r = _rect_x(mid_x, mid_y)
+        far_r = _rect_x(far_x, far_y)
+        foot_r = foot_x_640 if foot_x_640 is not None else near_r
+        bend_gap = abs(far_r - near_r)
+        if is_narrow_road:
+            # 1-wide narrow road: stay dead-centered on approach (never cut inner grass tip early!),
+            # and gently blend far curvature when tracking a real diagonal/curve without a 90° L-wall.
+            if is_perp_l_corner:
+                aim_640 = 0.48 * foot_r + 0.52 * near_r
+                # Subtle 12°-15° apex pre-lead once entering the corner mouth (`-175 <= dy < -130`).
+                if dom_arm_dy is not None and -175.0 <= dom_arm_dy < -130.0 and dom_arm_dir != 0:
+                    aim_640 += float(dom_arm_dir) * 22.0
+            elif bend_gap >= 22.0 and (far_r - STEER_ORIGIN_X) * (mid_r - STEER_ORIGIN_X) >= 0.0:
+                aim_640 = 0.25 * near_r + 0.75 * far_r
+            else:
+                aim_640 = 0.42 * foot_r + 0.58 * mid_r
+        else:
+            # 2-3 wide road or merged Z-corridor: aggressive pure-pursuit bend anticipation (`red_path` style).
+            if bend_gap >= 17.0:
+                aim_640 = 0.20 * near_r + 0.80 * far_r
+            else:
+                aim_640 = 0.30 * foot_r + 0.70 * mid_r
+        steer_err_x = round(2.0 * (aim_640 - STEER_ORIGIN_X), 1)
+    else:
+        # Big-blob L-corner fallback (`red_path` trick): read upper road rows directly so we never go blind!
+        upper_xs: list[float] = []
+        for yr in (96, 114, 132, 150):
+            runs = _row_runs(yr, STEER_ROI_X0, STEER_ROI_X1, min_w=10, max_w=420)
+            if runs:
+                best_r = max(runs, key=lambda item: item[1])
+                upper_xs.append(_rect_x(best_r[0], float(yr)))
+        if upper_xs:
+            steer_err_x = round(2.0 * (float(np.median(upper_xs)) - STEER_ORIGIN_X), 1)
+        elif dom_arm_dir != 0:
+            steer_err_x = float(dom_arm_dir) * 260.0
+
+    # 5. Universal road-ahead continuity & smooth corner-pivot trigger (blocks wall/cliff/water slam).
+    ahead_road_ok = bool(near_ahead_px >= 950 and (mid_ahead_px >= 750 or far_straight_px >= 700))
+    approaching_bend = bool(
+        (not ahead_road_ok)
+        or horizon_px < 1050
+        or far_straight_px < 950
+        or (dom_arm_px >= 1400 and horizon_px < 2200)
+        or (steer_err_x is not None and abs(steer_err_x) > 105.0)
+    )
+
+    at_dead_end = bool(
+        (not ahead_road_ok)
+        and far_straight_px < 320
+        and max(l_arm_px, r_arm_px) < 1400
+        and under_foot_ratio >= 0.05
+    )
+
+    # Trigger brief smooth closed-loop pivot ONLY when:
+    # - A perpendicular L-corner wall is within braking distance (`dom_arm_dy >= -120` & `far_straight_px < 420`), OR
+    # - Straight road ahead is blocked while a clear left/right outgoing branch exists, OR
+    # - Pure-pursuit aim error exceeds the drivable rolling-arc cone (`|steer_err_x| > 185 px`).
+    perp_pivot_ready = bool(
+        is_perp_l_corner
+        and dom_arm_dy is not None
+        and dom_arm_dy >= -130.0
+        and far_straight_px < 420
+    )
+    blocked_with_arm = bool((not ahead_road_ok) and dom_arm_dir != 0 and far_straight_px < 500)
+    wide_err_pivot = bool(steer_err_x is not None and abs(steer_err_x) > 185.0 and (not ahead_road_ok or far_straight_px < 700))
+
+    need_pivot = bool((not at_dead_end) and (perp_pivot_ready or blocked_with_arm or wide_err_pivot))
+    pivot_dir = 0
+    if need_pivot:
+        if dom_arm_dir != 0:
+            pivot_dir = dom_arm_dir
+        elif corner_bar_dir != 0:
+            pivot_dir = corner_bar_dir
+        elif steer_err_x is not None and abs(steer_err_x) > 1.0:
+            pivot_dir = 1 if steer_err_x > 0.0 else -1
+        else:
+            pivot_dir = side_bias_dir
+        if steer_err_x is None or (pivot_dir != 0 and abs(steer_err_x) < 160.0):
+            steer_err_x = float(pivot_dir) * 250.0
+
+    foot_err_x = round(2.0 * (foot_x_640 - STEER_ORIGIN_X), 1) if foot_x_640 is not None else None
+
+    return PurePursuitView(
+        steer_err_x=steer_err_x,
+        foot_err_x=foot_err_x,
+        lane_width_px=round(lane_width_px, 1),
+        under_foot_ratio=round(under_foot_ratio, 3),
+        ahead_road_ok=ahead_road_ok,
+        approaching_bend=approaching_bend,
+        need_pivot=need_pivot,
+        pivot_dir=pivot_dir,
+        at_dead_end=at_dead_end,
+        corner_bar_dy=round(corner_bar_dy_720, 1) if corner_bar_dy_720 is not None else None,
+        far_straight_px=far_straight_px,
+        road_px=road_px_norm,
+        lighting_mode=eff_light,
+        side_bias_dir=side_bias_dir,
+    )

@@ -20,9 +20,12 @@ Workflow:
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
+import importlib
+import inspect
 import math
-from typing import assert_never
+from typing import Any, assert_never
 
 import cv2
 from maa.custom_action import CustomAction
@@ -48,6 +51,7 @@ from maapetit.agent.coastal_vision import (
     detect_fish_shadows,
     detect_runtime_reticle,
     normalize_fish_target_quality,
+    reacquire_nearby_fish,
     resolve_coastal_cast_strategy,
     segment_coastal_scene,
     select_fish_shadows,
@@ -121,6 +125,7 @@ from maapetit.agent.path_tile_vision import (
     PLAYER_TILE_CENTER_XY,
     PathLabCalibration,
     PathTilePreset,
+    PurePursuitView,
     _fill_enclosed_holes,
     build_path_hud_mask,
     build_path_preset,
@@ -130,7 +135,9 @@ from maapetit.agent.path_tile_vision import (
     detect_ambient_lighting_mode,
     estimate_path_skew_deg,
     observe_path_forward_view,
+    observe_path_pure_pursuit,
     segment_path_and_markers,
+    segment_path_for_steering,
 )
 from maapetit.agent.registration import agent_action
 from maapetit.agent.task_control import active_clock, task_time
@@ -190,8 +197,358 @@ SHARP_CORNER_MIN_DEG: float = 38.0
 SPRINT_TOGGLE_COOLDOWN_S: float = 0.45
 CORNER_BRAKE_SETTLE_S: float = 0.06
 
+# High-frequency dual-rate Pure-Pursuit patrol constants (`ROUTE_STYLE_TILES`).
+FAST_STEER_TICK_S: float = 0.065        # ~15 Hz continuous steering cadence
+FISH_SCAN_INTERVAL_S: float = 0.22      # ~4.5 Hz full-frame uncropped fish-shadow scan
+LIGHT_CACHE_TTL_S: float = 1.5          # Reuse ambient lighting classification between fast ticks
+PURE_PURSUIT_DEADBAND_PX: float = 18.0  # Canonical 1280p px deadband (rock-steady straight camera)
+EMERGENCY_LATERAL_ERR_PX: float = 36.0  # Normal tracking uses pure mouse steer; A/D only on big offset
+PIVOT_EXIT_ERR_PX: float = 135.0        # Resume W as soon as outgoing road enters drivable cone
+PIVOT_CHUNK_MAX_DX: int = 125           # 60 Hz micro-step chunk (~7.3 deg)
+PIVOT_MAX_TICKS: int = 12               # Up to ~175 deg smooth closed-loop corner pivot
+LOST_SCAN_STEP_DEG: float = 28.0        # Smooth unidirectional lost-road scan step
+
 # Fish target castability window in normalized 1280x720 coordinates.
 FISH_CAST_MAX_DIST_PX: float = 470.0
+FISH_LOWER_CAST_MIN_Y: float = 430.0
+FISH_LOWER_CAST_MAX_DIST_PX: float = 500.0
+PATH_LAND_BARRIER_MAX_SPAN_PX: float = 210.0
+MAX_CHAINED_SCHOOL_CATCHES: int = 4
+RECAST_SEARCH_RADIUS_PX: float = 300.0
+
+
+def _pure_pursuit_yaw_step(
+    steer_err_x: float | None,
+    last_err_x: float,
+    *,
+    pivoting: bool = False,
+) -> int:
+    """Lyapunov-stable proportional Pure-Pursuit camera yaw step (`dx` px) at ~14–15 Hz.
+
+    Unifies heading alignment and lateral centering into one smooth error (`look_x - 640`):
+    - Walking (`pivoting=False`): deadband `±18 px`, smooth `0.62` gain (`0.38` on sign flip) capped
+      at `±135 px` so straightaways, gentle curves, and wide arcs glide without `A/D` jitter.
+    - Pivoting (`pivoting=True`): brisk closed-loop `0.92` gain (`±125..±250 px`, sent as 60 Hz
+      micro-steps) until the outgoing leg enters `±135 px` and `W` immediately resumes.
+    """
+    if steer_err_x is None:
+        return 0
+    err = float(steer_err_x)
+    if abs(err) <= PURE_PURSUIT_DEADBAND_PX:
+        return 0
+    if pivoting:
+        dx = int(max(-250, min(250, round(err * 0.92))))
+        if abs(dx) < PIVOT_CHUNK_MAX_DX:
+            dx = PIVOT_CHUNK_MAX_DX if err > 0.0 else -PIVOT_CHUNK_MAX_DX
+        return dx
+    prev = float(last_err_x)
+    if prev * err < 0.0 and abs(prev) < 180.0:
+        gain = 0.38
+        cap = 95
+    else:
+        gain = 0.62
+        cap = 135
+    dx = int(max(-cap, min(cap, round(err * gain))))
+    return dx if abs(dx) >= 12 else (12 if err > 0.0 else -12)
+
+
+def _detect_pathside_bobber(
+    bgr: Frame,
+    water_mask: Frame | None,
+) -> tuple[int, int] | None:
+    """Locate the floating red-and-white bobber inside `water_mask` (adapted from PR #447)."""
+    if bgr.ndim != 3 or bgr.size == 0 or water_mask is None or water_mask.ndim < 2 or water_mask.size == 0:
+        return None
+    h, w = bgr.shape[:2]
+    wm = water_mask if water_mask.shape[:2] == (h, w) else cv2.resize(water_mask, (w, h), interpolation=cv2.INTER_NEAREST)
+    wm_roi = wm.copy()
+    wm_roi[: int(round(h * 110.0 / 720.0)), :] = 0
+    wm_roi[int(round(h * 635.0 / 720.0)) :, :] = 0
+    wm_roi[:, : int(round(w * 160.0 / 1280.0))] = 0
+    wm_roi[:, int(round(w * 1160.0 / 1280.0)) :] = 0
+    if int(np.count_nonzero(wm_roi)) < 1500:
+        return None
+
+    wm_dil = cv2.dilate(wm_roi, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (57, 57)))
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    red = (
+        ((h_ch <= 15) | (h_ch >= 166))
+        & (s_ch >= 75)
+        & (v_ch >= 85)
+        & (wm_dil > 0)
+    ).astype(np.uint8) * 255
+    red = cv2.morphologyEx(red, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    num, _labels, stats, centroids = cv2.connectedComponentsWithStats(red)
+
+    best_xy: tuple[int, int] | None = None
+    best_score = 0.0
+    for lbl in range(1, num):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if not (35 <= area <= 380 and 6 <= bw <= 30 and 6 <= bh <= 30):
+            continue
+        if max(bw, bh) / max(1.0, float(min(bw, bh))) > 2.2:
+            continue
+        cx, cy = float(centroids[lbl][0]), float(centroids[lbl][1])
+        x0, x1 = max(0, int(cx) - 56), min(w, int(cx) + 57)
+        y0, y1 = max(0, int(cy) - 56), min(h, int(cy) + 57)
+        water_ring = float(np.mean(wm_roi[y0:y1, x0:x1] > 0))
+        if water_ring < 0.45:
+            continue
+        lx0, lx1 = max(0, int(cx) - 24), min(w, int(cx) + 25)
+        ly0, ly1 = max(0, int(cy) - 24), min(h, int(cy) + 25)
+        white_px = int(np.count_nonzero((s_ch[ly0:ly1, lx0:lx1] <= 70) & (v_ch[ly0:ly1, lx0:lx1] >= 155)))
+        if white_px < 40:
+            continue
+        score = min(float(area), 180.0) + min(float(white_px), 240.0) + water_ring * 120.0
+        if score > best_score:
+            best_score = score
+            best_xy = (int(round(cx)), int(round(cy)))
+    return best_xy
+
+
+def _is_fish_separated_by_land_barrier(
+    fish: FishShadow,
+    water_mask: Frame | None,
+    *,
+    player_xy: tuple[float, float] = PLAYER_TILE_CENTER_XY,
+) -> bool:
+    """Reject fish in another river/pond separated by a grass bank, road bridge, or wide peninsula (PR #447).
+
+    Casts 32 samples along the ray `player_xy -> (fish.cx, fish.cy)` through `water_mask`:
+    1. `water (>=2) -> land (>=3) -> water (>=2)` means a land bridge separates the player from `fish`.
+    2. Initial land span `> PATH_LAND_BARRIER_MAX_SPAN_PX` before first water means the fish sits across
+       a wide uncastable land bank/peninsula.
+    """
+    if water_mask is None or water_mask.ndim < 2 or water_mask.size == 0:
+        return False
+    h, w = water_mask.shape[:2]
+    sx_n = w / 1280.0
+    px, py = float(player_xy[0]), float(player_xy[1])
+    fx, fy = float(fish.cx), float(fish.cy)
+    total_dist = math.hypot(fx - px, fy - py)
+    if total_dist < 60.0 * sx_n:
+        return False
+
+    samples: list[bool] = []
+    n_samples = 32
+    for i in range(n_samples):
+        t = 0.06 + (0.90 * i / float(n_samples - 1))
+        ix = int(round(px + (fx - px) * t))
+        iy = int(round(py + (fy - py) * t))
+        x0, x1 = max(0, ix - 2), min(w, ix + 3)
+        y0, y1 = max(0, iy - 2), min(h, iy + 3)
+        if x1 <= x0 or y1 <= y0:
+            samples.append(False)
+            continue
+        samples.append(bool(np.any(water_mask[y0:y1, x0:x1] > 0)))
+
+    state = 0  # 0=init_land, 1=first_water, 2=mid_land
+    w1_run = 0
+    land_run = 0
+    w2_run = 0
+    for in_w in samples:
+        if state == 0:
+            if in_w:
+                w1_run += 1
+                if w1_run >= 2:
+                    state = 1
+            else:
+                w1_run = 0
+        elif state == 1:
+            if not in_w:
+                land_run += 1
+                if land_run >= 3:
+                    state = 2
+            else:
+                land_run = 0
+        else:
+            if in_w:
+                w2_run += 1
+                if w2_run >= 2:
+                    return True
+            else:
+                w2_run = 0
+
+    first_w_idx = next((idx for idx, v in enumerate(samples) if v), None)
+    if first_w_idx is None:
+        return True
+    first_t = 0.06 + (0.90 * first_w_idx / float(n_samples - 1))
+    return (first_t * total_dist) > (PATH_LAND_BARRIER_MAX_SPAN_PX * sx_n)
+
+
+def _infer_path_cancel_hint(target: FishShadow, half_w: float) -> tuple[str, str]:
+    """Return `(water_side, cancel_direction)` pulling cancelled aims safely back toward the paved road."""
+    water_side = "left" if float(target.cx) < half_w else "right"
+    sx_n = half_w / 640.0
+    if abs(float(target.cx) - half_w) < (90.0 * sx_n) and float(target.cy) < (380.0 * sx_n):
+        return (water_side, "down")
+    return (water_side, "right" if water_side == "left" else "left")
+
+
+class _PathBiteWatch:
+    """Hybrid bobber-anchored escape + stationary-fish watch (unifies PR #447 & BiteWatch).
+
+    - Anchors on the real floating red-and-white bobber inside `water_mask` whenever visible
+      (falling back to `drop_xy`).
+    - Fast escape (~3.8–4.6s): retracts early if no fish remains within `105 px` (`75 px` after
+      `7.5s`) and no fish within `165 px` is actively swimming closer (`step >= 12 px`).
+    - Stationary stale escape (~10s): retracts early if a single fish sits frozen (`<= 18 px`)
+      for 4 consecutive checks after `8.5s` without biting.
+    """
+
+    def __init__(
+        self,
+        drop_xy: tuple[int, int] | None,
+        *,
+        water_mask: Frame | None = None,
+        fish_points_fn: Callable[[Frame], list[tuple[float, float]]] | None = None,
+        escape_after_s: float = 2.6,
+        empty_after_s: float = 4.6,
+        stale_after_s: float = 7.5,
+        still_after_s: float = 8.5,
+        check_interval_s: float = 0.4,
+        escape_radius_px: float = 105.0,
+        stale_radius_px: float = 75.0,
+        approach_radius_px: float = 165.0,
+        approach_step_px: float = 12.0,
+        miss_streak_req: int = 3,
+        still_radius_px: float = 120.0,
+        still_tol_px: float = 18.0,
+        required_still: int = 4,
+    ) -> None:
+        self.drop_xy = drop_xy
+        self._water_mask = water_mask
+        self._fish_points_fn = fish_points_fn
+        self.escape_after_s = float(escape_after_s)
+        self.empty_after_s = float(empty_after_s)
+        self.stale_after_s = float(stale_after_s)
+        self.still_after_s = float(still_after_s)
+        self.check_interval_s = float(check_interval_s)
+        self.escape_radius_px = float(escape_radius_px)
+        self.stale_radius_px = float(stale_radius_px)
+        self.approach_radius_px = float(approach_radius_px)
+        self.approach_step_px = float(approach_step_px)
+        self.miss_streak_req = max(2, int(miss_streak_req))
+        self.still_radius_px = float(still_radius_px)
+        self.still_tol_px = float(still_tol_px)
+        self.required_still = max(2, int(required_still))
+        self._last_check_at: float = 0.0
+        self._miss_streak: int = 0
+        self._prev_nearest_dist: float | None = None
+        self._anchored_bobber_xy: tuple[int, int] | None = None
+        self._pending_bobber_xy: tuple[int, int] | None = None
+        self._last_still_xy: tuple[float, float] | None = None
+        self._still_streak: int = 0
+
+    def reset(self) -> None:
+        self._last_check_at = 0.0
+        self._miss_streak = 0
+        self._prev_nearest_dist = None
+        self._last_still_xy = None
+        self._still_streak = 0
+
+    def _detect_points(self, frame: Frame) -> list[tuple[float, float]] | None:
+        if self._fish_points_fn is not None:
+            return self._fish_points_fn(frame)
+        det = get_fish_detector()
+        if det is None:
+            return None
+        return [(float(h.cx), float(h.cy)) for h in det.detect(frame)]
+
+    def stalled(self, frame: Frame, now: float, start: float) -> bool:
+        if self.drop_xy is None and self._anchored_bobber_xy is None and self._water_mask is None:
+            return False
+        elapsed = now - start
+        if elapsed < self.escape_after_s:
+            return False
+        if self._last_check_at > 0.0 and (now - self._last_check_at) < self.check_interval_s:
+            return False
+        self._last_check_at = now
+        if frame.ndim != 3 or frame.size == 0:
+            return False
+
+        sx = frame.shape[1] / 1280.0
+        if self._anchored_bobber_xy is None and self._water_mask is not None:
+            cand = _detect_pathside_bobber(frame, self._water_mask)
+            if cand is not None:
+                near_drop = (
+                    self.drop_xy is not None
+                    and math.hypot(cand[0] - self.drop_xy[0], cand[1] - self.drop_xy[1]) <= 90.0 * sx
+                )
+                confirmed_static = (
+                    self._pending_bobber_xy is not None
+                    and math.hypot(cand[0] - self._pending_bobber_xy[0], cand[1] - self._pending_bobber_xy[1])
+                    <= 30.0 * sx
+                )
+                if near_drop or confirmed_static:
+                    self._anchored_bobber_xy = cand
+                    self._prev_nearest_dist = None
+                else:
+                    self._pending_bobber_xy = cand
+
+        ref_xy = self._anchored_bobber_xy if self._anchored_bobber_xy is not None else self.drop_xy
+        if ref_xy is None:
+            return False
+
+        pts = self._detect_points(frame)
+        if pts is None:
+            return False
+        dx0, dy0 = float(ref_xy[0]), float(ref_xy[1])
+
+        if not pts:
+            self._prev_nearest_dist = None
+            self._last_still_xy = None
+            self._still_streak = 0
+            if elapsed < self.empty_after_s:
+                return False
+            self._miss_streak += 1
+            return self._miss_streak >= self.miss_streak_req
+
+        dists = [math.hypot(px - dx0, py - dy0) for px, py in pts]
+        nearest_dist = min(dists)
+        eff_radius = (self.stale_radius_px if elapsed >= self.stale_after_s else self.escape_radius_px) * sx
+
+        if nearest_dist > eff_radius:
+            self._last_still_xy = None
+            self._still_streak = 0
+            approaching = (
+                elapsed < self.stale_after_s
+                and nearest_dist <= self.approach_radius_px * sx
+                and self._prev_nearest_dist is not None
+                and (self._prev_nearest_dist - nearest_dist) >= self.approach_step_px * sx
+            )
+            self._prev_nearest_dist = nearest_dist
+            if approaching:
+                self._miss_streak = 0
+                return False
+            self._miss_streak += 1
+            return self._miss_streak >= self.miss_streak_req
+
+        self._miss_streak = 0
+        self._prev_nearest_dist = nearest_dist
+
+        # Secondary check (`BiteWatch`): a single fish sitting frozen motionless near the bobber after `still_after_s`.
+        if elapsed >= self.still_after_s:
+            rad = self.still_radius_px * sx
+            near = [pt for pt, d in zip(pts, dists) if d <= rad]
+            if len(near) == 1:
+                xy = near[0]
+                if (
+                    self._last_still_xy is not None
+                    and math.hypot(xy[0] - self._last_still_xy[0], xy[1] - self._last_still_xy[1])
+                    <= self.still_tol_px * sx
+                ):
+                    self._still_streak += 1
+                else:
+                    self._still_streak = 1
+                self._last_still_xy = xy
+                return self._still_streak >= self.required_still
+        self._last_still_xy = None
+        self._still_streak = 0
+        return False
 
 
 def _compute_lateral_pulse(
@@ -250,13 +607,15 @@ def _is_path_sprinting(frame: Frame | None, runtime: Runtime | None = None) -> b
 
 
 def _toggle_sprint_key(adapter: ForegroundInput, runtime: Runtime | None = None) -> None:
-    """Tap Left Shift briefly to toggle Sprint on/off without releasing movement keys."""
+    """Tap sprint binding (respecting custom keybindings, fallback Left Shift) without releasing W."""
     adapter.check()
-    adapter._down(_LSHIFT_BINDING)
+    sprint_b = adapter.bindings.get("sprint")
+    bind = sprint_b if (sprint_b is not None and sprint_b.kind == "key") else _LSHIFT_BINDING
+    adapter._down(bind)
     try:
         adapter.wait(0.035, restore=False)
     finally:
-        _release_binding(adapter, _LSHIFT_BINDING)
+        _release_binding(adapter, bind)
     if runtime is not None:
         runtime.sleep(0.03)
 
@@ -502,6 +861,25 @@ def _segment_pathside_water(
     if np.any(road_ex_s):
         water_s = cv2.bitwise_and(water_s, cv2.bitwise_not(road_ex_s))
 
+    # Forward-compatible hook for PR #447's lightweight `inland_seg.onnx` (when installed on `main`):
+    # merges AI inland-water segmentation while still strictly masking out paved roads & HUD.
+    if use_ai:
+        try:
+            inland_ai_mod = importlib.import_module("maapetit.agent.inland_ai")
+            get_inland_seg = getattr(inland_ai_mod, "get_inland_segmenter", None)
+        except ImportError:
+            get_inland_seg = None
+        if callable(get_inland_seg):
+            seg = get_inland_seg()
+            if seg is not None:
+                seg_res = seg.segment(bgr)
+                if seg_res is not None and int(getattr(seg_res, "water_px", 0)) >= 2000:
+                    ai_w = cv2.resize(seg_res.water_mask, (hw, hh), interpolation=cv2.INTER_NEAREST)
+                    ai_w[hud > 0] = 0
+                    if np.any(road_ex_s):
+                        ai_w = cv2.bitwise_and(ai_w, cv2.bitwise_not(road_ex_s))
+                    water_s = cv2.bitwise_or(water_s, ai_w)
+
     if (hw, hh) != (w, h):
         water = cv2.resize(water_s, (w, h), interpolation=cv2.INTER_NEAREST)
         road_exclude = (
@@ -620,13 +998,18 @@ def detect_pathside_fish_shadows(
     if not raw_fishes:
         return []
     max_dist = FISH_CAST_MAX_DIST_PX * max(sx, sy)
+    lower_max_dist = FISH_LOWER_CAST_MAX_DIST_PX * max(sx, sy)
+    lower_min_y = FISH_LOWER_CAST_MIN_Y * sy
     filtered: list[FishShadow] = []
     for fish in raw_fishes:
         fx = min(w - 1, max(0, int(round(fish.cx))))
         fy = min(h - 1, max(0, int(round(fish.cy))))
         if exclude_mask is not None and exclude_mask[fy, fx] > 0:
             continue
-        if math.hypot(fish.cx - ox, fish.cy - oy) > max_dist:
+        lim = lower_max_dist if float(fish.cy) >= lower_min_y else max_dist
+        if math.hypot(fish.cx - ox, fish.cy - oy) > lim:
+            continue
+        if _is_fish_separated_by_land_barrier(fish, water, player_xy=(ox, oy)):
             continue
         filtered.append(fish)
     return select_fish_shadows(filtered, target_quality=target_quality)
@@ -767,6 +1150,24 @@ class PathFishingAction(CustomAction):
         _toggle_sprint_key(adapter, runtime)
         runtime.sleep(0.05)
 
+    def _send_smooth_yaw_chunks(
+        self,
+        runtime: Runtime,
+        total_dx: int,
+        *,
+        max_chunk: int = PIVOT_CHUNK_MAX_DX,
+        step_s: float = 0.014,
+    ) -> None:
+        """Emit horizontal yaw delta as 60 Hz micro-steps for fluid, lag-free camera glide."""
+        rem_dx = int(total_dx)
+        cap = max(20, int(max_chunk))
+        while rem_dx != 0 and not runtime.stopped:
+            chunk = max(-cap, min(cap, rem_dx))
+            _send_camera_yaw(runtime.controller, chunk, instant=True)
+            rem_dx -= chunk
+            if rem_dx != 0:
+                runtime.sleep(step_s)
+
     def _turn_camera_deg(
         self,
         runtime: Runtime,
@@ -779,13 +1180,7 @@ class PathFishingAction(CustomAction):
             return
         adapter.release()
         adapter.check()
-        rem_dx = int(round(deg * YAW_PX_PER_DEG))
-        while rem_dx != 0 and not runtime.stopped:
-            chunk = max(-140, min(140, rem_dx))
-            _send_camera_yaw(runtime.controller, chunk, instant=True)
-            rem_dx -= chunk
-            if rem_dx != 0:
-                runtime.sleep(0.015)
+        self._send_smooth_yaw_chunks(runtime, int(round(deg * YAW_PX_PER_DEG)), max_chunk=140, step_s=0.015)
         if runtime.stopped:
             return
         runtime.sleep(YAW_CAMERA_SETTLE_S)
@@ -987,8 +1382,16 @@ class PathFishingAction(CustomAction):
             if isinstance(init_frame_for_w, np.ndarray) and init_frame_for_w.ndim >= 2
             else float(PLAYER_TILE_CENTER_XY[0])
         )
-        water_side = "left" if float(target.cx) < half_w else "right"
-        cancel_dir = "right" if water_side == "left" else "left"
+        water_side, cancel_dir = _infer_path_cancel_hint(target, half_w)
+        extra_aim_kw: dict[str, Any] = {}
+        try:
+            aim_params = inspect.signature(aim_and_cast_reticle).parameters
+            if "direct_first_move" in aim_params:
+                extra_aim_kw["direct_first_move"] = bool(getattr(cast_strategy, "direct_first_move", False))
+            if "unhide_upward_on_miss" in aim_params:
+                extra_aim_kw["unhide_upward_on_miss"] = True
+        except (TypeError, ValueError):
+            pass
         try:
             aim_res = aim_and_cast_reticle(
                 runtime,
@@ -1004,7 +1407,7 @@ class PathFishingAction(CustomAction):
                 tracker=coastal_tracker,
                 verify_fish_before_release=cast_strategy.verify_fish_before_release,
                 predictive_lead=cast_strategy.predictive_lead,
-                direct_first_move=bool(getattr(cast_strategy, "direct_first_move", False)),
+                **extra_aim_kw,
             )
         except TypeError:
             aim_res = aim_and_cast_reticle(
@@ -1033,6 +1436,16 @@ class PathFishingAction(CustomAction):
             )
             return _PathAimCancelled(cancel_reason=aim_res.cancel_reason)
 
+        bite_water_mask: Frame | None = None
+        drop_xy = getattr(aim_res, "drop_xy", None)
+        if drop_xy is not None and aim_res.frame is not None and get_fish_detector() is not None:
+            rm_for_bobber = cached_aim_road[0]
+            if rm_for_bobber is None or rm_for_bobber.shape[:2] != aim_res.frame.shape[:2]:
+                rm_for_bobber = np.zeros(aim_res.frame.shape[:2], dtype=np.uint8)
+            bite_water_mask, _ = _segment_pathside_water(
+                aim_res.frame, rm_for_bobber, tracker=coastal_tracker, use_ai=True
+            )
+        bite_watch = _PathBiteWatch(drop_xy, water_mask=bite_water_mask)
         return finish_cast_and_reel(
             runtime,
             adapter,
@@ -1047,6 +1460,8 @@ class PathFishingAction(CustomAction):
             detect_reticle=lambda f: detect_runtime_reticle(coastal_vision, runtime, f),
             duration_expired_fn=duration_expired_fn,
             network_guard=network_guard,
+            check_escape=bite_watch.stalled,
+            reset_escape=bite_watch.reset,
             hooks=_runtime_hooks(),
         )
 
@@ -1183,6 +1598,7 @@ class PathFishingAction(CustomAction):
 
             init_frame = runtime.capture()
             calibration: PathLabCalibration | None = None
+            cached_light: str | None = None
             if route_style == ROUTE_STYLE_LINE:
                 set_line_light(line_light(game_hour_now()))
                 f720_init = _normalize_1280x720(init_frame)
@@ -1247,6 +1663,7 @@ class PathFishingAction(CustomAction):
                     precomputed_path_mask=init_mask,
                 )
                 init_light = detect_ambient_lighting_mode(init_frame)
+                cached_light = init_light
                 init_pm_px = int(np.count_nonzero(init_mask))
                 init_foot_cx = init_active.foot_x if init_active.foot_x is not None else init_active.rail_x
                 runtime.log(
@@ -1300,17 +1717,22 @@ class PathFishingAction(CustomAction):
             def _stop_walking() -> None:
                 _set_walk_keys(False)
 
+            use_pure_pursuit = route_style == ROUTE_STYLE_TILES
             prev_motion_frame: Frame | None = None
             prev_motion_at = task_time.monotonic()
+            cached_light_at = prev_motion_at
             last_net_check_at = 0.0
             last_toast_check_at = 0.0
+            last_fish_scan_at = 0.0
             last_heading_err_deg = 0.0
+            last_steer_err_x = 0.0
             last_lat_err_x = 0.0
             last_lat_nudge_at = 0.0
             auto_downshifted_sprint = False
             last_sprint_toggle_at = 0.0
             stall_streak = 0
             lost_road_streak = 0
+            lost_scan_dir = 0
             turn_cooldown_steps = 0
             steps_since_turn = 99
             last_turn_deg = 0.0
@@ -1318,6 +1740,38 @@ class PathFishingAction(CustomAction):
             steps_since_recal = 0
             skip_fish_until = 0.0
             skip_zones: list[tuple[float, float, float]] = []  # (cx, cy, expire_monotonic)
+
+            def _observe_pp(
+                obs_frame: Frame,
+                *,
+                obs_back: str | None,
+                obs_steps: int,
+                now_ts: float,
+            ) -> PurePursuitView:
+                nonlocal cached_light, cached_light_at
+                light_hint = cached_light if (cached_light is not None and (now_ts - cached_light_at) < LIGHT_CACHE_TTL_S) else None
+                res_pp = observe_path_pure_pursuit(
+                    obs_frame,
+                    preset=path_preset,
+                    calibration=calibration,
+                    lighting_mode=light_hint,
+                    ignore_back_side=obs_back,
+                    steps_since_turn=obs_steps,
+                )
+                if res_pp.road_px < 1500 and light_hint is not None:
+                    # Lighting may have shifted (e.g. dusk/night/dawn boundary): re-detect fresh immediately.
+                    res_pp = observe_path_pure_pursuit(
+                        obs_frame,
+                        preset=path_preset,
+                        calibration=calibration,
+                        lighting_mode=None,
+                        ignore_back_side=obs_back,
+                        steps_since_turn=obs_steps,
+                    )
+                if res_pp.road_px >= 1500:
+                    cached_light = res_pp.lighting_mode
+                    cached_light_at = now_ts
+                return res_pp
 
             def _observe_route(obs_frame: Frame, *, obs_back: str | None, obs_steps: int) -> tuple[Frame, ForwardPathView]:
                 if route_style == ROUTE_STYLE_LINE:
@@ -1438,20 +1892,43 @@ class PathFishingAction(CustomAction):
                     case _ as unreachable:
                         assert_never(unreachable)
 
-                # 1. Segment route ONCE per tick (<12 ms) BEFORE fish detection so corner braking is instant.
+                # 1. Fast route observation BEFORE fish detection so corner braking is instant:
+                #    - `ROUTE_STYLE_TILES`: cropped half-res Pure-Pursuit (~14-15 Hz, ~22 ms) leaving fish
+                #      detection strictly uncropped and decoupled onto its own `0.22s` cadence.
+                #    - `ROUTE_STYLE_LINE`: upstream white-line route observer.
                 active_back_side = back_side if steps_since_turn < 4 else None
                 eff_steps_since_turn = 0 if steps_since_turn == 0 else (1 if steps_since_turn < 4 else steps_since_turn)
-                if route_style != ROUTE_STYLE_LINE and steps_since_recal >= 35:
+                recal_interval = 80 if use_pure_pursuit else 35
+                if route_style != ROUTE_STYLE_LINE and steps_since_recal >= recal_interval:
                     fresh_cal = calibrate_path_lab_anchor(frame, preset=path_preset)
                     if fresh_cal is not None:
                         calibration = fresh_cal
                         steps_since_recal = 0
-                path_mask, view = _observe_route(frame, obs_back=active_back_side, obs_steps=eff_steps_since_turn)
+                pp: PurePursuitView | None = None
+                path_mask: Frame | None = None
+                view: ForwardPathView | None = None
+                if use_pure_pursuit:
+                    pp = _observe_pp(
+                        frame,
+                        obs_back=active_back_side,
+                        obs_steps=eff_steps_since_turn,
+                        now_ts=now_m,
+                    )
+                    approaching_bend_now = pp.approaching_bend
+                    at_dead_end_now = pp.at_dead_end
+                    far_straight_now = pp.far_straight_px
+                else:
+                    path_mask, view = _observe_route(
+                        frame, obs_back=active_back_side, obs_steps=eff_steps_since_turn
+                    )
+                    approaching_bend_now = view.approaching_bend
+                    at_dead_end_now = view.at_dead_end
+                    far_straight_now = view.very_far_straight_px
 
                 # 2. Sprint corner-safety guard: downshift out of Sprint 1.5~3 tiles before bends/dead-ends,
                 #    and automatically restore Sprint once clear onto the next straightaway.
                 is_sprinting_now = _is_path_sprinting(frame, runtime)
-                if is_sprinting_now and view.approaching_bend and (now_m - last_sprint_toggle_at) >= SPRINT_TOGGLE_COOLDOWN_S:
+                if is_sprinting_now and approaching_bend_now and (now_m - last_sprint_toggle_at) >= SPRINT_TOGGLE_COOLDOWN_S:
                     _toggle_sprint_key(adapter, runtime)
                     auto_downshifted_sprint = True
                     is_sprinting_now = False
@@ -1459,16 +1936,31 @@ class PathFishingAction(CustomAction):
                     runtime.log("前方临近弯道或尽头，自动退出疾跑减速过弯。", detail=True)
 
                 # 3. Path-lost / Sharp-corner / Dead-end safety checks run BEFORE heavy fish AI inference!
-                if (
-                    view.rail_x is None
-                    and view.under_foot_ratio < 0.04
-                    and view.ahead_path_px < 260
-                    and max(view.left_turn_px, view.right_turn_px) < 800
-                ):
+                if pp is not None:
+                    is_lost_road = bool(
+                        pp.steer_err_x is None
+                        and pp.under_foot_ratio < 0.04
+                        and (not pp.need_pivot)
+                        and (not pp.at_dead_end)
+                    )
+                else:
+                    assert view is not None
+                    is_lost_road = bool(
+                        view.rail_x is None
+                        and view.under_foot_ratio < 0.04
+                        and view.ahead_path_px < 260
+                        and max(view.left_turn_px, view.right_turn_px) < 800
+                    )
+
+                if is_lost_road:
                     _stop_walking()
                     lost_road_streak += 1
-                    pm_px_now = int(np.count_nonzero(path_mask)) if path_mask is not None else 0
-                    light_now = detect_ambient_lighting_mode(frame) if route_style != ROUTE_STYLE_LINE else ROUTE_STYLE_LINE
+                    if pp is not None:
+                        pm_px_now = pp.road_px
+                        light_now = pp.lighting_mode
+                    else:
+                        pm_px_now = int(np.count_nonzero(path_mask)) if path_mask is not None else 0
+                        light_now = ROUTE_STYLE_LINE
                     if lost_road_streak >= MAX_LOST_ROAD_STEPS:
                         stop_reason = "路径丢失" if route_style == ROUTE_STYLE_LINE else "路径砖丢失"
                         runtime.log(
@@ -1476,143 +1968,287 @@ class PathFishingAction(CustomAction):
                             f"（光照={light_now}, pm={pm_px_now}），路径自动钓鱼安全停止。"
                         )
                         break
-                    # If the road IS still clearly visible on screen beside the player (e.g. stepped slightly
-                    # off a 1-wide road onto grass), sidestep back toward it instead of spinning 90° in place!
+                    # If the road IS still clearly visible beside the player (e.g. stepped slightly off
+                    # a 1-wide road onto grass), sidestep back toward it instead of spinning in place.
                     sidestepped_back = False
                     if pm_px_now >= 2200 and lost_road_streak <= 3:
-                        fh, fw = path_mask.shape[:2]
-                        sx_l, sy_l = fw / 1280.0, fh / 720.0
-                        ox_l, oy_l = PLAYER_TILE_CENTER_XY[0] * sx_l, PLAYER_TILE_CENTER_XY[1] * sy_l
-                        band_y0 = max(0, int(round(oy_l - 180.0 * sy_l)))
-                        band_y1 = min(fh, int(round(oy_l + 180.0 * sy_l)))
-                        bys, bxs = np.nonzero(path_mask[band_y0:band_y1, :])
-                        if bxs.size >= 400:
-                            dx_road = (float(np.median(bxs)) - ox_l) / max(sx_l, 1e-6)
-                            if abs(dx_road) >= 55.0:
-                                side_back = "right" if dx_road > 0.0 else "left"
-                                step_back_s = max(0.12, min(0.24, abs(dx_road) / 300.0))
-                                runtime.log(
-                                    f"脚下短暂脱离路面（第 {lost_road_streak} 次，光照={light_now}, pm={pm_px_now}, "
-                                    f"路面偏{'右' if dx_road > 0 else '左'} {abs(dx_road):.0f}px），横移回踩路面。",
-                                    detail=True,
-                                )
-                                _pulse_lateral_while_walking(adapter, side_back, step_back_s)
-                                runtime.sleep(0.06)
-                                sidestepped_back = True
+                        side_mask = (
+                            segment_path_for_steering(
+                                frame,
+                                preset=path_preset,
+                                calibration=calibration,
+                                lighting_mode=light_now,
+                            )[0]
+                            if pp is not None
+                            else path_mask
+                        )
+                        if side_mask is not None:
+                            fh, fw = side_mask.shape[:2]
+                            sx_l, sy_l = fw / 1280.0, fh / 720.0
+                            ox_l, oy_l = PLAYER_TILE_CENTER_XY[0] * sx_l, PLAYER_TILE_CENTER_XY[1] * sy_l
+                            band_y0 = max(0, int(round(oy_l - 180.0 * sy_l)))
+                            band_y1 = min(fh, int(round(oy_l + 180.0 * sy_l)))
+                            _, bxs = np.nonzero(side_mask[band_y0:band_y1, :])
+                            min_side_px = 100 if pp is not None else 400
+                            if bxs.size >= min_side_px:
+                                dx_road = (float(np.median(bxs)) - ox_l) / max(sx_l, 1e-6)
+                                if abs(dx_road) >= 55.0:
+                                    side_back = "right" if dx_road > 0.0 else "left"
+                                    step_back_s = max(0.12, min(0.24, abs(dx_road) / 300.0))
+                                    runtime.log(
+                                        f"脚下短暂脱离路面（第 {lost_road_streak} 次，光照={light_now}, pm={pm_px_now}, "
+                                        f"路面偏{'右' if dx_road > 0 else '左'} {abs(dx_road):.0f}px），横移回踩路面。",
+                                        detail=True,
+                                    )
+                                    _pulse_lateral_while_walking(adapter, side_back, step_back_s)
+                                    runtime.sleep(0.06)
+                                    sidestepped_back = True
                     if not sidestepped_back:
-                        runtime.log(
-                            f"未检测到脚下路径（第 {lost_road_streak}/{MAX_LOST_ROAD_STEPS} 次，光照={light_now}, "
-                            f"pm={pm_px_now}, uf={view.under_foot_ratio:.2f}, ah={view.ahead_path_px}, "
-                            f"l={view.left_turn_px}, r={view.right_turn_px}, "
-                            f"脚下地面={_sample_foot_ground_diag(frame)}），右转 90° 寻路。",
-                            detail=True,
-                        )
-                        self._turn_camera_deg(runtime, adapter, 90.0)
-                        last_turn_deg = 90.0
-                        back_side = None
-                        steps_since_turn = 0
-                    prev_motion_frame = None
-                    last_heading_err_deg = 0.0
-                    continue
-                lost_road_streak = 0
-
-                # Trigger sharp corner immediately (and even earlier if still sprinting at full speed!).
-                corner_turn_deg: float | None = None
-                if turn_cooldown_steps == 0 and not view.at_dead_end:
-                    if SHARP_CORNER_MIN_DEG < abs(view.recommended_turn_deg) < 155.0:
-                        corner_turn_deg = float(view.recommended_turn_deg)
-                    elif (
-                        is_sprinting_now
-                        and view.corridor_angle_deg is not None
-                        and SHARP_CORNER_MIN_DEG < abs(view.corridor_angle_deg) < 155.0
-                        and view.far_ahead_path_px < 1700
-                    ):
-                        early_dy = view.right_turn_dy if view.corridor_angle_deg > 0.0 else view.left_turn_dy
-                        if early_dy is None or early_dy >= -150.0:
-                            corner_turn_deg = float(view.corridor_angle_deg)
-
-                if corner_turn_deg is not None:
-                    was_walking_corner = walking
-                    _stop_walking()
-                    if is_sprinting_now:
-                        _toggle_sprint_key(adapter, runtime)
-                        auto_downshifted_sprint = True
-                        is_sprinting_now = False
-                        last_sprint_toggle_at = task_time.monotonic()
-                    turn_deg = float(corner_turn_deg)
-                    # Closed-loop post-brake positioning: NEVER blindly march forward on a stale pre-brake
-                    # frame! Let momentum settle, inspect actual stopped position, back up with `S` if we
-                    # slid past the corner, or take a gentle walk step if we braked slightly early.
-                    if was_walking_corner:
-                        runtime.sleep(CORNER_BRAKE_SETTLE_S)
-                        brake_f = runtime.capture()
-                        if runtime.stopped:
-                            break
-                        _, brake_view = _observe_route(
-                            brake_f, obs_back=active_back_side, obs_steps=eff_steps_since_turn
-                        )
-                        post_arm_dy = brake_view.right_turn_dy if turn_deg > 0.0 else brake_view.left_turn_dy
-                        if (post_arm_dy is not None and post_arm_dy > 16.0) or (
-                            brake_view.under_foot_ratio < 0.22 and brake_view.rail_x is None
-                        ):
-                            overshoot_px = float(post_arm_dy) if (post_arm_dy is not None and post_arm_dy > 0.0) else 48.0
-                            back_s = max(0.09, min(0.36, (overshoot_px + 12.0) / 260.0))
-                            _step_backward(adapter, back_s)
-                            runtime.sleep(0.04)
+                        if pp is not None:
+                            if lost_scan_dir == 0:
+                                lost_scan_dir = pp.side_bias_dir if pp.side_bias_dir != 0 else 1
+                            scan_deg = (
+                                float(-lost_scan_dir) * 180.0
+                                if lost_road_streak == 7
+                                else float(lost_scan_dir) * LOST_SCAN_STEP_DEG
+                            )
+                            dir_txt = "右" if scan_deg > 0 else "左"
                             runtime.log(
-                                f"拐角刹停略微冲过弯心（arm_dy={overshoot_px:+.0f}px），已按 S 后退 {back_s:.2f}s 回到弯心。",
+                                f"未检测到脚下路径（第 {lost_road_streak}/{MAX_LOST_ROAD_STEPS} 次，光照={light_now}, "
+                                f"pm={pm_px_now}, uf={pp.under_foot_ratio:.2f}, "
+                                f"脚下地面={_sample_foot_ground_diag(frame)}），单向平顺{dir_txt}扫 {abs(scan_deg):.0f}° 寻路。",
                                 detail=True,
                             )
-                        elif (
-                            post_arm_dy is not None
-                            and post_arm_dy < -44.0
-                            and brake_view.ahead_path_px >= 650
-                            and abs(turn_deg) <= 110.0
-                        ):
-                            align_s = max(0.05, min(0.20, (abs(post_arm_dy) - 22.0) / 270.0))
-                            _walk_forward_with_trim(adapter, align_s, None, 0.0)
-                            runtime.sleep(0.03)
-                    dir_word = "右转" if turn_deg > 0.0 else "左转"
-                    deg_disp = int(round(abs(turn_deg)))
-                    runtime.log(
-                        f"检测到路径拐角（角度={turn_deg:+.1f}°, 宽={view.corridor_width_px:.0f}px, ahead={view.ahead_path_px}），执行{dir_word} {deg_disp}°继续沿宽路径直行。",
-                        detail=True,
-                    )
-                    next_back_side = "right" if turn_deg > 0.0 else "left"
-                    self._turn_camera_deg(runtime, adapter, turn_deg)
-                    self._align_parallel_to_path(
-                        runtime,
-                        adapter,
-                        route_style=route_style,
-                        preset=path_preset,
-                        calibration=calibration,
-                        max_iters=3,
-                        tol_deg=2.8,
-                        ignore_back_side=next_back_side,
-                        steps_since_turn=0,
-                    )
-                    self._center_on_road_standing(
-                        runtime,
-                        adapter,
-                        route_style=route_style,
-                        preset=path_preset,
-                        calibration=calibration,
-                        max_iters=1,
-                        tol_px=24.0,
-                    )
-                    corners_turned += 1
-                    last_turn_deg = turn_deg
-                    back_side = next_back_side
-                    steps_since_turn = 0
-                    turn_cooldown_steps = 3
-                    stall_streak = 0
-                    last_heading_err_deg = 0.0
-                    last_lat_err_x = 0.0
-                    skip_zones.clear()
+                            self._turn_camera_deg(runtime, adapter, scan_deg)
+                            last_turn_deg = scan_deg
+                        else:
+                            assert view is not None
+                            runtime.log(
+                                f"未检测到脚下路径（第 {lost_road_streak}/{MAX_LOST_ROAD_STEPS} 次，光照={light_now}, "
+                                f"pm={pm_px_now}, uf={view.under_foot_ratio:.2f}, ah={view.ahead_path_px}, "
+                                f"l={view.left_turn_px}, r={view.right_turn_px}, "
+                                f"脚下地面={_sample_foot_ground_diag(frame)}），右转 90° 寻路。",
+                                detail=True,
+                            )
+                            self._turn_camera_deg(runtime, adapter, 90.0)
+                            last_turn_deg = 90.0
+                        back_side = None
+                        steps_since_turn = 0
+                    cached_light = None
                     prev_motion_frame = None
+                    last_heading_err_deg = 0.0
+                    last_steer_err_x = 0.0
                     continue
+                lost_road_streak = 0
+                lost_scan_dir = 0
 
-                if (turn_cooldown_steps == 0 and view.at_dead_end) or stall_streak >= MAX_STALL_BEFORE_TURN:
+                # 3b. Smooth closed-loop rolling corner pivot (`ROUTE_STYLE_TILES`) or sharp line corner.
+                if pp is not None:
+                    if turn_cooldown_steps == 0 and pp.need_pivot and (not pp.at_dead_end):
+                        was_walking_corner = walking
+                        _stop_walking()
+                        if is_sprinting_now:
+                            _toggle_sprint_key(adapter, runtime)
+                            auto_downshifted_sprint = True
+                            is_sprinting_now = False
+                            last_sprint_toggle_at = task_time.monotonic()
+                        pp_b: PurePursuitView | None = None
+                        if was_walking_corner:
+                            runtime.sleep(CORNER_BRAKE_SETTLE_S)
+                            brake_f = runtime.capture()
+                            if runtime.stopped:
+                                break
+                            pp_b = _observe_pp(
+                                brake_f,
+                                obs_back=active_back_side,
+                                obs_steps=eff_steps_since_turn,
+                                now_ts=task_time.monotonic(),
+                            )
+                            if (pp_b.corner_bar_dy is not None and pp_b.corner_bar_dy > 16.0) or (
+                                pp_b.under_foot_ratio < 0.22 and pp_b.steer_err_x is None
+                            ):
+                                overshoot_px = (
+                                    float(pp_b.corner_bar_dy)
+                                    if (pp_b.corner_bar_dy is not None and pp_b.corner_bar_dy > 0.0)
+                                    else 48.0
+                                )
+                                back_s = max(0.09, min(0.36, (overshoot_px + 12.0) / 260.0))
+                                _step_backward(adapter, back_s)
+                                runtime.sleep(0.04)
+                                runtime.log(
+                                    f"拐角刹停略微冲过弯心（arm_dy={overshoot_px:+.0f}px），已按 S 后退 {back_s:.2f}s 回到弯心。",
+                                    detail=True,
+                                )
+                            elif (
+                                pp_b.corner_bar_dy is not None
+                                and pp_b.corner_bar_dy < -145.0
+                                and pp_b.ahead_road_ok
+                                and (not pp_b.need_pivot)
+                            ):
+                                prev_motion_frame = None
+                                continue
+
+                        cand_dir = (
+                            (pp_b.pivot_dir if pp_b is not None else 0)
+                            or pp.pivot_dir
+                            or (1 if (pp.steer_err_x or 0.0) >= 0.0 else -1)
+                        )
+                        pivot_sign = 1 if cand_dir >= 0 else -1
+                        next_back_side = "right" if pivot_sign > 0 else "left"
+                        dir_word = "右转" if pivot_sign > 0 else "左转"
+                        est_deg = 90 if (pp.corner_bar_dy is not None or not pp.ahead_road_ok) else 45
+                        runtime.log(
+                            f"检测到路径拐角（err={pp.steer_err_x if pp.steer_err_x is not None else 0.0:+.0f}px, "
+                            f"宽={pp.lane_width_px:.0f}px, "
+                            f"cdy={f'{pp.corner_bar_dy:+.0f}' if pp.corner_bar_dy is not None else 'None'}），"
+                            f"执行{dir_word}约 {est_deg}° 闭环平顺过弯。",
+                            detail=True,
+                        )
+                        cur_pp = pp_b if pp_b is not None else pp
+                        for piv_i in range(PIVOT_MAX_TICKS):
+                            if runtime.stopped:
+                                break
+                            piv_err = cur_pp.steer_err_x
+                            if (
+                                piv_err is None
+                                or (piv_i == 0 and piv_err * pivot_sign <= 0.0)
+                                or (cur_pp.need_pivot and (cur_pp.pivot_dir == pivot_sign or cur_pp.pivot_dir == 0))
+                            ):
+                                piv_err = float(pivot_sign) * 250.0
+                            piv_dx = _pure_pursuit_yaw_step(piv_err, 0.0, pivoting=True)
+                            if piv_dx == 0:
+                                piv_dx = pivot_sign * PIVOT_CHUNK_MAX_DX
+                            adapter.check()
+                            self._send_smooth_yaw_chunks(
+                                runtime, piv_dx, max_chunk=PIVOT_CHUNK_MAX_DX, step_s=0.014
+                            )
+                            if runtime.stopped:
+                                break
+                            runtime.sleep(0.03)
+                            piv_f = runtime.capture()
+                            if runtime.stopped:
+                                break
+                            cur_pp = _observe_pp(
+                                piv_f,
+                                obs_back=next_back_side,
+                                obs_steps=0,
+                                now_ts=task_time.monotonic(),
+                            )
+                            # Resume W immediately once the outgoing leg enters the drivable rolling cone!
+                            if (
+                                cur_pp.ahead_road_ok
+                                and (not cur_pp.need_pivot)
+                                and cur_pp.steer_err_x is not None
+                                and abs(cur_pp.steer_err_x) <= PIVOT_EXIT_ERR_PX
+                            ):
+                                break
+                        corners_turned += 1
+                        last_turn_deg = float(pivot_sign * est_deg)
+                        back_side = next_back_side
+                        steps_since_turn = 0
+                        turn_cooldown_steps = 3
+                        stall_streak = 0
+                        last_heading_err_deg = 0.0
+                        last_steer_err_x = float(cur_pp.steer_err_x) if cur_pp.steer_err_x is not None else 0.0
+                        last_lat_err_x = 0.0
+                        skip_zones.clear()
+                        prev_motion_frame = None
+                        continue
+                else:
+                    assert view is not None
+                    corner_turn_deg: float | None = None
+                    if turn_cooldown_steps == 0 and not view.at_dead_end:
+                        if SHARP_CORNER_MIN_DEG < abs(view.recommended_turn_deg) < 155.0:
+                            corner_turn_deg = float(view.recommended_turn_deg)
+                        elif (
+                            is_sprinting_now
+                            and view.corridor_angle_deg is not None
+                            and SHARP_CORNER_MIN_DEG < abs(view.corridor_angle_deg) < 155.0
+                            and view.far_ahead_path_px < 1700
+                        ):
+                            early_dy = view.right_turn_dy if view.corridor_angle_deg > 0.0 else view.left_turn_dy
+                            if early_dy is None or early_dy >= -150.0:
+                                corner_turn_deg = float(view.corridor_angle_deg)
+
+                    if corner_turn_deg is not None:
+                        was_walking_corner = walking
+                        _stop_walking()
+                        if is_sprinting_now:
+                            _toggle_sprint_key(adapter, runtime)
+                            auto_downshifted_sprint = True
+                            is_sprinting_now = False
+                            last_sprint_toggle_at = task_time.monotonic()
+                        turn_deg = float(corner_turn_deg)
+                        if was_walking_corner:
+                            runtime.sleep(CORNER_BRAKE_SETTLE_S)
+                            brake_f = runtime.capture()
+                            if runtime.stopped:
+                                break
+                            _, brake_view = _observe_route(
+                                brake_f, obs_back=active_back_side, obs_steps=eff_steps_since_turn
+                            )
+                            post_arm_dy = brake_view.right_turn_dy if turn_deg > 0.0 else brake_view.left_turn_dy
+                            if (post_arm_dy is not None and post_arm_dy > 16.0) or (
+                                brake_view.under_foot_ratio < 0.22 and brake_view.rail_x is None
+                            ):
+                                overshoot_px = float(post_arm_dy) if (post_arm_dy is not None and post_arm_dy > 0.0) else 48.0
+                                back_s = max(0.09, min(0.36, (overshoot_px + 12.0) / 260.0))
+                                _step_backward(adapter, back_s)
+                                runtime.sleep(0.04)
+                                runtime.log(
+                                    f"拐角刹停略微冲过弯心（arm_dy={overshoot_px:+.0f}px），已按 S 后退 {back_s:.2f}s 回到弯心。",
+                                    detail=True,
+                                )
+                            elif (
+                                post_arm_dy is not None
+                                and post_arm_dy < -44.0
+                                and brake_view.ahead_path_px >= 650
+                                and abs(turn_deg) <= 110.0
+                            ):
+                                align_s = max(0.05, min(0.20, (abs(post_arm_dy) - 22.0) / 270.0))
+                                _walk_forward_with_trim(adapter, align_s, None, 0.0)
+                                runtime.sleep(0.03)
+                        dir_word = "右转" if turn_deg > 0.0 else "左转"
+                        deg_disp = int(round(abs(turn_deg)))
+                        runtime.log(
+                            f"检测到路径拐角（角度={turn_deg:+.1f}°, 宽={view.corridor_width_px:.0f}px, ahead={view.ahead_path_px}），执行{dir_word} {deg_disp}°继续沿宽路径直行。",
+                            detail=True,
+                        )
+                        next_back_side = "right" if turn_deg > 0.0 else "left"
+                        self._turn_camera_deg(runtime, adapter, turn_deg)
+                        self._align_parallel_to_path(
+                            runtime,
+                            adapter,
+                            route_style=route_style,
+                            preset=path_preset,
+                            calibration=calibration,
+                            max_iters=3,
+                            tol_deg=2.8,
+                            ignore_back_side=next_back_side,
+                            steps_since_turn=0,
+                        )
+                        self._center_on_road_standing(
+                            runtime,
+                            adapter,
+                            route_style=route_style,
+                            preset=path_preset,
+                            calibration=calibration,
+                            max_iters=1,
+                            tol_px=24.0,
+                        )
+                        corners_turned += 1
+                        last_turn_deg = turn_deg
+                        back_side = next_back_side
+                        steps_since_turn = 0
+                        turn_cooldown_steps = 3
+                        stall_streak = 0
+                        last_heading_err_deg = 0.0
+                        last_lat_err_x = 0.0
+                        skip_zones.clear()
+                        prev_motion_frame = None
+                        continue
+
+                if (turn_cooldown_steps == 0 and at_dead_end_now) or stall_streak >= MAX_STALL_BEFORE_TURN:
                     was_walking_end = walking
                     _stop_walking()
                     if is_sprinting_now:
@@ -1620,75 +2256,149 @@ class PathFishingAction(CustomAction):
                         auto_downshifted_sprint = True
                         is_sprinting_now = False
                         last_sprint_toggle_at = task_time.monotonic()
-                    if view.at_dead_end and turn_mode == "stop":
+                    if at_dead_end_now and turn_mode == "stop":
                         stop_reason = "到达路径终点"
                         runtime.log("已到达巡逻路径终点，路径自动钓鱼安全结束。")
                         break
-                    if was_walking_end and view.at_dead_end:
+                    if was_walking_end and at_dead_end_now:
                         runtime.sleep(CORNER_BRAKE_SETTLE_S)
                         brake_end_f = runtime.capture()
                         if runtime.stopped:
                             break
-                        _, brake_end_v = _observe_route(
-                            brake_end_f, obs_back=active_back_side, obs_steps=eff_steps_since_turn
-                        )
-                        if (not brake_end_v.at_dead_end) and (
-                            brake_end_v.ahead_path_px >= 700
-                            or abs(brake_end_v.recommended_turn_deg) > SHARP_CORNER_MIN_DEG
-                        ):
-                            runtime.log(
-                                f"刹停复核确认前方仍有路径/拐角（ahead={brake_end_v.ahead_path_px}, "
-                                f"turn={brake_end_v.recommended_turn_deg:+.1f}°），取消误判掉头。",
-                                detail=True,
+                        if pp is not None:
+                            pp_end = _observe_pp(
+                                brake_end_f,
+                                obs_back=active_back_side,
+                                obs_steps=eff_steps_since_turn,
+                                now_ts=task_time.monotonic(),
                             )
-                            prev_motion_frame = None
-                            continue
-                        if brake_end_v.under_foot_ratio < 0.22:
-                            _step_backward(adapter, 0.20)
-                            runtime.sleep(0.05)
-                    reason_tag = "路径尽头" if view.at_dead_end else "前方受阻"
-                    end_pm_px = int(np.count_nonzero(path_mask)) if path_mask is not None else 0
-                    end_light = detect_ambient_lighting_mode(frame) if route_style != ROUTE_STYLE_LINE else ROUTE_STYLE_LINE
-                    runtime.log(
-                        f"检测到{reason_tag}（光照={end_light}, pm={end_pm_px}, 宽={view.corridor_width_px:.0f}px, "
-                        f"uf={view.under_foot_ratio:.2f}, ah={view.ahead_path_px}, "
-                        f"l={view.left_turn_px}, r={view.right_turn_px}），执行 180° 掉头往返巡逻。",
-                        detail=True,
-                    )
-                    self._turn_camera_deg(runtime, adapter, 180.0)
-                    self._align_parallel_to_path(
-                        runtime,
-                        adapter,
-                        route_style=route_style,
-                        preset=path_preset,
-                        calibration=calibration,
-                        max_iters=5,
-                        tol_deg=4.0,
-                    )
+                            if (not pp_end.at_dead_end) and (pp_end.ahead_road_ok or pp_end.need_pivot):
+                                runtime.log(
+                                    f"刹停复核确认前方仍有路径/拐角（ahead_ok={pp_end.ahead_road_ok}, "
+                                    f"need_pivot={pp_end.need_pivot}），取消误判掉头。",
+                                    detail=True,
+                                )
+                                prev_motion_frame = None
+                                continue
+                            if pp_end.under_foot_ratio < 0.22:
+                                _step_backward(adapter, 0.20)
+                                runtime.sleep(0.05)
+                        else:
+                            _, brake_end_v = _observe_route(
+                                brake_end_f, obs_back=active_back_side, obs_steps=eff_steps_since_turn
+                            )
+                            if (not brake_end_v.at_dead_end) and (
+                                brake_end_v.ahead_path_px >= 700
+                                or abs(brake_end_v.recommended_turn_deg) > SHARP_CORNER_MIN_DEG
+                            ):
+                                runtime.log(
+                                    f"刹停复核确认前方仍有路径/拐角（ahead={brake_end_v.ahead_path_px}, "
+                                    f"turn={brake_end_v.recommended_turn_deg:+.1f}°），取消误判掉头。",
+                                    detail=True,
+                                )
+                                prev_motion_frame = None
+                                continue
+                            if brake_end_v.under_foot_ratio < 0.22:
+                                _step_backward(adapter, 0.20)
+                                runtime.sleep(0.05)
+                    reason_tag = "路径尽头" if at_dead_end_now else "前方受阻"
+                    if pp is not None:
+                        runtime.log(
+                            f"检测到{reason_tag}（光照={pp.lighting_mode}, pm={pp.road_px}, 宽={pp.lane_width_px:.0f}px, "
+                            f"uf={pp.under_foot_ratio:.2f}），执行 180° 掉头往返巡逻。",
+                            detail=True,
+                        )
+                    else:
+                        assert view is not None
+                        end_pm_px = int(np.count_nonzero(path_mask)) if path_mask is not None else 0
+                        runtime.log(
+                            f"检测到{reason_tag}（光照={ROUTE_STYLE_LINE}, pm={end_pm_px}, 宽={view.corridor_width_px:.0f}px, "
+                            f"uf={view.under_foot_ratio:.2f}, ah={view.ahead_path_px}, "
+                            f"l={view.left_turn_px}, r={view.right_turn_px}），执行 180° 掉头往返巡逻。",
+                            detail=True,
+                        )
+                    if pp is not None:
+                        # Closed-loop smooth 180° turnaround (adapted from PR #447): rotate smoothly
+                        # past 135° at 60 Hz, then lock onto the reverse road as soon as it enters ±115 px.
+                        self._turn_camera_deg(runtime, adapter, 135.0)
+                        for _ in range(5):
+                            if runtime.stopped:
+                                break
+                            rev_f = runtime.capture()
+                            if rev_f is None or runtime.stopped:
+                                break
+                            rev_pp = _observe_pp(
+                                rev_f,
+                                obs_back=None,
+                                obs_steps=99,
+                                now_ts=task_time.monotonic(),
+                            )
+                            if (
+                                rev_pp.ahead_road_ok
+                                and (not rev_pp.need_pivot)
+                                and rev_pp.steer_err_x is not None
+                                and abs(rev_pp.steer_err_x) <= 115.0
+                            ):
+                                break
+                            step_dx = (
+                                _pure_pursuit_yaw_step(rev_pp.steer_err_x, 0.0, pivoting=True)
+                                if (rev_pp.steer_err_x is not None and rev_pp.steer_err_x > 0.0)
+                                else 225
+                            )
+                            adapter.check()
+                            self._send_smooth_yaw_chunks(
+                                runtime, step_dx if step_dx != 0 else 225, max_chunk=PIVOT_CHUNK_MAX_DX, step_s=0.014
+                            )
+                            runtime.sleep(0.035)
+                    else:
+                        self._turn_camera_deg(runtime, adapter, 180.0)
+                        self._align_parallel_to_path(
+                            runtime,
+                            adapter,
+                            route_style=route_style,
+                            preset=path_preset,
+                            calibration=calibration,
+                            max_iters=5,
+                            tol_deg=4.0,
+                        )
                     turnarounds += 1
                     last_turn_deg = 180.0
                     back_side = None
                     steps_since_turn = 0
                     turn_cooldown_steps = 3
                     stall_streak = 0
+                    cached_light = None
                     last_heading_err_deg = 0.0
+                    last_steer_err_x = 0.0
                     last_lat_err_x = 0.0
                     skip_zones.clear()
                     prev_motion_frame = None
                     continue
 
-                # 4. Scan adjacent water for castable fish shadows (skip during final bend-approach
-                #    frames while walking so corner reaction stays ~45 ms / 22 Hz with zero overshoot).
+                # 4. Decoupled FULL-FRAME UNCROPPED fish-shadow scan (`FISH_SCAN_INTERVAL_S = 0.22s`):
+                #    NEVER crops fish-shadow viewport horizontally; skips during bend approach while walking
+                #    so fast Pure-Pursuit corner steering stays responsive at ~14-15 Hz.
                 if skip_zones:
                     skip_zones = [(sx_z, sy_z, exp_z) for sx_z, sy_z, exp_z in skip_zones if exp_z > now_m]
-                if now_m >= skip_fish_until and not (walking and view.approaching_bend):
+                should_scan_fish = (
+                    now_m >= skip_fish_until
+                    and not (walking and approaching_bend_now)
+                    and ((not use_pure_pursuit) or (now_m - last_fish_scan_at) >= FISH_SCAN_INTERVAL_S)
+                )
+                if should_scan_fish:
+                    last_fish_scan_at = now_m
+                    fish_road_mask = (
+                        path_mask
+                        if path_mask is not None
+                        else segment_path_and_markers(frame, preset=path_preset, calibration=calibration)[0]
+                    )
                     sx_scale = frame.shape[1] / 1280.0
                     skip_r = 72.0 * sx_scale
                     fishes = [
                         f
                         for f in detect_pathside_fish_shadows(
                             frame,
-                            path_mask,
+                            fish_road_mask,
                             target_quality=target_quality,
                             tracker=coastal_tracker,
                         )
@@ -1698,141 +2408,235 @@ class PathFishingAction(CustomAction):
                         best_fish = fishes[0]
                         was_walking = walking
                         _stop_walking()
+                        if is_sprinting_now:
+                            _toggle_sprint_key(adapter, runtime)
+                            auto_downshifted_sprint = True
+                            is_sprinting_now = False
+                            last_sprint_toggle_at = task_time.monotonic()
                         adapter.release()
                         if was_walking:
                             runtime.sleep(0.05)
-                        attempt_out = self._attempt_fish_catch(
-                            runtime,
-                            adapter,
-                            coastal_vision,
-                            fishing_vision,
-                            detector,
-                            food_vision,
-                            best_fish,
-                            route_style=route_style,
-                            path_preset=path_preset,
-                            calibration=calibration,
-                            coastal_tracker=coastal_tracker,
-                            target_quality=target_quality,
-                            cast_strategy_name=cast_strategy_name,
-                            bite_timeout=bite_timeout,
-                            reel_timeout=reel_timeout,
-                            record_harvest=record_harvest,
-                            cast_idx=casts + 1,
-                            duration_expired_fn=stop_ctrl.is_duration_reached,
-                            network_guard=network_guard,
-                        )
-                        if not isinstance(attempt_out, _PathAimCancelled):
-                            casts += 1
-                        if isinstance(attempt_out, (_PathAimStopped, CastStopped)) or (
-                            runtime.stopped and not isinstance(attempt_out, CastCaught)
-                        ):
-                            break
-                        if isinstance(attempt_out, CastNetworkFailed):
-                            network_error_reason = attempt_out.message or "网络断线重连失败"
-                            break
-                        if isinstance(attempt_out, CastNetworkRecovered):
-                            if not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
-                                return False
-                            self._pitch_to_top_down(runtime, adapter)
-                            prev_motion_frame = None
-                            continue
-                        if isinstance(attempt_out, CastDurationReached):
-                            stop_reason = stop_ctrl.check(catches) or "已达到设定时长"
-                            break
-                        if isinstance(attempt_out, (_PathAimStamina, CastStamina)):
-                            stam_frame = attempt_out.frame if attempt_out.frame is not None else frame
-                            fb = try_fallback_eat(
-                                runtime,
-                                food_vision,
-                                stam_frame,
-                                auto_eat=auto_eat,
-                                exhausted_recoveries=exhausted_recoveries,
-                                reason="抛竿时检测到体力不足",
-                                mode=_PATH_MODE_CONFIG,
-                                fishing_vision=fishing_vision,
-                                adapter=adapter,
-                                dialogue_detector=detector,
-                                hooks=_runtime_hooks(),
+
+                        school_catches = 0
+                        recast_used = False
+                        need_post_catch_realign = False
+                        break_main_loop = False
+                        fatal_return_false = False
+                        continue_main_loop = False
+
+                        def _scan_nearby_school_fishes(img: Frame) -> list[FishShadow]:
+                            rm_s = (
+                                _observe_white_line_as_path_view(img, steps_since_turn=99, back_side=None)[0]
+                                if route_style == ROUTE_STYLE_LINE
+                                else segment_path_and_markers(img, preset=path_preset, calibration=calibration)[0]
                             )
-                            exhausted_recoveries = fb.next_recoveries
-                            match fb:
-                                case FallbackEatRecovered(eaten=e_cnt) | FallbackEatUnconfirmed(eaten=e_cnt):
-                                    eats += e_cnt
-                                    prev_motion_frame = None
-                                    continue
-                                case FallbackEatBlocked():
-                                    stop_reason = "体力不足"
-                                    break
-                                case FallbackEatStopped():
-                                    break
-                                case _ as unreachable:
-                                    assert_never(unreachable)
-                        if isinstance(attempt_out, CastCaught):
-                            catches += 1
-                            if record_harvest and attempt_out.name:
-                                harvest_counts[attempt_out.name] += 1
-                            stop_ctrl.note_catch()
-                            if best_fish.is_gold:
-                                gold_catches += 1
-                            exhausted_recoveries = 0
-                            stats_tracker.try_detect_account(runtime, frame=frame)
-                            stats_tracker.note_catch_rarity(attempt_out.name, attempt_out.rarity)
-                            if attempt_out.is_radiant:
-                                stats_tracker.note_catch_radiant(attempt_out.name)
-                            if attempt_out.is_new:
-                                stats_tracker.new_catches += 1
-                            stats_tracker.note_last_catch(
-                                attempt_out.name,
-                                rarity=attempt_out.rarity,
-                                is_radiant=attempt_out.is_radiant,
-                                cast_no=casts,
-                            )
-                            stats_tracker.sync(
-                                casts=casts,
-                                catches=catches,
-                                gold_catches=gold_catches,
-                                eats=eats,
-                                escaped=escaped,
-                                timeouts=misses,
-                                fish=harvest_counts,
-                                meta={
-                                    "route_style": route_style,
-                                    "path_tile": route_meta_key,
-                                    "target_quality": target_quality,
-                                    "corners": corners_turned,
-                                    "turnarounds": turnarounds,
-                                },
-                            )
-                            stats_tracker.flush(force=True)
-                            if attempt_out.stopped or runtime.stopped:
-                                break
-                            if auto_claim_footprints and footprints_vision is not None and not runtime.stopped:
-                                maybe_claim_hud_footprints(
-                                    runtime,
-                                    runtime.capture(),
-                                    footprints_vision,
-                                    footprints_state,
-                                    adapter=adapter,
-                                    now_fn=task_time.monotonic,
+                            now_s = task_time.monotonic()
+                            active_z = [(zx, zy) for zx, zy, exp in skip_zones if exp > now_s]
+                            sr = 72.0 * (img.shape[1] / 1280.0)
+                            return [
+                                f
+                                for f in detect_pathside_fish_shadows(
+                                    img,
+                                    rm_s,
+                                    target_quality=target_quality,
+                                    tracker=coastal_tracker,
                                 )
-                        elif isinstance(attempt_out, _PathAimCancelled):
-                            now_c = task_time.monotonic()
-                            if attempt_out.cancel_reason in ("no_reticle", "target_lost"):
-                                skip_fish_until = now_c + 0.35
-                            else:
-                                skip_zones.append((float(best_fish.cx), float(best_fish.cy), now_c + 3.5))
-                        elif isinstance(attempt_out, CastEscaped):
-                            escaped += 1
-                            skip_fish_until = task_time.monotonic() + 0.5
-                        elif isinstance(attempt_out, CastMiss):
-                            misses += 1
-                            skip_zones.append((float(best_fish.cx), float(best_fish.cy), task_time.monotonic() + 3.0))
-                            skip_fish_until = task_time.monotonic() + 1.0
-                            if attempt_out.stopped or runtime.stopped:
+                                if not any(math.hypot(f.cx - zx, f.cy - zy) <= sr for zx, zy in active_z)
+                            ]
+
+                        while not runtime.stopped and school_catches < MAX_CHAINED_SCHOOL_CATCHES:
+                            attempt_out = self._attempt_fish_catch(
+                                runtime,
+                                adapter,
+                                coastal_vision,
+                                fishing_vision,
+                                detector,
+                                food_vision,
+                                best_fish,
+                                route_style=route_style,
+                                path_preset=path_preset,
+                                calibration=calibration,
+                                coastal_tracker=coastal_tracker,
+                                target_quality=target_quality,
+                                cast_strategy_name=cast_strategy_name,
+                                bite_timeout=bite_timeout,
+                                reel_timeout=reel_timeout,
+                                record_harvest=record_harvest,
+                                cast_idx=casts + 1,
+                                duration_expired_fn=stop_ctrl.is_duration_reached,
+                                network_guard=network_guard,
+                            )
+                            if not isinstance(attempt_out, _PathAimCancelled):
+                                casts += 1
+                            if isinstance(attempt_out, (_PathAimStopped, CastStopped)) or (
+                                runtime.stopped and not isinstance(attempt_out, CastCaught)
+                            ):
+                                break_main_loop = True
+                                break
+                            if isinstance(attempt_out, CastNetworkFailed):
+                                network_error_reason = attempt_out.message or "网络断线重连失败"
+                                break_main_loop = True
+                                break
+                            if isinstance(attempt_out, CastNetworkRecovered):
+                                if not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+                                    fatal_return_false = True
+                                    break
+                                self._pitch_to_top_down(runtime, adapter)
+                                prev_motion_frame = None
+                                continue_main_loop = True
+                                break
+                            if isinstance(attempt_out, CastDurationReached):
+                                stop_reason = stop_ctrl.check(catches) or "已达到设定时长"
+                                break_main_loop = True
+                                break
+                            if isinstance(attempt_out, (_PathAimStamina, CastStamina)):
+                                stam_frame = attempt_out.frame if attempt_out.frame is not None else frame
+                                fb = try_fallback_eat(
+                                    runtime,
+                                    food_vision,
+                                    stam_frame,
+                                    auto_eat=auto_eat,
+                                    exhausted_recoveries=exhausted_recoveries,
+                                    reason="抛竿时检测到体力不足",
+                                    mode=_PATH_MODE_CONFIG,
+                                    fishing_vision=fishing_vision,
+                                    adapter=adapter,
+                                    dialogue_detector=detector,
+                                    hooks=_runtime_hooks(),
+                                )
+                                exhausted_recoveries = fb.next_recoveries
+                                match fb:
+                                    case FallbackEatRecovered(eaten=e_cnt) | FallbackEatUnconfirmed(eaten=e_cnt):
+                                        eats += e_cnt
+                                        prev_motion_frame = None
+                                        continue_main_loop = True
+                                        break
+                                    case FallbackEatBlocked():
+                                        stop_reason = "体力不足"
+                                        break_main_loop = True
+                                        break
+                                    case FallbackEatStopped():
+                                        break_main_loop = True
+                                        break
+                                    case _ as unreachable:
+                                        assert_never(unreachable)
+                            if isinstance(attempt_out, CastCaught):
+                                catches += 1
+                                school_catches += 1
+                                need_post_catch_realign = True
+                                if record_harvest and attempt_out.name:
+                                    harvest_counts[attempt_out.name] += 1
+                                stop_ctrl.note_catch()
+                                if best_fish.is_gold:
+                                    gold_catches += 1
+                                exhausted_recoveries = 0
+                                stats_tracker.try_detect_account(runtime, frame=frame)
+                                stats_tracker.note_catch_rarity(attempt_out.name, attempt_out.rarity)
+                                if attempt_out.is_radiant:
+                                    stats_tracker.note_catch_radiant(attempt_out.name)
+                                if attempt_out.is_new:
+                                    stats_tracker.new_catches += 1
+                                stats_tracker.note_last_catch(
+                                    attempt_out.name,
+                                    rarity=attempt_out.rarity,
+                                    is_radiant=attempt_out.is_radiant,
+                                    cast_no=casts,
+                                )
+                                stats_tracker.sync(
+                                    casts=casts,
+                                    catches=catches,
+                                    gold_catches=gold_catches,
+                                    eats=eats,
+                                    escaped=escaped,
+                                    timeouts=misses,
+                                    fish=harvest_counts,
+                                    meta={
+                                        "route_style": route_style,
+                                        "path_tile": route_meta_key,
+                                        "target_quality": target_quality,
+                                        "corners": corners_turned,
+                                        "turnarounds": turnarounds,
+                                    },
+                                )
+                                stats_tracker.flush(force=True)
+                                if attempt_out.stopped or runtime.stopped:
+                                    break_main_loop = True
+                                    break
+                                if auto_claim_footprints and footprints_vision is not None and not runtime.stopped:
+                                    maybe_claim_hud_footprints(
+                                        runtime,
+                                        runtime.capture(),
+                                        footprints_vision,
+                                        footprints_state,
+                                        adapter=adapter,
+                                        now_fn=task_time.monotonic,
+                                    )
+                                # Stop chaining immediately if target catches / duration limit was reached!
+                                if _check_stop_reached() is not None or school_catches >= MAX_CHAINED_SCHOOL_CATCHES:
+                                    break
+                                # Chained school catch (PR #447): check if another fish is still right beside us.
+                                runtime.sleep(0.28)
+                                self._pitch_to_top_down(runtime, adapter, steps=3, dy_step=180)
+                                after_f = runtime.capture()
+                                if after_f is None or runtime.stopped:
+                                    break
+                                next_fishes = _scan_nearby_school_fishes(after_f)
+                                if not next_fishes:
+                                    break
+                                best_fish = next_fishes[0]
+                                recast_used = False
+                                runtime.log("同水域发现相邻鱼影，原地继续连钓。", detail=True)
+                                continue
+                            elif isinstance(attempt_out, _PathAimCancelled):
+                                now_c = task_time.monotonic()
+                                if attempt_out.cancel_reason in ("no_reticle", "target_lost"):
+                                    skip_fish_until = now_c + 0.35
+                                else:
+                                    skip_zones.append((float(best_fish.cx), float(best_fish.cy), now_c + 3.5))
+                                break
+                            elif isinstance(attempt_out, CastEscaped):
+                                escaped += 1
+                                need_post_catch_realign = True
+                                # Fast 1x in-place recast (PR #447) when the fish swam slightly away from bobber.
+                                if (
+                                    (not recast_used)
+                                    and attempt_out.frame is not None
+                                    and (not runtime.stopped)
+                                    and _check_stop_reached() is None
+                                ):
+                                    refreshed = reacquire_nearby_fish(
+                                        runtime,
+                                        best_fish,
+                                        _scan_nearby_school_fishes,
+                                        first_frame=attempt_out.frame,
+                                        search_radius_px=RECAST_SEARCH_RADIUS_PX,
+                                    )
+                                    if refreshed is not None:
+                                        recast_used = True
+                                        best_fish = refreshed[0]
+                                        runtime.log("鱼影游离落点，收竿后原地快速补抛一次。", detail=True)
+                                        continue
+                                now_e = task_time.monotonic()
+                                skip_zones.append((float(best_fish.cx), float(best_fish.cy), now_e + 3.0))
+                                skip_fish_until = now_e + 0.5
+                                break
+                            elif isinstance(attempt_out, CastMiss):
+                                misses += 1
+                                need_post_catch_realign = True
+                                skip_zones.append((float(best_fish.cx), float(best_fish.cy), task_time.monotonic() + 3.0))
+                                skip_fish_until = task_time.monotonic() + 1.0
+                                if attempt_out.stopped or runtime.stopped:
+                                    break_main_loop = True
                                 break
 
-                        if not isinstance(attempt_out, _PathAimCancelled):
+                        if fatal_return_false:
+                            return False
+                        if break_main_loop:
+                            break
+                        if continue_main_loop:
+                            continue
+
+                        if need_post_catch_realign:
                             # Restore top-down pitch, refresh Lab calibration, and re-align camera
                             # parallel to the travel corridor before resuming continuous walking.
                             runtime.sleep(0.35)
@@ -1851,51 +2655,82 @@ class PathFishingAction(CustomAction):
                                 max_iters=1,
                                 tol_deg=5.5,
                             )
+                            cached_light = None
+                            last_fish_scan_at = 0.0
                             last_toast_check_at = 0.0
                             prev_motion_frame = None
                             stall_streak = 0
                             last_heading_err_deg = 0.0
+                            last_steer_err_x = 0.0
                             continue
 
-                # 5. Smooth real-time parallel + Stanley cross-track camera steering + continuous `W`
-                #    walking + overdamped short PWM lateral pulse (`0.055s..0.13s`, released BEFORE
-                #    next capture/ONNX so feet converge monotonically onto centerline with zero drift).
-                foot_cx = view.foot_x if view.foot_x is not None else view.rail_x
-                foot_err_x: float | None = (
-                    (float(foot_cx) - float(PLAYER_TILE_CENTER_XY[0])) if foot_cx is not None else None
-                )
-                yaw_dx = _path_parallel_yaw_step(
-                    view.heading_err_deg,
-                    last_heading_err_deg,
-                    foot_err_x=foot_err_x,
-                    sprinting=is_sprinting_now,
-                )
-                if view.heading_err_deg is not None:
-                    last_heading_err_deg = float(view.heading_err_deg)
-                if yaw_dx != 0:
-                    _send_camera_yaw(runtime.controller, yaw_dx, instant=True)
+                # 5. Smooth continuous walking:
+                #    - `ROUTE_STYLE_TILES`: ~14-15 Hz Pure-Pursuit continuous mouse steering (`A/D` pulse
+                #      reserved strictly for emergency off-center disturbances > 36 px).
+                #    - `ROUTE_STYLE_LINE`: parallel + Stanley cross-track steering + overdamped lateral pulse.
+                if pp is not None:
+                    yaw_dx = _pure_pursuit_yaw_step(pp.steer_err_x, last_steer_err_x, pivoting=False)
+                    if pp.steer_err_x is not None:
+                        last_steer_err_x = float(pp.steer_err_x)
+                    if yaw_dx != 0:
+                        _send_camera_yaw(runtime.controller, yaw_dx, instant=True)
 
-                was_walking = walking
-                _set_walk_keys(True)
+                    was_walking = walking
+                    _set_walk_keys(True)
 
-                if foot_err_x is not None:
-                    if (now_m - last_lat_nudge_at) >= LATERAL_NUDGE_COOLDOWN_S:
-                        side_key, pulse_s = _compute_lateral_pulse(
-                            foot_err_x,
-                            view.corridor_width_px,
-                            sprinting=is_sprinting_now,
-                            last_err_x=last_lat_err_x,
-                        )
-                        if side_key is not None and pulse_s > 0.0:
-                            _pulse_lateral_while_walking(adapter, side_key, pulse_s)
-                            last_lat_nudge_at = task_time.monotonic()
-                    last_lat_err_x = foot_err_x
+                    if pp.foot_err_x is not None:
+                        if (
+                            abs(pp.foot_err_x) > EMERGENCY_LATERAL_ERR_PX
+                            and (now_m - last_lat_nudge_at) >= LATERAL_NUDGE_COOLDOWN_S
+                        ):
+                            side_key, pulse_s = _compute_lateral_pulse(
+                                pp.foot_err_x,
+                                pp.lane_width_px if pp.lane_width_px > 0.0 else 100.0,
+                                sprinting=is_sprinting_now,
+                                last_err_x=last_lat_err_x,
+                            )
+                            if side_key is not None and pulse_s > 0.0:
+                                _pulse_lateral_while_walking(adapter, side_key, pulse_s)
+                                last_lat_nudge_at = task_time.monotonic()
+                        last_lat_err_x = pp.foot_err_x
+                else:
+                    assert view is not None
+                    foot_cx = view.foot_x if view.foot_x is not None else view.rail_x
+                    foot_err_x: float | None = (
+                        (float(foot_cx) - float(PLAYER_TILE_CENTER_XY[0])) if foot_cx is not None else None
+                    )
+                    yaw_dx = _path_parallel_yaw_step(
+                        view.heading_err_deg,
+                        last_heading_err_deg,
+                        foot_err_x=foot_err_x,
+                        sprinting=is_sprinting_now,
+                    )
+                    if view.heading_err_deg is not None:
+                        last_heading_err_deg = float(view.heading_err_deg)
+                    if yaw_dx != 0:
+                        _send_camera_yaw(runtime.controller, yaw_dx, instant=True)
+
+                    was_walking = walking
+                    _set_walk_keys(True)
+
+                    if foot_err_x is not None:
+                        if (now_m - last_lat_nudge_at) >= LATERAL_NUDGE_COOLDOWN_S:
+                            side_key, pulse_s = _compute_lateral_pulse(
+                                foot_err_x,
+                                view.corridor_width_px,
+                                sprinting=is_sprinting_now,
+                                last_err_x=last_lat_err_x,
+                            )
+                            if side_key is not None and pulse_s > 0.0:
+                                _pulse_lateral_while_walking(adapter, side_key, pulse_s)
+                                last_lat_nudge_at = task_time.monotonic()
+                        last_lat_err_x = foot_err_x
                 if (
                     (not is_sprinting_now)
                     and auto_downshifted_sprint
                     and walking
-                    and (not view.approaching_bend)
-                    and view.very_far_straight_px >= 1400
+                    and (not approaching_bend_now)
+                    and far_straight_now >= 1400
                     and steps_since_turn >= 4
                     and (now_m - last_sprint_toggle_at) >= SPRINT_TOGGLE_COOLDOWN_S
                 ):
@@ -1922,6 +2757,10 @@ class PathFishingAction(CustomAction):
                 steps_since_recal += 1
                 if turn_cooldown_steps > 0:
                     turn_cooldown_steps -= 1
+                if use_pure_pursuit and not runtime.stopped:
+                    tick_elapsed = task_time.monotonic() - now_m
+                    if tick_elapsed < FAST_STEER_TICK_S:
+                        runtime.sleep(max(0.015, FAST_STEER_TICK_S - tick_elapsed))
         finally:
             if route_style == ROUTE_STYLE_LINE:
                 set_line_light(LineLight())

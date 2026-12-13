@@ -1223,6 +1223,159 @@ class PathFishingIntegrationTests(unittest.TestCase):
         assert v.foot_x is not None
         self.assertAlmostEqual(v.foot_x, 645.0, delta=4.0)
 
+    def test_cropped_pure_pursuit_steering_keeps_fish_detection_full_width(self) -> None:
+        preset = ptv.build_path_preset(path_tile="urban_asphalt")
+
+        # 1) Road in middle (`x=590..690`), river extending all the way to far-left edge (`x=40..540`),
+        #    with a road stripe drawn OUTSIDE the `[15%..85%]` steering crop (`x=40..130`) that must be
+        #    ignored by `segment_path_for_steering`, while a fish shadow at far-left `x=110` MUST STILL
+        #    be detected by uncropped `detect_pathside_fish_shadows`!
+        frame = _make_grass_canvas(night=False)
+        frame[120:620, 40:540] = (165, 135, 22)  # left river extending to x=40
+        _draw_road_rect(frame, 590, 80, 690, 680, style="urban_asphalt", night=False, with_inner_border=False)
+        _draw_road_rect(frame, 40, 120, 120, 620, style="urban_asphalt", night=False, with_inner_border=False)
+
+        steer_mask, _ = ptv.segment_path_for_steering(frame, preset=preset)
+        self.assertEqual(steer_mask.shape, (ptv.STEER_CANONICAL_H, ptv.STEER_CANONICAL_W))
+        # Outside horizontal crop `[0..96)` & `[544..640)` is strictly 0 for steering speed!
+        self.assertEqual(int(np.count_nonzero(steer_mask[:, : ptv.STEER_ROI_X0])), 0)
+        self.assertEqual(int(np.count_nonzero(steer_mask[:, ptv.STEER_ROI_X1 :])), 0)
+
+        # Full-width fish detection on a clean river extending to far-left edge (`x=200` / `x=185`,
+        # inside cast reach `<= 470 px` from player `640, 450` and outside steering crop `[192..1088]`).
+        river_frame = _make_grass_canvas(night=False)
+        river_frame[120:640, 80:560] = (165, 135, 22)
+        _draw_road_rect(river_frame, 590, 80, 690, 680, style="urban_asphalt", night=False, with_inner_border=False)
+        full_pm, _, _ = ptv.segment_path_and_markers(river_frame, preset=preset)
+        edge_fish = pf_mod.FishShadow(
+            cx=180.0, cy=450.0, area_px=340, peak_contrast=25.0,
+            box=(162, 432, 36, 36), dist_to_player=460.0, is_gold=False, source="ai_fish",
+        )
+        orig_seg = pf_mod._segment_pathside_water
+        with (
+            patch.object(pf_mod, "get_fish_detector", return_value=object()),
+            patch.object(pf_mod, "detect_fish_shadows", return_value=[edge_fish]),
+            patch.object(pf_mod, "_segment_pathside_water", side_effect=lambda b, p, **kw: orig_seg(b, p, use_ai=False)),
+        ):
+            hits = pf_mod.detect_pathside_fish_shadows(river_frame, full_pm, use_ai=True)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].cx, 180.0)
+
+        # 2) Pure-Pursuit states: straight, off-center left, narrow 90° L-corner, overshot corner, and dead end.
+        pp_straight = ptv.observe_path_pure_pursuit(river_frame, preset=preset)
+        self.assertTrue(pp_straight.ahead_road_ok)
+        self.assertFalse(pp_straight.need_pivot)
+        self.assertFalse(pp_straight.at_dead_end)
+        self.assertIsNotNone(pp_straight.steer_err_x)
+        assert pp_straight.steer_err_x is not None
+        self.assertLessEqual(abs(pp_straight.steer_err_x), pf_mod.PURE_PURSUIT_DEADBAND_PX)
+        self.assertEqual(pf_mod._pure_pursuit_yaw_step(pp_straight.steer_err_x, 0.0), 0)
+
+        off_left = _make_grass_canvas(night=False)
+        _draw_road_rect(off_left, 510, 80, 610, 680, style="urban_asphalt", night=False, with_inner_border=False)
+        pp_off = ptv.observe_path_pure_pursuit(off_left, preset=preset)
+        self.assertIsNotNone(pp_off.steer_err_x)
+        assert pp_off.steer_err_x is not None
+        self.assertLess(pp_off.steer_err_x, -40.0)
+        self.assertLess(pf_mod._pure_pursuit_yaw_step(pp_off.steer_err_x, 0.0), 0)
+
+        l_corner = _make_grass_canvas(night=False)
+        _draw_road_rect(l_corner, 590, 325, 690, 680, style="urban_asphalt", night=False, with_inner_border=False)
+        _draw_road_rect(l_corner, 210, 305, 690, 405, style="urban_asphalt", night=False, with_inner_border=False)
+        pp_corner = ptv.observe_path_pure_pursuit(l_corner, preset=preset)
+        self.assertTrue(pp_corner.need_pivot)
+        self.assertEqual(pp_corner.pivot_dir, -1)
+        self.assertFalse(pp_corner.at_dead_end)
+
+        overshot = _make_grass_canvas(night=False)
+        _draw_road_rect(overshot, 590, 445, 690, 690, style="urban_asphalt", night=False, with_inner_border=False)
+        _draw_road_rect(overshot, 590, 465, 1080, 565, style="urban_asphalt", night=False, with_inner_border=False)
+        pp_over = ptv.observe_path_pure_pursuit(overshot, preset=preset)
+        self.assertTrue(pp_over.need_pivot)
+        self.assertFalse(pp_over.at_dead_end)
+        self.assertIsNotNone(pp_over.corner_bar_dy)
+        assert pp_over.corner_bar_dy is not None
+        self.assertGreater(pp_over.corner_bar_dy, 16.0)
+
+        dead = _make_grass_canvas(night=False)
+        _draw_road_rect(dead, 590, 430, 690, 680, style="urban_asphalt", night=False, with_inner_border=False)
+        pp_dead = ptv.observe_path_pure_pursuit(dead, preset=preset)
+        self.assertTrue(pp_dead.at_dead_end)
+        self.assertFalse(pp_dead.need_pivot)
+
+        # 3) Proportional Pure-Pursuit yaw law: sign-flip damping & brisk pivot step.
+        dx_same = pf_mod._pure_pursuit_yaw_step(100.0, 100.0, pivoting=False)
+        dx_flip = pf_mod._pure_pursuit_yaw_step(100.0, -100.0, pivoting=False)
+        dx_piv = pf_mod._pure_pursuit_yaw_step(-220.0, 0.0, pivoting=True)
+        self.assertGreater(dx_same, dx_flip)
+        self.assertGreater(dx_flip, 0)
+        self.assertLessEqual(dx_piv, -pf_mod.PIVOT_CHUNK_MAX_DX)
+
+    def test_pr447_land_barrier_bobber_localization_and_hybrid_escape_watch(self) -> None:
+        # 1) Land-barrier raycast: adjacent river allowed, second river across grass bridge & far peninsula rejected.
+        water = np.zeros((720, 1280), dtype=np.uint8)
+        water[140:620, 720:900] = 255   # adjacent right river (`land_span ≈ 80 px`)
+        water[140:620, 990:1200] = 255  # second river separated by grass bank `x=900..990`
+        water[140:620, 100:340] = 255   # far left pond behind wide grass peninsula (`land_span = 300 px > 210`)
+
+        def _fish(cx: float, cy: float) -> pf_mod.FishShadow:
+            return pf_mod.FishShadow(
+                cx=cx, cy=cy, area_px=320, peak_contrast=26.0,
+                box=(int(cx) - 18, int(cy) - 18, 36, 36),
+                dist_to_player=float(np.hypot(cx - 640.0, cy - 450.0)),
+                is_gold=False, source="ai_fish",
+            )
+
+        self.assertFalse(pf_mod._is_fish_separated_by_land_barrier(_fish(810.0, 420.0), water))
+        self.assertTrue(pf_mod._is_fish_separated_by_land_barrier(_fish(1080.0, 420.0), water))
+        self.assertTrue(pf_mod._is_fish_separated_by_land_barrier(_fish(240.0, 420.0), water))
+
+        # 2) Cancel direction hint: ahead pulls down, left/right pulls back toward road.
+        self.assertEqual(pf_mod._infer_path_cancel_hint(_fish(650.0, 260.0), 640.0), ("right", "down"))
+        self.assertEqual(pf_mod._infer_path_cancel_hint(_fish(900.0, 320.0), 640.0), ("right", "left"))
+        self.assertEqual(pf_mod._infer_path_cancel_hint(_fish(360.0, 320.0), 640.0), ("left", "right"))
+
+        # 3) Real red-and-white bobber localization inside water mask.
+        bob_frame = np.full((720, 1280, 3), (150, 125, 25), dtype=np.uint8)
+        cv2.circle(bob_frame, (820, 360), 7, (25, 30, 235), -1)    # bright red top cap
+        cv2.circle(bob_frame, (820, 372), 8, (240, 240, 240), -1)  # white lower body
+        bob_xy = pf_mod._detect_pathside_bobber(bob_frame, water)
+        self.assertIsNotNone(bob_xy)
+        assert bob_xy is not None
+        self.assertAlmostEqual(bob_xy[0], 820, delta=6)
+        self.assertAlmostEqual(bob_xy[1], 360, delta=6)
+
+        # 4) Hybrid _PathBiteWatch: approaching fish is NOT aborted; drifted fish retracts early (~3.8s);
+        #    and a single motionless fish triggers stationary escape after 8.5s + 4 checks.
+        pts_box: list[list[tuple[float, float]]] = [[(965.0, 360.0)]]
+        watch = pf_mod._PathBiteWatch(
+            (810, 360),
+            water_mask=water,
+            fish_points_fn=lambda _f: pts_box[0],
+        )
+        # Before grace (2.6s) -> False
+        self.assertFalse(watch.stalled(bob_frame, 102.0, 100.0))
+        # Actively approaching from 145px -> 125px -> 108px -> NEVER aborts!
+        pts_box[0] = [(965.0, 360.0)]
+        self.assertFalse(watch.stalled(bob_frame, 102.8, 100.0))
+        pts_box[0] = [(945.0, 360.0)]
+        self.assertFalse(watch.stalled(bob_frame, 103.3, 100.0))
+        pts_box[0] = [(928.0, 360.0)]
+        self.assertFalse(watch.stalled(bob_frame, 103.8, 100.0))
+        # Swims far away (`> 105 px`) for 3 checks -> triggers early escape!
+        pts_box[0] = [(1050.0, 360.0)]
+        self.assertFalse(watch.stalled(bob_frame, 104.3, 100.0))
+        self.assertFalse(watch.stalled(bob_frame, 104.8, 100.0))
+        self.assertTrue(watch.stalled(bob_frame, 105.3, 100.0))
+
+        # Reset and verify stationary single fish near bobber after 8.5s triggers on 4th motionless check.
+        watch.reset()
+        pts_box[0] = [(845.0, 360.0)]
+        self.assertFalse(watch.stalled(bob_frame, 108.6, 100.0))  # streak 1
+        self.assertFalse(watch.stalled(bob_frame, 109.1, 100.0))  # streak 2
+        self.assertFalse(watch.stalled(bob_frame, 109.6, 100.0))  # streak 3
+        self.assertTrue(watch.stalled(bob_frame, 110.1, 100.0))   # streak 4 -> stalled!
+
 
 if __name__ == "__main__":
     unittest.main()
