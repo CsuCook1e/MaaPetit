@@ -669,7 +669,7 @@ def _session_freshness_key(entry: dict[str, object]) -> tuple[float, str]:
 def _session_order_key(
     day_key: str,
     idx: int,
-    entry: Mapping[str, object],
+    entry: Mapping[Any, Any],
 ) -> tuple[int, float, str, int]:
     """Chronological ordering key for selecting the newest session across all days."""
     for field in ("started_at", "updated_at", "ended_at"):
@@ -681,7 +681,7 @@ def _session_order_key(
     return (0, 0.0, day_key, idx)
 
 
-def _mark_session_interrupted(entry: dict[str, Any]) -> None:
+def _mark_session_interrupted(entry: dict[Any, Any]) -> None:
     entry["status"] = "interrupted"
     ended_at = entry.get("ended_at")
     if not isinstance(ended_at, str) or not ended_at.strip():
@@ -707,7 +707,7 @@ def _reconcile_running_sessions(
 
     Returns the set of `day_key`s whose session list was mutated.
     """
-    candidates: list[tuple[str, int, dict[str, Any]]] = []
+    candidates: list[tuple[str, int, dict[Any, Any]]] = []
     for raw_day_key in sorted(days.keys()):
         day_doc = days.get(raw_day_key)
         if not isinstance(day_doc, dict):
