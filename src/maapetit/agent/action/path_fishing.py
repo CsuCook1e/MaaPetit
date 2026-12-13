@@ -2232,60 +2232,22 @@ class PathFishingAction(CustomAction):
                 lost_road_streak = 0
                 lost_scan_dir = 0
 
-                # 3b. Smooth closed-loop rolling corner pivot (`ROUTE_STYLE_TILES`) or sharp line corner.
+                # 3b. Continuous-W Rolling 1-Shot Corner Turn (`ROUTE_STYLE_TILES`) or sharp line corner.
                 if pp is not None:
                     if turn_cooldown_steps == 0 and pp.need_pivot and (not pp.at_dead_end):
-                        was_walking_corner = walking
-                        _stop_walking()
+                        # Downshift Sprint to Walk without releasing `W` so rolling corner arc stays tight.
                         if is_sprinting_now:
                             _toggle_sprint_key(adapter, runtime)
                             auto_downshifted_sprint = True
                             is_sprinting_now = False
                             last_sprint_toggle_at = task_time.monotonic()
-                        pp_b: PurePursuitView | None = None
-                        if was_walking_corner:
-                            runtime.sleep(CORNER_BRAKE_SETTLE_S)
-                            brake_f = runtime.capture()
-                            if runtime.stopped:
-                                break
-                            pp_b = _observe_pp(
-                                brake_f,
-                                obs_back=active_back_side,
-                                obs_steps=eff_steps_since_turn,
-                                now_ts=task_time.monotonic(),
-                            )
-                            if (pp_b.corner_bar_dy is not None and pp_b.corner_bar_dy > 16.0) or (
-                                pp_b.under_foot_ratio < 0.22 and pp_b.steer_err_x is None
-                            ):
-                                overshoot_px = (
-                                    float(pp_b.corner_bar_dy)
-                                    if (pp_b.corner_bar_dy is not None and pp_b.corner_bar_dy > 0.0)
-                                    else 48.0
-                                )
-                                back_s = max(0.09, min(0.36, (overshoot_px + 12.0) / 260.0))
-                                _step_backward(adapter, back_s)
-                                runtime.sleep(0.04)
-                                runtime.log(
-                                    f"拐角刹停略微冲过弯心（arm_dy={overshoot_px:+.0f}px），已按 S 后退 {back_s:.2f}s 回到弯心。",
-                                    detail=True,
-                                )
-                            elif (
-                                pp_b.corner_bar_dy is not None
-                                and pp_b.corner_bar_dy < -145.0
-                                and pp_b.ahead_road_ok
-                                and (not pp_b.need_pivot)
-                            ):
-                                prev_motion_frame = None
-                                continue
 
                         # Commit turn direction from pre-armed upcoming corner (when locked on >=2 ticks)
-                        # or pre-brake `pp.pivot_dir` — NEVER let a noisy post-brake `pp_b` flip sign!
+                        # or pre-turn `pp.pivot_dir` — NEVER allow noisy post-brake frames to flip sign!
                         if armed_corner_dir != 0 and armed_corner_hits >= 2:
                             cand_dir = armed_corner_dir
                         elif pp.pivot_dir != 0:
                             cand_dir = pp.pivot_dir
-                        elif pp_b is not None and pp_b.pivot_dir != 0:
-                            cand_dir = pp_b.pivot_dir
                         else:
                             cand_dir = 1 if (pp.steer_err_x or 0.0) >= 0.0 else -1
                         pivot_sign = 1 if cand_dir >= 0 else -1
@@ -2298,25 +2260,50 @@ class PathFishingAction(CustomAction):
                         )
                         est_deg = 90 if is_90_corner else 45
                         pre_tag = "预判" if (armed_corner_dir != 0 and armed_corner_hits >= 2) else "实时"
+
+                        # Only stop & step backward if ALREADY overshot past the corner bar (`cdy > +16 px`);
+                        # on all normal arrivals keep `W` continuously held and sweep 88° WHILE WALKING!
+                        already_overshot = bool(
+                            (pp.corner_bar_dy is not None and pp.corner_bar_dy > 16.0)
+                            or (pp.under_foot_ratio < 0.12 and (not pp.ahead_road_ok) and pp.steer_err_x is None)
+                        )
+                        if already_overshot:
+                            _stop_walking()
+                            overshoot_px = (
+                                float(pp.corner_bar_dy)
+                                if (pp.corner_bar_dy is not None and pp.corner_bar_dy > 0.0)
+                                else 48.0
+                            )
+                            back_s = max(0.09, min(0.36, (overshoot_px + 12.0) / 260.0))
+                            _step_backward(adapter, back_s)
+                            runtime.sleep(0.04)
+                            runtime.log(
+                                f"拐角略微冲过弯心（arm_dy={overshoot_px:+.0f}px），已按 S 后退 {back_s:.2f}s 回到弯心。",
+                                detail=True,
+                            )
+                        else:
+                            _set_walk_keys(True)
+
+                        mode_txt = "定点" if already_overshot else "行进中不停顿"
                         runtime.log(
                             f"检测到路径拐角（{pre_tag}锁弯, err={pp.steer_err_x if pp.steer_err_x is not None else 0.0:+.0f}px, "
                             f"宽={pp.lane_width_px:.0f}px, "
                             f"cdy={f'{pp.corner_bar_dy:+.0f}' if pp.corner_bar_dy is not None else 'None'}），"
-                            f"执行一次性{dir_word} {est_deg}° 平顺过弯。",
+                            f"执行{mode_txt}一次性{dir_word} {est_deg}° 过弯。",
                             detail=True,
                         )
-                        # 1-Shot Continuous Smooth Turn (~0.14s at 60 Hz): eliminates 2-3x mid-corner pauses!
+                        # Continuous 55 Hz rolling sweep (`~0.20s` for 88°): while `W` stays held at walk speed,
+                        # traces a smooth ~35px-radius arc squarely through the paved corner onto the outgoing lane!
                         one_shot_deg = 88.0 if is_90_corner else 45.0
                         adapter.check()
                         self._send_smooth_yaw_chunks(
                             runtime,
                             int(round(pivot_sign * one_shot_deg * YAW_PX_PER_DEG)),
-                            max_chunk=PIVOT_CHUNK_MAX_DX,
-                            step_s=0.013,
+                            max_chunk=128,
+                            step_s=0.017,
                         )
-                        cur_pp = pp_b if pp_b is not None else pp
+                        cur_pp = pp
                         if not runtime.stopped:
-                            runtime.sleep(0.045)
                             post_f = runtime.capture()
                             if post_f is not None and not runtime.stopped:
                                 cur_pp = _observe_pp(
@@ -2325,15 +2312,38 @@ class PathFishingAction(CustomAction):
                                     obs_steps=0,
                                     now_ts=task_time.monotonic(),
                                 )
-                                # Single fine residual trim ONLY if post-turn alignment is >55 px off.
-                                if cur_pp.steer_err_x is not None and abs(cur_pp.steer_err_x) > 55.0:
-                                    trim_dx = int(max(-240, min(240, round(cur_pp.steer_err_x * 0.80))))
+                                # Safety net: if post-turn road is NOT clear ahead (momentum/lag overshot past
+                                # the corner bar), inspect untrimmed frame and pull back cleanly with `S`!
+                                if not cur_pp.ahead_road_ok:
+                                    chk_pp = _observe_pp(
+                                        post_f,
+                                        obs_back=None,
+                                        obs_steps=99,
+                                        now_ts=task_time.monotonic(),
+                                    )
+                                    if (chk_pp.corner_bar_dy is not None and chk_pp.corner_bar_dy > 16.0) or (
+                                        chk_pp.under_foot_ratio < 0.22 and chk_pp.steer_err_x is None
+                                    ):
+                                        _stop_walking()
+                                        overshoot_px = (
+                                            float(chk_pp.corner_bar_dy)
+                                            if (chk_pp.corner_bar_dy is not None and chk_pp.corner_bar_dy > 0.0)
+                                            else 48.0
+                                        )
+                                        back_s = max(0.09, min(0.36, (overshoot_px + 12.0) / 260.0))
+                                        _step_backward(adapter, back_s)
+                                        runtime.sleep(0.04)
+                                        runtime.log(
+                                            f"过弯后复核略微冲过弯心（arm_dy={overshoot_px:+.0f}px），已按 S 后退 {back_s:.2f}s 回到弯心。",
+                                            detail=True,
+                                        )
+                                elif cur_pp.steer_err_x is not None and abs(cur_pp.steer_err_x) > 55.0:
+                                    trim_dx = int(max(-200, min(200, round(cur_pp.steer_err_x * 0.72))))
                                     if abs(trim_dx) >= 24:
                                         adapter.check()
                                         self._send_smooth_yaw_chunks(
-                                            runtime, trim_dx, max_chunk=PIVOT_CHUNK_MAX_DX, step_s=0.013
+                                            runtime, trim_dx, max_chunk=128, step_s=0.014
                                         )
-                                        runtime.sleep(0.03)
                         corners_turned += 1
                         last_turn_deg = float(pivot_sign * est_deg)
                         back_side = next_back_side

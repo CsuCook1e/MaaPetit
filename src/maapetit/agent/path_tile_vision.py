@@ -2962,8 +2962,15 @@ def observe_path_pure_pursuit(
             elif dom_arm_dir != 0:
                 steer_err_x = float(dom_arm_dir) * 260.0
 
-    # 5. Universal road-ahead continuity & smooth corner-pivot trigger (blocks wall/cliff/water slam).
-    ahead_road_ok = bool(near_ahead_px >= 950 and (mid_ahead_px >= 750 or far_straight_px >= 700))
+    # 5. Universal road-ahead continuity & smooth rolling corner-turn trigger:
+    #    - If `stair_pts` continuously tracked the road centerline 2+ tiles ahead (`len >= 4, y <= 150`),
+    #      even a 15°-25° tilted straightaway is clearly open ahead (prevents mistaking a tilted
+    #      straightaway after a U-turn for a bogus 3rd 90° corner!).
+    stair_clear_ahead = bool(len(stair_pts) >= 4 and stair_pts[-1][0] <= 150.0)
+    ahead_road_ok = bool(
+        (near_ahead_px >= 950 and (mid_ahead_px >= 750 or far_straight_px >= 700))
+        or stair_clear_ahead
+    )
     approaching_bend = bool(
         (not ahead_road_ok)
         or horizon_px < 1050
@@ -2979,24 +2986,36 @@ def observe_path_pure_pursuit(
         and under_foot_ratio >= 0.05
     )
 
-    # Trigger brief smooth closed-loop pivot ONLY when:
-    # - A perpendicular L-corner wall is within braking distance (`dom_arm_dy >= -130` & `far_straight_px < 420`), OR
-    # - Straight road ahead is blocked while a clear left/right outgoing branch exists, OR
-    # - Pure-pursuit aim error exceeds the drivable rolling-arc cone AND we are not still 1.5+ tiles
-    #   away from a distant corner mouth (`corner_bar_dy < -140` with road still open straight ahead).
+    # Trigger 1-shot rolling corner turn ONLY when right at the corner mouth (`dom_arm_dy >= -96` so a
+    # ~0.21s continuous-W 88° sweep traces a ~36px radius arc squarely inside the paved corner tile):
+    # - Perpendicular L-corner arm at corner mouth (`dom_arm_dy >= -96` & `far_straight_px < 420`), OR
+    # - Straight road truly blocked AND a horizontal/close turn arm exists (`dom_arm_dy >= -105`),
+    #   NEVER firing on a distant `cdy=-200` vertical tilted straightaway!
     perp_pivot_ready = bool(
         is_perp_l_corner
         and dom_arm_dy is not None
-        and dom_arm_dy >= -130.0
+        and dom_arm_dy >= -96.0
         and far_straight_px < 420
     )
-    blocked_with_arm = bool((not ahead_road_ok) and dom_arm_dir != 0 and far_straight_px < 500)
-    distant_corner_ahead = bool(ahead_road_ok and corner_bar_dy_720 is not None and corner_bar_dy_720 < -140.0)
+    blocked_with_arm = bool(
+        (not ahead_road_ok)
+        and dom_arm_dir != 0
+        and dom_arm_dy is not None
+        and dom_arm_dy >= -105.0
+        and (dom_arm_horiz or dom_arm_dy >= -60.0)
+        and far_straight_px < 450
+    )
+    distant_corner_ahead = bool(
+        (ahead_road_ok or near_ahead_px >= 1400)
+        and corner_bar_dy_720 is not None
+        and corner_bar_dy_720 < -105.0
+    )
     wide_err_pivot = bool(
         (not distant_corner_ahead)
+        and (not stair_clear_ahead)
         and steer_err_x is not None
-        and abs(steer_err_x) > 185.0
-        and (not ahead_road_ok or far_straight_px < 500)
+        and abs(steer_err_x) > 195.0
+        and (not ahead_road_ok)
     )
 
     need_pivot = bool((not at_dead_end) and (perp_pivot_ready or blocked_with_arm or wide_err_pivot))

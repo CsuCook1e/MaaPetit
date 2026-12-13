@@ -1438,6 +1438,18 @@ class PathFishingIntegrationTests(unittest.TestCase):
         self.assertEqual(pp_pre.upcoming_corner_dir, 1)
         self.assertFalse(pp_pre.need_pivot)
 
+        # 3) Post-U-turn 18°-tilted straightaway going UP-LEFT: `stair_pts` continuously tracks
+        #    ahead -> `ahead_road_ok == True` and `need_pivot == False` (never triggers a bogus 3rd 90° turn!).
+        tilted = _make_grass_canvas(night=False)
+        pts = np.array([[610, 660], [705, 660], [505, 60], [410, 60]], dtype=np.int32)
+        cv2.fillConvexPoly(tilted, pts, (62, 58, 62))
+        pp_tilt = ptv.observe_path_pure_pursuit(tilted, preset=preset)
+        self.assertTrue(pp_tilt.ahead_road_ok)
+        self.assertFalse(pp_tilt.need_pivot)
+        self.assertIsNotNone(pp_tilt.steer_err_x)
+        assert pp_tilt.steer_err_x is not None
+        self.assertLess(pp_tilt.steer_err_x, -25.0)
+
 
 if __name__ == "__main__":
     unittest.main()
