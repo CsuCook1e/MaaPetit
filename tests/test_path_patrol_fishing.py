@@ -1469,6 +1469,39 @@ class PathFishingIntegrationTests(unittest.TestCase):
         assert pp_tilt.steer_err_x is not None
         self.assertLess(pp_tilt.steer_err_x, -25.0)
 
+    def test_winter_snow_dusk_asphalt_rejects_snow_banks_dark_river_and_pond_fish(self) -> None:
+        preset = ptv.build_path_preset(path_tile="urban_asphalt")
+
+        # Real winter snow-island dusk scene (`17:10` captures):
+        # - Pale lavender-white snow ground (`BGR=(144,124,126)`, `H~119, S~35, V~144`)
+        # - Bright blue-shadow snow ledge (`BGR=(195,165,172)`)
+        # - Dark moss-green dusk pond water (`BGR=(46,56,42)`, `H~65, S~64, V~56`)
+        # - Dark teal fish shadow inside pond (`BGR=(65,58,46)`, `H~100, G-R=+12`)
+        # - 1-wide dusk asphalt road (lit `BGR=(91,68,70)` + tree-shadowed `BGR=(80,45,42)`)
+        # Must stay stably in `day_dusk` (never flipping to `night` from dark river pixels!),
+        # keep BOTH lit & tree-shadowed asphalt, and keep ZERO false mask on snow or pond fish!
+        snow_dusk = np.full((720, 1280, 3), (144, 124, 126), dtype=np.uint8)
+        snow_dusk[100:650, 760:1180] = (46, 56, 42)     # dark moss-green dusk pond water
+        snow_dusk[360:420, 860:950] = (65, 58, 46)      # fish shadow in pond (must NOT become road!)
+        snow_dusk[80:220, 720:1180] = (195, 165, 172)   # bright snowy ledge beside pond
+        snow_dusk[80:690, 595:685] = (91, 68, 70)       # 1-wide dusk asphalt road (lit)
+        snow_dusk[80:240, 595:685] = (80, 45, 42)       # tree-shadowed upper dusk asphalt (`S~121, V~80`)
+
+        self.assertEqual(ptv.detect_ambient_lighting_mode(snow_dusk), "day_dusk")
+        cal = ptv.calibrate_path_lab_anchor(snow_dusk, preset=preset)
+        self.assertIsNotNone(cal)
+        pm, _, _ = ptv.segment_path_and_markers(snow_dusk, preset=preset, calibration=cal)
+        self.assertGreater(int(np.count_nonzero(pm[80:240, 595:685])), 10000)   # tree-shadowed road kept
+        self.assertGreater(int(np.count_nonzero(pm[240:680, 595:685])), 30000)  # lit road kept
+        self.assertEqual(int(np.count_nonzero(pm[:, 100:560])), 0)              # left snow bank rejected
+        self.assertEqual(int(np.count_nonzero(pm[:, 740:1180])), 0)             # pond, fish shadow & bright snow rejected
+
+        pp = ptv.observe_path_pure_pursuit(snow_dusk, preset=preset, calibration=cal)
+        self.assertTrue(pp.ahead_road_ok)
+        self.assertFalse(pp.need_pivot)
+        self.assertFalse(pp.at_dead_end)
+        self.assertLessEqual(pp.lane_width_px, 110.0)
+
 
 if __name__ == "__main__":
     unittest.main()

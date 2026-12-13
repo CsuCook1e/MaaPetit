@@ -271,42 +271,60 @@ PATH_TILE_STYLES: dict[str, SingleTileStyle] = {
         name="urban_asphalt",
         label_zh="城市柏油路",
         ranges=(
-            # Dusk & daytime cool purple-charcoal / dark slate asphalt interior & dark curbstone.
+            # Dark charcoal & winter-snow dusk asphalt core (V <= 104, S 42..150, H >= 108, G-R <= 6
+            # captures both lit & tree-shadowed dusk asphalt while cleanly rejecting pale snow V>=105 /
+            # S<=52 and teal-green pond fish shadows H<=106 / G-R>=8).
             TileColorRange(
-                h_min=98,
+                h_min=108,
                 h_max=179,
-                s_min=0,
-                s_max=120,
+                s_min=42,
+                s_max=150,
                 v_min=22,
-                v_max=158,
+                v_max=104,
                 min_g_minus_r=-36,
-                max_g_minus_r=8,
+                max_g_minus_r=6,
                 min_b_minus_r=-20,
                 min_b_minus_g=-6,
                 lighting="day_dusk",
             ),
-            # Neutral achromatic dark/mid charcoal (daytime & overcast asphalt, low saturation).
+            # Lit golden-hour warm-purple dusk asphalt core (H >= 132, G-R <= -8, B-R <= 14 keeps
+            # 1/2/3-wide golden-hour asphalt V=94..154 while rejecting cool lavender snow B-R>=14).
+            TileColorRange(
+                h_min=132,
+                h_max=179,
+                s_min=46,
+                s_max=120,
+                v_min=90,
+                v_max=158,
+                min_g_minus_r=-36,
+                max_g_minus_r=-8,
+                min_b_minus_r=-22,
+                max_b_minus_r=14,
+                min_b_minus_g=-6,
+                lighting="day_dusk",
+            ),
+            # Neutral achromatic dark charcoal (daytime & overcast asphalt; V <= 104 rejects white/grey snow).
             TileColorRange(
                 h_min=0,
                 h_max=179,
                 s_min=0,
                 s_max=36,
                 v_min=22,
-                v_max=160,
+                v_max=104,
                 min_g_minus_r=-24,
                 max_g_minus_r=10,
                 min_b_minus_r=-20,
                 min_b_minus_g=-8,
                 lighting="day_dusk",
             ),
-            # Warm-tinted dusk curbstone wrap-around hue (`H 0..22`, low-mid S, neutral R/B).
+            # Warm-tinted dusk curbstone wrap-around hue (`H 0..22`, S >= 24 rejects pale snow).
             TileColorRange(
                 h_min=0,
                 h_max=22,
-                s_min=0,
+                s_min=24,
                 s_max=72,
                 v_min=26,
-                v_max=145,
+                v_max=138,
                 min_g_minus_r=-26,
                 max_g_minus_r=6,
                 min_b_minus_r=-18,
@@ -314,15 +332,14 @@ PATH_TILE_STYLES: dict[str, SingleTileStyle] = {
                 lighting="day_dusk",
             ),
             # Midday sunlit olive-charcoal asphalt core (calibrated on 12:00 PM noon captures:
-            # H 34..82, S 10..60, V 58..162, B-G -28..+2, G-R +1..+18, B-R -20..+10; cleanly
-            # rejects sunlit grass S>=140 / B-G<=-90, river water S>=100 / G-R>=25, white foam
-            # V>=195, brown cliffs B-R<=-25, and dusk retro brick G-R<=-35).
+            # V >= 80 cleanly rejects dark dusk moss-green river water V=36..75 while keeping
+            # sunlit midday asphalt V=80..162 and rejecting grass S>=140 & bright foam V>=195).
             TileColorRange(
                 h_min=34,
                 h_max=82,
                 s_min=10,
                 s_max=60,
-                v_min=58,
+                v_min=80,
                 v_max=162,
                 min_g_minus_r=3,
                 max_g_minus_r=18,
@@ -331,6 +348,22 @@ PATH_TILE_STYLES: dict[str, SingleTileStyle] = {
                 min_b_minus_g=-28,
                 max_b_minus_g=2,
                 lighting="day_dusk",
+            ),
+            # Dusk-to-night twilight dark-slate bridge (prevents road drop-out across 17:10-17:30
+            # lighting transition while V <= 102 & S >= 64 strictly reject snow and stone plazas).
+            TileColorRange(
+                h_min=114,
+                h_max=128,
+                s_min=64,
+                s_max=120,
+                v_min=40,
+                v_max=102,
+                min_g_minus_r=-8,
+                max_g_minus_r=6,
+                min_b_minus_r=12,
+                max_b_minus_r=40,
+                min_b_minus_g=12,
+                lighting="night",
             ),
             # Night moonlit deep navy-slate asphalt core (calibrated on night samples;
             # S >= 102 and V <= 116 cleanly reject night retro curbstones while border_ranges
@@ -428,17 +461,33 @@ PATH_TILE_STYLES: dict[str, SingleTileStyle] = {
             ),
         ),
         border_ranges=(
-            # Dusk/day inner bright white/lavender lane line & sunlit grey curbstone highlights.
+            # Cool-slate dusk/day outer curbstone (V <= 104 prevents attaching adjacent snow banks V>=105).
             TileColorRange(
                 h_min=98,
-                h_max=179,
-                s_min=0,
-                s_max=82,
+                h_max=136,
+                s_min=38,
+                s_max=96,
                 v_min=40,
-                v_max=242,
-                min_g_minus_r=-34,
+                v_max=104,
+                min_g_minus_r=-16,
                 max_g_minus_r=10,
-                min_b_minus_r=-20,
+                min_b_minus_r=-10,
+                min_b_minus_g=-6,
+                lighting="day_dusk",
+            ),
+            # Warm golden-hour dusk outer curbstone & lavender-rose lane line (H>=134, G-R<=-10,
+            # B-R<=10 keeps golden-hour curbs while rejecting cool snow banks B-R>=12).
+            TileColorRange(
+                h_min=134,
+                h_max=179,
+                s_min=42,
+                s_max=95,
+                v_min=40,
+                v_max=210,
+                min_g_minus_r=-38,
+                max_g_minus_r=-10,
+                min_b_minus_r=-28,
+                max_b_minus_r=10,
                 min_b_minus_g=-6,
                 lighting="day_dusk",
             ),
@@ -448,7 +497,7 @@ PATH_TILE_STYLES: dict[str, SingleTileStyle] = {
                 s_min=0,
                 s_max=34,
                 v_min=40,
-                v_max=245,
+                v_max=104,
                 min_g_minus_r=-24,
                 max_g_minus_r=10,
                 min_b_minus_r=-18,
@@ -458,24 +507,24 @@ PATH_TILE_STYLES: dict[str, SingleTileStyle] = {
             TileColorRange(
                 h_min=0,
                 h_max=24,
-                s_min=0,
+                s_min=24,
                 s_max=68,
                 v_min=45,
-                v_max=235,
+                v_max=165,
                 min_g_minus_r=-26,
-                max_g_minus_r=10,
+                max_g_minus_r=6,
                 min_b_minus_r=-18,
                 min_b_minus_g=-6,
                 lighting="day_dusk",
             ),
-            # Midday sunlit olive-grey outer curbstone & lane edge (core-proximity gated; S<=74,
-            # G-R<=22 stop cleanly at the grass/water boundary while keeping both curbs symmetric).
+            # Midday sunlit olive-grey outer curbstone & lane edge (V >= 80 rejects dark dusk river
+            # water V=36..75 while keeping midday sunlit curbs symmetric).
             TileColorRange(
                 h_min=34,
                 h_max=78,
                 s_min=10,
                 s_max=74,
-                v_min=62,
+                v_min=80,
                 v_max=180,
                 min_g_minus_r=1,
                 max_g_minus_r=22,
@@ -548,7 +597,7 @@ PATH_TILE_STYLES: dict[str, SingleTileStyle] = {
         lab_a_tol=6,
         lab_b_tol=12,
         lab_b_gate=22,
-        lab_l_tol=72,
+        lab_l_tol=34,
     ),
     # 复古街区路（路面偏红）：
     # - 黄昏实机标定（1/2/3 格宽 + 折角 + 阴影）：
@@ -1028,6 +1077,14 @@ def detect_ambient_lighting_mode(bgr: Frame, hsv: Frame | None = None) -> str:
     )
     if int(np.count_nonzero(sunlit_day_grass)) >= max(4500, int(round(0.025 * bgr.shape[0] * bgr.shape[1]))):
         return "day_dusk"
+    # Winter/snow islands at dusk/day have little green grass (leaving dark river & pine pixels
+    # with H~55..70 that would falsely flip to `night`); large pale lavender/white snow ground
+    # reliably anchors `day_dusk` while deep-night indigo snow (S>=70, B-R>=40) stays in night modes.
+    dusk_snow = (
+        (vv >= 115) & (ss <= 58) & (b - r >= -6) & (b - r <= 32) & (g - r >= -18) & (b - g >= 6)
+    )
+    if int(np.count_nonzero(dusk_snow)) >= max(2000, int(round(0.05 * bgr.shape[0] * bgr.shape[1]))):
+        return "day_dusk"
     grass = (g - r >= 15) & (g - b >= 10) & (ss >= 75) & (hh >= 35) & (hh <= 85)
     if int(np.count_nonzero(grass)) < 1500:
         return "day_dusk"
@@ -1113,15 +1170,26 @@ def _match_single_style_mask(
         b_ch = lab[:, :, 2].astype(np.int16)
         hh_u8 = hsv[:, :, 0]
         ss_u8 = hsv[:, :, 1]
+        vv_u8 = hsv[:, :, 2]
         active_ranges = [rng for rng in style.ranges if _range_applies_to_lighting(rng, lighting_mode)]
         active_s_max = max((rng.s_max for rng in active_ranges), default=255)
         active_s_min = min((rng.s_min for rng in active_ranges), default=0)
+        b_i16 = bgr[:, :, 0].astype(np.int16)
+        g_i16 = bgr[:, :, 1].astype(np.int16)
+        r_i16 = bgr[:, :, 2].astype(np.int16)
         # Gate HSV cross-time false matches against live b_ref, and extend smoothly in Lab
-        # while strictly blocking green foliage, pale low-saturation stone plazas, and teal water shadows.
+        # while strictly blocking green foliage, pale low-saturation stone plazas, bright snow, and teal water shadows.
         core_bool &= np.abs(b_ch - int(calibration.b_ref)) <= int(style.lab_b_gate)
         non_water_or_grass = ~(
             ((hh_u8 >= 35) & (hh_u8 <= 102) & (ss_u8 >= 115))
-            | ((bgr[:, :, 1].astype(np.int16) - bgr[:, :, 0].astype(np.int16)) >= 8)
+            | ((g_i16 - b_i16) >= 8)
+            | (
+                (style.name == "urban_asphalt")
+                & (vv_u8 >= 108)
+                & (ss_u8 <= 58)
+                & ((b_i16 - r_i16) >= -6)
+                & ((b_i16 - g_i16) >= 6)
+            )
         )
         lab_ext = (
             (np.abs(a_ch - int(calibration.a_ref)) <= int(style.lab_a_tol))
