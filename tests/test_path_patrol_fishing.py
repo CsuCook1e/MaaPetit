@@ -1195,6 +1195,33 @@ class PathFishingIntegrationTests(unittest.TestCase):
             0,
         )
 
+    def test_midday_noon_asphalt_detection_and_sunlit_lighting_mode(self) -> None:
+        preset = ptv.build_path_preset(path_tile="urban_asphalt")
+        # 12:00 PM noon river scene where emerald-teal water covers >55% of viewport (which would
+        # pull a naive green median to H~67 / night) alongside bright sunlit lime-green grass strips.
+        noon = np.full((720, 1280, 3), (102, 132, 72), dtype=np.uint8)  # sunlit teal-green river water
+        noon[:, 460:585] = (58, 184, 112)   # bright sunlit lime-green grass left bank
+        noon[:, 705:830] = (58, 184, 112)   # bright sunlit lime-green grass right bank
+        noon[260:360, 480:565] = (56, 188, 152)  # sunlit yellow grass patch
+        noon[80:690, 595:695] = (95, 109, 105)   # midday sunlit olive-charcoal asphalt core
+        noon[80:690, 585:595] = (86, 110, 98)    # midday left curbstone
+        noon[80:690, 695:705] = (86, 110, 98)    # midday right curbstone
+        noon[:, 960:1030] = (232, 236, 224)      # waterfall white foam
+
+        self.assertEqual(ptv.detect_ambient_lighting_mode(noon), "day_dusk")
+        cal = ptv.calibrate_path_lab_anchor(noon, preset=preset)
+        self.assertIsNotNone(cal)
+        pm, _, _ = ptv.segment_path_and_markers(noon, preset=preset, calibration=cal)
+        self.assertGreater(int(np.count_nonzero(pm[:, 580:710])), 45000)
+        self.assertEqual(int(np.count_nonzero(pm[:, :460])), 0)      # left river rejected
+        self.assertEqual(int(np.count_nonzero(pm[:, 460:575])), 0)   # sunlit + yellow grass rejected
+        self.assertEqual(int(np.count_nonzero(pm[:, 835:])), 0)      # right river + white foam rejected
+        v = ptv.observe_path_forward_view(noon, preset=preset, calibration=cal, precomputed_path_mask=pm)
+        self.assertFalse(v.at_dead_end)
+        self.assertIsNotNone(v.foot_x)
+        assert v.foot_x is not None
+        self.assertAlmostEqual(v.foot_x, 645.0, delta=4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

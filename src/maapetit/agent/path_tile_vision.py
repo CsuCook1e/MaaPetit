@@ -313,6 +313,25 @@ PATH_TILE_STYLES: dict[str, SingleTileStyle] = {
                 min_b_minus_g=-6,
                 lighting="day_dusk",
             ),
+            # Midday sunlit olive-charcoal asphalt core (calibrated on 12:00 PM noon captures:
+            # H 34..82, S 10..60, V 58..162, B-G -28..+2, G-R +1..+18, B-R -20..+10; cleanly
+            # rejects sunlit grass S>=140 / B-G<=-90, river water S>=100 / G-R>=25, white foam
+            # V>=195, brown cliffs B-R<=-25, and dusk retro brick G-R<=-35).
+            TileColorRange(
+                h_min=34,
+                h_max=82,
+                s_min=10,
+                s_max=60,
+                v_min=58,
+                v_max=162,
+                min_g_minus_r=1,
+                max_g_minus_r=18,
+                min_b_minus_r=-20,
+                max_b_minus_r=10,
+                min_b_minus_g=-28,
+                max_b_minus_g=2,
+                lighting="day_dusk",
+            ),
             # Night moonlit deep navy-slate asphalt core (calibrated on night samples;
             # S >= 102 and V <= 116 cleanly reject night retro curbstones while border_ranges
             # attach ice-blue lane stripes & slate curbstones strictly around asphalt cores).
@@ -447,6 +466,23 @@ PATH_TILE_STYLES: dict[str, SingleTileStyle] = {
                 max_g_minus_r=10,
                 min_b_minus_r=-18,
                 min_b_minus_g=-6,
+                lighting="day_dusk",
+            ),
+            # Midday sunlit olive-grey outer curbstone & lane edge (core-proximity gated; S<=74,
+            # G-R<=22 stop cleanly at the grass/water boundary while keeping both curbs symmetric).
+            TileColorRange(
+                h_min=34,
+                h_max=78,
+                s_min=10,
+                s_max=74,
+                v_min=62,
+                v_max=180,
+                min_g_minus_r=1,
+                max_g_minus_r=22,
+                min_b_minus_r=-32,
+                max_b_minus_r=10,
+                min_b_minus_g=-38,
+                max_b_minus_g=2,
                 lighting="day_dusk",
             ),
             # Night bright ice-blue inner lane line & cool slate curbstone (core-proximity gated).
@@ -971,8 +1007,9 @@ def detect_ambient_lighting_mode(bgr: Frame, hsv: Frame | None = None) -> str:
     """Classify frame lighting as `'deep_night'`, `'night'`, or `'day_dusk'` from ambient grass tint.
 
     Verified on real captures:
+    - Midday sunlit grass: bright vivid lime-green (`V >= 145`, `G - B >= 65`, `H in [32..58]`)
     - Dusk grass: `H in [41..46]`, `B - R in [-38..-23]`
-    - Evening night grass: `H in [61..64]`, `B - R in [0..+10]`
+    - Evening night / dawn grass: `H in [61..66]`, `B - R in [0..+13]`, `V <= 140`
     - Deep midnight grass: `H in [71..76]`, `B - R in [+24..+38]`
     """
     if bgr is None or bgr.ndim != 3 or not bgr.size:
@@ -983,6 +1020,14 @@ def detect_ambient_lighting_mode(bgr: Frame, hsv: Frame | None = None) -> str:
     r = bgr[:, :, 2].astype(np.int16)
     hh = h_img[:, :, 0]
     ss = h_img[:, :, 1]
+    vv = h_img[:, :, 2]
+    # Bright sunlit daytime grass immediately distinguishes daytime from night even when large
+    # green-teal inland rivers dominate the viewport and pull the combined green median toward H~66.
+    sunlit_day_grass = (
+        (g - b >= 65) & (g - r >= 25) & (ss >= 115) & (vv >= 145) & (hh >= 32) & (hh <= 58)
+    )
+    if int(np.count_nonzero(sunlit_day_grass)) >= max(4500, int(round(0.025 * bgr.shape[0] * bgr.shape[1]))):
+        return "day_dusk"
     grass = (g - r >= 15) & (g - b >= 10) & (ss >= 75) & (hh >= 35) & (hh <= 85)
     if int(np.count_nonzero(grass)) < 1500:
         return "day_dusk"
