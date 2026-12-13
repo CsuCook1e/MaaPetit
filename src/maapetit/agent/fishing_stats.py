@@ -49,7 +49,7 @@ ROOT = app_root()
 SCHEMA_VERSION = 1
 MAX_DAYS = 400
 MAX_SESSIONS_PER_DAY = 200
-VALID_MODES = ("spot", "coastal", "bazaar_bridge", "assist")
+VALID_MODES = ("spot", "coastal", "bazaar_bridge", "path", "assist")
 # Bottom-right HUD UID strip (verified on 16:9 / 16:10 / ultrawide captures: "UID: 123456789").
 UID_OCR_REF_SIZE = (1280, 720)
 UID_OCR_REF_BOX = (240, 40)

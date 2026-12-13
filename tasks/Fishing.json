@@ -1098,6 +1098,453 @@
         }
       ]
     },
+    "PathFishing_Route": {
+      "type": "select",
+      "label": "$option.TreeChopping_Route.label",
+      "description": "$option.PathFishing_Route.description",
+      "default_case": "tiles",
+      "cases": [
+        {
+          "name": "tiles",
+          "label": "$option.PathFishing_Route.case.tiles",
+          "option": [
+            "PathFishing_PathTile"
+          ],
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "route_style": "tiles"
+              }
+            }
+          }
+        },
+        {
+          "name": "line",
+          "label": "$option.TreeChopping_Route.case.line",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "route_style": "line"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PathFishing_PathTile": {
+      "type": "select",
+      "label": "$option.PathFishing_PathTile.label",
+      "description": "$option.PathFishing_PathTile.description",
+      "default_case": "urban_asphalt",
+      "cases": [
+        {
+          "name": "urban_asphalt",
+          "label": "$option.PathFishing_PathTile.case.urban_asphalt",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "path_tile": "urban_asphalt"
+              }
+            }
+          }
+        },
+        {
+          "name": "retro_street",
+          "label": "$option.PathFishing_PathTile.case.retro_street",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "path_tile": "retro_street"
+              }
+            }
+          }
+        },
+        {
+          "name": "multi_road",
+          "label": "$option.PathFishing_PathTile.case.multi_road",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "path_tile": "multi_road"
+              }
+            }
+          }
+        },
+        {
+          "name": "square_stone",
+          "label": "$option.PathFishing_PathTile.case.square_stone",
+          "icon": "resource/icons/tree_chopping/square_stone.png",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "path_tile": "square_stone"
+              }
+            }
+          }
+        },
+        {
+          "name": "fan_stone",
+          "label": "$option.PathFishing_PathTile.case.fan_stone",
+          "icon": "resource/icons/tree_chopping/fan_stone.png",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "path_tile": "fan_stone"
+              }
+            }
+          }
+        },
+        {
+          "name": "custom",
+          "label": "$option.PathFishing_PathTile.case.custom",
+          "option": [
+            "PathFishing_PathTileCustomHsv"
+          ],
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "path_tile": "custom"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PathFishing_PathTileCustomHsv": {
+      "type": "input",
+      "label": "$option.PathFishing_PathTileCustomHsv.label",
+      "description": "$option.PathFishing_PathTileCustomHsv.description",
+      "inputs": [
+        {
+          "name": "hsv",
+          "label": "$option.PathFishing_PathTileCustomHsv.input.hsv.label",
+          "default": "98-179, 0-120, 22-158",
+          "placeholder": "98-179, 0-120, 22-158",
+          "verify": "^\\s*\\d{1,3}\\s*-\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*-\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*-\\s*\\d{1,3}(\\s*;\\s*\\d{1,3}\\s*-\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*-\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*-\\s*\\d{1,3})*\\s*$",
+          "pattern_msg": "$option.PathFishing_PathTileCustomHsv.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_PathFishing": {
+          "custom_action_param": {
+            "custom_path_hsv": "{hsv}"
+          }
+        }
+      }
+    },
+    "PathFishing_MaxCatches": {
+      "type": "select",
+      "label": "$option.CoastalFishing_MaxCatches.label",
+      "description": "$option.PathFishing_MaxCatches.description",
+      "default_case": "unlimited",
+      "cases": [
+        {
+          "name": "unlimited",
+          "label": "$option.CoastalFishing_MaxCatches.case.unlimited",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "max_catches": 0
+              }
+            }
+          }
+        },
+        {
+          "name": "20",
+          "label": "$option.Fishing_Catches.case.20",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "max_catches": 20
+              }
+            }
+          }
+        },
+        {
+          "name": "50",
+          "label": "$option.Fishing_Catches.case.50",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "max_catches": 50
+              }
+            }
+          }
+        },
+        {
+          "name": "100",
+          "label": "$option.Fishing_Catches.case.100",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "max_catches": 100
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PathFishing_CustomStop": {
+      "type": "switch",
+      "label": "$option.Fishing_CustomStop.label",
+      "description": "$option.CoastalFishing_CustomStop.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "option": [
+            "PathFishing_CustomStopLimits"
+          ],
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "custom_stop": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "custom_stop": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PathFishing_CustomStopLimits": {
+      "type": "input",
+      "label": "$option.Fishing_CustomStopLimits.label",
+      "description": "$option.Fishing_CustomStopLimits.description",
+      "min_filled": 1,
+      "min_filled_msg": "$option.Fishing_CustomStopLimits.min_filled_msg",
+      "inputs": [
+        {
+          "name": "target_catches",
+          "label": "$option.Fishing_CustomStopLimits.input.target_catches.label",
+          "description": "$option.Fishing_CustomStopLimits.input.target_catches.description",
+          "default": "",
+          "placeholder": "20",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]*$",
+          "pattern_msg": "$option.Fishing_CustomStopLimits.input.positive_int.pattern_msg"
+        },
+        {
+          "name": "max_duration_minutes",
+          "label": "$option.Fishing_CustomStopLimits.input.max_duration_minutes.label",
+          "description": "$option.Fishing_CustomStopLimits.input.max_duration_minutes.description",
+          "default": "",
+          "placeholder": "30",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]*$",
+          "pattern_msg": "$option.Fishing_CustomStopLimits.input.positive_int.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_PathFishing": {
+          "custom_action_param": {
+            "custom_target_catches": "{target_catches}",
+            "custom_max_duration_minutes": "{max_duration_minutes}"
+          }
+        }
+      }
+    },
+    "PathFishing_TargetQuality": {
+      "type": "select",
+      "label": "$option.Fishing_TargetQuality.label",
+      "description": "$option.PathFishing_TargetQuality.description",
+      "default_case": "all",
+      "cases": [
+        {
+          "name": "all",
+          "label": "$option.Fishing_TargetQuality.case.all",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "target_quality": "all"
+              }
+            }
+          }
+        },
+        {
+          "name": "gold_priority",
+          "label": "$option.Fishing_TargetQuality.case.gold_priority",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "target_quality": "gold_priority"
+              }
+            }
+          }
+        },
+        {
+          "name": "gold_only",
+          "label": "$option.CoastalFishing_TargetQuality.case.gold_only",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "target_quality": "gold_only"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PathFishing_CastStrategy": {
+      "type": "select",
+      "label": "$option.CoastalFishing_CastStrategy.label",
+      "description": "$option.CoastalFishing_CastStrategy.description",
+      "default_case": "flick_cast",
+      "cases": [
+        {
+          "name": "flick_cast",
+          "label": "$option.CoastalFishing_CastStrategy.case.flick_cast",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "cast_strategy": "flick_cast"
+              }
+            }
+          }
+        },
+        {
+          "name": "center_recheck",
+          "label": "$option.CoastalFishing_CastStrategy.case.center_recheck",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "cast_strategy": "center_recheck"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PathFishing_TurnMode": {
+      "type": "select",
+      "label": "$option.PathFishing_TurnMode.label",
+      "description": "$option.PathFishing_TurnMode.description",
+      "default_case": "shuttle",
+      "cases": [
+        {
+          "name": "shuttle",
+          "label": "$option.PathFishing_TurnMode.case.shuttle",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "turn_mode": "shuttle"
+              }
+            }
+          }
+        },
+        {
+          "name": "stop",
+          "label": "$option.PathFishing_TurnMode.case.stop",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "turn_mode": "stop"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PathFishing_AutoEat": {
+      "type": "switch",
+      "label": "$option.Fishing_AutoEat.label",
+      "description": "$option.CoastalFishing_AutoEat.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "auto_eat": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "auto_eat": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PathFishing_RecordHarvest": {
+      "type": "switch",
+      "label": "$option.Fishing_RecordHarvest.label",
+      "description": "$option.Fishing_RecordHarvest.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "record_harvest": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "record_harvest": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PathFishing_AutoClaimFootprints": {
+      "type": "switch",
+      "label": "$option.Fishing_AutoClaimFootprints.label",
+      "description": "$option.CoastalFishing_AutoClaimFootprints.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "auto_claim_footprints": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_PathFishing": {
+              "custom_action_param": {
+                "auto_claim_footprints": false
+              }
+            }
+          }
+        }
+      ]
+    },
     "Inspect_Tag": {
       "type": "input",
       "label": "$option.Inspect_Tag.label",
@@ -1192,6 +1639,32 @@
         "BazaarFishing_AvoidCompetition",
         "BazaarFishing_AutoEat",
         "BazaarFishing_RecordHarvest"
+      ]
+    },
+    {
+      "name": "fishing_path",
+      "label": "$task.fishing_path.label",
+      "description": "$task.fishing_path.description",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_PathFishing",
+      "controller": [
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal"
+      ],
+      "option": [
+        "PathFishing_Route",
+        "PathFishing_MaxCatches",
+        "PathFishing_CustomStop",
+        "PathFishing_TargetQuality",
+        "PathFishing_CastStrategy",
+        "PathFishing_TurnMode",
+        "PathFishing_AutoEat",
+        "PathFishing_RecordHarvest",
+        "PathFishing_AutoClaimFootprints"
       ]
     },
     {

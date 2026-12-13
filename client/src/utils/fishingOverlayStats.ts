@@ -141,6 +141,7 @@ const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', 
 const MODE_SHORT_LABELS: Record<FishingMode, string> = {
   coastal: '海岸',
   bazaar_bridge: '街市',
+  path: '路径',
   spot: '定点',
   assist: '常驻',
 };
@@ -335,7 +336,7 @@ function pickPrimaryMode(dayDoc?: FishingDayDoc): {
   catches: number;
   durationSecs: number;
 } {
-  const validModes: FishingMode[] = ['coastal', 'bazaar_bridge', 'spot', 'assist'];
+  const validModes: FishingMode[] = ['coastal', 'bazaar_bridge', 'path', 'spot', 'assist'];
   const sessions = dayDoc?.sessions ?? [];
   const runningSession = [...sessions].reverse().find((s) => s.status === 'running');
   const byMode = dayDoc?.summary?.by_mode ?? {};
