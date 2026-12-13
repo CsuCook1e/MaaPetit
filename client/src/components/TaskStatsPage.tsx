@@ -66,16 +66,13 @@ import {
 } from '@/utils/fishingProfit';
 import { ConfirmDialog } from './ConfirmDialog';
 import { FishingProfitCard } from './FishingProfitCard';
-import { HarvestProfitCard } from './HarvestProfitCard';
+import { HarvestOverviewPanel } from './HarvestOverviewPanel';
 import { HarvestReportPanel } from './HarvestReportPanel';
 import { Segmented } from './ui/FeaturePage';
 import {
   buildHarvestStatsApiPath,
   buildHarvestStatsExportFilename,
-  estimateHarvestProfit,
-  getHarvestSpeciesRarity,
   HARVEST_KIND_META,
-  lookupHarvestPriceInfo,
   mergeStatsAccounts,
   type HarvestKind,
   type HarvestStatsResponse,
@@ -474,7 +471,6 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const activeHarvestLedger = activeHarvestKind
     ? harvestData?.stats?.kinds?.[activeHarvestKind]
     : undefined;
-  const activeHarvestTotals = activeHarvestLedger?.totals;
 
   const availableDayKeys = useMemo(() => {
     if (reportKind === 'fish') {
@@ -507,115 +503,6 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
       insect: insectLedger?.totals?.total_catches ?? 0,
     };
   }, [activeTab, data?.stats, insectLedger, selectedDay, shoreLedger]);
-
-  // 赶海 / 捕虫累计总览数据
-  const harvestOverview = useMemo(() => {
-    if (!activeHarvestKind) return null;
-    const tDoc = activeHarvestTotals;
-    const hCatches = tDoc?.total_catches ?? 0;
-    const hRadiant = tDoc?.total_radiant_catches ?? 0;
-    const hNew = tDoc?.total_new_catches ?? 0;
-    const hDuration = tDoc?.total_duration_secs ?? 0;
-    const hSessions = tDoc?.total_sessions ?? 0;
-    const hActiveDays = tDoc?.active_days ?? 0;
-    const hBestCph = tDoc?.best_catches_per_hour ?? 0;
-    const hAvgCph = calcCatchesPerHour(hCatches, hDuration);
-    const hDaysWithUser = companionDays(tDoc?.first_recorded_at, hActiveDays);
-
-    const rows = Object.entries(tDoc?.species ?? {}).map(([name, info]) => ({
-      name,
-      count: info.count ?? 0,
-      radiantCount: info.radiant_count ?? 0,
-      lastCaughtAt: info.last_caught_at ?? null,
-      rarity: getHarvestSpeciesRarity(name, activeHarvestKind, info.rarity) as FishRarity,
-    }));
-
-    let goldCount = 0;
-    let purpleCount = 0;
-    let goldSpecies = 0;
-    let purpleSpecies = 0;
-    let namedCount = 0;
-    const speciesMap: Record<string, number> = {};
-    const rarityMap: Record<string, string> = {};
-    const radiantMap: Record<string, number> = {};
-    for (const item of rows) {
-      namedCount += item.count;
-      if (item.count > 0) speciesMap[item.name] = item.count;
-      if (item.rarity !== 'normal') rarityMap[item.name] = item.rarity;
-      if (item.radiantCount > 0) radiantMap[item.name] = item.radiantCount;
-      if (item.rarity === 'gold') {
-        goldCount += item.count;
-        goldSpecies += 1;
-      } else if (item.rarity === 'purple') {
-        purpleCount += item.count;
-        purpleSpecies += 1;
-      }
-    }
-
-    const query = speciesQuery.trim().toLowerCase();
-    const filteredRows = rows
-      .filter((item) => {
-        if (speciesRarityFilter === 'rare' && item.rarity === 'normal') return false;
-        if (speciesRarityFilter === 'gold' && item.rarity !== 'gold') return false;
-        if (speciesRarityFilter === 'purple' && item.rarity !== 'purple') return false;
-        if (speciesRarityFilter === 'radiant' && item.radiantCount <= 0) return false;
-        if (query && !item.name.toLowerCase().includes(query)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        if (speciesSort === 'rarity') {
-          const ra = raritySortRank(a.rarity);
-          const rb = raritySortRank(b.rarity);
-          if (ra !== rb) return ra - rb;
-        } else if (speciesSort === 'recent') {
-          const ta = a.lastCaughtAt ?? '';
-          const tb = b.lastCaughtAt ?? '';
-          if (tb !== ta) return tb.localeCompare(ta);
-        }
-        return b.count - a.count || a.name.localeCompare(b.name, 'zh-CN');
-      });
-
-    const profitEstimate = estimateHarvestProfit(
-      activeHarvestKind,
-      {
-        species: speciesMap,
-        speciesRarity: rarityMap,
-        radiantSpecies: radiantMap,
-        unidentifiedCatches: tDoc?.total_unidentified_catches ?? 0,
-        durationSecs: hDuration,
-      },
-      profitSettings,
-    );
-
-    return {
-      catches: hCatches,
-      radiant: hRadiant,
-      newCatches: hNew,
-      duration: hDuration,
-      sessions: hSessions,
-      activeDays: hActiveDays,
-      daysWithUser: hDaysWithUser,
-      bestCph: hBestCph,
-      avgCph: hAvgCph,
-      totalSpecies: rows.length,
-      namedTotal: namedCount,
-      goldCount: Math.max(goldCount, tDoc?.total_gold_rarity_catches ?? 0),
-      purpleCount: Math.max(purpleCount, tDoc?.total_purple_catches ?? 0),
-      goldSpecies,
-      purpleSpecies,
-      filteredRows,
-      profitEstimate,
-      hasAny: availableDayKeys.length > 0 || hCatches > 0 || hSessions > 0,
-    };
-  }, [
-    activeHarvestKind,
-    activeHarvestTotals,
-    availableDayKeys.length,
-    profitSettings,
-    speciesQuery,
-    speciesRarityFilter,
-    speciesSort,
-  ]);
 
   const shiftMonth = (base: string, delta: number) => {
     const [y, m] = base.split('-').map(Number);
@@ -1070,252 +957,24 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
               onChangeProfitSettings={handleChangeProfitSettings}
             />
           )
-        ) : reportKind !== 'fish' && harvestOverview ? (
-          <div className="w-full flex flex-col gap-4 shrink-0 lg:flex-1 lg:min-h-0">
-            {/* 4 张核心 KPI 白卡（赶海 / 捕虫累计总览） */}
-            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 shrink-0">
-              <div className="mp-card p-3 sm:p-4 flex flex-col gap-2">
-                <span className="text-xs font-medium text-text-muted">
-                  累计{HARVEST_KIND_META[reportKind].shortLabel}收获
-                </span>
-                <div className="text-xl sm:text-2xl font-bold leading-7 tabular-nums text-text-primary flex items-baseline gap-1">
-                  <span>{harvestOverview.catches.toLocaleString('zh-CN')}</span>
-                  <span className="text-[13px] font-medium text-text-secondary">
-                    {HARVEST_KIND_META[reportKind].unit}
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-text-muted tabular-nums">
-                  <span className="font-semibold text-[#b45309] dark:text-amber-300">
-                    金色 {harvestOverview.goldCount.toLocaleString('zh-CN')}
-                  </span>
-                  <span>·</span>
-                  <span className="font-semibold text-[#7c3aed] dark:text-purple-300">
-                    紫色 {harvestOverview.purpleCount.toLocaleString('zh-CN')}
-                  </span>
-                  <span>·</span>
-                  <span className="font-semibold text-[#c026d3] dark:text-fuchsia-300">
-                    焕彩 {harvestOverview.radiant.toLocaleString('zh-CN')}
-                  </span>
-                  {harvestOverview.newCatches > 0 && (
-                    <>
-                      <span>·</span>
-                      <span>新图鉴 {harvestOverview.newCatches}</span>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              <div className="mp-card p-3 sm:p-4 flex flex-col gap-2">
-                <span className="text-xs font-medium text-text-muted">累计记录时长与效率</span>
-                <div className="text-lg sm:text-2xl font-bold leading-6 sm:leading-7 tabular-nums text-text-primary">
-                  {formatDuration(harvestOverview.duration)}
-                </div>
-                <div className="text-xs text-text-muted tabular-nums">
-                  {harvestOverview.avgCph > 0
-                    ? `平均 ${harvestOverview.avgCph} ${HARVEST_KIND_META[reportKind].unit}/时 · 单场最佳 ${
-                        harvestOverview.bestCph > 0
-                          ? `${harvestOverview.bestCph} ${HARVEST_KIND_META[reportKind].unit}/时`
-                          : '—'
-                      }`
-                    : `平均 0 ${HARVEST_KIND_META[reportKind].unit}/时 · 单场最佳 0 ${HARVEST_KIND_META[reportKind].unit}/时`}
-                </div>
-              </div>
-
-              <div className="mp-card p-3 sm:p-4 flex flex-col gap-2">
-                <span className="text-xs font-medium text-text-muted">相伴与记录场次</span>
-                <div className="text-xl sm:text-2xl font-bold leading-7 tabular-nums text-text-primary flex items-baseline gap-1">
-                  <span>{harvestOverview.sessions.toLocaleString('zh-CN')}</span>
-                  <span className="text-[13px] font-medium text-text-secondary">场常驻</span>
-                </div>
-                <div className="text-xs text-text-muted tabular-nums">
-                  {harvestOverview.activeDays > 0
-                    ? `已记录 ${harvestOverview.daysWithUser} 天（活跃 ${harvestOverview.activeDays} 天）`
-                    : '已记录 0 天（活跃 0 天）'}
-                </div>
-              </div>
-
-              <div className="mp-card p-3 sm:p-4 flex flex-col gap-2">
-                <span className="text-xs font-medium text-text-muted">
-                  已识别{HARVEST_KIND_META[reportKind].speciesLabel}收藏
-                </span>
-                <div className="text-xl sm:text-2xl font-bold leading-7 tabular-nums text-text-primary flex items-baseline gap-1">
-                  <span>{harvestOverview.totalSpecies}</span>
-                  <span className="text-[13px] font-medium text-text-secondary">种</span>
-                </div>
-                <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-text-muted tabular-nums">
-                  <span className="font-semibold text-[#b45309] dark:text-amber-300">
-                    金色 {harvestOverview.goldSpecies} 种
-                  </span>
-                  <span>·</span>
-                  <span className="font-semibold text-[#7c3aed] dark:text-purple-300">
-                    紫色 {harvestOverview.purpleSpecies} 种
-                  </span>
-                  <span>·</span>
-                  <span>
-                    已识别 {harvestOverview.namedTotal.toLocaleString('zh-CN')} {HARVEST_KIND_META[reportKind].unit}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {!loading && !harvestOverview.hasAny ? (
-              <section className="flex-1 min-h-56 rounded-[8px] border border-dashed border-border-strong bg-bg-elevated flex flex-col items-center justify-center text-center gap-3 p-8">
-                <h2 className="text-base font-bold text-text-primary">
-                  {HARVEST_KIND_META[reportKind].emptyTitle}
-                </h2>
-                <p className="text-[13px] leading-5 text-text-muted max-w-[440px]">
-                  {HARVEST_KIND_META[reportKind].emptyHint}
-                </p>
-                {tauriRuntime && (
-                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                    <button type="button" onClick={goToAssist} className="mp-btn mp-btn-sm mp-btn-primary">
-                      打开常驻辅助
-                    </button>
-                  </div>
-                )}
-              </section>
-            ) : (
-              <>
-                <HarvestProfitCard
-                  kind={reportKind}
-                  title={`累计${HARVEST_KIND_META[reportKind].shortLabel}收益估算`}
-                  estimate={harvestOverview.profitEstimate}
-                  settings={profitSettings}
-                  onChangeSettings={handleChangeProfitSettings}
-                />
-
-                <section className="mp-card flex flex-col shrink-0">
-                  <div className="mp-card-head flex-wrap">
-                    <h2 className="mp-card-title">
-                      全周期{HARVEST_KIND_META[reportKind].speciesLabel}排行榜
-                    </h2>
-                    <div className="flex flex-wrap items-center gap-2 min-w-0 w-full sm:w-auto">
-                      <div className="relative w-full sm:w-44">
-                        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-muted" />
-                        <input
-                          type="text"
-                          value={speciesQuery}
-                          onChange={(e) => setSpeciesQuery(e.target.value)}
-                          placeholder={`搜索${HARVEST_KIND_META[reportKind].speciesLabel}名称`}
-                          className="w-full h-8 rounded-[8px] border border-border-strong bg-bg-elevated pl-8 pr-2.5 text-xs text-text-primary outline-none focus:border-accent"
-                        />
-                      </div>
-                      <Segmented
-                        label="品质筛选"
-                        value={speciesRarityFilter}
-                        onChange={setSpeciesRarityFilter}
-                        options={
-                          [
-                            ['all', '全部'],
-                            ['rare', '紫·金'],
-                            ['gold', '金色'],
-                            ['purple', '紫色'],
-                            ['radiant', '焕彩'],
-                          ] as const
-                        }
-                      />
-                      <Segmented
-                        label="物种排序"
-                        value={speciesSort}
-                        onChange={setSpeciesSort}
-                        options={
-                          [
-                            ['count', '按数量'],
-                            ['rarity', '按品质'],
-                            ['recent', '按最近'],
-                          ] as const
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  {loading && !harvestData ? (
-                    <div className="py-10 text-center text-sm text-text-muted">正在读取统计数据…</div>
-                  ) : harvestOverview.filteredRows.length === 0 ? (
-                    <div className="p-8 text-center text-xs text-text-muted">
-                      {speciesQuery || speciesRarityFilter !== 'all'
-                        ? `当前搜索或品质筛选条件下暂无匹配的${HARVEST_KIND_META[reportKind].speciesLabel}记录。`
-                        : `暂无${HARVEST_KIND_META[reportKind].speciesLabel}统计记录。`}
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <table className="mp-table table-fixed w-full min-w-[600px]">
-                        <colgroup>
-                          <col className="w-[34%]" />
-                          <col className="w-[18%]" />
-                          <col className="w-[24%]" />
-                          <col className="w-[24%]" />
-                        </colgroup>
-                        <thead>
-                          <tr>
-                            <th className="!pl-4">物种名称</th>
-                            <th>稀有度</th>
-                            <th className="r">累计数量 / 占比</th>
-                            <th className="r !pr-4">最近捕获</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {harvestOverview.filteredRows.map((row) => {
-                            const sharePct =
-                              harvestOverview.namedTotal > 0
-                                ? Math.round((row.count / harvestOverview.namedTotal) * 1000) / 10
-                                : 0;
-                            const priceInfo = lookupHarvestPriceInfo(row.name, reportKind, row.rarity);
-                            const unitWeighted = priceInfo
-                              ? calcWeightedUnitPrice(priceInfo.sellPrices, profitSettings.starWeights)
-                              : null;
-                            const rowPriceTitle =
-                              priceInfo && unitWeighted !== null
-                                ? `${row.name} · 加权单价约 ${formatUnitDough(unitWeighted)} 碎钱（1★${priceInfo.sellPrices[0]} / 2★${priceInfo.sellPrices[1]} / 3★${priceInfo.sellPrices[2]}）· 累计约 ${formatDough(unitWeighted * row.count)} 碎钱`
-                                : undefined;
-                            return (
-                              <tr key={row.name} title={rowPriceTitle}>
-                                <td className="!pl-4">
-                                  <span className="inline-flex items-center gap-2 font-medium text-text-primary">
-                                    <span>{row.name}</span>
-                                    <RadiantBadge count={row.radiantCount} />
-                                  </span>
-                                </td>
-                                <td>
-                                  <span
-                                    className={clsx(
-                                      'mp-pill',
-                                      row.rarity === 'gold'
-                                        ? 'mp-pill-gold'
-                                        : row.rarity === 'purple'
-                                          ? 'mp-pill-purple'
-                                          : 'mp-pill-neutral',
-                                    )}
-                                  >
-                                    {row.rarity === 'gold'
-                                      ? '金色'
-                                      : row.rarity === 'purple'
-                                        ? '紫色'
-                                        : '普通'}
-                                  </span>
-                                </td>
-                                <td className="r tabular-nums">
-                                  <span className="font-semibold text-text-primary">
-                                    {row.count.toLocaleString('zh-CN')}
-                                  </span>
-                                  <span className="inline-block w-12 text-xs text-text-muted ml-2">
-                                    {sharePct}%
-                                  </span>
-                                </td>
-                                <td className="r !pr-4 font-mono text-xs text-text-muted tabular-nums">
-                                  {formatDateTime(row.lastCaughtAt)}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </section>
-              </>
-            )}
-          </div>
+        ) : reportKind !== 'fish' ? (
+          <HarvestOverviewPanel
+            kind={reportKind}
+            ledger={activeHarvestLedger}
+            loading={loading}
+            hasData={Boolean(harvestData)}
+            availableDaysCount={availableDayKeys.length}
+            speciesQuery={speciesQuery}
+            onSpeciesQueryChange={setSpeciesQuery}
+            speciesRarityFilter={speciesRarityFilter}
+            onSpeciesRarityFilterChange={setSpeciesRarityFilter}
+            speciesSort={speciesSort}
+            onSpeciesSortChange={setSpeciesSort}
+            profitSettings={profitSettings}
+            onChangeProfitSettings={handleChangeProfitSettings}
+            canOpenAssist={tauriRuntime}
+            onNavigateAssist={goToAssist}
+          />
         ) : (
           <div className="w-full flex flex-col gap-4 shrink-0 lg:flex-1 lg:min-h-0">
             {/* 4 张核心 KPI 白卡（去多余图标，#107 焕彩为 0 常驻） */}

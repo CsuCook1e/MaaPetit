@@ -48,6 +48,9 @@ class _FakeOcrRuntime:
     def set_next(self, hits: list[_FakeHit]) -> None:
         self._responses.append(hits)
 
+    def capture(self) -> np.ndarray:
+        return _make_blank_frame()
+
     def ocr(self, *, roi, frame=None):
         del frame
         self.calls.append(tuple(int(v) for v in roi))
@@ -56,14 +59,31 @@ class _FakeOcrRuntime:
         return []
 
 
-def _make_toast_frame(badge_bgr: tuple[int, int, int] = (200, 120, 190)) -> np.ndarray:
+def _make_toast_frame(
+    badge_bgr: tuple[int, int, int] = (200, 120, 190),
+    *,
+    text_variant: int = 0,
+    upper_row: bool = False,
+) -> np.ndarray:
     """Synthesize a 1280x720 frame that passes `score_catch_toast_frame` + `classify_catch_toast_rarity`."""
     frame = np.full((720, 1280, 3), 180, dtype=np.uint8)
-    # Dark translucent pill behind toast text (x=66..240, y=388..434).
-    frame[388:434, 66:240] = (35, 35, 35)
-    # Crisp white text pixels inside (x=68..220, y=396..426), dense in first 60px.
-    for row in range(400, 422, 2):
-        frame[row, 72:160] = (248, 248, 248)
+    # Dark translucent pill behind toast text (x=66..260, y=388..434).
+    frame[388:434, 66:260] = (35, 35, 35)
+    # Distinct crisp white glyph patterns anchored at x=72 (matching real left-aligned game toasts).
+    glyph_spans = (
+        (72, 160),
+        (72, 118),
+        (72, 194),
+        (72, 142),
+    )
+    x_start, x_end = glyph_spans[text_variant % len(glyph_spans)]
+    row_step = 2 if (text_variant % 2 == 0) else 3
+    for row in range(400, 422, row_step):
+        frame[row, x_start:x_end] = (248, 248, 248)
+    if upper_row:
+        frame[334:378, 66:260] = (35, 35, 35)
+        for row in range(346, 368, 2):
+            frame[row, 74:172] = (248, 248, 248)
     # Circular rarity badge at (43, 411) radius 21 with sharp high-contrast inner sprite edges.
     cv2.circle(frame, (43, 411), 20, badge_bgr, -1)
     cv2.circle(frame, (43, 411), 20, (250, 250, 250), 2)
@@ -125,50 +145,64 @@ class CreatureCatalogTests(unittest.TestCase):
 class ResidentHarvestWatcherTests(unittest.TestCase):
     def test_toast_dedup_stack_and_non_creature_filter(self) -> None:
         watcher = ResidentHarvestWatcher()
-        toast_img = _make_toast_frame()
+        crab_single = _make_toast_frame(text_variant=0, upper_row=False)
+        crab_stacked = _make_toast_frame(text_variant=0, upper_row=True)
+        apple_bottom = _make_toast_frame(text_variant=1, upper_row=True)
+        crab_after_apple = _make_toast_frame(text_variant=2, upper_row=True)
+        bug_single = _make_toast_frame(text_variant=3, upper_row=False)
         blank_img = _make_blank_frame()
         rt = _FakeOcrRuntime()
 
-        # Frame 1: bottom toast shows "草莓蟹 x1" -> emit once.
+        # Frame 1: bottom toast shows "草莓蟹 x1" -> OCR #1, emit once.
         rt.set_next([_FakeHit("草莓蟹 x1", 0.96, (70, 398, 120, 26))])
-        obs1 = watcher.observe_toast(rt, toast_img, 1.0)
+        obs1 = watcher.observe_toast(rt, crab_single, 1.0)
         self.assertEqual([(o.kind, o.name) for o in obs1], [("shore", "草莓蟹")])
+        self.assertEqual(len(rt.calls), 1)
 
-        # Frame 2: same toast persists -> deduped.
-        rt.set_next([_FakeHit("草莓蟹 x1", 0.95, (70, 398, 120, 26))])
-        obs2 = watcher.observe_toast(rt, toast_img, 1.3)
+        # Frame 2: identical toast persists -> ROI signature matches, OCR skipped cleanly.
+        obs2 = watcher.observe_toast(rt, crab_single, 1.3)
         self.assertEqual(obs2, [])
+        self.assertEqual(len(rt.calls), 1)
 
-        # Frame 3: second identical catch stacks above -> emit +1!
+        # Frame 3: second identical catch stacks above -> upper row mask changes -> OCR #2, emit +1!
         rt.set_next([
             _FakeHit("草莓蟹 x1", 0.95, (70, 344, 120, 26)),
             _FakeHit("草莓蟹 x1", 0.96, (70, 398, 120, 26)),
         ])
-        obs3 = watcher.observe_toast(rt, toast_img, 1.6)
+        obs3 = watcher.observe_toast(rt, crab_stacked, 1.6)
         self.assertEqual([(o.kind, o.name) for o in obs3], [("shore", "草莓蟹")])
+        self.assertEqual(len(rt.calls), 2)
 
-        # Frame 4: picking up an apple pushes crab up -> apple ignored, crab not double counted.
+        # Frame 4: picking up an apple pushes crab up -> OCR #3, apple ignored, crab not double counted.
         rt.set_next([
             _FakeHit("草莓蟹 x1", 0.95, (70, 344, 120, 26)),
             _FakeHit("苹果 x1", 0.97, (70, 398, 90, 26)),
         ])
-        obs4 = watcher.observe_toast(rt, toast_img, 1.9)
+        obs4 = watcher.observe_toast(rt, apple_bottom, 1.9)
         self.assertEqual(obs4, [])
+        self.assertEqual(len(rt.calls), 3)
 
-        # Frame 5: another crab arrives right after apple -> bottom changed from 苹果 to 草莓蟹 -> emit +1!
+        # Stationary non-creature toast ("苹果 x1") must NOT repeat OCR on subsequent 0.25s ticks.
+        self.assertEqual(watcher.observe_toast(rt, apple_bottom, 2.15), [])
+        self.assertEqual(watcher.observe_toast(rt, apple_bottom, 2.40), [])
+        self.assertEqual(len(rt.calls), 3)
+
+        # Frame 5: another crab arrives right after apple -> bottom changed -> OCR #4, emit +1!
         rt.set_next([
             _FakeHit("苹果 x1", 0.95, (70, 344, 90, 26)),
             _FakeHit("草莓蟹 x1", 0.96, (70, 398, 120, 26)),
         ])
-        obs5 = watcher.observe_toast(rt, toast_img, 2.5)
+        obs5 = watcher.observe_toast(rt, crab_after_apple, 2.65)
         self.assertEqual([(o.kind, o.name) for o in obs5], [("shore", "草莓蟹")])
+        self.assertEqual(len(rt.calls), 4)
 
-        # Toast vanishes for >= 0.35s -> state resets; next crab counts cleanly.
+        # Toast vanishes for >= 0.35s -> state & ROI signature reset; next bug counts cleanly.
         self.assertEqual(watcher.observe_toast(rt, blank_img, 3.0), [])
         self.assertEqual(watcher.observe_toast(rt, blank_img, 3.5), [])
         rt.set_next([_FakeHit("独角仙 x1", 0.94, (70, 398, 110, 26))])
-        obs6 = watcher.observe_toast(rt, toast_img, 4.0)
+        obs6 = watcher.observe_toast(rt, bug_single, 4.0)
         self.assertEqual([(o.kind, o.name) for o in obs6], [("insect", "独角仙")])
+        self.assertEqual(len(rt.calls), 5)
 
     def test_dialogue_upgrades_recent_toast_without_double_counting(self) -> None:
         watcher = ResidentHarvestWatcher()
@@ -216,16 +250,17 @@ class ResidentHarvestWatcherTests(unittest.TestCase):
 
     def test_assist_fishing_suppression_avoids_double_count(self) -> None:
         watcher = ResidentHarvestWatcher()
-        toast_img = _make_toast_frame()
+        fish1_img = _make_toast_frame(text_variant=0)
+        fish2_img = _make_toast_frame(text_variant=1)
         rt = _FakeOcrRuntime()
 
         watcher.suppress_fish("蓝唐王鱼", 20.0)
         rt.set_next([_FakeHit("蓝唐王鱼 x1", 0.96, (70, 398, 120, 26))])
-        self.assertEqual(watcher.observe_toast(rt, toast_img, 20.5), [])
+        self.assertEqual(watcher.observe_toast(rt, fish1_img, 20.5), [])
 
         # Manual fishing of another fish (not suppressed) records normally.
         rt.set_next([_FakeHit("小丑鱼 x1", 0.96, (70, 398, 120, 26))])
-        obs = watcher.observe_toast(rt, toast_img, 21.0)
+        obs = watcher.observe_toast(rt, fish2_img, 21.0)
         self.assertEqual([(o.kind, o.name) for o in obs], [("fish", "小丑鱼")])
 
 
@@ -330,6 +365,42 @@ class HarvestLedgerTests(unittest.TestCase):
             now=0.0,
         )
         self.assertIn("harvest_stats", sched.due(0.0))
+
+    def test_try_detect_account_and_coordinator_use_uid_resolver(self) -> None:
+        from maapetit.agent.resident_harvest import ResidentHarvestCoordinator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Seed a known 9-digit harvest ledger on disk.
+            known_path = harvest_stats_path(root, "CN:100000001")
+            known_path.parent.mkdir(parents=True, exist_ok=True)
+            known_path.write_text("{}", encoding="utf-8")
+
+            # HarvestSessionTracker.try_detect_account repairs truncated prefix via ResidentAccountResolver.
+            rt_known = _FakeOcrRuntime([[_FakeHit("UID: 100000", 0.99, (1120, 697, 110, 18))]])
+            tracker = HarvestSessionTracker("shore", root=root, min_flush_interval_s=0.0)
+            self.assertEqual(tracker.try_detect_account(rt_known, frame=_make_blank_frame()), "CN:100000001")
+
+            # On an empty directory, a single truncated <9-digit read is suppressed (stays default).
+            empty_root = root / "empty"
+            empty_root.mkdir()
+            rt_short = _FakeOcrRuntime([[_FakeHit("UID: 999888", 0.99, (1120, 697, 110, 18))]])
+            fresh_tracker = HarvestSessionTracker("insect", root=empty_root, min_flush_interval_s=0.0)
+            self.assertEqual(fresh_tracker.try_detect_account(rt_short, frame=_make_blank_frame()), "default")
+
+            # ResidentHarvestCoordinator uses the shared ResidentAccountResolver during passive toast capture.
+            coord = ResidentHarvestCoordinator(harvest_stats_on=True, root=root)
+            toast_img = _make_toast_frame(text_variant=0)
+            rt_coord = _FakeOcrRuntime([
+                [_FakeHit("草莓蟹 x1", 0.96, (70, 398, 120, 26))],  # toast OCR
+                [_FakeHit("UID: 100000", 0.99, (1120, 697, 110, 18))],  # truncated UID OCR
+            ])
+            self.assertTrue(coord.observe_toast(rt_coord, toast_img, 1.0))
+            self.assertEqual(coord.shore_catches, 1)
+            self.assertIsNotNone(coord.shore_tracker)
+            assert coord.shore_tracker is not None
+            self.assertEqual(coord.shore_tracker.account_key, "CN:100000001")
+            coord.finish_all()
 
 
 if __name__ == "__main__":

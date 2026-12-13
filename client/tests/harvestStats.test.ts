@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_FISHING_PROFIT_SETTINGS } from '../src/utils/fishingProfit';
+import { reconcileStaleRunningDays } from '../src/utils/fishingSessionStatus';
 import {
   buildHarvestStatsApiPath,
   buildHarvestStatsExportFilename,
@@ -8,6 +9,7 @@ import {
   getHarvestSpeciesRarity,
   lookupHarvestPriceInfo,
   mergeStatsAccounts,
+  type HarvestDayDoc,
 } from '../src/utils/harvestStats';
 import { explorationFeatures } from '../src/types/exploration';
 
@@ -92,5 +94,46 @@ describe('harvestStats utilities', () => {
     const feat = explorationFeatures.find((f) => f.key === 'AssistHarvestStats');
     expect(feat).toBeDefined();
     expect(feat?.defaultValue).toBe(true);
+  });
+
+  it('reconciles stale running harvest sessions on read while keeping the newest running session', () => {
+    const days: Record<string, HarvestDayDoc> = {
+      '2026-12-12': {
+        sessions: [
+          {
+            id: 'shore-old',
+            session_id: 'shore-old',
+            kind: 'shore',
+            started_at: '2026-12-12T20:00:00+08:00',
+            updated_at: '2026-12-12T20:18:00+08:00',
+            ended_at: null,
+            duration_secs: 1080,
+            status: 'running',
+            catches: 4,
+          },
+        ],
+      },
+      '2026-12-13': {
+        sessions: [
+          {
+            id: 'shore-live',
+            session_id: 'shore-live',
+            kind: 'shore',
+            started_at: '2026-12-13T10:00:00+08:00',
+            updated_at: '2026-12-13T10:12:00+08:00',
+            ended_at: null,
+            duration_secs: 720,
+            status: 'running',
+            catches: 2,
+          },
+        ],
+      },
+    };
+
+    const reconciled = reconcileStaleRunningDays(days);
+    expect(reconciled['2026-12-12'].sessions?.[0]?.status).toBe('interrupted');
+    expect(reconciled['2026-12-12'].sessions?.[0]?.ended_at).toBe('2026-12-12T20:18:00+08:00');
+    expect(reconciled['2026-12-13'].sessions?.[0]?.status).toBe('running');
+    expect(reconciled['2026-12-13'].sessions?.[0]?.ended_at).toBeNull();
   });
 });

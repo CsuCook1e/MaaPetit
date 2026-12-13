@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 import time as wall_time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -1782,11 +1782,12 @@ class Exploration(Runtime):
             or harvest_stats_on
         ) and not fishing_on:
             self._load_tool_tab_template()
-        harvest_watcher = None
-        if harvest_stats_on:
-            from maapetit.agent.harvest_vision import ResidentHarvestWatcher
+        from maapetit.agent.resident_harvest import ResidentHarvestCoordinator
 
-            harvest_watcher = ResidentHarvestWatcher()
+        harvest_coord = ResidentHarvestCoordinator(
+            harvest_stats_on=harvest_stats_on,
+            log_fn=lambda msg: self.log(msg, detail=True),
+        )
         if not any((
             dialogue_on,
             pickup_on,
@@ -1930,16 +1931,6 @@ class Exploration(Runtime):
         choice_blocks = 0
         pickups = 0
         reels = 0
-        assist_session_reels = 0
-        assist_bg_reels = 0
-        assist_fishing_timeouts = 0
-        assist_fishing_tracker = None
-        assist_account_resolver = None
-        assist_shore_tracker = None
-        assist_insect_tracker = None
-        shore_catches = 0
-        insect_catches = 0
-        last_known_account_key: str | None = None
         harvest_last_passive_sig: _BubbleTextSig | None = None
         eats = 0
         jumps = 0
@@ -1975,173 +1966,15 @@ class Exploration(Runtime):
         fp_stalled_sig: I16Array | None = None
         enc_reject_sig: I16Array | None = None
         enc_stalled_sig: I16Array | None = None
-        bg_capable_names = frozenset({"dialogue", "fishing", "rhythm", "cooking", "crafting", "harvest_stats"})
+        bg_capable_names = frozenset({"dialogue", "fishing", "rhythm", "cooking", "crafting"})
         choice_cache = _ChoiceMenuCache()
 
         def _reset_choice_cache() -> None:
             choice_cache.reset()
 
-        def _ensure_fishing_tracker(detected_key: str | None) -> Any:
-            nonlocal assist_fishing_tracker, assist_session_reels, assist_bg_reels, assist_fishing_timeouts, last_known_account_key
-            from maapetit.agent.daily.clock import server_day_key
-            from maapetit.agent.fishing_stats import FishingSessionTracker
-
-            if detected_key is not None:
-                last_known_account_key = detected_key
-            eff_key = detected_key or last_known_account_key or "default"
-            cur_day = server_day_key()
-            if assist_fishing_tracker is not None:
-                current_key = assist_fishing_tracker.account_key or "default"
-                if detected_key is not None and current_key == "default":
-                    if assist_fishing_tracker.bind_account_key(detected_key):
-                        current_key = detected_key
-                account_changed = detected_key is not None and current_key != detected_key
-                day_changed = assist_fishing_tracker.day_key != cur_day
-                if account_changed or day_changed:
-                    stop_reason = (
-                        "跨日切换"
-                        if day_changed and not account_changed
-                        else ("识别到账号" if current_key == "default" else "切换账号")
-                    )
-                    assist_fishing_tracker.finish(
-                        status="completed",
-                        stop_reason=stop_reason,
-                        casts=assist_session_reels,
-                        timeouts=assist_fishing_timeouts,
-                        meta={"background_reels": assist_bg_reels},
-                    )
-                    if account_changed and current_key != "default":
-                        self.log("检测到游戏账号切换，已自动拆分常驻渔获统计场次。", detail=True)
-                    assist_fishing_tracker = None
-                    assist_session_reels = 0
-                    assist_fishing_timeouts = 0
-                    assist_bg_reels = 0
-            if assist_fishing_tracker is None:
-                assist_fishing_tracker = FishingSessionTracker(
-                    "assist",
-                    record_harvest=True,
-                    account_key=eff_key,
-                )
-            return assist_fishing_tracker
-
-        def _ensure_harvest_tracker(kind: str, detected_key: str | None) -> Any:
-            nonlocal assist_shore_tracker, assist_insect_tracker, last_known_account_key
-            from maapetit.agent.daily.clock import server_day_key
-            from maapetit.agent.harvest_stats import HarvestSessionTracker
-
-            if detected_key is not None:
-                last_known_account_key = detected_key
-            eff_key = detected_key or last_known_account_key or "default"
-            cur_day = server_day_key()
-            tracker = assist_shore_tracker if kind == "shore" else assist_insect_tracker
-            if tracker is not None:
-                current_key = tracker.account_key or "default"
-                if detected_key is not None and current_key == "default":
-                    if tracker.bind_account_key(detected_key):
-                        current_key = detected_key
-                account_changed = detected_key is not None and current_key != detected_key
-                day_changed = tracker.day_key != cur_day
-                if account_changed or day_changed:
-                    stop_reason = (
-                        "跨日切换"
-                        if day_changed and not account_changed
-                        else ("识别到账号" if current_key == "default" else "切换账号")
-                    )
-                    tracker.finish(status="completed", stop_reason=stop_reason)
-                    tracker = None
-            if tracker is None:
-                tracker = HarvestSessionTracker(
-                    "shore" if kind == "shore" else "insect",
-                    account_key=eff_key,
-                )
-            if kind == "shore":
-                assist_shore_tracker = tracker
-            else:
-                assist_insect_tracker = tracker
-            return tracker
-
-        def _apply_harvest_observation(obs: Any, probe_frame: Frame | None, *, mode: str = "record") -> None:
-            nonlocal shore_catches, insect_catches, assist_account_resolver
-            from maapetit.agent.fishing_stats import ResidentAccountResolver, detect_account_key
-
-            if assist_account_resolver is None:
-                assist_account_resolver = ResidentAccountResolver()
-            raw_key = detect_account_key(self, frame=probe_frame) if probe_frame is not None else None
-            detected_key = assist_account_resolver.resolve(raw_key)
-            if obs.kind == "fish":
-                tracker = _ensure_fishing_tracker(detected_key)
-                if mode == "upgrade":
-                    tracker.upgrade_recent_catch(
-                        obs.name,
-                        is_radiant=obs.is_radiant,
-                        is_new=obs.is_new,
-                    )
-                else:
-                    tracker.record_catch(
-                        obs.name,
-                        rarity=obs.rarity,
-                        is_radiant=obs.is_radiant,
-                        is_new=obs.is_new,
-                        casts=assist_session_reels,
-                        timeouts=assist_fishing_timeouts,
-                        meta={"background_reels": assist_bg_reels},
-                    )
-                tag = "【焕彩】" if obs.is_radiant else ("【新图鉴】" if obs.is_new else "")
-                action_label = "补充记录" if mode == "upgrade" else "记录渔获"
-                self.log(f"常驻收获统计{action_label}：{obs.name}{tag}。", detail=True)
-                return
-
-            tracker = _ensure_harvest_tracker(obs.kind, detected_key)
-            kind_label = "赶海" if obs.kind == "shore" else "捕虫"
-            if mode == "upgrade":
-                tracker.upgrade_recent_catch(
-                    obs.name,
-                    is_radiant=obs.is_radiant,
-                    is_new=obs.is_new,
-                )
-            else:
-                tracker.record_catch(
-                    obs.name,
-                    rarity=obs.rarity,
-                    is_radiant=obs.is_radiant,
-                    is_new=obs.is_new,
-                )
-                if obs.kind == "shore":
-                    shore_catches += 1
-                else:
-                    insect_catches += 1
-            tag = "【焕彩】" if obs.is_radiant else ("【新图鉴】" if obs.is_new else "")
-            action_label = "补充记录" if mode == "upgrade" else f"记录{kind_label}"
-            self.log(f"常驻收获统计{action_label}：{obs.name}{tag}。", detail=True)
-
-        def _observe_harvest_dialogue(
-            probe_frame: Frame,
-            now_ts: float,
-            *,
-            sig: _BubbleTextSig | None = None,
-            sig_changed: bool = True,
-        ) -> None:
-            if harvest_watcher is None:
-                return
-            try:
-                event = harvest_watcher.observe_dialogue(
-                    self,
-                    probe_frame,
-                    now_ts,
-                    dialogue_sig=sig,
-                    sig_changed=sig_changed,
-                )
-                if event is not None:
-                    _apply_harvest_observation(event.observation, probe_frame, mode=event.mode)
-            except Exception:
-                pass
-
         def _loop() -> bool:
             nonlocal advances, choice_blocks, pickups, reels, eats, jumps, sprints, catches, bugs, rhythm_runs, cooking_clicks, crafting_clicks
-            nonlocal assist_session_reels, assist_bg_reels, assist_fishing_timeouts, assist_fishing_tracker
-            nonlocal assist_account_resolver
-            nonlocal assist_shore_tracker, assist_insect_tracker, shore_catches, insect_catches
-            nonlocal last_known_account_key, harvest_last_passive_sig
+            nonlocal harvest_last_passive_sig
             nonlocal footprints_claims, encyclopedia_claims
             nonlocal eat_stall_streak, eat_pending_verify, eat_started_from_zero, eat_retry_armed
             nonlocal last_eat_at, eat_confirmed_at, eat_cooldown_until, last_dialogue_seen_at
@@ -2222,9 +2055,7 @@ class Exploration(Runtime):
                 if encyclopedia_on:
                     schedule.intervals["encyclopedia"] = self.ENCYCLOPEDIA_INTERVAL if foreground else 1.00
                 if harvest_stats_on:
-                    schedule.intervals["harvest_stats"] = (
-                        self.HARVEST_STATS_INTERVAL if foreground else (0.50 if can_bg_capture else 1.00)
-                    )
+                    schedule.intervals["harvest_stats"] = self.HARVEST_STATS_INTERVAL if foreground else 1.00
 
                 due = schedule.due(now, coalesce_window=self.COALESCE_WINDOW)
                 if "auto_sprint" in due and (not foreground or not has_unmodified_key_down(sprint_movement_keys)):
@@ -2369,8 +2200,7 @@ class Exploration(Runtime):
                                 typing_acted_sig = None
                                 dialogue_burst_active = False
                                 dialogue_exit_latched = False
-                                if harvest_watcher is not None:
-                                    harvest_watcher.reset_dialogue_sig()
+                                harvest_coord.reset_dialogue_sig()
                         elif not self.stopped and adapter.window_alive():
                             dialogue_active_now = True
                             last_dialogue_seen_at = now_d
@@ -2471,8 +2301,13 @@ class Exploration(Runtime):
                                     and not self._bubble_text_changed(last_teardrop_sig, sig)
                                 )
                                 if not is_same_teardrop:
-                                    if harvest_watcher is not None:
-                                        _observe_harvest_dialogue(frame, now_d, sig=sig, sig_changed=True)
+                                    harvest_coord.observe_dialogue(
+                                        self,
+                                        frame,
+                                        now_d,
+                                        dialogue_sig=sig,
+                                        sig_changed=True,
+                                    )
                                     if not is_fg and not bg_use_click_fallback and binding.kind == "key":
                                         if bg_key_last_sig is not None and not self._bubble_text_changed(bg_key_last_sig, sig):
                                             bg_key_stall_count += 1
@@ -2717,10 +2552,10 @@ class Exploration(Runtime):
                         if bite is not None:
                             fishing_acted = True
                             reels += 1
-                            assist_session_reels += 1
                             result = self._run_auto_reel(adapter, self._fishing_vision)
-                            if result.used_background:
-                                assist_bg_reels += 1
+                            harvest_coord.record_assist_fishing_reel(
+                                used_background=bool(result.used_background),
+                            )
                             caught_name = None
                             catch_rarity = None
                             caught_radiant = False
@@ -2754,71 +2589,24 @@ class Exploration(Runtime):
                                     caught_radiant = catch_info.is_radiant
                                 except Exception:
                                     caught_name = None
-                                from maapetit.agent.fishing_stats import (
-                                    FishingSessionTracker,
-                                    ResidentAccountResolver,
-                                    detect_account_key,
-                                )
-
-                                if assist_account_resolver is None:
-                                    assist_account_resolver = ResidentAccountResolver()
                                 uid_probe_frame = (
                                     result.catch_toast_frames[0]
                                     if result.catch_toast_frames
                                     else (result.dialogue_frame if result.dialogue_frame is not None else frame)
                                 )
-                                raw_account_key = detect_account_key(self, frame=uid_probe_frame)
-                                detected_account_key = assist_account_resolver.resolve(raw_account_key)
-                                if detected_account_key is not None:
-                                    last_known_account_key = detected_account_key
-                                if assist_fishing_tracker is not None and detected_account_key is not None:
-                                    current_key = assist_fishing_tracker.account_key or "default"
-                                    if current_key == "default":
-                                        if assist_fishing_tracker.bind_account_key(detected_account_key):
-                                            current_key = detected_account_key
-                                    if current_key != detected_account_key:
-                                        prev_casts = max(0, assist_session_reels - 1)
-                                        prev_bg_reels = max(0, assist_bg_reels - (1 if result.used_background else 0))
-                                        stop_reason = "识别到账号" if current_key == "default" else "切换账号"
-                                        assist_fishing_tracker.finish(
-                                            status="completed",
-                                            stop_reason=stop_reason,
-                                            casts=prev_casts,
-                                            timeouts=assist_fishing_timeouts,
-                                            meta={"background_reels": prev_bg_reels},
-                                        )
-                                        if current_key != "default":
-                                            self.log("检测到游戏账号切换，已自动拆分常驻渔获统计场次。", detail=True)
-                                        assist_fishing_tracker = None
-                                        assist_session_reels = 1
-                                        assist_fishing_timeouts = 0
-                                        assist_bg_reels = 1 if result.used_background else 0
-                                if assist_fishing_tracker is None:
-                                    assist_fishing_tracker = FishingSessionTracker(
-                                        "assist",
-                                        record_harvest=True,
-                                        account_key=detected_account_key or "default",
-                                    )
-                                assist_fishing_tracker.record_catch(
-                                    caught_name,
+                                harvest_coord.record_assist_fishing_catch(
+                                    self,
+                                    probe_frame=uid_probe_frame,
+                                    caught_name=caught_name,
                                     rarity=catch_rarity,
                                     is_radiant=caught_radiant,
                                     is_new=(result.outcome == "new_catch"),
-                                    red_pauses=result.red_events,
-                                    casts=assist_session_reels,
-                                    timeouts=assist_fishing_timeouts,
-                                    meta={"background_reels": assist_bg_reels},
+                                    red_events=result.red_events,
+                                    used_background=bool(result.used_background),
+                                    now=wall_time.monotonic(),
                                 )
-                                if harvest_watcher is not None:
-                                    harvest_watcher.suppress_fish(caught_name, wall_time.monotonic())
                             elif result.outcome in ("timeout", "focus_lost"):
-                                assist_fishing_timeouts += 1
-                                if assist_fishing_tracker is not None:
-                                    assist_fishing_tracker.sync(
-                                        casts=assist_session_reels,
-                                        timeouts=assist_fishing_timeouts,
-                                        meta={"background_reels": assist_bg_reels},
-                                    )
+                                harvest_coord.record_assist_fishing_timeout()
                             radiant_tag = "【焕彩】" if caught_radiant else ""
                             name_tag = f"{caught_name}{radiant_tag}，" if caught_name else (f"{radiant_tag}，" if radiant_tag else "")
                             bg_tag = "，后台收线" if result.used_background else ""
@@ -2828,20 +2616,11 @@ class Exploration(Runtime):
                             )
                     schedule.checked("fishing", wall_time.monotonic(), acted=fishing_acted)
 
-                if "harvest_stats" in due and harvest_watcher is not None:
+                if "harvest_stats" in due and harvest_coord.watcher is not None:
                     harvest_acted = False
-                    can_harvest_now = adapter.foreground() or (
-                        not adapter.capture_requires_foreground and adapter.capturable()
-                    )
-                    if frame is not None and can_harvest_now and not self.stopped:
+                    if frame is not None and not self.stopped:
                         now_h = wall_time.monotonic()
-                        try:
-                            new_obs = harvest_watcher.observe_toast(self, frame, now_h)
-                            for obs in new_obs:
-                                _apply_harvest_observation(obs, frame, mode="record")
-                                harvest_acted = True
-                        except Exception:
-                            pass
+                        harvest_acted = harvest_coord.observe_toast(self, frame, now_h)
                         if not dialogue_on and self._detector.ready and _get_tab_visible() is not True:
                             try:
                                 d_hit = self._detector.detect(frame, include_waiting=False)
@@ -2852,11 +2631,17 @@ class Exploration(Runtime):
                                         or self._bubble_text_changed(harvest_last_passive_sig, d_sig)
                                     )
                                     if sig_changed:
-                                        _observe_harvest_dialogue(frame, now_h, sig=d_sig, sig_changed=True)
+                                        harvest_coord.observe_dialogue(
+                                            self,
+                                            frame,
+                                            now_h,
+                                            dialogue_sig=d_sig,
+                                            sig_changed=True,
+                                        )
                                         harvest_last_passive_sig = d_sig
                                 elif d_hit is None:
                                     harvest_last_passive_sig = None
-                                    harvest_watcher.reset_dialogue_sig()
+                                    harvest_coord.reset_dialogue_sig()
                             except Exception:
                                 pass
                     schedule.checked("harvest_stats", wall_time.monotonic(), acted=harvest_acted)
@@ -3295,26 +3080,7 @@ class Exploration(Runtime):
         except TaskStopped:
             return True
         finally:
-            if assist_fishing_tracker is not None:
-                try:
-                    assist_fishing_tracker.finish(
-                        status="completed",
-                        casts=assist_session_reels,
-                        timeouts=assist_fishing_timeouts,
-                        meta={"background_reels": assist_bg_reels},
-                    )
-                except Exception:
-                    pass
-            if assist_shore_tracker is not None:
-                try:
-                    assist_shore_tracker.finish(status="completed")
-                except Exception:
-                    pass
-            if assist_insect_tracker is not None:
-                try:
-                    assist_insect_tracker.finish(status="completed")
-                except Exception:
-                    pass
+            harvest_coord.finish_all()
             try:
                 from maapetit.agent.telemetry import emit_event, record_task_metrics
 
@@ -3328,8 +3094,8 @@ class Exploration(Runtime):
                     "jumps": jumps,
                     "catches": catches,
                     "bugs": bugs,
-                    "shore_catches": shore_catches,
-                    "insect_catches": insect_catches,
+                    "shore_catches": harvest_coord.shore_catches,
+                    "insect_catches": harvest_coord.insect_catches,
                     "cooking_clicks": cooking_clicks,
                     "crafting_clicks": crafting_clicks,
                     "rhythm_runs": rhythm_runs,

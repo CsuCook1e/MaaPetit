@@ -15,6 +15,8 @@ from dataclasses import dataclass
 import re
 from typing import Any, Protocol
 
+import numpy as np
+
 from maapetit.agent.creature_catalog import (
     CreatureEntry,
     CreatureKind,
@@ -37,13 +39,20 @@ from maapetit.agent.fishing_vision import (
 )
 from maapetit.agent.fish_rarity import normalize_english_ocr_text
 from maapetit.agent.game_view import scale_bottom_anchored_roi
-from maapetit.agent.img_types import Frame
+from maapetit.agent.img_types import Frame, MaskBool
 
 # Vertical split inside `CATCH_TOAST_STACK_ROI = (64, 326, 450, 128)`:
 # The newest (bottom) toast row sits at y≈386..438; any previous stacked row shifts above y≈382.
 _BOTTOM_TOAST_ROW_MIN_Y = 382
 _UPPER_TOAST_BADGE_CY = 355
 _BOTTOM_TOAST_BADGE_CY = 411
+# Lightweight ROI slice for skipping duplicate OCR while a toast stays stationary.
+_TOAST_SIG_X0 = 64
+_TOAST_SIG_X1 = 320
+_TOAST_SIG_Y0 = 326
+_TOAST_SIG_Y1 = 454
+_TOAST_SIG_MIN_BRIGHT_PX = 12
+_TOAST_SIG_MAX_XOR_RATIO = 0.10
 
 _LEADING_PREFIX_RE = re.compile(
     r"^(?:恭喜)?(?:获得了?|钓到了?|钓上了?|抓到了?|捕到了?|捉到了?|夹到了?|捕获了?|捡到了?|拾到了?|[+＋]\s*\d+)\s*"
@@ -289,6 +298,40 @@ def extract_creature_dialogue_info(texts: Iterable[str]) -> CreatureCatchObserva
     )
 
 
+def _compute_toast_text_mask(frame: Frame) -> MaskBool | None:
+    """Compute a downsampled neutral-white glyph mask inside the left toast text strip.
+
+    Insensitive to 3D world movement behind the translucent pill while catching any new,
+    stacked, or swapped toast line in <0.05ms so stationary non-creature toasts skip OCR.
+    """
+    if frame.ndim != 3 or frame.shape[0] < _TOAST_SIG_Y1 or frame.shape[1] < _TOAST_SIG_X1:
+        return None
+    small = frame[_TOAST_SIG_Y0:_TOAST_SIG_Y1:2, _TOAST_SIG_X0:_TOAST_SIG_X1:2]
+    ch_min = np.min(small, axis=2)
+    ch_max = np.max(small, axis=2)
+    mask: MaskBool = np.asarray((ch_min >= 185) & ((ch_max - ch_min) <= 45), dtype=np.bool_)
+    return mask
+
+
+def _is_same_toast_signature(
+    prev: tuple[MaskBool, str | None, str | None] | None,
+    cur: tuple[MaskBool, str | None, str | None] | None,
+) -> bool:
+    if prev is None or cur is None:
+        return False
+    prev_mask, prev_bottom_rarity, prev_upper_rarity = prev
+    cur_mask, cur_bottom_rarity, cur_upper_rarity = cur
+    if prev_bottom_rarity != cur_bottom_rarity or prev_upper_rarity != cur_upper_rarity:
+        return False
+    if prev_mask.shape != cur_mask.shape:
+        return False
+    union_px = int(np.count_nonzero(prev_mask | cur_mask))
+    if union_px < _TOAST_SIG_MIN_BRIGHT_PX:
+        return False
+    xor_px = int(np.count_nonzero(prev_mask ^ cur_mask))
+    return xor_px <= max(8, int(round(union_px * _TOAST_SIG_MAX_XOR_RATIO)))
+
+
 class ResidentHarvestWatcher:
     """Stateful low-overhead passive watcher for resident fish / shore / insect gains."""
 
@@ -307,6 +350,7 @@ class ResidentHarvestWatcher:
         self._suppressed_fish: list[tuple[float, str | None]] = []
         self._last_dialogue_sig: Any = None
         self._last_dialogue_event: tuple[float, str, bool, bool] | None = None
+        self._last_toast_sig: tuple[MaskBool, str | None, str | None] | None = None
 
     def suppress_fish(self, fish_name: str | None, now: float) -> None:
         """Suppress passive fish counting briefly after `Assist_Fishing` already recorded a catch."""
@@ -346,6 +390,7 @@ class ResidentHarvestWatcher:
         self._prune(now)
         score = score_catch_toast_frame(frame)
         if score <= 0.0:
+            self._last_toast_sig = None
             if self._toast_absent_since is None:
                 self._toast_absent_since = now
             elif (now - self._toast_absent_since) >= self.TOAST_RESET_GRACE:
@@ -358,6 +403,14 @@ class ResidentHarvestWatcher:
         upper_rarity_raw, _ = classify_catch_toast_rarity(frame, center_y=_UPPER_TOAST_BADGE_CY)
         bottom_rarity = bottom_rarity_raw if bottom_rarity_raw in ("gold", "purple", "normal") else None
         upper_rarity = upper_rarity_raw if upper_rarity_raw in ("gold", "purple", "normal") else None
+
+        text_mask = _compute_toast_text_mask(frame)
+        cur_toast_sig = (
+            (text_mask, bottom_rarity, upper_rarity) if text_mask is not None else None
+        )
+        if _is_same_toast_signature(self._last_toast_sig, cur_toast_sig):
+            return []
+        self._last_toast_sig = cur_toast_sig
 
         hits = runtime.ocr(roi=CATCH_TOAST_STACK_ROI, frame=frame)
         observations, bottom_raw, bottom_obs = extract_creature_toast_rows(

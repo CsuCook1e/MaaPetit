@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 import clsx from 'clsx';
-import { CalendarDays, Clock, Sparkles } from 'lucide-react';
 import { petitServerDayKey } from '@/stores/accountStateStore';
 import {
   calcCatchesPerHour,
@@ -8,16 +7,18 @@ import {
   formatDuration,
   RadiantBadge,
 } from './FishingReportPanel';
+import { HarvestCalendarCard } from './HarvestCalendarCard';
 import { HarvestProfitCard } from './HarvestProfitCard';
-import { SelectDropdown } from './ui/SelectDropdown';
+import { HarvestSessionList } from './HarvestSessionList';
 import { Segmented } from './ui/FeaturePage';
-import { raritySortRank, type FishRarity } from '@/utils/fishRarity';
+import { raritySortRank } from '@/utils/fishRarity';
 import {
   calcWeightedUnitPrice,
   formatDough,
   formatUnitDough,
   type FishingProfitSettings,
 } from '@/utils/fishingProfit';
+import { reconcileStaleRunningDays } from '@/utils/fishingSessionStatus';
 import {
   countHarvestMapByRarity,
   estimateHarvestProfit,
@@ -29,7 +30,6 @@ import {
   type HarvestKindLedger,
 } from '@/utils/harvestStats';
 
-const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
 const HOUR_ORDER = [
   '06', '07', '08', '09', '10', '11', '12', '13',
   '14', '15', '16', '17', '18', '19', '20', '21',
@@ -52,16 +52,6 @@ function formatDayHeading(dayKey: string): string {
   const wd = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
   const names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   return `${y} 年 ${m} 月 ${d} 日（${names[wd]}）`;
-}
-
-function formatClockRange(startIso?: string | null, endIso?: string | null): string {
-  const fmt = (iso?: string | null) => {
-    if (!iso) return '进行中';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return iso.slice(11, 16) || iso;
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  };
-  return `${fmt(startIso)} — ${fmt(endIso)}`;
 }
 
 function dayRarityCounts(
@@ -111,7 +101,7 @@ export function HarvestReportPanel({
 }: HarvestReportPanelProps) {
   const todayKey = petitServerDayKey();
   const meta = HARVEST_KIND_META[kind];
-  const daysMap = ledger?.days ?? {};
+  const daysMap = useMemo(() => reconcileStaleRunningDays(ledger?.days), [ledger?.days]);
   const [speciesFilter, setSpeciesFilter] = useState<string>('all');
   const [profitScope, setProfitScope] = useState<'day' | 'month'>('day');
 
@@ -229,19 +219,16 @@ export function HarvestReportPanel({
     const radMap = activeDayDoc?.radiant_species ?? {};
     return Object.entries(map)
       .filter(([, qty]) => qty > 0)
-      .map(([name, qty]) => {
-        const rarity = getHarvestSpeciesRarity(
+      .map(([name, qty]) => ({
+        name,
+        count: qty,
+        rarity: getHarvestSpeciesRarity(
           name,
           kind,
           activeDayDoc?.species_rarity?.[name] ?? knownRarity[name],
-        );
-        return {
-          name,
-          count: qty,
-          rarity,
-          radiantCount: radMap[name] ?? 0,
-        };
-      })
+        ),
+        radiantCount: radMap[name] ?? 0,
+      }))
       .sort((a, b) => {
         const ra = raritySortRank(a.rarity);
         const rb = raritySortRank(b.rarity);
@@ -398,101 +385,22 @@ export function HarvestReportPanel({
 
       {/* 主体：左侧月历热力图 + 右侧当日详情 */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[360px_minmax(0,1fr)] items-start">
-        {/* 月历卡片 */}
-        <section className="mp-card p-4 flex flex-col gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex items-center gap-1.5 text-sm font-semibold text-text-primary">
-              <CalendarDays className="h-4 w-4 text-accent" />
-              <span>月度记录日历</span>
-            </div>
-            {availableSpecies.length > 0 && (
-              <SelectDropdown
-                ariaLabel={`筛选${meta.speciesLabel}`}
-                value={speciesFilter}
-                onChange={setSpeciesFilter}
-                align="end"
-                minMenuWidth={168}
-                className="max-w-[168px]"
-                triggerClassName="!h-7 !rounded-[6px] !border-border-strong !bg-bg-canvas !px-2 !text-xs !text-text-primary"
-                options={[
-                  { value: 'all', label: `全部${meta.speciesLabel}` },
-                  ...availableSpecies.map(([name, qty]) => ({
-                    value: name,
-                    label: `${name} (${qty})`,
-                  })),
-                ]}
-              />
-            )}
-          </div>
-
-          <div className="grid grid-cols-7 gap-1 text-center text-[11px] font-medium text-text-muted">
-            {WEEKDAYS.map((wd) => (
-              <div key={wd} className="py-1">
-                {wd}
-              </div>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-7 gap-1.5">
-            {Array.from({ length: leadingEmptyCells }, (_, idx) => (
-              <div key={`pad-${idx}`} className="h-11" />
-            ))}
-            {monthDays.map((day) => {
-              const doc = daysMap[day];
-              const count =
-                speciesFilter === 'all' ? doc?.summary?.catches ?? 0 : doc?.species?.[speciesFilter] ?? 0;
-              const hasRare =
-                (doc?.summary?.gold_rarity_catches ?? 0) > 0 || (doc?.summary?.radiant_catches ?? 0) > 0;
-              const isSelected = day === selectedDay;
-              const isToday = day === todayKey;
-              const ratio = monthStats.maxDayValue > 0 ? count / monthStats.maxDayValue : 0;
-              const heatClass =
-                count <= 0
-                  ? 'bg-bg-canvas/60 text-text-muted'
-                  : ratio >= 0.7
-                    ? 'bg-accent/22 text-text-primary font-semibold'
-                    : ratio >= 0.35
-                      ? 'bg-accent/12 text-text-primary'
-                      : 'bg-accent/6 text-text-primary';
-
-              return (
-                <button
-                  key={day}
-                  type="button"
-                  onClick={() => onSelectedDayChange(day)}
-                  className={clsx(
-                    'relative h-11 rounded-[7px] border flex flex-col items-center justify-center transition-colors tabular-nums',
-                    heatClass,
-                    isSelected
-                      ? 'border-accent ring-1 ring-accent/50'
-                      : isToday
-                        ? 'border-border-strong'
-                        : 'border-transparent hover:border-border-strong',
-                  )}
-                  title={`${day}：${count} ${meta.unit}`}
-                >
-                  <span className="text-xs leading-tight">{Number(day.slice(-2))}</span>
-                  <span className="text-[10px] leading-tight text-text-secondary">
-                    {count > 0 ? `${count}${meta.unit}` : '·'}
-                  </span>
-                  {hasRare && count > 0 && (
-                    <span
-                      className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-amber-500"
-                      aria-hidden="true"
-                    />
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border text-[11px] text-text-muted tabular-nums">
-            <span>按 06:00 游戏日统计</span>
-            <span>
-              本月 金 {monthStats.gold} · 紫 {monthStats.purple} · 焕彩 {monthStats.radiant}
-            </span>
-          </div>
-        </section>
+        <HarvestCalendarCard
+          meta={meta}
+          daysMap={daysMap}
+          monthDays={monthDays}
+          leadingEmptyCells={leadingEmptyCells}
+          selectedDay={selectedDay}
+          todayKey={todayKey}
+          speciesFilter={speciesFilter}
+          onSpeciesFilterChange={setSpeciesFilter}
+          availableSpecies={availableSpecies}
+          maxDayValue={monthStats.maxDayValue}
+          monthGold={monthStats.gold}
+          monthPurple={monthStats.purple}
+          monthRadiant={monthStats.radiant}
+          onSelectedDayChange={onSelectedDayChange}
+        />
 
         {/* 右侧当日战报详情 */}
         <div className="flex flex-col gap-4 min-w-0">
@@ -610,101 +518,12 @@ export function HarvestReportPanel({
           />
 
           {/* 当日场次明细 */}
-          {sessions.length > 0 && (
-            <section className="mp-card">
-              <div className="mp-card-head">
-                <h2 className="mp-card-title">当日记录场次（{sessions.length} 场）</h2>
-              </div>
-              <div className="divide-y divide-border">
-                {sessions.map((sess) => {
-                  const statusLabel =
-                    sess.status === 'running'
-                      ? '记录中'
-                      : sess.status === 'interrupted'
-                        ? '异常中断'
-                        : '已完成';
-                  const statusClass =
-                    sess.status === 'running'
-                      ? 'mp-pill-accent'
-                      : sess.status === 'interrupted'
-                        ? 'mp-pill-neutral text-warning'
-                        : 'mp-pill-neutral';
-                  const speciesList = Object.entries(sess.species ?? {})
-                    .filter(([, q]) => q > 0)
-                    .sort((a, b) => b[1] - a[1]);
-
-                  return (
-                    <div key={sess.session_id} className="px-4 py-3 text-xs space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="mp-pill mp-pill-accent">常驻统计</span>
-                          <span className={clsx('mp-pill', statusClass)}>{statusLabel}</span>
-                          <span className="inline-flex items-center gap-1 font-mono text-text-muted tabular-nums">
-                            <Clock className="h-3 w-3" />
-                            {formatClockRange(sess.started_at, sess.ended_at)}
-                          </span>
-                          <span className="text-text-muted tabular-nums">
-                            耗时 {formatDuration(sess.duration_secs)}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 tabular-nums text-text-secondary">
-                          <span className="font-semibold text-text-primary">
-                            {sess.catches} {meta.unit}
-                          </span>
-                          {(sess.gold_rarity_catches ?? 0) > 0 && (
-                            <span className="font-semibold text-[#b45309] dark:text-amber-300">
-                              金 {sess.gold_rarity_catches}
-                            </span>
-                          )}
-                          {(sess.purple_catches ?? 0) > 0 && (
-                            <span className="font-semibold text-[#7c3aed] dark:text-purple-300">
-                              紫 {sess.purple_catches}
-                            </span>
-                          )}
-                          {(sess.radiant_catches ?? 0) > 0 && (
-                            <span className="inline-flex items-center gap-0.5 font-semibold text-[#c026d3] dark:text-fuchsia-300">
-                              <Sparkles className="h-3 w-3" />
-                              焕彩 {sess.radiant_catches}
-                            </span>
-                          )}
-                          {(sess.new_catches ?? 0) > 0 && <span>新图鉴 {sess.new_catches}</span>}
-                        </div>
-                      </div>
-                      {speciesList.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {speciesList.slice(0, 12).map(([name, qty]) => {
-                            const r: FishRarity = getHarvestSpeciesRarity(
-                              name,
-                              kind,
-                              sess.species_rarity?.[name] ?? knownRarity[name],
-                            );
-                            return (
-                              <span
-                                key={name}
-                                className={clsx(
-                                  'mp-pill tabular-nums',
-                                  r === 'gold'
-                                    ? 'mp-pill-gold'
-                                    : r === 'purple'
-                                      ? 'mp-pill-purple'
-                                      : 'mp-pill-neutral',
-                                )}
-                              >
-                                {name} ×{qty}
-                              </span>
-                            );
-                          })}
-                          {speciesList.length > 12 && (
-                            <span className="mp-pill mp-pill-neutral">+{speciesList.length - 12} 种</span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
+          <HarvestSessionList
+            kind={kind}
+            meta={meta}
+            sessions={sessions}
+            knownRarity={knownRarity}
+          />
         </div>
       </div>
     </div>

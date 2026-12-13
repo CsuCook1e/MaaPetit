@@ -33,6 +33,7 @@ from maapetit.agent.daily.clock import server_day_key, server_now
 from maapetit.agent.file_io import read_json, write_json
 from maapetit.agent.fish_rarity import RARE_TIERS
 from maapetit.agent.fishing_stats import (
+    ResidentAccountResolver,
     _UidOcrRuntime,
     detect_account_key,
     normalize_account_key,
@@ -715,6 +716,9 @@ class HarvestSessionTracker:
         self.meta: dict[str, Any] = dict(meta or {})
         self.root = root
         self.account_key = normalize_account_key(account_key)
+        self._account_resolver = ResidentAccountResolver(root=self.root)
+        if self.account_key != "default":
+            self._account_resolver.confirmed_key = self.account_key
         self.min_flush_interval_s = max(0.0, float(min_flush_interval_s))
         self._clock = clock if clock is not None else time.monotonic
         self._now_dt_fn = now_dt if now_dt is not None else server_now
@@ -806,6 +810,7 @@ class HarvestSessionTracker:
         if normalized == "default" or self.account_key != "default" or self._flushed_once:
             return False
         self.account_key = normalized
+        self._account_resolver.confirmed_key = normalized
         try_migrate_legacy_default_harvest_ledger(normalized, root=self.root)
         return True
 
@@ -813,9 +818,13 @@ class HarvestSessionTracker:
         self,
         runtime: _UidOcrRuntime,
         frame: Frame | None = None,
+        *,
+        resolver: ResidentAccountResolver | None = None,
     ) -> str:
         if self.account_key == "default" and not self._flushed_once:
-            detected = detect_account_key(runtime, frame=frame)
+            active_resolver = resolver if resolver is not None else self._account_resolver
+            raw_detected = detect_account_key(runtime, frame=frame)
+            detected = active_resolver.resolve(raw_detected)
             if detected:
                 self.bind_account_key(detected)
         return self.account_key
