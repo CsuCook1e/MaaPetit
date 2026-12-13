@@ -279,7 +279,7 @@
       "route_style": "tiles",
       "path_tile": "urban_asphalt",
       "max_catches": 0,
-      "bite_timeout": 18.0,
+      "bite_timeout": 20.0,
       "reel_timeout": 45.0,
       "auto_eat": true,
       "target_quality": "all",

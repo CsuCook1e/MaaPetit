@@ -1335,7 +1335,7 @@ class PathFishingIntegrationTests(unittest.TestCase):
         self.assertEqual(pf_mod._infer_path_cancel_hint(_fish(900.0, 320.0), 640.0), ("right", "left"))
         self.assertEqual(pf_mod._infer_path_cancel_hint(_fish(360.0, 320.0), 640.0), ("left", "right"))
 
-        # 3) Real red-and-white bobber localization inside water mask.
+        # 3) Real red-and-white bobber localization inside water mask (and [Z] food HUD slot exclusion).
         bob_frame = np.full((720, 1280, 3), (150, 125, 25), dtype=np.uint8)
         cv2.circle(bob_frame, (820, 360), 7, (25, 30, 235), -1)    # bright red top cap
         cv2.circle(bob_frame, (820, 372), 8, (240, 240, 240), -1)  # white lower body
@@ -1344,6 +1344,12 @@ class PathFishingIntegrationTests(unittest.TestCase):
         assert bob_xy is not None
         self.assertAlmostEqual(bob_xy[0], 820, delta=6)
         self.assertAlmostEqual(bob_xy[1], 360, delta=6)
+
+        # A red-and-white soup bowl inside bottom-right `[Z]` food HUD slot (`(1080, 580)`) must NEVER match as bobber!
+        food_only = np.full((720, 1280, 3), (150, 125, 25), dtype=np.uint8)
+        cv2.circle(food_only, (1080, 580), 8, (25, 30, 235), -1)
+        cv2.circle(food_only, (1080, 592), 9, (240, 240, 240), -1)
+        self.assertIsNone(pf_mod._detect_pathside_bobber(food_only, water))
 
         # 4) Hybrid _PathBiteWatch: approaching fish is NOT aborted; drifted fish retracts early (~3.8s);
         #    and a single motionless fish triggers stationary escape after 8.5s + 4 checks.
@@ -1396,20 +1402,29 @@ class PathFishingIntegrationTests(unittest.TestCase):
         adj_right = SimpleNamespace(
             cx=835.0, cy=280.0, area_px=410, confidence=0.89, box=(815, 260, 40, 40), dist_to_player=259.0, is_gold=False
         )
+        bottom_left = SimpleNamespace(
+            cx=322.0, cy=680.0, area_px=430, confidence=0.82, box=(302, 660, 40, 40), dist_to_player=392.5, is_gold=False
+        )
         beyond_road_near = SimpleNamespace(
             cx=1095.0, cy=450.0, area_px=400, confidence=0.88, box=(1075, 430, 40, 40), dist_to_player=455.0, is_gold=False
         )
 
         class _FakeFishAI:
-            def detect(self, _bgr, **kw):
-                # Must pass `water_mask=None` when inland_seg is absent (never zero-gating sunlit green rivers!).
+            def detect(self, bgr, **kw):
+                # Must pass `water_mask=None` when inland_seg is absent (never zero-gating sunlit green rivers!),
+                # and unclipped bottom `max_y == bgr.shape[0]` so bottom-edge fish (`y=680`) are retained!
                 assert kw.get("water_mask") is None
-                return [adj_left, adj_right, beyond_road_near]
+                assert kw.get("max_y") == bgr.shape[0]
+                return [adj_left, adj_right, bottom_left, beyond_road_near]
 
         with patch.object(pf_mod, "get_fish_detector", return_value=_FakeFishAI()):
             kept = pf_mod.detect_pathside_fish_shadows(frame, pm, target_quality="all", use_ai=True)
         kept_xs = sorted(round(f.cx) for f in kept)
-        self.assertEqual(kept_xs, [365, 835])
+        self.assertEqual(kept_xs, [322, 365, 835])
+
+        # Verify pipeline default bite_timeout matches PR #447 (20.0s for 5-fish school nibble/approach).
+        common_json = json.loads((ROOT / "resource" / "pipeline" / "common.json").read_text(encoding="utf-8"))
+        self.assertEqual(common_json["MaaPetit_PathFishing"]["custom_action_param"]["bite_timeout"], 20.0)
 
     def test_foreground_wall_occlusion_guard_and_upcoming_corner_prearm(self) -> None:
         preset = ptv.build_path_preset(path_tile="urban_asphalt")

@@ -215,9 +215,9 @@ LOST_SCAN_STEP_DEG: float = 28.0        # Smooth unidirectional lost-road scan s
 # Fish target castability window in normalized 1280x720 coordinates.
 FISH_CAST_MAX_DIST_PX: float = 470.0
 FISH_LOWER_CAST_MIN_Y: float = 430.0
-FISH_LOWER_CAST_MAX_DIST_PX: float = 500.0
+FISH_LOWER_CAST_MAX_DIST_PX: float = 520.0
 PATH_FISH_MIN_Y: float = 145.0
-PATH_FISH_MAX_Y: float = 650.0
+PATH_FISH_MAX_Y: float = 720.0
 PATH_AI_CONF_FISH: float = 0.30
 PATH_AI_CONF_GOLD: float = 0.36
 PATH_LAND_BARRIER_MAX_SPAN_PX: float = 210.0
@@ -274,6 +274,8 @@ def _detect_pathside_bobber(
     wm_roi[int(round(h * 635.0 / 720.0)) :, :] = 0
     wm_roi[:, : int(round(w * 160.0 / 1280.0))] = 0
     wm_roi[:, int(round(w * 1160.0 / 1280.0)) :] = 0
+    # Exclude bottom-right [Z] food & [Tab] tool HUD slots so red food icons never match as a bobber (PR #447).
+    wm_roi[int(round(h * 525.0 / 720.0)) :, int(round(w * 1005.0 / 1280.0)) :] = 0
     if int(np.count_nonzero(wm_roi)) < 1500:
         return None
 
@@ -1063,7 +1065,7 @@ def detect_pathside_fish_shadows(
     sx, sy = w / 1280.0, h / 720.0
     eff_tracker = tracker if tracker is not None else CoastalAdaptiveTracker()
     ox, oy = PLAYER_TILE_CENTER_XY[0] * sx, PLAYER_TILE_CENTER_XY[1] * sy
-    max_y_px = int(round(PATH_FISH_MAX_Y * sy))
+    max_y_px = h
 
     fish_ai = get_fish_detector() if use_ai else None
     raw_fishes: list[FishShadow]
@@ -1651,7 +1653,7 @@ class PathFishingAction(CustomAction):
         route_meta_key = ROUTE_STYLE_LINE if route_style == ROUTE_STYLE_LINE else path_preset.name
 
         max_catches = max(0, min(500, int(params.get("max_catches", 0))))
-        bite_timeout = max(8.0, min(40.0, float(params.get("bite_timeout", 18.0))))
+        bite_timeout = max(8.0, min(40.0, float(params.get("bite_timeout", 20.0))))
         reel_timeout = max(15.0, min(60.0, float(params.get("reel_timeout", 45.0))))
         auto_eat = bool(params.get("auto_eat", True))
         record_harvest = bool(params.get("record_harvest", True))
