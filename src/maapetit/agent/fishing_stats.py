@@ -151,26 +151,22 @@ def stats_path(root: Path | None = None, account_key: str = "default") -> Path:
 
 
 def list_known_account_uids(root: Path | None = None) -> tuple[str, ...]:
-    """Return known numeric UIDs discovered across local stats ledgers.
+    """Return known numeric UIDs discovered across local fishing stats ledgers.
 
     Drops any UID that is a strict prefix of a longer UID already on disk so earlier
     truncated files cannot poison prefix repair.
     """
-    base = Path(root) if root is not None else ROOT
+    folder = stats_dir(root) / "CN"
+    if not folder.is_dir():
+        return ()
     raw_uids: set[str] = set()
-    for folder in (
-        base / "config" / "fishing_stats" / "CN",
-        base / "config" / "harvest_stats" / "CN",
-    ):
-        if not folder.is_dir():
-            continue
-        try:
-            for item in folder.glob("*.json"):
-                uid = item.stem.strip()
-                if 6 <= len(uid) <= 32 and uid.isascii() and uid.isdigit():
-                    raw_uids.add(uid)
-        except OSError:
-            continue
+    try:
+        for item in folder.glob("*.json"):
+            uid = item.stem.strip()
+            if 6 <= len(uid) <= 32 and uid.isascii() and uid.isdigit():
+                raw_uids.add(uid)
+    except OSError:
+        return ()
     canonical = sorted(
         uid
         for uid in raw_uids
@@ -208,8 +204,8 @@ class ResidentAccountResolver:
             return norm[3:]
         return None
 
-    def _repair_with_known_uids(self, digits: str) -> str | None:
-        known = list_known_account_uids(self.root)
+    @staticmethod
+    def _repair_with_known_uids(digits: str, known: tuple[str, ...]) -> str | None:
         if not known or digits in known:
             return digits
         super_matches = [k for k in known if len(k) > len(digits) and k.startswith(digits)]
@@ -224,7 +220,8 @@ class ResidentAccountResolver:
         if raw_digits is None:
             return self.confirmed_key
 
-        repaired = self._repair_with_known_uids(raw_digits)
+        known = list_known_account_uids(self.root)
+        repaired = self._repair_with_known_uids(raw_digits, known)
         if repaired is None:
             return self.confirmed_key
         digits = repaired
@@ -232,13 +229,13 @@ class ResidentAccountResolver:
 
         cur_digits = self._uid_digits(self.confirmed_key)
         if cur_digits is not None:
-            if digits == cur_digits:
+            if digits == cur_digits or cur_digits.startswith(digits):
                 self._pending_key = None
                 self._pending_hits = 0
                 return self.confirmed_key
-            if cur_digits.startswith(digits):
-                return self.confirmed_key
-            if digits.startswith(cur_digits):
+            if digits.startswith(cur_digits) and (
+                len(cur_digits) < self.MIN_DIRECT_BIND_DIGITS or digits in known
+            ):
                 self.confirmed_key = candidate_key
                 self._pending_key = None
                 self._pending_hits = 0
@@ -259,7 +256,6 @@ class ResidentAccountResolver:
                 self._pending_hits = 0
             return self.confirmed_key
 
-        known = list_known_account_uids(self.root)
         if digits in known or len(digits) >= self.MIN_DIRECT_BIND_DIGITS:
             self.confirmed_key = candidate_key
             self._pending_key = None
