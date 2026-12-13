@@ -806,19 +806,20 @@ class PathFishingIntegrationTests(unittest.TestCase):
         self.assertEqual(ptv.choose_initial_path_turn_deg(_make_tilted_road(0.0), preset=preset), 0.0)
 
         # 2) Continuous parallel yaw steering law:
-        #    Deadband (`<= 2.0°`) stays 0; positive error turns right (`+dx`), negative turns left (`-dx`),
-        #    sign flip applies anti-oscillation damping, and Stanley cross-track bias (`foot_err_x`)
-        #    steers gently back toward centerline even when `heading_err_deg == 0.0`.
+        #    Deadband (`<= 1.8°`) stays 0; positive error turns right (`+dx`), negative turns left (`-dx`),
+        #    active proportional gain responds briskly (`>= 80 px` at `10°`), sign flip damps cleanly,
+        #    and Stanley cross-track bias (`foot_err_x`) steers gently back toward centerline.
         self.assertEqual(pf_mod._path_parallel_yaw_step(1.4, 0.0), 0)
-        self.assertEqual(pf_mod._path_parallel_yaw_step(-1.9, 0.0), 0)
-        self.assertLess(pf_mod._path_parallel_yaw_step(0.0, 0.0, foot_err_x=-42.0), 0)
-        self.assertGreater(pf_mod._path_parallel_yaw_step(0.0, 0.0, foot_err_x=42.0), 0)
+        self.assertEqual(pf_mod._path_parallel_yaw_step(-1.6, 0.0), 0)
+        self.assertLess(pf_mod._path_parallel_yaw_step(0.0, 0.0, foot_err_x=-30.0), 0)
+        self.assertGreater(pf_mod._path_parallel_yaw_step(0.0, 0.0, foot_err_x=30.0), 0)
         dx_r = pf_mod._path_parallel_yaw_step(16.0, 16.0)
         dx_l = pf_mod._path_parallel_yaw_step(-16.0, -16.0)
         dx_damped = pf_mod._path_parallel_yaw_step(10.0, -10.0)
         dx_same = pf_mod._path_parallel_yaw_step(10.0, 10.0)
-        self.assertGreater(dx_r, 30)
-        self.assertLess(dx_l, -30)
+        self.assertGreater(dx_r, 120)
+        self.assertLess(dx_l, -120)
+        self.assertGreaterEqual(dx_same, 80)
         self.assertGreater(dx_same, dx_damped)
         self.assertGreater(dx_damped, 0)
 
@@ -985,7 +986,7 @@ class PathFishingIntegrationTests(unittest.TestCase):
         # 1) Overdamped PWM pulse law: deadband stays idle; walk/sprint pulses stay strictly short
         #    and bounded (`<= 0.13s` walk / `<= 0.08s` sprint), with extra damping on sign flip.
         self.assertEqual(pf_mod._compute_lateral_pulse(12.0, 100.0, sprinting=False), (None, 0.0))
-        self.assertEqual(pf_mod._compute_lateral_pulse(-15.0, 100.0, sprinting=True), (None, 0.0))
+        self.assertEqual(pf_mod._compute_lateral_pulse(-13.5, 100.0, sprinting=True), (None, 0.0))
         side_w, dur_w = pf_mod._compute_lateral_pulse(42.0, 100.0, sprinting=False, last_err_x=42.0)
         side_s, dur_s = pf_mod._compute_lateral_pulse(42.0, 100.0, sprinting=True, last_err_x=42.0)
         side_flip, dur_flip = pf_mod._compute_lateral_pulse(42.0, 100.0, sprinting=False, last_err_x=-42.0)

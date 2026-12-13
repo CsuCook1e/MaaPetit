@@ -167,10 +167,10 @@ _PATH_CAST_REEL_POLICY = CastReelPolicy(
 
 # Camera calibration & continuous smooth patrol constants.
 YAW_PX_PER_DEG: float = 17.2
-YAW_DAMPED_PX_PER_DEG: float = 12.2
-YAW_CAMERA_SETTLE_S: float = 0.16
+YAW_DAMPED_PX_PER_DEG: float = 13.8
+YAW_CAMERA_SETTLE_S: float = 0.08
 YAW_ALIGN_TOL_DEG: float = 2.2
-YAW_PARALLEL_DEADBAND_DEG: float = 2.0
+YAW_PARALLEL_DEADBAND_DEG: float = 1.8
 YAW_DRIFT_RETRIM_DEG: float = 7.5
 QUARTER_TURN_TOTAL_DX: int = 1548  # ~90 deg at 17.2 px/deg
 
@@ -179,7 +179,7 @@ LATERAL_TOL_PX: float = 14.0
 LATERAL_TRIM_MIN_S: float = 0.055
 LATERAL_TRIM_MAX_S: float = 0.13
 LATERAL_SPRINT_MAX_S: float = 0.08
-LATERAL_NUDGE_COOLDOWN_S: float = 0.26
+LATERAL_NUDGE_COOLDOWN_S: float = 0.20
 STALL_CHECK_INTERVAL_S: float = 0.55
 STALL_MAD_MIN: float = 1.2
 MAX_STALL_BEFORE_TURN: int = 3
@@ -188,7 +188,7 @@ NET_CHECK_INTERVAL_S: float = 1.0
 TOAST_OCR_INTERVAL_S: float = 2.5
 SHARP_CORNER_MIN_DEG: float = 38.0
 SPRINT_TOGGLE_COOLDOWN_S: float = 0.45
-CORNER_BRAKE_SETTLE_S: float = 0.09
+CORNER_BRAKE_SETTLE_S: float = 0.06
 
 # Fish target castability window in normalized 1280x720 coordinates.
 FISH_CAST_MAX_DIST_PX: float = 470.0
@@ -210,7 +210,7 @@ def _compute_lateral_pulse(
     if err_x is None:
         return (None, 0.0)
     err = float(err_x)
-    deadband = max(LATERAL_TOL_PX, min(36.0, 0.16 * float(corridor_width_px)))
+    deadband = max(LATERAL_TOL_PX, min(32.0, 0.14 * float(corridor_width_px)))
     if abs(err) <= deadband:
         return (None, 0.0)
     side = "right" if err > 0.0 else "left"
@@ -298,13 +298,13 @@ def _path_parallel_yaw_step(
     foot_err_x: float | None = None,
     sprinting: bool = False,
 ) -> int:
-    """Smooth critically-damped Stanley + parallel camera yaw step (`dx` px).
+    """Responsive, critically-damped Stanley + parallel camera yaw step (`dx` px).
 
-    - Keeps the camera parallel to the perspective-rectified travel corridor (`heading_err_deg`).
-    - When `foot_err_x` (`foot_x - 640`, negative when player drifted right of road center)
-      exceeds `±8 px`, blends a gentle bounded Stanley cross-track yaw bias (`<= ±5.0°`,
-      gain-scheduled by walk/sprint speed for critical damping) so walking `W` smoothly glides
-      back onto the exact road centerline instead of integrating tiny residual drift sideways.
+    - Calibrated against `YAW_PX_PER_DEG = 17.2`: applies ~52%–67% proportional correction per
+      capture tick (dropping to ~32% on sign flip) so any 2°–20° yaw error converges cleanly in
+      1–2 ticks (~0.2s) instead of drifting off-road over several seconds.
+    - Blends a bounded Stanley cross-track yaw bias (`<= ±7.5°`) whenever `|foot_err_x| > 6 px`
+      so walking `W` actively glides back onto the exact centerline of narrow 1-wide roads.
     - Inside `±YAW_PARALLEL_DEADBAND_DEG` -> `0` (rock-steady camera, zero jitter).
     """
     if heading_err_deg is None:
@@ -312,26 +312,26 @@ def _path_parallel_yaw_step(
     err = float(heading_err_deg)
     if abs(err) > 48.0:
         return 0
-    if foot_err_x is not None and abs(float(foot_err_x)) > 8.0 and abs(err) <= 22.0:
+    if foot_err_x is not None and abs(float(foot_err_x)) > 6.0 and abs(err) <= 28.0:
         fx_err = float(foot_err_x)
-        excess = math.copysign(abs(fx_err) - 8.0, fx_err)
-        cte_gain = 0.060 if sprinting else 0.095
-        cte_deg = max(-5.0, min(5.0, cte_gain * excess))
+        excess = math.copysign(abs(fx_err) - 6.0, fx_err)
+        cte_gain = 0.085 if sprinting else 0.125
+        cte_deg = max(-7.5, min(7.5, cte_gain * excess))
         err += cte_deg
     if abs(err) <= YAW_PARALLEL_DEADBAND_DEG or abs(err) > 48.0:
         return 0
     prev = float(last_heading_err_deg)
     if prev * err < 0.0 and abs(prev) < 30.0:
-        gain = 2.2
-        cap = 135
-    elif abs(err) >= 14.0 and prev * err > 0.0:
-        gain = 3.8
-        cap = 185
+        gain = 5.5
+        cap = 155
+    elif abs(err) >= 10.0 and prev * err > 0.0:
+        gain = 11.5
+        cap = 285
     else:
-        gain = 3.0
-        cap = 145
+        gain = 9.0
+        cap = 220
     dx = int(max(-cap, min(cap, round(err * gain))))
-    return dx if abs(dx) >= 12 else (12 if err > 0.0 else -12)
+    return dx if abs(dx) >= 14 else (14 if err > 0.0 else -14)
 
 
 def _sample_foot_ground_diag(frame: Frame | None) -> str:
@@ -773,7 +773,7 @@ class PathFishingAction(CustomAction):
         adapter: ForegroundInput,
         angle_deg: float,
     ) -> None:
-        """Rotate camera cleanly by `angle_deg` (`±45°`, `±90°`, `±135°`, `180°`, or continuous corridor heading)."""
+        """Rotate camera smoothly at ~60 Hz micro-steps by `angle_deg` (`±45°`, `±90°`, `±135°`, `180°`)."""
         deg = float(angle_deg)
         if abs(deg) < 1.0:
             return
@@ -781,14 +781,14 @@ class PathFishingAction(CustomAction):
         adapter.check()
         rem_dx = int(round(deg * YAW_PX_PER_DEG))
         while rem_dx != 0 and not runtime.stopped:
-            chunk = max(-260, min(260, rem_dx))
-            relative_camera(runtime.controller, chunk, 0)
+            chunk = max(-140, min(140, rem_dx))
+            _send_camera_yaw(runtime.controller, chunk, instant=True)
             rem_dx -= chunk
-            runtime.sleep(0.055)
+            if rem_dx != 0:
+                runtime.sleep(0.015)
         if runtime.stopped:
             return
         runtime.sleep(YAW_CAMERA_SETTLE_S)
-        self._pitch_to_top_down(runtime, adapter, steps=2, dy_step=160)
 
     def _turn_camera_quarters(
         self,
@@ -989,22 +989,39 @@ class PathFishingAction(CustomAction):
         )
         water_side = "left" if float(target.cx) < half_w else "right"
         cancel_dir = "right" if water_side == "left" else "left"
-        aim_res = aim_and_cast_reticle(
-            runtime,
-            adapter,
-            coastal_vision,
-            fishing_vision,
-            mode="strict",
-            initial_target=target,
-            ocean_side=water_side,
-            target_quality=target_quality,
-            fish_detector=_aim_fish_detector,
-            cancel_direction=cancel_dir,
-            tracker=coastal_tracker,
-            verify_fish_before_release=cast_strategy.verify_fish_before_release,
-            predictive_lead=cast_strategy.predictive_lead,
-            direct_first_move=cast_strategy.direct_first_move,
-        )
+        try:
+            aim_res = aim_and_cast_reticle(
+                runtime,
+                adapter,
+                coastal_vision,
+                fishing_vision,
+                mode="strict",
+                initial_target=target,
+                ocean_side=water_side,
+                target_quality=target_quality,
+                fish_detector=_aim_fish_detector,
+                cancel_direction=cancel_dir,
+                tracker=coastal_tracker,
+                verify_fish_before_release=cast_strategy.verify_fish_before_release,
+                predictive_lead=cast_strategy.predictive_lead,
+                direct_first_move=bool(getattr(cast_strategy, "direct_first_move", False)),
+            )
+        except TypeError:
+            aim_res = aim_and_cast_reticle(
+                runtime,
+                adapter,
+                coastal_vision,
+                fishing_vision,
+                mode="strict",
+                initial_target=target,
+                ocean_side=water_side,
+                target_quality=target_quality,
+                fish_detector=_aim_fish_detector,
+                cancel_direction=cancel_dir,
+                tracker=coastal_tracker,
+                verify_fish_before_release=cast_strategy.verify_fish_before_release,
+                predictive_lead=cast_strategy.predictive_lead,
+            )
         if aim_res.status == "stopped" or runtime.stopped:
             return _PathAimStopped()
         if aim_res.status == "stamina":
@@ -1535,26 +1552,26 @@ class PathFishingAction(CustomAction):
                             brake_f, obs_back=active_back_side, obs_steps=eff_steps_since_turn
                         )
                         post_arm_dy = brake_view.right_turn_dy if turn_deg > 0.0 else brake_view.left_turn_dy
-                        if (post_arm_dy is not None and post_arm_dy > 18.0) or (
+                        if (post_arm_dy is not None and post_arm_dy > 16.0) or (
                             brake_view.under_foot_ratio < 0.22 and brake_view.rail_x is None
                         ):
                             overshoot_px = float(post_arm_dy) if (post_arm_dy is not None and post_arm_dy > 0.0) else 48.0
                             back_s = max(0.09, min(0.36, (overshoot_px + 12.0) / 260.0))
                             _step_backward(adapter, back_s)
-                            runtime.sleep(0.05)
+                            runtime.sleep(0.04)
                             runtime.log(
                                 f"拐角刹停略微冲过弯心（arm_dy={overshoot_px:+.0f}px），已按 S 后退 {back_s:.2f}s 回到弯心。",
                                 detail=True,
                             )
                         elif (
                             post_arm_dy is not None
-                            and post_arm_dy < -36.0
+                            and post_arm_dy < -44.0
                             and brake_view.ahead_path_px >= 650
                             and abs(turn_deg) <= 110.0
                         ):
-                            align_s = max(0.06, min(0.22, (abs(post_arm_dy) - 20.0) / 270.0))
+                            align_s = max(0.05, min(0.20, (abs(post_arm_dy) - 22.0) / 270.0))
                             _walk_forward_with_trim(adapter, align_s, None, 0.0)
-                            runtime.sleep(0.04)
+                            runtime.sleep(0.03)
                     dir_word = "右转" if turn_deg > 0.0 else "左转"
                     deg_disp = int(round(abs(turn_deg)))
                     runtime.log(
@@ -1569,10 +1586,19 @@ class PathFishingAction(CustomAction):
                         route_style=route_style,
                         preset=path_preset,
                         calibration=calibration,
-                        max_iters=5,
-                        tol_deg=4.0,
+                        max_iters=3,
+                        tol_deg=2.8,
                         ignore_back_side=next_back_side,
                         steps_since_turn=0,
+                    )
+                    self._center_on_road_standing(
+                        runtime,
+                        adapter,
+                        route_style=route_style,
+                        preset=path_preset,
+                        calibration=calibration,
+                        max_iters=1,
+                        tol_px=24.0,
                     )
                     corners_turned += 1
                     last_turn_deg = turn_deg

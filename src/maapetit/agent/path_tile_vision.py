@@ -324,7 +324,7 @@ PATH_TILE_STYLES: dict[str, SingleTileStyle] = {
                 s_max=60,
                 v_min=58,
                 v_max=162,
-                min_g_minus_r=1,
+                min_g_minus_r=3,
                 max_g_minus_r=18,
                 min_b_minus_r=-20,
                 max_b_minus_r=10,
@@ -2180,30 +2180,60 @@ def observe_path_forward_view(
                 corridor_arm_dy = float(np.median(gy_scr_v[in_best]))
 
     # Unified wide-corridor turn vs straight-diagonal glide decision:
-    # 1. Whenever the smoothed corridor continues straight/shallowly ahead (`|angle| <= 33°` or strong `0°` ray),
-    #    keep `recommended_turn_deg = 0.0` so the player walks along the wide corridor with ZERO camera jitter!
-    # 2. When entering a `±45° / ±90° / ±135°` diagonal Z-staircase or L-corner (`|angle| > 33°`), wait until
-    #    reaching the bend (`very_far_straight_px < 900` and arm is within corner reach), then turn ONCE onto
-    #    `corridor_angle_deg`.
+    # 1. Distinguish clean perpendicular 90° L-corners (`horizon_straight_px < 450` and a wide
+    #    horizontal side arm `span_x >= 1.35 * span_y`) from 45° diagonal Z-staircases:
+    #    - Perpendicular L-corners trigger slightly early (`arm_dy >= -105 px`) so braking momentum
+    #      glides the player dead-center onto the corner tile (zero cliff/wall impact!) and snap
+    #      to exact `±90.0°` instead of under-turning at `±65°` from the ray centroid angle.
+    # 2. Whenever the corridor continues straight (`|angle| <= 33°` or strong `0°` ray past any
+    #    side arm), keep `recommended_turn_deg = 0.0` for zero-jitter glide.
+    dom_side_right = right_turn_px >= left_turn_px
+    dom_side_px = right_turn_px if dom_side_right else left_turn_px
+    dom_side_dy = right_turn_dy if dom_side_right else left_turn_dy
+    dom_patch = right_patch if dom_side_right else left_patch
+    is_perp_l_corner = False
+    if dom_patch is not None and dom_side_px >= 2400 and horizon_straight_px < 450:
+        pys, pxs = np.nonzero(dom_patch)
+        if pxs.size >= 40:
+            arm_span_x = float(int(pxs.max()) - int(pxs.min()) + 1) / max(sx, 1e-6)
+            arm_span_y = float(int(pys.max()) - int(pys.min()) + 1) / max(sy, 1e-6)
+            if arm_span_x >= 1.35 * max(1.0, arm_span_y):
+                is_perp_l_corner = True
+
     at_dead_end = False
     recommended_turn_deg = 0.0
+    perp_ready = (
+        is_perp_l_corner
+        and dom_side_dy is not None
+        and dom_side_dy >= -135.0
+        and very_far_straight_px < 400
+    )
     straight_continues = (
-        very_far_straight_px >= 900
-        or (fwd_ray_px >= 2000 and best_ray_px > 0 and fwd_ray_px >= 0.65 * best_ray_px)
+        (very_far_straight_px >= 900 and not perp_ready)
+        or (
+            fwd_ray_px >= 2000
+            and best_ray_px > 0
+            and fwd_ray_px >= 0.65 * best_ray_px
+            and not perp_ready
+        )
     )
     if straight_continues:
         recommended_turn_deg = 0.0
+    elif perp_ready:
+        recommended_turn_deg = 90.0 if dom_side_right else -90.0
     elif corridor_angle_deg is not None and abs(corridor_angle_deg) > 33.0 and best_ray_px >= 1650:
         # If the bend is still > 1.2 tiles ahead while a solid straight approach leg leads up to it, step closer first.
         arm_dy_check = right_turn_dy if corridor_angle_deg > 0 else left_turn_dy
         if (
             abs(corridor_angle_deg) <= 115.0
             and arm_dy_check is not None
-            and arm_dy_check < -75.0
+            and arm_dy_check < -115.0
             and ahead_path_px >= 1400
             and far_ahead_path_px >= 1200
         ):
             recommended_turn_deg = 0.0
+        elif is_perp_l_corner and 52.0 <= abs(corridor_angle_deg) <= 128.0:
+            recommended_turn_deg = 90.0 if corridor_angle_deg > 0.0 else -90.0
         else:
             recommended_turn_deg = round(corridor_angle_deg, 1)
     elif ahead_path_px >= 580 or fwd_ray_px >= 1100:
