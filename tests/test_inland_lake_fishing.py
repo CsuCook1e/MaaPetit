@@ -1954,6 +1954,143 @@ class InlandLakeBlockingPopupTests(unittest.TestCase):
         self.assertEqual(equip_calls[0], 2)
         self.assertEqual(clicks, [(630, 635, False)])
 
+    def test_startup_rod_equip_failure_on_unobstructed_hud_skips_blurred_ocr(self) -> None:
+        cells = {(0, y): "path" for y in range(0, -3, -1)}
+        world = _VirtualTileWorld(
+            cells,
+            start_xy=(0.0, 0.0),
+            axe_equipped=True,
+            enable_camera_yaw=True,
+            camera_yaw_deg=0.0,
+            route_style="line",
+        )
+        ocr_calls = [0]
+        sleeps: list[float] = []
+
+        def _ocr(*_a, **_kw):
+            ocr_calls[0] += 1
+            return []
+
+        world.ocr = _ocr  # type: ignore[attr-defined]
+        world.sleep = lambda s: sleeps.append(float(s))  # type: ignore[method-assign]
+
+        class _AxeEquippedVision:
+            bite_ready = True
+            tool_tab_ready = True
+            rod_action_ready = True
+
+            def is_tool_visible(self, _frame, *_a, **_kw) -> bool:
+                return True
+
+            def is_fishing_rod_equipped(self, _frame, *_a, **_kw) -> bool:
+                return False
+
+            def is_fishing_rod_active(self, _frame, *_a, **_kw) -> bool:
+                return False
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tracker = FishingSessionTracker("inland_lake", record_harvest=True, root=Path(tmpdir), min_flush_interval_s=999.0)
+            with patch("maapetit.agent.action.inland_lake_fishing.ensure_fishing_rod_equipped", return_value=False):
+                res = run_inland_lake_fishing(
+                    world,  # type: ignore[arg-type]
+                    world,  # type: ignore[arg-type]
+                    {"route_end_mode": "stop", "max_grid_steps": 20, "no_catch_stop_minutes": 0},
+                    fishing_vision=_AxeEquippedVision(),  # type: ignore[arg-type]
+                    coastal_vision=_DummyCoastalVision(),  # type: ignore[arg-type]
+                    food_vision=_DummyFoodVision(),  # type: ignore[arg-type]
+                    dialogue_detector=_DummyDialogueDetector(),  # type: ignore[arg-type]
+                    network_guard=_DummyNetworkGuard(),  # type: ignore[arg-type]
+                    fish_detector_fn=lambda _f: [],
+                    stats_tracker=tracker,
+                )
+
+        self.assertFalse(res.succeeded)
+        self.assertEqual(res.stop_reason, "rod_equip_failed")
+        self.assertEqual(ocr_calls[0], 0)
+        self.assertEqual(sleeps, [])
+
+    def test_patrol_guard_dialogue_false_positive_throttles_ocr_and_converges_to_overlay_blocked(self) -> None:
+        risky_frame = np.full((720, 1280, 3), 24, dtype=np.uint8)
+        idle_frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        risky_hits = [
+            OCRHit("种星月卡每日福利", (460, 220, 210, 30)),
+            OCRHit("立即续费", (560, 560, 160, 36)),
+            OCRHit("支付", (560, 620, 120, 36)),
+        ]
+        dismiss_ticks: list[int] = []
+        force_ocr_calls: list[bool] = []
+
+        class _StickyWarmDetector:
+            def detect(self, frame):
+                return SimpleNamespace(kind="dialogue") if frame is risky_frame else None
+
+        class _TrackingNetGuard:
+            def check_and_recover(self, _rt, frame, **kwargs):
+                from maapetit.agent.network_recovery import NetworkOk
+
+                if kwargs.get("force_ocr"):
+                    force_ocr_calls.append(True)
+                return NetworkOk(frame=frame)
+
+        rt = _PopupReplayRuntime(
+            lambda: risky_frame,
+            lambda *, roi, frame: risky_hits if frame is risky_frame else [],
+        )
+        patrol = self._make_patrol([])
+        vision = _PopupVisionStub(idle_frames={id(idle_frame)})
+        counters = ilf._SessionCounters()
+        state = ilf._PatrolPopupState()
+
+        orig_dismiss = ilf.dismiss_fishing_blocking_popup
+
+        def _spy_dismiss(runtime, frame=None, **kwargs):
+            dismiss_ticks.append(state.consecutive_skip_ticks)
+            return orig_dismiss(runtime, frame, **kwargs)
+
+        with patch.object(ilf, "dismiss_fishing_blocking_popup", side_effect=_spy_dismiss):
+            for tick in range(1, 12):
+                st, _ = ilf._guard_patrol_frame(
+                    rt,  # type: ignore[arg-type]
+                    _PopupAdapterStub(),  # type: ignore[arg-type]
+                    patrol,
+                    risky_frame,
+                    f_vision=vision,  # type: ignore[arg-type]
+                    fd_vision=_DummyFoodVision(),  # type: ignore[arg-type]
+                    detector=_StickyWarmDetector(),  # type: ignore[arg-type]
+                    net_guard=_TrackingNetGuard(),  # type: ignore[arg-type]
+                    counters=counters,
+                    skip_zones=[],
+                    auto_eat=False,
+                    popup_state=state,
+                )
+                self.assertEqual(st, "continue")
+                self.assertEqual(rt.clicks, [])
+                self.assertEqual(len(rt.keys), tick)
+
+            # 12th consecutive tick converges to `overlay_blocked` instead of looping `skip` forever.
+            st, _ = ilf._guard_patrol_frame(
+                rt,  # type: ignore[arg-type]
+                _PopupAdapterStub(),  # type: ignore[arg-type]
+                patrol,
+                risky_frame,
+                f_vision=vision,  # type: ignore[arg-type]
+                fd_vision=_DummyFoodVision(),  # type: ignore[arg-type]
+                detector=_StickyWarmDetector(),  # type: ignore[arg-type]
+                net_guard=_TrackingNetGuard(),  # type: ignore[arg-type]
+                counters=counters,
+                skip_zones=[],
+                auto_eat=False,
+                popup_state=state,
+            )
+
+        self.assertEqual(st, "overlay_blocked")
+        self.assertEqual(dismiss_ticks, [3, 6, 9, 12])
+        self.assertEqual(force_ocr_calls, [True])
+        self.assertEqual(rt.clicks, [])
+        self.assertEqual(counters.stop_reason, "页面被阻挡,无法继续运行")
+        self.assertEqual(counters.telemetry_stop_reason, "overlay_blocked")
+        self.assertEqual(rt.diagnostics, [("inland_hidden_hud_stuck", "主界面工具栏持续被未知界面遮挡")])
+
 
 if __name__ == "__main__":
     unittest.main()
