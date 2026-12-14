@@ -42,6 +42,7 @@ from maapetit.agent.inland_fishing_vision import (
 )
 from maapetit.agent.navigation.line_contour import (
     LineContour2DPlan,
+    estimate_ramp_realign_deg,
     plan_white_line_contour_2d,
     should_white_line_sprint,
     white_line_steer_step,
@@ -1098,9 +1099,38 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         self.assertEqual(tasks_by_name["fishing_inland_lake"]["entry"], "MaaPetit_InlandLakeFishing")
         self.assertIn("InlandLakeFishing_CastStrategy", tasks_by_name["fishing_inland_lake"]["option"])
         self.assertIn("InlandLakeFishing_IntervalNotify", tasks_by_name["fishing_inland_lake"]["option"])
+        self.assertIn("InlandLakeFishing_RampMode", tasks_by_name["fishing_inland_lake"]["option"])
         self.assertIn("InlandLakeFishing_EnableSprint", tasks_by_name["fishing_inland_lake"]["option"])
         self.assertIn("InlandLakeFishing_SunHours", tasks_by_name["fishing_inland_lake"]["option"])
         self.assertIn("InlandLakeFishing_AutoRadiantScreenshot", tasks_by_name["fishing_inland_lake"]["option"])
+
+        ramp_opt = fishing_cfg["option"]["InlandLakeFishing_RampMode"]
+        self.assertEqual(ramp_opt["type"], "select")
+        self.assertEqual(ramp_opt["default_case"], "standard")
+        ramp_cases = {c["name"]: c for c in ramp_opt["cases"]}
+        self.assertEqual(list(ramp_cases), ["standard", "allow_ramp"])
+        self.assertIs(
+            ramp_cases["standard"]["pipeline_override"]["MaaPetit_InlandLakeFishing"]["custom_action_param"][
+                "allow_ramp_crossing"
+            ],
+            False,
+        )
+        self.assertIs(
+            ramp_cases["allow_ramp"]["pipeline_override"]["MaaPetit_InlandLakeFishing"]["custom_action_param"][
+                "allow_ramp_crossing"
+            ],
+            True,
+        )
+        for ref in (
+            ramp_opt["label"],
+            ramp_opt["description"],
+            ramp_cases["standard"]["label"],
+            ramp_cases["allow_ramp"]["label"],
+        ):
+            self.assertTrue(ref.startswith("$"))
+            key = ref[1:]
+            self.assertIn(key, zh_i18n)
+            self.assertIn(key, en_i18n)
 
         notify_opt = fishing_cfg["option"]["InlandLakeFishing_IntervalNotify"]
         self.assertEqual(notify_opt["type"], "switch")
@@ -1212,6 +1242,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         param = common_pipe["MaaPetit_InlandLakeFishing"]["custom_action_param"]
         self.assertEqual(common_pipe["MaaPetit_InlandLakeFishing"]["custom_action"], "maapetit.inland_lake_fishing")
         self.assertEqual(param["cast_strategy"], DEFAULT_COASTAL_CAST_STRATEGY)
+        self.assertIs(param["allow_ramp_crossing"], False)
         self.assertIs(param["enable_sprint"], True)
         self.assertEqual((param["sunrise"], param["sunset"]), ("07:00", "16:00"))
 
@@ -1272,6 +1303,274 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
 
         self.assertEqual(_collect_sprint_wants(False), [False, False, False, False, False])
         self.assertTrue(any(_collect_sprint_wants(True)))
+
+    def test_ramp_landing_vision_gated_by_allow_ramp_crossing(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        line_mask = np.zeros((720, 1280), dtype=np.uint8)
+        # Rear incoming white line behind player feet (y=490..690, centered at OX=640).
+        line_mask[490:690, OX - 12 : OX + 12] = 255
+        # Distant upper white-line landing past a 2-tier unpaved grass ramp (y=24..56, >380px from anchor).
+        line_mask[24:56, OX - 10 : OX + 10] = 255
+
+        default_plan = plan_white_line_contour_2d(frame, line_mask=line_mask, allow_ramp_crossing=False)
+        self.assertFalse(default_plan.found)
+        self.assertTrue(default_plan.at_dead_end)
+        self.assertIsNone(default_plan.rear_yaw_deg)
+
+        ramp_plan = plan_white_line_contour_2d(frame, line_mask=line_mask, allow_ramp_crossing=True)
+        self.assertTrue(ramp_plan.found)
+        self.assertFalse(ramp_plan.at_dead_end)
+        self.assertTrue(ramp_plan.ramp_landing_ahead)
+        self.assertTrue(ramp_plan.ramp_short_landing)
+        self.assertEqual(ramp_plan.bearing_deg, 0.0)
+        self.assertIsNotNone(ramp_plan.rear_yaw_deg)
+        assert ramp_plan.rear_yaw_deg is not None
+        self.assertLess(abs(ramp_plan.rear_yaw_deg), 5.0)
+        self.assertGreaterEqual(ramp_plan.rear_span_px, 120.0)
+        self.assertFalse(
+            should_white_line_sprint(
+                walking=True,
+                plan=ramp_plan,
+                straight_ticks=10,
+            )
+        )
+
+        # Bare ramp entrance (no upper landing yet) computes straight rear-line alignment.
+        bare_mask = np.zeros((720, 1280), dtype=np.uint8)
+        bare_mask[490:690, OX - 12 : OX + 12] = 255
+        bare_plan = plan_white_line_contour_2d(frame, line_mask=bare_mask, allow_ramp_crossing=True)
+        self.assertFalse(bare_plan.found)
+        self.assertTrue(bare_plan.at_dead_end)
+        self.assertIsNotNone(bare_plan.rear_yaw_deg)
+        assert bare_plan.rear_yaw_deg is not None
+        self.assertLess(abs(bare_plan.rear_yaw_deg), 5.0)
+        self.assertGreaterEqual(bare_plan.rear_span_px, 120.0)
+
+        # Side approach strip on left recovers ~+90° realign angle.
+        side_mask = np.zeros((720, 1280), dtype=np.uint8)
+        side_mask[OY - 14 : OY + 14, 140:540] = 255
+        est = estimate_ramp_realign_deg(frame, line_mask=side_mask)
+        self.assertIsNotNone(est)
+        assert est is not None
+        self.assertAlmostEqual(est[0], 90.0, delta=12.0)
+        self.assertFalse(est[1])
+        self.assertIsNone(estimate_ramp_realign_deg(frame, line_mask=np.zeros((720, 1280), dtype=np.uint8)))
+
+    def test_patrol_ramp_crossing_bridges_gap_and_handles_fence_stall_and_timeout(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        rng = np.random.default_rng(42)
+        textured_wall_frame = rng.integers(30, 210, size=(720, 1280, 3), dtype=np.uint8)
+
+        def _make_runtime(cap_frame: np.ndarray):
+            return SimpleNamespace(
+                stopped=False,
+                controller=None,
+                log=lambda *a, **kw: None,
+                sleep=lambda *a, **kw: None,
+                capture=lambda: cap_frame,
+            )
+
+        def _make_adapter():
+            held: list[str] = []
+            released: list[str] = []
+
+            class _B:
+                def __init__(self, name: str) -> None:
+                    self.kind = "key"
+                    self.code = name
+
+            return SimpleNamespace(
+                held_log=held,
+                released_log=released,
+                bindings=SimpleNamespace(get=lambda name: _B(name)),
+                check=lambda: None,
+                _down=lambda b: held.append(b.code),
+                release_key=lambda code: released.append(code),
+                release_mouse=lambda code: released.append(code),
+                wait=lambda _s, restore=False: None,
+                foreground=lambda: True,
+            )
+
+        ramp_entry_plan = LineContour2DPlan(
+            found=False,
+            at_dead_end=True,
+            rear_px=2400,
+            mask_px=2400,
+            rear_yaw_deg=2.0,
+            rear_offset_px=5.0,
+            rear_span_px=180.0,
+        )
+        mid_ramp_blank_plan = LineContour2DPlan(found=False, at_dead_end=False, rear_px=0, mask_px=0)
+        resumed_plan = LineContour2DPlan(
+            found=True,
+            at_dead_end=False,
+            bearing_deg=1.5,
+            preview_bearing_deg=2.0,
+            dist_to_line_px=8.0,
+            reach_px=260.0,
+            rear_px=1200,
+            mask_px=9000,
+        )
+
+        # 1) Default mode (allow_ramp_crossing=False): dead end triggers route_end immediately after confirm ticks.
+        patrol_default = ilf._ContinuousLinePatrol(plan_fn=lambda _img: ramp_entry_plan, allow_ramp_crossing=False)
+        patrol_default.sync_sprint = lambda *a, **kw: False  # type: ignore[method-assign]
+        rt = _make_runtime(frame)
+        ad = _make_adapter()
+        s1, _ = patrol_default.step(
+            rt, ad, frame, ramp_entry_plan, now=0.0, align_camera=False, loop_at_end=False,
+            has_fish_candidate=False, enable_sprint=True,
+        )
+        s2, _ = patrol_default.step(
+            rt, ad, frame, ramp_entry_plan, now=0.12, align_camera=False, loop_at_end=False,
+            has_fish_candidate=False, enable_sprint=True,
+        )
+        self.assertEqual((s1, s2), ("pivoted", "route_end"))
+        self.assertFalse(patrol_default.in_ramp_crossing)
+
+        # 2) Merged ramp mode (allow_ramp_crossing=True): bridges dead-end + mid-ramp blank frames onto resumed line.
+        patrol_ramp = ilf._ContinuousLinePatrol(
+            plan_fn=lambda _img: resumed_plan,
+            allow_ramp_crossing=True,
+            realign_fn=lambda _img, _f: None,
+        )
+        sprint_wants: list[bool] = []
+        patrol_ramp.sync_sprint = lambda _rt, _ad, _fr, _now, *, want: (sprint_wants.append(want), False)[1]  # type: ignore[method-assign]
+        ad2 = _make_adapter()
+        for t, pl in (
+            (0.0, ramp_entry_plan),
+            (0.2, ramp_entry_plan),
+            (0.5, mid_ramp_blank_plan),
+            (0.9, mid_ramp_blank_plan),
+        ):
+            st, _ = patrol_ramp.step(
+                rt, ad2, frame, pl, now=t, align_camera=True, loop_at_end=False,
+                has_fish_candidate=False, enable_sprint=True,
+            )
+            self.assertEqual(st, "moved")
+            self.assertTrue(patrol_ramp.in_ramp_crossing)
+        self.assertEqual(sprint_wants, [False, False, False, False])
+
+        # Re-acquiring full white line exits ramp crossing cleanly.
+        st_done, _ = patrol_ramp.step(
+            rt, ad2, frame, resumed_plan, now=1.2, align_camera=True, loop_at_end=False,
+            has_fish_candidate=False, enable_sprint=True,
+        )
+        self.assertEqual(st_done, "moved")
+        self.assertFalse(patrol_ramp.in_ramp_crossing)
+
+        # 3) Fenced/blocked dead end in ramp mode: static textured frames trigger early stall abort & route_end.
+        patrol_stall = ilf._ContinuousLinePatrol(
+            plan_fn=lambda _img: ramp_entry_plan,
+            allow_ramp_crossing=True,
+            realign_fn=lambda _img, _f: None,
+        )
+        patrol_stall.sync_sprint = lambda *a, **kw: False  # type: ignore[method-assign]
+        rt_wall = _make_runtime(textured_wall_frame)
+        ad_wall = _make_adapter()
+        statuses: list[str] = []
+        for idx in range(ilf.RAMP_STALL_CONFIRM_TICKS + 2):
+            st, _ = patrol_stall.step(
+                rt_wall, ad_wall, textured_wall_frame, ramp_entry_plan, now=idx * 0.12,
+                align_camera=False, loop_at_end=False, has_fish_candidate=False, enable_sprint=False,
+            )
+            statuses.append(st)
+            if st == "route_end":
+                break
+        self.assertIn("route_end", statuses)
+        self.assertTrue(patrol_stall.ramp_probe_exhausted)
+        self.assertFalse(patrol_stall.in_ramp_crossing)
+
+        # 4) Unfenced dead-end timeout past RAMP_GAP_LIMIT_NORMAL_S retraces backwards and stops cleanly.
+        patrol_timeout = ilf._ContinuousLinePatrol(
+            plan_fn=lambda _img: mid_ramp_blank_plan,
+            allow_ramp_crossing=True,
+            realign_fn=lambda _img, _f: None,
+        )
+        patrol_timeout.sync_sprint = lambda *a, **kw: False  # type: ignore[method-assign]
+        ad_to = _make_adapter()
+        st_enter, _ = patrol_timeout.step(
+            rt, ad_to, frame, ramp_entry_plan, now=10.0, align_camera=False, loop_at_end=False,
+            has_fish_candidate=False, enable_sprint=False,
+        )
+        self.assertEqual(st_enter, "moved")
+        st_expire, _ = patrol_timeout.step(
+            rt, ad_to, frame, mid_ramp_blank_plan, now=10.0 + ilf.RAMP_GAP_LIMIT_NORMAL_S + 0.2,
+            align_camera=False, loop_at_end=False, has_fish_candidate=False, enable_sprint=False,
+        )
+        self.assertEqual(st_expire, "route_end")
+        self.assertIn("backward", ad_to.held_log)
+        self.assertTrue(patrol_timeout.ramp_probe_exhausted)
+
+        # 5) Startup right at a ramp entrance succeeds only when allow_ramp_crossing=True.
+        with patch.object(ilf, "pitch_to_top_down"), patch.object(ilf, "ensure_walk_mode"):
+            ok_off, reason_off, _, _ = ilf._ContinuousLinePatrol(
+                plan_fn=lambda _img: ramp_entry_plan, allow_ramp_crossing=False
+            ).startup(rt, ad, align_camera=False)
+            ok_on, reason_on, _, _ = ilf._ContinuousLinePatrol(
+                plan_fn=lambda _img: ramp_entry_plan, allow_ramp_crossing=True
+            ).startup(rt, ad, align_camera=False)
+        self.assertFalse(ok_off)
+        self.assertEqual(reason_off, "no_start_line")
+        self.assertTrue(ok_on)
+        self.assertEqual(reason_on, "")
+
+        # 6) Distant ramp landing followed by mid-ramp blank dropout (rear_px=0) seamlessly enters blind climb.
+        distant_landing_plan = LineContour2DPlan(
+            found=True,
+            at_dead_end=False,
+            bearing_deg=0.0,
+            preview_bearing_deg=0.0,
+            dist_to_line_px=260.0,
+            reach_px=56.0,
+            rear_px=2400,
+            mask_px=3400,
+            rear_yaw_deg=1.0,
+            rear_offset_px=4.0,
+            rear_span_px=170.0,
+            ramp_landing_ahead=True,
+            ramp_short_landing=True,
+        )
+        patrol_drop = ilf._ContinuousLinePatrol(
+            plan_fn=lambda _img: mid_ramp_blank_plan,
+            allow_ramp_crossing=True,
+            realign_fn=lambda _img, _f: None,
+        )
+        patrol_drop.sync_sprint = lambda *a, **kw: False  # type: ignore[method-assign]
+        ad_drop = _make_adapter()
+        st_l1, _ = patrol_drop.step(
+            rt, ad_drop, frame, distant_landing_plan, now=20.0, align_camera=False, loop_at_end=False,
+            has_fish_candidate=False, enable_sprint=True,
+        )
+        self.assertEqual(st_l1, "moved")
+        self.assertTrue(patrol_drop.ramp_landing_active)
+        st_l2, _ = patrol_drop.step(
+            rt, ad_drop, frame, mid_ramp_blank_plan, now=20.12, align_camera=False, loop_at_end=False,
+            has_fish_candidate=False, enable_sprint=True,
+        )
+        self.assertEqual(st_l2, "moved")
+        self.assertIsNotNone(patrol_drop.ramp_gap_since)
+
+        # 7) Obstacle stall while walking toward a distant ramp landing aborts early to route_end.
+        patrol_land_stall = ilf._ContinuousLinePatrol(
+            plan_fn=lambda _img: distant_landing_plan,
+            allow_ramp_crossing=True,
+            realign_fn=lambda _img, _f: None,
+        )
+        patrol_land_stall.sync_sprint = lambda *a, **kw: False  # type: ignore[method-assign]
+        ad_ls = _make_adapter()
+        ls_statuses: list[str] = []
+        for idx in range(ilf.RAMP_STALL_CONFIRM_TICKS + 2):
+            st, _ = patrol_land_stall.step(
+                rt_wall, ad_ls, textured_wall_frame, distant_landing_plan, now=30.0 + idx * 0.12,
+                align_camera=False, loop_at_end=False, has_fish_candidate=False, enable_sprint=False,
+            )
+            ls_statuses.append(st)
+            if st == "route_end":
+                break
+        self.assertIn("route_end", ls_statuses)
+        self.assertTrue(patrol_land_stall.ramp_probe_exhausted)
+        self.assertFalse(patrol_land_stall.in_ramp_crossing)
 
 
 if __name__ == "__main__":

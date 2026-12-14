@@ -125,6 +125,7 @@ from maapetit.agent.navigation.beacon_nav import SPRINT_GLOW_ROI, VK_LSHIFT, _is
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.line_contour import (
     LineContour2DPlan,
+    estimate_ramp_realign_deg,
     plan_white_line_contour_2d,
     should_white_line_sprint,
     smooth_white_line_turnaround,
@@ -178,6 +179,21 @@ MAX_CHAINED_SCHOOL_CATCHES: int = 5
 MAX_MISSING_LINE_TICKS: int = 12
 MAX_TURNAROUND_STREAK: int = 2
 DEAD_END_CONFIRM_TICKS: int = 2
+RAMP_ENTER_MAX_YAW_DEG: float = 15.0
+RAMP_ENTER_MAX_OFFSET_PX: float = 75.0
+RAMP_START_MIN_REAR_SPAN_PX: float = 120.0
+RAMP_START_MAX_OFFSET_PX: float = 40.0
+RAMP_START_MAX_YAW_DEG: float = 12.0
+RAMP_MAX_DRIFT_YAW_DEG: float = 18.0
+RAMP_SLOW_GROUND_RATE_PX_S: float = 190.0
+RAMP_GAP_LIMIT_NORMAL_S: float = 2.6
+RAMP_GAP_LIMIT_SLOW_S: float = 5.2
+RAMP_STALL_SHIFT_PX: float = 6.0
+RAMP_STALL_MEAN_DIFF: float = 3.0
+RAMP_STALL_CONFIRM_TICKS: int = 6
+RAMP_RETRACE_MAX_S: float = 2.2
+RAMP_STALL_RETRACE_MAX_S: float = 0.35
+RAMP_REALIGN_MAX_STEPS: int = 10
 SHORE_APPROACH_MAX_PULSES: int = 6
 SHORE_APPROACH_FIRST_PULSE_S: float = 0.36
 SHORE_APPROACH_PULSE_S: float = 0.24
@@ -265,6 +281,14 @@ class _ShoreApproachResult:
     cum_dx: float
     cum_dy: float
     hit_airwall: bool
+
+
+def _ramp_side_strips_view(frame: Frame) -> Frame | None:
+    """Compact static side strips excluding player and HUD (adapted from river_route._view)."""
+    if frame.ndim < 2 or frame.size == 0:
+        return None
+    small = cv2.resize(frame, (128, 72), interpolation=cv2.INTER_AREA)
+    return np.concatenate((small[12:65, 29:55], small[12:65, 73:99]), axis=1)
 
 
 def _measure_ground_shift_px(prev_frame: Frame, cur_frame: Frame) -> tuple[float, float]:
@@ -557,11 +581,19 @@ class _ContinuousLinePatrol:
         camera_move_fn: Callable[..., object] | None = None,
         sunrise_h: float = GAME_DEFAULT_SUNRISE_H,
         sunset_h: float = GAME_DEFAULT_SUNSET_H,
+        allow_ramp_crossing: bool = False,
+        realign_fn: Callable[[Frame, bool], tuple[float, bool] | None] | None = None,
     ) -> None:
         self._plan_fn = plan_fn
         self._cam = (lambda *a, **kw: relative_camera(*a, **kw)) if camera_move_fn is None else camera_move_fn
         self._sunrise_h: float = float(sunrise_h)
         self._sunset_h: float = float(sunset_h)
+        self.allow_ramp_crossing: bool = bool(allow_ramp_crossing)
+        self._realign_fn: Callable[[Frame, bool], tuple[float, bool] | None] = (
+            (lambda img, follow: estimate_ramp_realign_deg(img, following_split=follow))
+            if realign_fn is None
+            else realign_fn
+        )
         self.walking: bool = False
         self.walk_seconds: float = 0.0
         self.last_bearing_deg: float = 0.0
@@ -575,6 +607,183 @@ class _ContinuousLinePatrol:
         self.currently_sprinting: bool = False
         self.pivot_lock_sign: int = 0
         self._pivot_lock_ticks: int = 0
+        # Optional ramp-crossing state (adapted from river_route.py)
+        self.ramp_gap_since: float | None = None
+        self.ramp_moved_s: float = 0.0
+        self.ramp_ground_rate_px_s: float = 260.0
+        self.ramp_last_frame: Frame | None = None
+        self.ramp_last_view: Frame | None = None
+        self.ramp_last_at: float | None = None
+        self.ramp_stall_ticks: int = 0
+        self.ramp_probe_exhausted: bool = False
+        self.ramp_realigned: bool = False
+        self.ramp_landing_active: bool = False
+
+    @property
+    def in_ramp_crossing(self) -> bool:
+        return self.ramp_gap_since is not None or self.ramp_landing_active
+
+    def _reset_ramp_state(self, *, clear_exhausted: bool = False) -> None:
+        self.ramp_gap_since = None
+        self.ramp_moved_s = 0.0
+        self.ramp_last_frame = None
+        self.ramp_last_view = None
+        self.ramp_last_at = None
+        self.ramp_stall_ticks = 0
+        self.ramp_realigned = False
+        self.ramp_landing_active = False
+        if clear_exhausted:
+            self.ramp_probe_exhausted = False
+
+    def _can_enter_ramp_gap(
+        self,
+        plan: LineContour2DPlan,
+        *,
+        allow_ramp_crossing: bool | None = None,
+    ) -> bool:
+        use_ramp = self.allow_ramp_crossing if allow_ramp_crossing is None else bool(allow_ramp_crossing)
+        if not use_ramp or self.ramp_probe_exhausted:
+            return False
+        if not self.ramp_landing_active and plan.rear_px < 900:
+            return False
+        if plan.rear_yaw_deg is not None and abs(plan.rear_yaw_deg) > RAMP_ENTER_MAX_YAW_DEG:
+            return False
+        if plan.rear_offset_px is not None and abs(plan.rear_offset_px) > RAMP_ENTER_MAX_OFFSET_PX:
+            return False
+        return True
+
+    def _is_aligned_ramp_entrance(self, plan: LineContour2DPlan) -> bool:
+        return (
+            self.allow_ramp_crossing
+            and plan.at_dead_end
+            and plan.rear_span_px >= RAMP_START_MIN_REAR_SPAN_PX
+            and plan.rear_offset_px is not None
+            and abs(plan.rear_offset_px) <= RAMP_START_MAX_OFFSET_PX
+            and plan.rear_yaw_deg is not None
+            and abs(plan.rear_yaw_deg) <= RAMP_START_MAX_YAW_DEG
+        )
+
+    def _update_ramp_motion(self, frame: Frame, now: float) -> bool:
+        """Update smoothed ground pace and stall count during a blind ramp climb; returns True if stalled."""
+        view = _ramp_side_strips_view(frame)
+        stalled_now = False
+        if self.ramp_last_frame is not None and self.ramp_last_at is not None:
+            dt = now - self.ramp_last_at
+            sdx, sdy = _measure_ground_shift_px(self.ramp_last_frame, frame)
+            shift_px = math.hypot(sdx, sdy)
+            if dt > 0.02 and sdy > 3.0:
+                rate = min(420.0, sdy / dt)
+                self.ramp_ground_rate_px_s = 0.6 * self.ramp_ground_rate_px_s + 0.4 * rate
+            has_texture = view is not None and float(np.std(view)) >= 2.0
+            if has_texture and self.ramp_last_view is not None and view is not None:
+                mean_diff = float(np.mean(cv2.absdiff(view, self.ramp_last_view)))
+                if shift_px < RAMP_STALL_SHIFT_PX and mean_diff < RAMP_STALL_MEAN_DIFF:
+                    self.ramp_stall_ticks += 1
+                    stalled_now = self.ramp_stall_ticks >= RAMP_STALL_CONFIRM_TICKS
+                else:
+                    self.ramp_stall_ticks = 0
+            elif shift_px >= RAMP_STALL_SHIFT_PX:
+                self.ramp_stall_ticks = 0
+        self.ramp_last_frame = frame
+        self.ramp_last_view = view
+        self.ramp_last_at = now
+        return stalled_now
+
+    def _realign_on_ramp(self, runtime: Runtime, adapter: ForegroundInput, initial_frame: Frame) -> bool:
+        """In-place camera realignment using ramp white-line cues (adapted from river_route.align_camera(ramp=True))."""
+        self.stop_walk(adapter)
+        cur_frame = initial_frame
+        following_split = False
+        blind = 0
+        prev_error: float | None = None
+        gain_scale = 1.0
+        for step_idx in range(RAMP_REALIGN_MAX_STEPS):
+            if runtime.stopped:
+                return False
+            if step_idx > 0:
+                cap = runtime.capture()
+                if cap is None:
+                    return False
+                cur_frame = cap
+            cur_plan = self._plan_fn(cur_frame)
+            if (
+                cur_plan.found
+                and not cur_plan.at_dead_end
+                and abs(cur_plan.bearing_deg) <= 14.0
+                and cur_plan.reach_px >= 60.0
+            ):
+                runtime.log("已沿坡道主路重新对正镜头，继续巡逻。", detail=True)
+                self.last_bearing_deg = cur_plan.bearing_deg
+                return True
+            est = self._realign_fn(cur_frame, following_split)
+            if est is None:
+                blind += 1
+                if step_idx == 0 or blind >= 3:
+                    return False
+                runtime.sleep(0.06)
+                continue
+            error, used_split = est
+            if used_split:
+                following_split = True
+            blind = 0
+            if prev_error is not None and prev_error * error < 0.0 and abs(prev_error) >= 6.0:
+                gain_scale = max(0.50, gain_scale * 0.62)
+            prev_error = error
+            dx = int(max(-360, min(360, round(error * 11.5 * gain_scale))))
+            if abs(dx) < 24:
+                dx = 24 if error >= 0.0 else -24
+            self._cam(runtime.controller, dx, 0)
+            runtime.sleep(0.06)
+        return False
+
+    def _retrace_after_failed_ramp(
+        self,
+        runtime: Runtime,
+        adapter: ForegroundInput,
+        *,
+        max_s: float,
+    ) -> None:
+        """Back up onto the white line after a ramp probe timed out or hit an obstacle."""
+        remaining = max(0.0, float(max_s))
+        while remaining >= 0.08 and not runtime.stopped:
+            pulse = min(0.22, remaining)
+            _hold_keys_pulse(adapter, ("backward",), pulse)
+            remaining -= pulse
+            runtime.sleep(0.06)
+            cap = runtime.capture()
+            if cap is None:
+                break
+            back_plan = self._plan_fn(cap)
+            if (back_plan.found and not back_plan.at_dead_end) or back_plan.rear_px >= 900:
+                break
+
+    def _handle_confirmed_route_end(
+        self,
+        runtime: Runtime,
+        adapter: ForegroundInput,
+        *,
+        align_camera: bool,
+        loop_at_end: bool,
+    ) -> tuple[Literal["turned_around", "route_end", "corner_needs_camera"], float]:
+        self.stop_walk(adapter)
+        if loop_at_end:
+            if not align_camera:
+                return ("corner_needs_camera", 0.0)
+            if self.turnaround_streak >= MAX_TURNAROUND_STREAK:
+                return ("route_end", 0.0)
+            self.turnaround_streak += 1
+            self.dead_end_ticks = 0
+            self.missing_ticks = 0
+            self.last_bearing_deg = 0.0
+            runtime.log("已到达白线终点，平滑旋转 180° 掉头沿白线往返巡逻。", detail=True)
+            smooth_white_line_turnaround(
+                runtime,
+                adapter,
+                plan_fn=self._plan_fn,
+                camera_move_fn=self._cam,
+            )
+            return ("turned_around", 0.0)
+        return ("route_end", 0.0)
 
     @property
     def grid_steps(self) -> int:
@@ -594,9 +803,15 @@ class _ContinuousLinePatrol:
 
     def stop_walk(self, adapter: ForegroundInput) -> None:
         if not self.walking:
+            self.ramp_last_frame = None
+            self.ramp_last_view = None
+            self.ramp_last_at = None
             return
         release_binding(adapter, adapter.bindings.get("forward"))
         self.walking = False
+        self.ramp_last_frame = None
+        self.ramp_last_view = None
+        self.ramp_last_at = None
 
     def sync_sprint(
         self,
@@ -655,6 +870,10 @@ class _ContinuousLinePatrol:
         ensure_walk_mode(runtime, adapter, frame)
 
         plan = self._plan_fn(frame)
+        if self._is_aligned_ramp_entrance(plan):
+            runtime.log("检测到坡道入口白线，允许直行跨坡启动巡逻。", detail=True)
+            self.last_bearing_deg = 0.0
+            return (True, "", frame, light)
         # If starting sideways or at a dead end, smoothly rotate up to 360° to lock onto a forward ribbon.
         if (not plan.found or plan.at_dead_end or abs(plan.bearing_deg) > 40.0) and align_camera:
             scanned = 0
@@ -687,7 +906,7 @@ class _ContinuousLinePatrol:
             self._pivot_lock_ticks = 0
             pitch_to_top_down(runtime, adapter, steps=2, dy_step=160, camera_move_fn=self._cam)
 
-        if not plan.found or plan.at_dead_end:
+        if (not plan.found or plan.at_dead_end) and not self._is_aligned_ramp_entrance(plan):
             runtime.log(
                 "未在角色脚下找到白线。鱼塘自动钓鱼需要在鱼塘岸边铺设「耕种土路」并在路中间印上"
                 "「印花 → 绿茵场」白线（可铺成环湖闭环，也可沿湖岸铺成往返折返线）；"
@@ -714,8 +933,81 @@ class _ContinuousLinePatrol:
         has_fish_candidate: bool,
         enable_sprint: bool,
         tick_s: float = PATROL_TICK_S,
+        allow_ramp_crossing: bool | None = None,
     ) -> tuple[Literal["moved", "pivoted", "turned_around", "route_end", "corner_needs_camera", "line_lost"], float]:
         """Execute one continuous Pure Pursuit step; returns `(status, approx_forward_px)`."""
+        use_ramp = self.allow_ramp_crossing if allow_ramp_crossing is None else bool(allow_ramp_crossing)
+        if use_ramp and (plan.at_dead_end or not plan.found):
+            if self.ramp_gap_since is None and self._can_enter_ramp_gap(plan, allow_ramp_crossing=use_ramp):
+                self.ramp_gap_since = now
+                self.ramp_moved_s = 0.0
+                self.ramp_stall_ticks = 0
+                self.ramp_realigned = False
+                self.ramp_last_frame = frame
+                self.ramp_last_view = _ramp_side_strips_view(frame)
+                self.ramp_last_at = now
+                self.pivot_lock_sign = 0
+                self._pivot_lock_ticks = 0
+                self.dead_end_ticks = 0
+                self.missing_ticks = 0
+                self.straight_ticks = 0
+                self.sync_sprint(runtime, adapter, frame, now, want=False)
+                runtime.log("前方白线在坡道处中断，启用融合爬坡策略锁向直行跨坡。", detail=True)
+                self.start_walk(adapter)
+                adapter.wait(tick_s, restore=False)
+                self.walk_seconds += tick_s
+                self.ramp_moved_s += tick_s
+                return ("moved", 26.0)
+            if self.ramp_gap_since is not None:
+                self.pivot_lock_sign = 0
+                self._pivot_lock_ticks = 0
+                self.dead_end_ticks = 0
+                self.missing_ticks = 0
+                self.straight_ticks = 0
+                self.sync_sprint(runtime, adapter, frame, now, want=False)
+                stalled = self._update_ramp_motion(frame, now)
+                elapsed = now - self.ramp_gap_since
+                gap_limit = (
+                    RAMP_GAP_LIMIT_SLOW_S
+                    if self.ramp_ground_rate_px_s < RAMP_SLOW_GROUND_RATE_PX_S
+                    else RAMP_GAP_LIMIT_NORMAL_S
+                )
+                yaw_drifted = (
+                    plan.rear_yaw_deg is not None and abs(plan.rear_yaw_deg) > RAMP_MAX_DRIFT_YAW_DEG
+                )
+                if not stalled and not yaw_drifted and elapsed <= gap_limit:
+                    self.start_walk(adapter)
+                    adapter.wait(tick_s, restore=False)
+                    self.walk_seconds += tick_s
+                    if self.ramp_stall_ticks == 0:
+                        self.ramp_moved_s += tick_s
+                    return ("moved", 26.0)
+
+                self.stop_walk(adapter)
+                if (yaw_drifted or not stalled) and align_camera and not self.ramp_realigned:
+                    self.ramp_realigned = True
+                    if self._realign_on_ramp(runtime, adapter, frame):
+                        self._reset_ramp_state(clear_exhausted=False)
+                        return ("pivoted", 0.0)
+
+                moved_s = self.ramp_moved_s
+                self._reset_ramp_state(clear_exhausted=False)
+                self.ramp_probe_exhausted = True
+                retrace_cap = RAMP_STALL_RETRACE_MAX_S if stalled else RAMP_RETRACE_MAX_S
+                retrace_s = min(moved_s, retrace_cap)
+                if retrace_s >= 0.12:
+                    self._retrace_after_failed_ramp(runtime, adapter, max_s=retrace_s)
+                if stalled:
+                    runtime.log("爬坡探测前方受阻，判定为白线终点并按终点策略处理。", detail=True)
+                else:
+                    runtime.log("坡道前方超时未重新出现白线，判定为白线终点并回退处理。", detail=True)
+                return self._handle_confirmed_route_end(
+                    runtime,
+                    adapter,
+                    align_camera=align_camera,
+                    loop_at_end=loop_at_end,
+                )
+
         if plan.at_dead_end:
             self.pivot_lock_sign = 0
             self._pivot_lock_ticks = 0
@@ -726,25 +1018,12 @@ class _ContinuousLinePatrol:
                 self.stop_walk(adapter)
                 runtime.sleep(0.06)
                 return ("pivoted", 0.0)
-            self.stop_walk(adapter)
-            if loop_at_end:
-                if not align_camera:
-                    return ("corner_needs_camera", 0.0)
-                if self.turnaround_streak >= MAX_TURNAROUND_STREAK:
-                    return ("route_end", 0.0)
-                self.turnaround_streak += 1
-                self.dead_end_ticks = 0
-                self.missing_ticks = 0
-                self.last_bearing_deg = 0.0
-                runtime.log("已到达白线终点，平滑旋转 180° 掉头沿白线往返巡逻。", detail=True)
-                smooth_white_line_turnaround(
-                    runtime,
-                    adapter,
-                    plan_fn=self._plan_fn,
-                    camera_move_fn=self._cam,
-                )
-                return ("turned_around", 0.0)
-            return ("route_end", 0.0)
+            return self._handle_confirmed_route_end(
+                runtime,
+                adapter,
+                align_camera=align_camera,
+                loop_at_end=loop_at_end,
+            )
 
         self.dead_end_ticks = 0
         if not plan.found:
@@ -753,6 +1032,12 @@ class _ContinuousLinePatrol:
             self.missing_ticks += 1
             self.straight_ticks = 0
             self.sync_sprint(runtime, adapter, frame, now, want=False)
+            if use_ramp and align_camera and self.missing_ticks == 2 and not self.ramp_realigned:
+                self.stop_walk(adapter)
+                self.ramp_realigned = True
+                if self._realign_on_ramp(runtime, adapter, frame):
+                    self.missing_ticks = 0
+                    return ("pivoted", 0.0)
             if self.missing_ticks <= 6:
                 self.start_walk(adapter)
                 adapter.wait(tick_s, restore=False)
@@ -770,6 +1055,29 @@ class _ContinuousLinePatrol:
             return ("pivoted", 0.0)
 
         self.missing_ticks = 0
+        if use_ramp:
+            if plan.ramp_landing_ahead or plan.ramp_short_landing:
+                self.ramp_landing_active = True
+                self.ramp_gap_since = None
+                if self._update_ramp_motion(frame, now):
+                    moved_s = self.ramp_moved_s
+                    self.stop_walk(adapter)
+                    self._reset_ramp_state(clear_exhausted=False)
+                    self.ramp_probe_exhausted = True
+                    retrace_s = min(moved_s, RAMP_STALL_RETRACE_MAX_S)
+                    if retrace_s >= 0.12:
+                        self._retrace_after_failed_ramp(runtime, adapter, max_s=retrace_s)
+                    runtime.log("跨坡前往前方落点途中受阻，判定为白线终点并按终点策略处理。", detail=True)
+                    return self._handle_confirmed_route_end(
+                        runtime,
+                        adapter,
+                        align_camera=align_camera,
+                        loop_at_end=loop_at_end,
+                    )
+            else:
+                if self.ramp_gap_since is not None or self.ramp_landing_active:
+                    runtime.log("已越过无白线坡道，重新接上前方白线，继续巡逻。", detail=True)
+                self._reset_ramp_state(clear_exhausted=(plan.reach_px >= 120.0))
         if plan.reach_px >= 120.0:
             self.turnaround_streak = 0
 
@@ -826,6 +1134,8 @@ class _ContinuousLinePatrol:
             self._cam(runtime.controller, yaw_dx, 0)
         adapter.wait(tick_s, restore=False)
         self.walk_seconds += tick_s
+        if self.ramp_landing_active and self.ramp_stall_ticks == 0:
+            self.ramp_moved_s += tick_s
         approx_px = 52.0 if self.currently_sprinting else 30.0
         return ("moved", approx_px)
 
@@ -1592,7 +1902,20 @@ def run_inland_lake_fishing(
         sr = _segment_frame(img) if seg_res is None else seg_res
         wl_m = sr.white_line_mask if (sr is not None and sr.white_line_px >= 600) else None
         pref = patrol_ref[0].pivot_lock_sign if patrol_ref else 0
-        return plan_white_line_contour_2d(img, seg_white_line_mask=wl_m, preferred_side_sign=pref)
+        in_ramp = bool(patrol_ref and patrol_ref[0].in_ramp_crossing)
+        allow_ramp_now = allow_ramp_crossing and not (bool(patrol_ref) and patrol_ref[0].ramp_probe_exhausted)
+        return plan_white_line_contour_2d(
+            img,
+            seg_white_line_mask=wl_m,
+            preferred_side_sign=pref,
+            allow_ramp_crossing=allow_ramp_now,
+            in_ramp_gap=in_ramp,
+        )
+
+    def _realign_frame(img: Frame, following_split: bool) -> tuple[float, bool] | None:
+        sr = _segment_frame(img)
+        wl_m = sr.white_line_mask if (sr is not None and sr.white_line_px >= 600) else None
+        return estimate_ramp_realign_deg(img, seg_white_line_mask=wl_m, following_split=following_split)
 
     detect_fish: FishDetectorFn
     if fish_detector_fn is not None:
@@ -1632,6 +1955,7 @@ def run_inland_lake_fishing(
             runtime.log(f"焕彩截图目录无效，本次不保存截图：{exc}")
     align_camera = bool(params.get("align_camera", True))
     enable_sprint = bool(params.get("enable_sprint", True))
+    allow_ramp_crossing = bool(params.get("allow_ramp_crossing", False))
     approach_shore = bool(params.get("approach_shore", True))
     target_quality = normalize_fish_target_quality(params.get("target_quality", "all"))
     cast_strategy = resolve_coastal_cast_strategy(params.get("cast_strategy"))
@@ -1653,6 +1977,8 @@ def run_inland_lake_fishing(
         camera_move_fn=lambda *a, **kw: relative_camera(*a, **kw),
         sunrise_h=sunrise_h,
         sunset_h=sunset_h,
+        allow_ramp_crossing=allow_ramp_crossing,
+        realign_fn=_realign_frame,
     )
     patrol_ref.append(patrol)
     counters = _SessionCounters()
@@ -1667,6 +1993,7 @@ def run_inland_lake_fishing(
                 "target_quality": target_quality,
                 "cast_strategy": cast_strategy.key,
                 "route_end_mode": route_end_mode,
+                "allow_ramp_crossing": allow_ramp_crossing,
                 "patrol_profile": "line_contour_2d",
             },
             clock=active_clock(),
@@ -1740,6 +2067,7 @@ def run_inland_lake_fishing(
             "gold_only": "仅钓金边",
         }.get(target_quality, target_quality)
         sprint_zh = "直道自动奔跑" if enable_sprint else "全程步行"
+        ramp_zh = "，允许爬坡（融合策略）" if allow_ramp_crossing else ""
         seg_zh = f"AI 语义分割({inland_seg.backend})" if inland_seg is not None else "纯白线视觉"
         if footprints_vision is not None and footprints_vision.ready:
             fp_zh = (
@@ -1751,7 +2079,7 @@ def run_inland_lake_fishing(
             fp_zh = ""
         runtime.log(
             f"鱼塘自动钓鱼已启动（{stop_policy.startup_target_note()}，抛竿策略：{cast_strategy.label_zh}，"
-            f"{quality_zh}，{end_mode_zh}，{sprint_zh}{fp_zh}；"
+            f"{quality_zh}，{end_mode_zh}，{sprint_zh}{ramp_zh}{fp_zh}；"
             f"2D 连续沿线追踪 + {seg_zh}，{light_zh(light, sunrise_h, sunset_h)}）。"
         )
 
@@ -1832,7 +2160,7 @@ def run_inland_lake_fishing(
 
             seg_res = _segment_frame(frame)
             water_mask = seg_res.water_mask if (seg_res is not None and seg_res.water_px >= 2000) else None
-            can_scan_fish = now_t >= skip_fish_until
+            can_scan_fish = now_t >= skip_fish_until and not patrol.in_ramp_crossing
             castable = (
                 filter_castable_inland_fishes(
                     _detect_fish_with_water(frame, water_mask=water_mask),
@@ -1924,17 +2252,31 @@ def run_inland_lake_fishing(
 
             plan = _plan_frame(frame, seg_res=seg_res)
             if debug_hud.is_active():
-                debug_hud.update_fishing(
-                    mode="inland_lake",
-                    phase="patrolling",
-                    phase_label="鱼塘 2D 沿线巡逻",
-                    detail=(
-                        f"bearing={plan.bearing_deg:+.1f}° preview={plan.preview_bearing_deg:+.1f}° "
-                        f"reach={int(plan.reach_px)}px {'RUN' if patrol.currently_sprinting else 'WALK'}"
-                    ),
-                    cast_no=counters.casts,
-                    catches=counters.catches,
-                )
+                if patrol.in_ramp_crossing:
+                    gap_elapsed = (now_t - patrol.ramp_gap_since) if patrol.ramp_gap_since is not None else 0.0
+                    debug_hud.update_fishing(
+                        mode="inland_lake",
+                        phase="ramp_crossing",
+                        phase_label="鱼塘爬坡跨断线",
+                        detail=(
+                            f"gap={gap_elapsed:.2f}s rate={int(patrol.ramp_ground_rate_px_s)}px/s "
+                            f"stall={patrol.ramp_stall_ticks} landing={int(plan.ramp_landing_ahead)}"
+                        ),
+                        cast_no=counters.casts,
+                        catches=counters.catches,
+                    )
+                else:
+                    debug_hud.update_fishing(
+                        mode="inland_lake",
+                        phase="patrolling",
+                        phase_label="鱼塘 2D 沿线巡逻",
+                        detail=(
+                            f"bearing={plan.bearing_deg:+.1f}° preview={plan.preview_bearing_deg:+.1f}° "
+                            f"reach={int(plan.reach_px)}px {'RUN' if patrol.currently_sprinting else 'WALK'}"
+                        ),
+                        cast_no=counters.casts,
+                        catches=counters.catches,
+                    )
 
             step_status, fwd_px = patrol.step(
                 runtime,
@@ -1946,6 +2288,7 @@ def run_inland_lake_fishing(
                 loop_at_end=(route_end_mode == "turnaround"),
                 has_fish_candidate=approaching_fish or bool(castable),
                 enable_sprint=enable_sprint,
+                allow_ramp_crossing=allow_ramp_crossing,
             )
             if step_status == "moved":
                 skip_zones = shift_skip_zones(skip_zones, shift_dy=fwd_px, now=task_time.monotonic())
@@ -2047,6 +2390,7 @@ def run_inland_lake_fishing(
             cast_strategy=cast_strategy.key,
             route_end_mode=route_end_mode,
             enable_sprint=enable_sprint,
+            allow_ramp_crossing=allow_ramp_crossing,
             seg_backend=seg_backend,
             stop_reason=t_stop_reason,
         )

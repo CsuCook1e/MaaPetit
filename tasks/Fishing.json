@@ -977,6 +977,36 @@
         }
       ]
     },
+    "InlandLakeFishing_RampMode": {
+      "type": "select",
+      "label": "$option.InlandLakeFishing_RampMode.label",
+      "description": "$option.InlandLakeFishing_RampMode.description",
+      "default_case": "standard",
+      "cases": [
+        {
+          "name": "standard",
+          "label": "$option.InlandLakeFishing_RampMode.case.standard",
+          "pipeline_override": {
+            "MaaPetit_InlandLakeFishing": {
+              "custom_action_param": {
+                "allow_ramp_crossing": false
+              }
+            }
+          }
+        },
+        {
+          "name": "allow_ramp",
+          "label": "$option.InlandLakeFishing_RampMode.case.allow_ramp",
+          "pipeline_override": {
+            "MaaPetit_InlandLakeFishing": {
+              "custom_action_param": {
+                "allow_ramp_crossing": true
+              }
+            }
+          }
+        }
+      ]
+    },
     "InlandLakeFishing_EnableSprint": {
       "type": "switch",
       "label": "$option.InlandLakeFishing_EnableSprint.label",
@@ -1554,6 +1584,7 @@
         "InlandLakeFishing_TargetQuality",
         "InlandLakeFishing_CastStrategy",
         "InlandLakeFishing_RouteEndMode",
+        "InlandLakeFishing_RampMode",
         "InlandLakeFishing_EnableSprint",
         "InlandLakeFishing_SunHours",
         "InlandLakeFishing_AutoEat",
