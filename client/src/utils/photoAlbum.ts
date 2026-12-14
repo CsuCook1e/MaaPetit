@@ -1,8 +1,8 @@
 /**
  * Pure utilities for read-only decoding & organizing of Petit Planet's local album (`PhData/<UID>`).
  *
- * Strictly read-only design: this module only decodes encrypted `.cache` / `.up` / `.tn` photo bytes
- * and derives readable export names; it never writes back into game directories.
+ * Strictly read-only design: this module only decodes encrypted `.cache` / `.up` / `.tn` photo bytes,
+ * validates export path boundaries, and derives readable export names; it never writes into game dirs.
  */
 
 export type PhotoExportQuality = 'original' | 'compressed';
@@ -13,7 +13,7 @@ export interface DecodedImageFormat {
 }
 
 export interface DecodedPhotoResult extends DecodedImageFormat {
-  bytes: Uint8Array;
+  bytes: Uint8Array<ArrayBuffer>;
   wasEncrypted: boolean;
 }
 
@@ -33,9 +33,23 @@ export interface PhotoAlbumEntry {
 export interface PhDataCandidate {
   phDataDir: string;
   fixedUid?: string;
+  /** True when this candidate is the raw fallback directory itself (not under a named PhData path). */
+  isDirectFallback?: boolean;
+}
+
+export interface ResolvePhDataOptions {
+  /** Include the input path itself as a last-resort fallback candidate (for renamed PhData copies). */
+  includeDirectFallback?: boolean;
+}
+
+export interface ForbiddenExportGuardPaths {
+  phDataDir?: string | null;
+  uidDir?: string | null;
+  sourceDir?: string | null;
 }
 
 const PNG_MAGIC = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const ALBUM_EXT_RE = /\.(?:cache|up|tn)$/i;
 
 /**
  * Derive the 4-byte little-endian cyclic XOR key from a numeric player UID.
@@ -56,13 +70,13 @@ export function makePhotoXorKey(uid: string | number): Uint8Array {
 }
 
 /**
- * Apply 4-byte cyclic XOR to a byte buffer and return a new Uint8Array.
+ * Apply 4-byte cyclic XOR to a byte buffer and return a fresh ArrayBuffer-backed Uint8Array.
  */
-export function xorPhotoBytes(raw: Uint8Array, key: Uint8Array): Uint8Array {
+export function xorPhotoBytes(raw: Uint8Array, key: Uint8Array): Uint8Array<ArrayBuffer> {
   if (key.length !== 4) {
     throw new Error(`Expected 4-byte XOR key, got ${key.length}`);
   }
-  const out = new Uint8Array(raw.length);
+  const out = new Uint8Array(new ArrayBuffer(raw.length));
   const k0 = key[0];
   const k1 = key[1];
   const k2 = key[2];
@@ -117,9 +131,19 @@ export function detectImageFormat(bytes: Uint8Array): DecodedImageFormat | null 
   return null;
 }
 
+/** Return an ArrayBuffer-backed Uint8Array without copying when already ArrayBuffer-backed. */
+function ensureArrayBufferView(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return bytes as Uint8Array<ArrayBuffer>;
+  }
+  const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  copy.set(bytes);
+  return copy;
+}
+
 /**
  * Decode a local album file (`.cache` / `.up` / `.tn`) using UID 4-byte LE XOR,
- * falling back to passthrough if the file is already a plaintext image.
+ * falling back to zero-copy passthrough if the file is already a plaintext image.
  * Returns null if neither plaintext nor XOR-decrypted bytes start with a known image header.
  */
 export function decodePhotoBytes(raw: Uint8Array, uid: string | number): DecodedPhotoResult | null {
@@ -127,7 +151,7 @@ export function decodePhotoBytes(raw: Uint8Array, uid: string | number): Decoded
 
   const plainFmt = detectImageFormat(raw);
   if (plainFmt) {
-    return { bytes: raw, ...plainFmt, wasEncrypted: false };
+    return { bytes: ensureArrayBufferView(raw), ...plainFmt, wasEncrypted: false };
   }
 
   const key = makePhotoXorKey(uid);
@@ -140,6 +164,12 @@ export function decodePhotoBytes(raw: Uint8Array, uid: string | number): Decoded
     ...decFmt,
     wasEncrypted: true,
   };
+}
+
+/** Check whether a filename is one of the local album file types (`.cache` / `.up` / `.tn`). */
+export function isAlbumPhotoFileName(name: string): boolean {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 && ALBUM_EXT_RE.test(name.slice(dot));
 }
 
 /**
@@ -270,6 +300,30 @@ export function maskUid(uid: string): string {
   return `${text.slice(0, 3)}***${text.slice(-3)}`;
 }
 
+/**
+ * Mask numeric UID path segments (e.g. `...\PhData\100123456` -> `...\PhData\100***456`)
+ * so path labels/tooltips never leak raw UIDs when UID masking is enabled.
+ */
+export function maskUidInPath(inputPath: string, knownUids: readonly string[] = []): string {
+  if (!inputPath) return '';
+  const knownSet = new Set(knownUids.map((u) => u.trim()).filter((u) => /^\d+$/.test(u)));
+  const tokens = inputPath.split(/([\\/]+)/);
+  let prevDir = '';
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token || /^[\\/]+$/.test(token)) continue;
+    const isAfterPhData = prevDir.toLowerCase() === 'phdata' && /^\d{5,}$/.test(token);
+    const isKnownUid = knownSet.has(token);
+    if (isAfterPhData || isKnownUid) {
+      tokens[i] = maskUid(token);
+    }
+    prevDir = token;
+  }
+
+  return tokens.join('');
+}
+
 /** Format byte sizes cleanly (`23.3 KB`, `4.6 MB`). */
 export function formatByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -284,6 +338,107 @@ export function cleanDirPath(input: string): string {
   return input.trim().replace(/^["']+|["']+$/g, '').replace(/[\\/]+$/, '');
 }
 
+/**
+ * Normalize a filesystem path into a canonical comparable key (resolving `.` and `..`,
+ * unifying separators, and normalizing case for Windows drive/UNC paths).
+ */
+export function normalizePathForCompare(input: string): string {
+  const cleaned = cleanDirPath(input).replace(/\\/g, '/');
+  if (!cleaned) return '';
+
+  const isUnc = cleaned.startsWith('//');
+  const driveMatch = cleaned.match(/^([a-zA-Z]:)(?:\/(.*))?$/);
+  const isPosixAbs = !isUnc && !driveMatch && cleaned.startsWith('/');
+  const prefix = isUnc ? '//' : driveMatch ? `${driveMatch[1].toLowerCase()}/` : isPosixAbs ? '/' : '';
+  const body = isUnc ? cleaned.slice(2) : driveMatch ? (driveMatch[2] ?? '') : isPosixAbs ? cleaned.slice(1) : cleaned;
+
+  const stack: string[] = [];
+  for (const seg of body.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop();
+      } else if (!prefix) {
+        stack.push('..');
+      }
+      continue;
+    }
+    stack.push(seg);
+  }
+
+  const caseInsensitive = Boolean(driveMatch) || isUnc || input.includes('\\');
+  const joined = stack.join('/');
+  const full = prefix ? (joined ? `${prefix}${joined}` : prefix.replace(/\/$/, '')) : joined;
+  return caseInsensitive ? full.toLowerCase() : full;
+}
+
+/** Return true if `candidate` equals `ancestor` or lies strictly inside `ancestor`. */
+export function isSameOrSubPath(candidate: string, ancestor: string): boolean {
+  const cand = normalizePathForCompare(candidate);
+  const anc = normalizePathForCompare(ancestor);
+  if (!cand || !anc) return false;
+  if (cand === anc) return true;
+  const ancWithSlash = anc.endsWith('/') ? anc : `${anc}/`;
+  return cand.startsWith(ancWithSlash);
+}
+
+/**
+ * Derive the game root directory (`PetitPlanet Game`) or `PetitPlanet_Data` from a resolved `PhData` path
+ * so export guards protect the entire game installation tree, not only `PhData` itself.
+ */
+export function deriveProtectedGameRoots(guards: ForbiddenExportGuardPaths): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const add = (dir: string | null | undefined) => {
+    const clean = cleanDirPath(dir || '');
+    if (!clean) return;
+    const key = normalizePathForCompare(clean);
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      roots.push(clean);
+    }
+  };
+
+  if (guards.phDataDir) {
+    add(guards.phDataDir);
+    const normalized = cleanDirPath(guards.phDataDir).replace(/\\/g, '/');
+    const gameRootMatch = normalized.match(/^(.+?)\/petitplanet_data\/persistent\/phdata$/i);
+    if (gameRootMatch?.[1]) {
+      add(gameRootMatch[1]);
+    } else {
+      const dataMatch = normalized.match(/^(.+?)\/persistent\/phdata$/i);
+      if (dataMatch?.[1]) {
+        add(dataMatch[1]);
+      }
+    }
+  }
+  if (guards.uidDir) {
+    add(guards.uidDir);
+  }
+  if (guards.sourceDir) {
+    // Only guard sourceDir itself when it is at or below the game directory (not a broad drive root).
+    const parts = cleanDirPath(guards.sourceDir).split(/[\\/]+/).filter(Boolean);
+    if (parts.length >= 2) {
+      add(guards.sourceDir);
+    }
+  }
+  return roots;
+}
+
+/**
+ * Enforce read-only safety invariant: reject exporting into the game directory,
+ * `PetitPlanet_Data`, `Persistent`, `PhData`, `PhData/<UID>`, or any subfolder thereof.
+ */
+export function isForbiddenExportTarget(
+  targetDir: string,
+  guards: ForbiddenExportGuardPaths,
+): boolean {
+  const cleanTarget = cleanDirPath(targetDir);
+  if (!cleanTarget) return false;
+  const protectedRoots = deriveProtectedGameRoots(guards);
+  return protectedRoots.some((root) => isSameOrSubPath(cleanTarget, root));
+}
+
 function joinSlashes(base: string, ...parts: string[]): string {
   const head = base.replace(/[\\/]+$/, '');
   const tail = parts.map((p) => p.replace(/^[\\/]+|[\\/]+$/g, '')).filter(Boolean);
@@ -295,10 +450,14 @@ function joinSlashes(base: string, ...parts: string[]): string {
  * Given any user-selected path (launcher dir, `PetitPlanet Game`, `PetitPlanet_Data`,
  * `Persistent`, `PhData`, or `PhData/<UID>`), return ordered candidate `PhData` locations.
  */
-export function resolvePhDataCandidates(selectedDir: string): PhDataCandidate[] {
+export function resolvePhDataCandidates(
+  selectedDir: string,
+  options: ResolvePhDataOptions = {},
+): PhDataCandidate[] {
   const clean = cleanDirPath(selectedDir);
   if (!clean) return [];
 
+  const includeDirectFallback = options.includeDirectFallback !== false;
   const parts = clean.split(/[\\/]+/).filter(Boolean);
   const last = parts[parts.length - 1] ?? '';
   const prev = parts[parts.length - 2] ?? '';
@@ -307,11 +466,14 @@ export function resolvePhDataCandidates(selectedDir: string): PhDataCandidate[] 
 
   const candidates: PhDataCandidate[] = [];
   const seen = new Set<string>();
-  const add = (phDataDir: string, fixedUid?: string) => {
+  const add = (phDataDir: string, fixedUid?: string, isDirectFallback?: boolean) => {
     const key = `${phDataDir.toLowerCase()}::${fixedUid ?? ''}`;
     if (!seen.has(key)) {
       seen.add(key);
-      candidates.push(fixedUid ? { phDataDir, fixedUid } : { phDataDir });
+      const item: PhDataCandidate = { phDataDir };
+      if (fixedUid) item.fixedUid = fixedUid;
+      if (isDirectFallback) item.isDirectFallback = true;
+      candidates.push(item);
     }
   };
 
@@ -331,8 +493,10 @@ export function resolvePhDataCandidates(selectedDir: string): PhDataCandidate[] 
     // Launcher root (`miHoYo Launcher` / `HoYoPlay`)
     add(joinSlashes(clean, 'games', 'PetitPlanet Game', 'PetitPlanet_Data', 'Persistent', 'PhData'));
     add(joinSlashes(clean, 'PetitPlanet Game', 'PetitPlanet_Data', 'Persistent', 'PhData'));
-    // Also tolerate selecting PhData directly with custom folder name
-    add(clean);
+    // Optional fallback for a custom-renamed copy of PhData (requires UID subdir + album files check)
+    if (includeDirectFallback) {
+      add(clean, undefined, true);
+    }
   }
 
   return candidates;

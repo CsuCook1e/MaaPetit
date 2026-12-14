@@ -2701,6 +2701,8 @@ export default {
       '未在所选路径下找到 PetitPlanet_Data/Persistent/PhData 目录，请选择 PetitPlanet Game 或 PhData 文件夹。',
     errorDirEmpty: '请先选择有效的游戏目录。',
     errorScanFailed: '扫描本地相册失败：{{error}}',
+    errorExportInsideGameDir:
+      '禁止导出到游戏安装目录或 PhData 缓存目录内，请选择其他独立的输出文件夹。',
     desktopOnlyTitle: '仅桌面客户端可用',
     desktopOnlyDesc: '本地相册导出需要直接读取本机游戏目录，请在 Windows 桌面端 MaaPetit 中使用。',
   },

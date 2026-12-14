@@ -2686,6 +2686,8 @@ export default {
       '未在所選路徑下找到 PetitPlanet_Data/Persistent/PhData 目錄，請選擇 PetitPlanet Game 或 PhData 資料夾。',
     errorDirEmpty: '請先選擇有效的遊戲目錄。',
     errorScanFailed: '掃描本機相簿失敗：{{error}}',
+    errorExportInsideGameDir:
+      '禁止匯出至遊戲安裝目錄或 PhData 快取目錄內，請選擇其他獨立的輸出資料夾。',
     desktopOnlyTitle: '僅桌面用戶端可用',
     desktopOnlyDesc: '本機相簿匯出需要直接讀取本機遊戲目錄，請在 Windows 桌面端 MaaPetit 中使用。',
   },

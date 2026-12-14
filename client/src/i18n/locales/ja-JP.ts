@@ -2730,6 +2730,8 @@ export default {
       '選択したパス配下に PetitPlanet_Data/Persistent/PhData が見つかりません。PetitPlanet Game または PhData フォルダを選択してください。',
     errorDirEmpty: '有効なゲームフォルダを選択してください。',
     errorScanFailed: 'ローカルアルバムのスキャンに失敗しました：{{error}}',
+    errorExportInsideGameDir:
+      'ゲームインストール先や PhData キャッシュフォルダ内への書き出しは禁止されています。別の出力先フォルダを選択してください。',
     desktopOnlyTitle: 'デスクトップ版限定機能',
     desktopOnlyDesc:
       'ローカルアルバムの書き出しにはローカルのゲームフォルダへのアクセスが必要です。デスクトップ版 MaaPetit でご利用ください。',

@@ -2772,6 +2772,8 @@ export default {
       'Could not find PetitPlanet_Data/Persistent/PhData under the selected path. Please pick PetitPlanet Game or PhData.',
     errorDirEmpty: 'Please select a valid game folder first.',
     errorScanFailed: 'Failed to scan local album: {{error}}',
+    errorExportInsideGameDir:
+      'Exporting into the game install folder or PhData cache folder is blocked. Please choose a separate output folder.',
     desktopOnlyTitle: 'Desktop App Only',
     desktopOnlyDesc:
       'Local album export requires direct access to your local game folder. Please open it in the MaaPetit desktop app.',

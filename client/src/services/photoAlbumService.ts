@@ -3,7 +3,8 @@
  * and atomic batch export of Petit Planet's local album (`PhData/<UID>`).
  *
  * Security & safety invariant:
- * - Game directory (`PhData`) is NEVER written to, renamed, or deleted.
+ * - Game directory (`PetitPlanet Game` / `PhData`) is NEVER written to, renamed, or deleted.
+ * - `exportLocalPhotos` enforces a code-level guard rejecting any target inside the game directory.
  * - Export only writes to the user-selected destination directory via `.tmp` + atomic rename.
  */
 
@@ -13,9 +14,12 @@ import {
   cleanDirPath,
   decodePhotoBytes,
   groupPhDataEntries,
+  isAlbumPhotoFileName,
+  isForbiddenExportTarget,
   parseLauncherGameInstallDir,
   pickExportSourceFile,
   resolvePhDataCandidates,
+  type PhDataCandidate,
   type PhotoAlbumEntry,
   type PhotoExportQuality,
 } from '@/utils/photoAlbum';
@@ -46,6 +50,8 @@ export interface PhotoAlbumScanResult {
 export interface PhotoAlbumExportOptions {
   uid: string;
   uidDir: string;
+  phDataDir: string;
+  sourceDir?: string;
   entries: readonly PhotoAlbumEntry[];
   outputDir: string;
   quality: PhotoExportQuality;
@@ -76,11 +82,76 @@ export interface DecodedPreviewBlob {
   byteLength: number;
 }
 
+export interface PhDataProbeFs {
+  exists: (path: string) => Promise<boolean>;
+  readDir: (path: string) => Promise<Array<{ name: string; isDirectory: boolean; isFile: boolean }>>;
+}
+
 function joinNative(base: string, ...parts: string[]): string {
   const head = base.replace(/[\\/]+$/, '');
   const sep = head.includes('\\') && !head.includes('/') ? '\\' : '/';
   const cleaned = parts.map((p) => p.replace(/^[\\/]+|[\\/]+$/g, '')).filter(Boolean);
   return [head, ...cleaned].filter(Boolean).join(sep);
+}
+
+/**
+ * Shared PhData directory validator used by BOTH `autoDetectGameDir` and `scanLocalPhotoAlbum`.
+ *
+ * Prevents false positives on arbitrary existing folders:
+ * - Named `PhData` paths (`.../PhData`) are accepted when readable (even if empty before first photo),
+ *   preferring candidates that already contain numeric `<UID>` subdirectories.
+ * - Direct fallback paths (renamed folders) are accepted ONLY when they contain a numeric `<UID>`
+ *   subdirectory that actually holds `.cache`/`.up`/`.tn` album files.
+ */
+export async function findValidPhDataCandidate(
+  inputDir: string,
+  fsOps: PhDataProbeFs,
+  options: { includeDirectFallback?: boolean } = {},
+): Promise<PhDataCandidate | null> {
+  const candidates = resolvePhDataCandidates(inputDir, {
+    includeDirectFallback: options.includeDirectFallback,
+  });
+
+  let emptyNamedPhData: PhDataCandidate | null = null;
+
+  for (const cand of candidates) {
+    if (!(await fsOps.exists(cand.phDataDir).catch(() => false))) {
+      continue;
+    }
+
+    if (cand.fixedUid) {
+      const uidDir = joinNative(cand.phDataDir, cand.fixedUid);
+      const uidEntries = await fsOps.readDir(uidDir).catch(() => null);
+      if (uidEntries !== null) {
+        return cand;
+      }
+      continue;
+    }
+
+    const children = await fsOps.readDir(cand.phDataDir).catch(() => null);
+    if (children === null) continue;
+
+    const uidDirs = children.filter((c) => c.isDirectory && /^\d+$/.test(c.name));
+    if (cand.isDirectFallback) {
+      // Never accept an arbitrary existing folder unless a numeric child actually contains album files.
+      for (const uidItem of uidDirs) {
+        const subFiles = await fsOps.readDir(joinNative(cand.phDataDir, uidItem.name)).catch(() => []);
+        if (subFiles.some((f) => f.isFile && isAlbumPhotoFileName(f.name))) {
+          return cand;
+        }
+      }
+      continue;
+    }
+
+    if (uidDirs.length > 0) {
+      return cand;
+    }
+    if (!emptyNamedPhData && /[\\/]phdata$/i.test(cand.phDataDir)) {
+      emptyNamedPhData = cand;
+    }
+  }
+
+  return emptyNamedPhData;
 }
 
 export function loadSavedPhotoAlbumPrefs(): {
@@ -148,10 +219,12 @@ export async function getDefaultExportDir(): Promise<string> {
 
 /**
  * Best-effort read-only auto-detection of `PetitPlanet Game` directory on Windows.
+ * Uses the exact same PhData validity check as `scanLocalPhotoAlbum` (without loose direct fallback),
+ * so an invalid previously-selected or launcher-only folder never short-circuits detection.
  */
 export async function autoDetectGameDir(hintPaths: readonly string[] = []): Promise<string | null> {
   if (!isTauri()) return null;
-  const { exists, readTextFile } = await import('@tauri-apps/plugin-fs');
+  const { exists, readDir, readTextFile } = await import('@tauri-apps/plugin-fs');
 
   const probes: string[] = [];
   const pushProbe = (dir: string | null | undefined) => {
@@ -161,7 +234,7 @@ export async function autoDetectGameDir(hintPaths: readonly string[] = []): Prom
     }
   };
 
-  // 1. User-provided hints (saved dir, StartGame launcher/exe path)
+  // 1. User-provided hints (saved dir, StartGame launcher/exe path, connectedProgramPath)
   for (const hint of hintPaths) {
     const clean = cleanDirPath(hint);
     if (!clean) continue;
@@ -204,12 +277,11 @@ export async function autoDetectGameDir(hintPaths: readonly string[] = []): Prom
     pushProbe(`${drive}\\PetitPlanet Game`);
   }
 
+  const fsOps: PhDataProbeFs = { exists, readDir };
   for (const probe of probes) {
-    const candidates = resolvePhDataCandidates(probe);
-    for (const cand of candidates) {
-      if (await exists(cand.phDataDir).catch(() => false)) {
-        return probe;
-      }
+    const valid = await findValidPhDataCandidate(probe, fsOps, { includeDirectFallback: false });
+    if (valid) {
+      return probe;
     }
   }
 
@@ -251,27 +323,7 @@ export async function scanLocalPhotoAlbum(
   }
 
   const { exists, readDir } = await import('@tauri-apps/plugin-fs');
-  const candidates = resolvePhDataCandidates(clean);
-
-  let matched: { phDataDir: string; fixedUid?: string } | null = null;
-  for (const cand of candidates) {
-    if (await exists(cand.phDataDir).catch(() => false)) {
-      // Confirm directory is readable and contains numeric UID subdirectories (or matches fixedUid).
-      if (cand.fixedUid) {
-        matched = cand;
-        break;
-      }
-      const children = await readDir(cand.phDataDir).catch(() => null);
-      if (children && children.some((c) => c.isDirectory && /^\d+$/.test(c.name))) {
-        matched = cand;
-        break;
-      }
-      if (!matched && children !== null && /[\\/]phdata$/i.test(cand.phDataDir)) {
-        matched = cand;
-      }
-    }
-  }
-
+  const matched = await findValidPhDataCandidate(clean, { exists, readDir }, { includeDirectFallback: true });
   if (!matched) {
     throw new Error('PHOTO_ALBUM_PHDATA_NOT_FOUND');
   }
@@ -317,8 +369,10 @@ export async function scanLocalPhotoAlbum(
     });
   }
 
-  // Put accounts with the most photos (or latest photo) first.
-  accounts.sort((a, b) => (b.latestTimestampMs ?? 0) - (a.latestTimestampMs ?? 0) || b.photoCount - a.photoCount);
+  // Put accounts with the latest photo (or most photos) first.
+  accounts.sort(
+    (a, b) => (b.latestTimestampMs ?? 0) - (a.latestTimestampMs ?? 0) || b.photoCount - a.photoCount,
+  );
 
   return {
     phDataDir: matched.phDataDir,
@@ -328,7 +382,8 @@ export async function scanLocalPhotoAlbum(
 }
 
 /**
- * Read and decrypt a single photo file in memory into an Object URL (caller must revoke when done).
+ * Read and decrypt a single photo file in memory into an Object URL (zero extra buffer copy;
+ * caller must revoke when done).
  */
 export async function loadPhotoPreviewUrl(
   uidDir: string,
@@ -342,7 +397,7 @@ export async function loadPhotoPreviewUrl(
   const decoded = decodePhotoBytes(raw, uid);
   if (!decoded) return null;
 
-  const blob = new Blob([new Uint8Array(decoded.bytes)], { type: decoded.mime });
+  const blob = new Blob([decoded.bytes], { type: decoded.mime });
   const url = URL.createObjectURL(blob);
   return {
     url,
@@ -353,7 +408,7 @@ export async function loadPhotoPreviewUrl(
 
 /**
  * Batch export selected local album photos into `outputDir` using atomic `.tmp` + rename writes.
- * Never writes or alters anything inside `uidDir`.
+ * Never writes or alters anything inside the game directory or `PhData`.
  */
 export async function exportLocalPhotos(
   options: PhotoAlbumExportOptions,
@@ -361,9 +416,6 @@ export async function exportLocalPhotos(
   if (!isTauri()) {
     throw new Error('PHOTO_ALBUM_DESKTOP_ONLY');
   }
-  const { mkdir, readDir, readFile, remove, rename, writeFile } = await import(
-    '@tauri-apps/plugin-fs'
-  );
 
   const baseOut = cleanDirPath(options.outputDir);
   if (!baseOut) {
@@ -371,6 +423,21 @@ export async function exportLocalPhotos(
   }
 
   const targetDir = options.createUidSubfolder ? joinNative(baseOut, options.uid) : baseOut;
+  const guardPaths = {
+    phDataDir: options.phDataDir,
+    uidDir: options.uidDir,
+    sourceDir: options.sourceDir,
+  };
+  if (
+    isForbiddenExportTarget(baseOut, guardPaths) ||
+    isForbiddenExportTarget(targetDir, guardPaths)
+  ) {
+    throw new Error('PHOTO_ALBUM_EXPORT_INSIDE_GAME_DIR');
+  }
+
+  const { mkdir, readDir, readFile, remove, rename, writeFile } = await import(
+    '@tauri-apps/plugin-fs'
+  );
   await mkdir(targetDir, { recursive: true });
 
   const existingNames = new Set<string>();
@@ -407,8 +474,6 @@ export async function exportLocalPhotos(
     }
 
     try {
-      // Fast incremental skip check before reading large `.cache` files when possible:
-      // check common extensions (.png / .jpg / .webp) matching the expected source file.
       if (options.incremental) {
         const expectedExt = sourceFile.toLowerCase().endsWith('.cache') ? '.png' : '.jpg';
         const predictedName = buildExportFileName(entry, expectedExt);

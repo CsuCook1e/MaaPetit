@@ -2718,6 +2718,8 @@ export default {
       '선택한 경로에서 PetitPlanet_Data/Persistent/PhData를 찾을 수 없습니다. PetitPlanet Game 또는 PhData 폴더를 선택해 주세요.',
     errorDirEmpty: '유효한 게임 폴더를 먼저 선택해 주세요.',
     errorScanFailed: '로컬 앨범 스캔 실패: {{error}}',
+    errorExportInsideGameDir:
+      '게임 설치 폴더나 PhData 캐시 폴더 내부로는 내보낼 수 없습니다. 별도의 출력 폴더를 선택해 주세요.',
     desktopOnlyTitle: '데스크톱 앱 전용 기능',
     desktopOnlyDesc:
       '로컬 앨범 내보내기는 로컬 게임 폴더에 직접 접근해야 하므로 데스크톱 MaaPetit 앱에서 사용해 주세요.',

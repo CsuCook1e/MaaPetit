@@ -7,8 +7,10 @@ import {
   formatPhotoDateOnly,
   formatPhotoDateTime,
   groupPhDataEntries,
+  isForbiddenExportTarget,
   makePhotoXorKey,
   maskUid,
+  maskUidInPath,
   parseLauncherGameInstallDir,
   parsePhotoTimestampMs,
   pickExportSourceFile,
@@ -17,6 +19,7 @@ import {
   resolvePhDataCandidates,
   xorPhotoBytes,
 } from '@/utils/photoAlbum';
+import { findValidPhDataCandidate, type PhDataProbeFs } from '@/services/photoAlbumService';
 
 const SAMPLE_PNG = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -159,5 +162,117 @@ describe('photoAlbum entry grouping, naming & path resolution', () => {
     expect(formatByteSize(0)).toBe('0 B');
     expect(formatByteSize(24576)).toBe('24.0 KB');
     expect(formatByteSize(4_821_623)).toBe('4.60 MB');
+  });
+
+  it('masks UID path segments under PhData and known UIDs without touching normal folder names', () => {
+    expect(
+      maskUidInPath('F:\\miHoYo Launcher\\games\\PetitPlanet Game\\PetitPlanet_Data\\Persistent\\PhData\\100123456'),
+    ).toBe('F:\\miHoYo Launcher\\games\\PetitPlanet Game\\PetitPlanet_Data\\Persistent\\PhData\\100***456');
+    expect(maskUidInPath('D:/Backup/PhData/100123456/nested')).toBe('D:/Backup/PhData/100***456/nested');
+    expect(maskUidInPath('D:/Exports/100889900', ['100889900'])).toBe('D:/Exports/100***900');
+    expect(maskUidInPath('F:\\miHoYo Launcher\\games\\PetitPlanet Game')).toBe(
+      'F:\\miHoYo Launcher\\games\\PetitPlanet Game',
+    );
+  });
+
+  it('blocks exporting into game root, PetitPlanet_Data, PhData, UID dir, or any nested subfolder while allowing safe siblings', () => {
+    const guards = {
+      phDataDir: 'F:\\miHoYo Launcher\\games\\PetitPlanet Game\\PetitPlanet_Data\\Persistent\\PhData',
+      uidDir: 'F:\\miHoYo Launcher\\games\\PetitPlanet Game\\PetitPlanet_Data\\Persistent\\PhData\\100123456',
+      sourceDir: 'F:\\miHoYo Launcher\\games\\PetitPlanet Game',
+    };
+
+    expect(isForbiddenExportTarget('F:\\miHoYo Launcher\\games\\PetitPlanet Game', guards)).toBe(true);
+    expect(isForbiddenExportTarget('f:/mihoyo launcher/games/petitplanet game/exports', guards)).toBe(true);
+    expect(
+      isForbiddenExportTarget(
+        'F:\\miHoYo Launcher\\games\\PetitPlanet Game\\PetitPlanet_Data\\Persistent\\PhData',
+        guards,
+      ),
+    ).toBe(true);
+    expect(
+      isForbiddenExportTarget(
+        'F:\\miHoYo Launcher\\games\\PetitPlanet Game\\PetitPlanet_Data\\Persistent\\PhData\\100123456',
+        guards,
+      ),
+    ).toBe(true);
+    expect(
+      isForbiddenExportTarget(
+        'F:\\miHoYo Launcher\\games\\SafeDir\\..\\PetitPlanet Game\\out',
+        guards,
+      ),
+    ).toBe(true);
+
+    // Safe sibling paths sharing a prefix must NOT be falsely blocked.
+    expect(isForbiddenExportTarget('F:\\miHoYo Launcher\\games\\PetitPlanet Game_Export', guards)).toBe(
+      false,
+    );
+    expect(isForbiddenExportTarget('C:\\Users\\Demo\\Pictures\\MaaPetit_Photos', guards)).toBe(false);
+  });
+
+  it('prevents autoDetectGameDir false positives on arbitrary existing folders while validating real PhData paths', async () => {
+    const dirs = new Map<string, Array<{ name: string; isDirectory: boolean; isFile: boolean }>>([
+      ['d:\\wrongfolder', [{ name: 'notes.txt', isDirectory: false, isFile: true }]],
+      [
+        'd:\\launcheronly',
+        [{ name: 'launcher.exe', isDirectory: false, isFile: true }],
+      ],
+      [
+        'f:\\mihoyo launcher\\games\\petitplanet game\\petitplanet_data\\persistent\\phdata',
+        [{ name: '100123456', isDirectory: true, isFile: false }],
+      ],
+      [
+        'f:\\mihoyo launcher\\games\\petitplanet game\\petitplanet_data\\persistent\\phdata\\100123456',
+        [{ name: '1796357089579.cache', isDirectory: false, isFile: true }],
+      ],
+      [
+        'e:\\customphcopy',
+        [{ name: '100123456', isDirectory: true, isFile: false }],
+      ],
+      [
+        'e:\\customphcopy\\100123456',
+        [{ name: '1796357089579.tn', isDirectory: false, isFile: true }],
+      ],
+    ]);
+
+    const fakeFs: PhDataProbeFs = {
+      exists: async (p) => dirs.has(p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()),
+      readDir: async (p) => {
+        const key = p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+        const items = dirs.get(key);
+        if (!items) throw new Error('ENOENT');
+        return items;
+      },
+    };
+
+    // Existing invalid folders MUST return null (never short-circuit auto-detection!).
+    expect(
+      await findValidPhDataCandidate('D:\\WrongFolder', fakeFs, { includeDirectFallback: false }),
+    ).toBeNull();
+    expect(
+      await findValidPhDataCandidate('D:\\WrongFolder', fakeFs, { includeDirectFallback: true }),
+    ).toBeNull();
+    expect(
+      await findValidPhDataCandidate('D:\\LauncherOnly', fakeFs, { includeDirectFallback: false }),
+    ).toBeNull();
+
+    // Real game directory resolves cleanly.
+    const validGame = await findValidPhDataCandidate(
+      'F:\\miHoYo Launcher\\games\\PetitPlanet Game',
+      fakeFs,
+      { includeDirectFallback: false },
+    );
+    expect(validGame?.phDataDir).toBe(
+      'F:\\miHoYo Launcher\\games\\PetitPlanet Game\\PetitPlanet_Data\\Persistent\\PhData',
+    );
+
+    // Custom renamed copy works ONLY when includeDirectFallback is enabled and contains real album files.
+    expect(
+      await findValidPhDataCandidate('E:\\CustomPhCopy', fakeFs, { includeDirectFallback: false }),
+    ).toBeNull();
+    const validCustom = await findValidPhDataCandidate('E:\\CustomPhCopy', fakeFs, {
+      includeDirectFallback: true,
+    });
+    expect(validCustom?.phDataDir).toBe('E:\\CustomPhCopy');
   });
 });
