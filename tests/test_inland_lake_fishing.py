@@ -4,6 +4,7 @@ import contextlib
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -1072,6 +1073,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         self.assertEqual(tasks_by_name["fishing_inland_lake"]["entry"], "MaaPetit_InlandLakeFishing")
         self.assertIn("InlandLakeFishing_CastStrategy", tasks_by_name["fishing_inland_lake"]["option"])
         self.assertIn("InlandLakeFishing_IntervalNotify", tasks_by_name["fishing_inland_lake"]["option"])
+        self.assertIn("InlandLakeFishing_EnableSprint", tasks_by_name["fishing_inland_lake"]["option"])
         self.assertIn("InlandLakeFishing_SunHours", tasks_by_name["fishing_inland_lake"]["option"])
         self.assertIn("InlandLakeFishing_AutoRadiantScreenshot", tasks_by_name["fishing_inland_lake"]["option"])
 
@@ -1092,6 +1094,24 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             minutes_opt["inputs"][0]["label"],
             minutes_opt["inputs"][0]["pattern_msg"],
         ):
+            self.assertTrue(ref.startswith("$"))
+            key = ref[1:]
+            self.assertIn(key, zh_i18n)
+            self.assertIn(key, en_i18n)
+
+        sprint_opt = fishing_cfg["option"]["InlandLakeFishing_EnableSprint"]
+        self.assertEqual(sprint_opt["type"], "switch")
+        self.assertEqual(sprint_opt["default_case"], "Yes")
+        sprint_cases = {c["name"]: c for c in sprint_opt["cases"]}
+        self.assertIs(
+            sprint_cases["Yes"]["pipeline_override"]["MaaPetit_InlandLakeFishing"]["custom_action_param"]["enable_sprint"],
+            True,
+        )
+        self.assertIs(
+            sprint_cases["No"]["pipeline_override"]["MaaPetit_InlandLakeFishing"]["custom_action_param"]["enable_sprint"],
+            False,
+        )
+        for ref in (sprint_opt["label"], sprint_opt["description"]):
             self.assertTrue(ref.startswith("$"))
             key = ref[1:]
             self.assertIn(key, zh_i18n)
@@ -1167,6 +1187,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         param = common_pipe["MaaPetit_InlandLakeFishing"]["custom_action_param"]
         self.assertEqual(common_pipe["MaaPetit_InlandLakeFishing"]["custom_action"], "maapetit.inland_lake_fishing")
         self.assertEqual(param["cast_strategy"], DEFAULT_COASTAL_CAST_STRATEGY)
+        self.assertIs(param["enable_sprint"], True)
         self.assertEqual((param["sunrise"], param["sunset"]), ("07:00", "16:00"))
 
         main_src = (ROOT / "src" / "maapetit" / "agent" / "main.py").read_text(encoding="utf-8")
@@ -1178,6 +1199,54 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         stop_pol = parse_fishing_stop_policy({"max_catches": 12}, mode="inland_lake")
         self.assertEqual(stop_pol.mode, "inland_lake")
         self.assertEqual(stop_pol.effective_target_catches, 12)
+
+    def test_patrol_step_respects_enable_sprint_flag(self) -> None:
+        straight_plan = LineContour2DPlan(
+            found=True,
+            at_dead_end=False,
+            bearing_deg=2.0,
+            preview_bearing_deg=4.0,
+            dist_to_line_px=10.0,
+            reach_px=320.0,
+            rear_px=1200,
+            mask_px=12000,
+        )
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        runtime = SimpleNamespace(stopped=False, controller=None, log=lambda *a, **kw: None, sleep=lambda *a, **kw: None)
+        adapter = SimpleNamespace(
+            bindings=SimpleNamespace(get=lambda _name: SimpleNamespace(kind="key")),
+            check=lambda: None,
+            _down=lambda _b: None,
+            wait=lambda _s, restore=False: None,
+        )
+
+        def _collect_sprint_wants(enable_sprint: bool) -> list[bool]:
+            patrol = ilf._ContinuousLinePatrol(plan_fn=lambda _img: straight_plan)
+            wants: list[bool] = []
+
+            def _fake_sync(_rt, _ad, _fr, _now, *, want: bool) -> bool:
+                wants.append(want)
+                patrol.currently_sprinting = want
+                return False
+
+            patrol.sync_sprint = _fake_sync  # type: ignore[method-assign]
+            for tick in range(5):
+                status, _ = patrol.step(
+                    runtime,
+                    adapter,
+                    frame,
+                    straight_plan,
+                    now=float(tick),
+                    align_camera=False,
+                    loop_at_end=True,
+                    has_fish_candidate=False,
+                    enable_sprint=enable_sprint,
+                )
+                self.assertEqual(status, "moved")
+            return wants
+
+        self.assertEqual(_collect_sprint_wants(False), [False, False, False, False, False])
+        self.assertTrue(any(_collect_sprint_wants(True)))
 
 
 if __name__ == "__main__":
