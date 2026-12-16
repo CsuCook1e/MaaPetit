@@ -379,6 +379,9 @@ fn ensure_tracker_running(app: &AppHandle) {
     std::thread::Builder::new()
         .name("maapetit-window-pin".into())
         .spawn(move || {
+            #[cfg(windows)]
+            let mut z_order = super::overlay::z_order::Tracker::default();
+
             while !thread_flag.load(Ordering::Acquire) {
                 let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) else {
                     break;
@@ -402,6 +405,12 @@ fn ensure_tracker_running(app: &AppHandle) {
                 // 因此不会产生闪烁；一旦被外部覆盖，这里会立刻把两位补回去。
                 win32_pin::apply_appearance(&window, ignore, opacity);
 
+                // 任务启动或焦点切回游戏时，若游戏窗口抢占或残留置顶层级，自动无激活恢复主窗口置顶 (#594)。
+                #[cfg(windows)]
+                if !thread_flag.load(Ordering::Acquire) {
+                    z_order.update(&window, true);
+                }
+
                 std::thread::sleep(Duration::from_millis(TRACKER_POLL_MS));
             }
 
@@ -419,10 +428,12 @@ fn ensure_tracker_running(app: &AppHandle) {
                 }
             };
 
-            // 兜底解除穿透，避免窗口被永久锁死（取消置顶、窗口销毁时都走这里）。
+            // 兜底解除穿透与置顶，避免窗口被永久锁死或与取消置顶产生竞态（取消置顶、窗口销毁时都走这里）。
             if !superseded {
                 if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
                     win32_pin::apply_appearance(&window, false, MAX_OPACITY);
+                    #[cfg(windows)]
+                    win32_pin::set_topmost(&window, false);
                 }
             }
         })
@@ -439,6 +450,9 @@ pub fn sync_window_pin(app: AppHandle, options: WindowPinOptions) -> Result<(), 
         let mut st = state_lock().lock().unwrap();
         let changed = st.options.enabled != options.enabled;
         st.options = options;
+        if !options.enabled {
+            stop_tracker_locked(&mut st);
+        }
         changed
     };
 
