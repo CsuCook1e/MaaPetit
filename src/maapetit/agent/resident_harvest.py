@@ -74,6 +74,7 @@ class ResidentHarvestCoordinator:
     ) -> str | None:
         if not is_multi_account_stats_enabled(self._root):
             self.last_known_account_key = None
+            self.account_resolver.reset()
             return None
         if probe_frame is None:
             return self.account_resolver.confirmed_key

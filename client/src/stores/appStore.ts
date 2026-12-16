@@ -2556,7 +2556,19 @@ export const useAppStore = create<AppState>()(
 
     // 多账号统计隔离（默认开启；关闭后统一写入默认记录）
     multiAccountStats: true,
-    setMultiAccountStats: (enabled) => set({ multiAccountStats: enabled }),
+    setMultiAccountStats: (enabled) => {
+      if (get().multiAccountStats === enabled) return;
+      set({ multiAccountStats: enabled });
+      // 立即落盘并在桌面端广播统计刷新事件，避免 500ms 防抖窗口内切页或独立悬浮窗读到旧磁盘配置。
+      void flushSaveConfigAsync()
+        .then(() => {
+          if (!isTauri()) return;
+          return import('@tauri-apps/api/event').then(({ emit }) =>
+            emit('fishing-stats-changed', { multiAccountStats: enabled }),
+          );
+        })
+        .catch(() => {});
+    },
 
     // Windows HDR 画面兼容设置（亮度与 auto<->force 热更新，无需重连）
     hdrCaptureMode: 'auto',

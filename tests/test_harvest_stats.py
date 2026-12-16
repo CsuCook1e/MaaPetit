@@ -600,6 +600,11 @@ class HarvestLedgerTests(unittest.TestCase):
             self.assertEqual(rt_off.calls, [])
             assert coord_switch.fishing_tracker is not None
             self.assertEqual(coord_switch.fishing_tracker.account_key, "default")
+            self.assertIsNone(coord_switch.account_resolver.confirmed_key)
+
+            # Re-enabling without a fresh frame must not leak the pre-disable cached UID.
+            cfg_path.write_text(json.dumps({"settings": {"multiAccountStats": True}}), encoding="utf-8")
+            self.assertIsNone(coord_switch.resolve_account_key(rt_off, None))
             coord_switch.finish_all()
 
             cn_doc = json.loads(fishing_stats_path(root, "CN:100000001").read_text(encoding="utf-8"))

@@ -198,9 +198,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
         let harvestRes = harvestSettled.status === 'fulfilled' ? harvestSettled.value : null;
 
         const mergedAccounts = mergeStatsAccounts(fishRes?.accounts, harvestRes?.accounts);
-        const effectiveMultiAccount =
-          multiAccountStatsRef.current &&
-          (fishRes?.multi_account_enabled ?? harvestRes?.multi_account_enabled ?? true);
+        const effectiveMultiAccount = multiAccountStatsRef.current;
         const preferredKey = resolvePreferredAccountKey(
           mergedAccounts,
           requestedKey,
@@ -272,9 +270,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
         });
         if (seq === requestSeqRef.current) {
           const merged = mergeStatsAccounts(res.fishing?.accounts, res.harvest?.accounts);
-          const effectiveMulti =
-            multiAccountStatsRef.current &&
-            (res.fishing?.multi_account_enabled ?? res.harvest?.multi_account_enabled ?? true);
+          const effectiveMulti = multiAccountStatsRef.current;
           const nextKey = resolvePreferredAccountKey(
             merged,
             null,
@@ -588,9 +584,10 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     [activeAccountKey, data, harvestData],
   );
 
-  const effectiveMultiAccount =
-    multiAccountStats &&
-    (data?.multi_account_enabled ?? harvestData?.multi_account_enabled ?? true);
+  // 主应用内的统计页直接以 useAppStore 中的开关为准，避免切换后在异步落盘窗口内被旧磁盘快照卡回单账号模式。
+  const effectiveMultiAccount = multiAccountStats;
+  const hasMobileSubbarLeading =
+    sortedAccounts.length > 1 || Boolean(activeAccount?.uid) || !effectiveMultiAccount || liveActive;
 
   const reportBadges = useMemo(() => {
     if (activeTab === 'daily') {
@@ -915,9 +912,9 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
       </div>
 
       {/* Mobile Subbar: Account selector + Live badge + Month stepper */}
-      {isMobile && (sortedAccounts.length > 1 || activeAccount?.uid || !effectiveMultiAccount || liveActive || activeTab === 'daily') && (
+      {isMobile && (hasMobileSubbarLeading || activeTab === 'daily') && (
         <div className="shrink-0 px-3 py-2 border-b border-border bg-bg-canvas flex flex-wrap items-center justify-between gap-2">
-          {(sortedAccounts.length > 1 || activeAccount?.uid || !effectiveMultiAccount || liveActive) && (
+          {hasMobileSubbarLeading && (
             <div className="flex items-center gap-2 min-w-0">
               {sortedAccounts.length > 1 ? (
                 <SelectDropdown
@@ -960,7 +957,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
             <div
               className={clsx(
                 'flex items-center gap-1.5 shrink-0',
-                !(sortedAccounts.length > 1 || activeAccount?.uid || liveActive) && 'w-full justify-between',
+                !hasMobileSubbarLeading && 'w-full justify-between',
               )}
             >
               <div className="inline-flex h-8 items-center gap-0.5 rounded-[8px] border border-border bg-bg-elevated px-1 shadow-[var(--mp-shadow-ctrl)]">

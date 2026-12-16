@@ -299,6 +299,12 @@ class ResidentAccountResolver:
         self._pending_key: str | None = None
         self._pending_hits: int = 0
 
+    def reset(self) -> None:
+        """Clear confirmed and pending UID state (e.g. when multi-account stats is disabled)."""
+        self.confirmed_key = None
+        self._pending_key = None
+        self._pending_hits = 0
+
     @staticmethod
     def _uid_digits(account_key: str | None) -> str | None:
         norm = normalize_account_key(account_key)

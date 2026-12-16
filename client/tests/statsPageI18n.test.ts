@@ -13,6 +13,9 @@ vi.mock('react-i18next', async () => (await import('./stubs/localeI18n')).locale
 const fixture = vi.hoisted(() => ({
   fish: {} as Record<string, unknown>,
   accounts: [] as unknown[],
+  multiAccountStats: true,
+  backendMultiAccountEnabled: true,
+  isMobile: false,
 }));
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -27,14 +30,18 @@ vi.mock('@/utils/paths', async (importOriginal) => ({
 }));
 vi.mock('@/utils/backendApi', () => ({ apiGet: vi.fn(), apiPost: vi.fn() }));
 vi.mock('@/stores/appStore', () => ({
-  useAppStore: (select: (state: { instances: unknown[] }) => unknown) => select({ instances: [] }),
+  useAppStore: (select: (state: { instances: unknown[]; multiAccountStats: boolean }) => unknown) =>
+    select({ instances: [], multiAccountStats: fixture.multiAccountStats }),
 }));
 vi.mock('@/stores/accountStateStore', () => ({ petitServerDayKey: () => '2026-12-10' }));
 vi.mock('@/services/explorationService', () => ({
   useExplorationStore: (select: (state: { enabled: boolean; status: string }) => unknown) =>
     select({ enabled: false, status: 'idle' }),
 }));
-vi.mock('@/hooks/useIsMobile', () => ({ useIsMobile: () => false, useMediaQuery: () => false }));
+vi.mock('@/hooks/useIsMobile', () => ({
+  useIsMobile: () => fixture.isMobile,
+  useMediaQuery: () => fixture.isMobile,
+}));
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock('@/components/ui/SelectDropdown', () => ({
   SelectDropdown: (props: SelectDropdownProps) =>
@@ -119,6 +126,9 @@ function allCopy(dom: Dom): string {
 }
 
 beforeEach(() => {
+  fixture.multiAccountStats = true;
+  fixture.backendMultiAccountEnabled = true;
+  fixture.isMobile = false;
   fixture.fish = {
     [KNOWN_FISH]: { count: 20, radiant_count: 1, rarity: 'purple', last_caught_at: '2026-12-10T12:00:00+08:00' },
     [UNKNOWN_FISH]: { count: 5, last_caught_at: '2026-12-09T12:00:00+08:00' },
@@ -128,14 +138,15 @@ beforeEach(() => {
     { key: 'default', uid: null, label: '默认记录', days_count: 5, updated_at: '2026-12-01T12:00:00+08:00' },
   ];
   invokeMock.mockReset();
-  invokeMock.mockImplementation(async (command: string) => {
+  invokeMock.mockImplementation(async (command: string, args?: { accountKey?: string | null }) => {
+    const requestedKey = args?.accountKey ?? (fixture.backendMultiAccountEnabled ? 'CN:100000001' : 'default');
     if (command === 'get_fishing_stats') {
       return {
-        selected_key: 'CN:100000001',
-        multi_account_enabled: true,
+        selected_key: requestedKey,
+        multi_account_enabled: fixture.backendMultiAccountEnabled,
         accounts: fixture.accounts,
         stats: {
-          account_key: 'CN:100000001',
+          account_key: requestedKey,
           days: { '2026-12-10': { fish: {}, sessions: [{ mode: 'coastal', fish: {}, catches: 3 }] } },
           totals: {
             total_catches: 1234,
@@ -165,19 +176,24 @@ beforeEach(() => {
       return {
         fishing: {
           selected_key: 'default',
-          multi_account_enabled: true,
+          multi_account_enabled: fixture.backendMultiAccountEnabled,
           accounts: remaining,
           stats: { account_key: 'default', days: {}, totals: { total_catches: 0, fish: {} } },
         },
         harvest: {
           selected_key: 'default',
-          multi_account_enabled: true,
+          multi_account_enabled: fixture.backendMultiAccountEnabled,
           accounts: remaining,
           stats: { kinds: {} },
         },
       };
     }
-    return { selected_key: 'CN:100000001', multi_account_enabled: true, accounts: [], stats: { kinds: {} } };
+    return {
+      selected_key: requestedKey,
+      multi_account_enabled: fixture.backendMultiAccountEnabled,
+      accounts: [],
+      stats: { kinds: {} },
+    };
   });
 });
 
@@ -260,5 +276,33 @@ describe('TaskStatsPage localization', () => {
     ]) {
       expect(copy).toContain(text);
     }
+  });
+
+  it('trusts store multiAccountStats over a stale backend snapshot after toggling off -> on', async () => {
+    fixture.multiAccountStats = true;
+    fixture.backendMultiAccountEnabled = false;
+
+    const dom = await renderPage('zh-CN');
+    const copy = allCopy(dom);
+    expect(copy).not.toContain('单账号模式');
+    expect(invokeMock).toHaveBeenCalledWith('get_fishing_stats', { accountKey: 'CN:100000001' });
+  });
+
+  it('keeps mobile month stepper inline when single-account badge is shown without historical UIDs', async () => {
+    fixture.multiAccountStats = false;
+    fixture.backendMultiAccountEnabled = false;
+    fixture.isMobile = true;
+    fixture.accounts = [
+      { key: 'default', uid: null, label: '默认记录', days_count: 5, updated_at: '2026-12-01T12:00:00+08:00' },
+    ];
+
+    const dom = await renderPage('zh-CN');
+    expect(allCopy(dom)).toContain('单账号模式');
+    const prevMonthBtn = dom.document.body
+      .elements('button')
+      .find((b) => b.getAttribute('aria-label') === '上个月');
+    expect(prevMonthBtn).toBeDefined();
+    const stepperGroup = prevMonthBtn?.parentElement?.parentElement;
+    expect(stepperGroup?.getAttribute('class') ?? '').not.toContain('w-full');
   });
 });
