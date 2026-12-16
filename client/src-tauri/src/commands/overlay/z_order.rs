@@ -99,6 +99,10 @@ impl Tracker {
                     "{}: game HWND_NOTOPMOST denied (UIPI); skipping game demotion for this window",
                     window.label()
                 );
+                if !inspected.plan.raise_overlay {
+                    self.attempts = 0;
+                    return;
+                }
             }
             Some(res)
         } else {
