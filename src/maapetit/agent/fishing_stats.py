@@ -193,7 +193,8 @@ def extract_uid_from_texts(
         # Pass 3: when the label prefix itself is clipped away, allow exact 9-digit match against known UIDs.
         for candidate_text in candidates:
             for digit_match in _UID_BARE_9_RE.finditer(candidate_text):
-                digits = digit_match.group(1)
+                start, end = digit_match.span(1)
+                digits = candidate_text[start:end]
                 if digits in known_set:
                     return digits
     return None
