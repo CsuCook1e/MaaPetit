@@ -1894,6 +1894,7 @@ export const useAppStore = create<AppState>()(
           ...(config.settings.minimap ?? {}),
         },
         releaseWindowWhenIdle: config.settings.releaseWindowWhenIdle ?? true,
+        multiAccountStats: config.settings.multiAccountStats ?? true,
         hdrCaptureMode: normalizeHdrCaptureMode(config.settings.hdrCaptureMode),
         hdrBrightness: clampHdrBrightness(config.settings.hdrBrightness),
         fishingOverlay: normalizeFishingOverlaySettings(config.settings.fishingOverlay),
@@ -2553,6 +2554,10 @@ export const useAppStore = create<AppState>()(
     releaseWindowWhenIdle: true,
     setReleaseWindowWhenIdle: (enabled) => set({ releaseWindowWhenIdle: enabled }),
 
+    // 多账号统计隔离（默认开启；关闭后统一写入默认记录）
+    multiAccountStats: true,
+    setMultiAccountStats: (enabled) => set({ multiAccountStats: enabled }),
+
     // Windows HDR 画面兼容设置（亮度与 auto<->force 热更新，无需重连）
     hdrCaptureMode: 'auto',
     hdrBrightness: 100,
@@ -3118,6 +3123,7 @@ function generateConfig(): MxuConfig {
           autoStartRemovedInstanceName: state.autoStartRemovedInstanceName,
           minimizeToTray: state.minimizeToTray,
           releaseWindowWhenIdle: state.releaseWindowWhenIdle,
+          multiAccountStats: state.multiAccountStats,
           hdrCaptureMode: state.hdrCaptureMode,
           hdrBrightness: state.hdrBrightness,
           fishingOverlay: state.fishingOverlay,
@@ -3399,6 +3405,7 @@ useAppStore.subscribe(
       autoStartRemovedInstanceName: state.autoStartRemovedInstanceName,
       minimizeToTray: state.minimizeToTray,
       releaseWindowWhenIdle: state.releaseWindowWhenIdle,
+      multiAccountStats: state.multiAccountStats,
       hdrCaptureMode: state.hdrCaptureMode,
       hdrBrightness: state.hdrBrightness,
       fishingOverlay: state.fishingOverlay,

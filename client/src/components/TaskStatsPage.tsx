@@ -21,6 +21,7 @@ import {
   Sparkles,
   Trash2,
   User,
+  UserX,
 } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import { petitServerDayKey } from '@/stores/accountStateStore';
@@ -62,8 +63,10 @@ import {
   localizeFishingAccountLabel,
   resolveClearAccountTarget,
   resolvePreferredAccountKey,
+  resolveRemovableUidTarget,
   sortFishingAccounts,
   type FishingClearTarget,
+  type RemovableUidTarget,
 } from '@/utils/fishingAccounts';
 import {
   calcWeightedUnitPrice,
@@ -118,6 +121,9 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const tauriRuntime = isTauri();
   const todayKey = petitServerDayKey();
   const anyTaskRunning = useAppStore((state) => state.instances.some((inst) => inst.isRunning));
+  const multiAccountStats = useAppStore((state) => state.multiAccountStats ?? true);
+  const multiAccountStatsRef = useRef(multiAccountStats);
+  multiAccountStatsRef.current = multiAccountStats;
   const assistRunning = useExplorationStore((state) => state.enabled && state.status === 'running');
   const liveActive = anyTaskRunning || assistRunning;
 
@@ -128,13 +134,16 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const [pendingClearTarget, setPendingClearTarget] = useState<
     (FishingClearTarget & { reportKind: StatsReportKind }) | null
   >(null);
+  const [pendingRemoveUidTarget, setPendingRemoveUidTarget] = useState<RemovableUidTarget | null>(null);
   const [data, setData] = useState<FishingStatsResponse | null>(null);
   const [harvestData, setHarvestData] = useState<HarvestStatsResponse | null>(null);
   const [selectedAccountKey, setSelectedAccountKey] = useState<string | null>(null);
   const selectedAccountKeyRef = useRef<string | null>(null);
+  const prevMultiAccountStatsRef = useRef(multiAccountStats);
   const requestSeqRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [clearing, setClearing] = useState(false);
+  const [removingUid, setRemovingUid] = useState(false);
   const [error, setError] = useState('');
   const [harvestError, setHarvestError] = useState('');
   const [speciesQuery, setSpeciesQuery] = useState('');
@@ -189,10 +198,14 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
         let harvestRes = harvestSettled.status === 'fulfilled' ? harvestSettled.value : null;
 
         const mergedAccounts = mergeStatsAccounts(fishRes?.accounts, harvestRes?.accounts);
+        const effectiveMultiAccount =
+          multiAccountStatsRef.current &&
+          (fishRes?.multi_account_enabled ?? harvestRes?.multi_account_enabled ?? true);
         const preferredKey = resolvePreferredAccountKey(
           mergedAccounts,
           requestedKey,
           fishRes?.selected_key ?? harvestRes?.selected_key,
+          effectiveMultiAccount,
         );
 
         const refetchFish = fishRes !== null && preferredKey !== fishRes.selected_key;
@@ -238,11 +251,60 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const handleAccountChange = useCallback(
     (nextKey: string) => {
       setPendingClearTarget(null);
+      setPendingRemoveUidTarget(null);
       selectedAccountKeyRef.current = nextKey;
       setSelectedAccountKey(nextKey);
       void loadStats(false, nextKey);
     },
     [loadStats],
+  );
+
+  const handleRemoveUid = useCallback(
+    async (target: RemovableUidTarget) => {
+      const seq = ++requestSeqRef.current;
+      setRemovingUid(true);
+      try {
+        const res = await command<{
+          fishing: FishingStatsResponse;
+          harvest: HarvestStatsResponse;
+        }>('delete_stats_account', '/stats-accounts/delete', {
+          accountKey: target.key,
+        });
+        if (seq === requestSeqRef.current) {
+          const merged = mergeStatsAccounts(res.fishing?.accounts, res.harvest?.accounts);
+          const effectiveMulti =
+            multiAccountStatsRef.current &&
+            (res.fishing?.multi_account_enabled ?? res.harvest?.multi_account_enabled ?? true);
+          const nextKey = resolvePreferredAccountKey(
+            merged,
+            null,
+            res.fishing?.selected_key ?? res.harvest?.selected_key,
+            effectiveMulti,
+          );
+          selectedAccountKeyRef.current = nextKey;
+          setSelectedAccountKey(nextKey);
+          setData(res.fishing);
+          setHarvestData(res.harvest);
+          setError('');
+          setHarvestError('');
+          if (
+            (res.fishing && res.fishing.selected_key !== nextKey) ||
+            (res.harvest && res.harvest.selected_key !== nextKey)
+          ) {
+            void loadStats(true, nextKey);
+          }
+        }
+        toast.success(t('stats.page.toast.removedUid', { label: target.label }));
+      } catch (err) {
+        toast.error(t('stats.page.toast.removeUidFailed', { error: String(err) }));
+      } finally {
+        if (seq === requestSeqRef.current) {
+          setLoading(false);
+        }
+        setRemovingUid(false);
+      }
+    },
+    [loadStats, t],
   );
 
   const handleClear = useCallback(
@@ -302,6 +364,15 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     const harvest = watchJournal('harvest-stats-changed', refresh);
     return () => { fishing(); harvest(); };
   }, [loadStats]);
+
+  useEffect(() => {
+    if (prevMultiAccountStatsRef.current === multiAccountStats) return;
+    prevMultiAccountStatsRef.current = multiAccountStats;
+    const targetKey = multiAccountStats ? null : 'default';
+    selectedAccountKeyRef.current = targetKey;
+    setSelectedAccountKey(targetKey);
+    void loadStats(false, targetKey);
+  }, [loadStats, multiAccountStats]);
 
   // 钓鱼任务或常驻辅助运行中时每 5 秒轻量刷新一次，实时展示最新渔获
   useEffect(() => {
@@ -512,6 +583,15 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     return resolveClearAccountTarget(harvestData, activeAccountKey);
   }, [activeAccountKey, data, harvestData, reportKind]);
 
+  const removeUidTarget = useMemo(
+    () => resolveRemovableUidTarget(data, harvestData, activeAccountKey),
+    [activeAccountKey, data, harvestData],
+  );
+
+  const effectiveMultiAccount =
+    multiAccountStats &&
+    (data?.multi_account_enabled ?? harvestData?.multi_account_enabled ?? true);
+
   const reportBadges = useMemo(() => {
     if (activeTab === 'daily') {
       return {
@@ -642,6 +722,26 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
               </span>
             )
           ))}
+
+          {!isMobile && removeUidTarget && (
+            <button
+              type="button"
+              onClick={() => setPendingRemoveUidTarget(removeUidTarget)}
+              disabled={removingUid || clearing || loading}
+              title={t('stats.page.header.removeUidHint')}
+              aria-label={t('stats.page.header.removeUid')}
+              className="mp-btn mp-btn-sm mp-btn-ghost mp-header-action text-error shrink-0"
+            >
+              <UserX className="h-3.5 w-3.5" />
+              <span className="mp-header-action-label">{t('stats.page.header.removeUid')}</span>
+            </button>
+          )}
+
+          {!isMobile && !effectiveMultiAccount && (
+            <span className="mp-pill mp-pill-neutral shrink-0">
+              {t('stats.page.header.singleAccountMode')}
+            </span>
+          )}
 
           {!isMobile && liveActive && (
             <span className="mp-pill mp-pill-accent shrink-0">
@@ -815,9 +915,9 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
       </div>
 
       {/* Mobile Subbar: Account selector + Live badge + Month stepper */}
-      {isMobile && (sortedAccounts.length > 1 || activeAccount?.uid || liveActive || activeTab === 'daily') && (
+      {isMobile && (sortedAccounts.length > 1 || activeAccount?.uid || !effectiveMultiAccount || liveActive || activeTab === 'daily') && (
         <div className="shrink-0 px-3 py-2 border-b border-border bg-bg-canvas flex flex-wrap items-center justify-between gap-2">
-          {(sortedAccounts.length > 1 || activeAccount?.uid || liveActive) && (
+          {(sortedAccounts.length > 1 || activeAccount?.uid || !effectiveMultiAccount || liveActive) && (
             <div className="flex items-center gap-2 min-w-0">
               {sortedAccounts.length > 1 ? (
                 <SelectDropdown
@@ -841,6 +941,11 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                     <span className="truncate">{localizeFishingAccountLabel(activeAccount.key, activeAccount.label)}</span>
                   </span>
                 )
+              )}
+              {!effectiveMultiAccount && (
+                <span className="mp-pill mp-pill-neutral shrink-0">
+                  {t('stats.page.header.singleAccountMode')}
+                </span>
               )}
               {liveActive && (
                 <span className="mp-pill mp-pill-accent shrink-0">
@@ -926,6 +1031,20 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
               >
                 <Download className="w-4 h-4 text-text-secondary shrink-0" />
                 <span>{t(`stats.page.export.${reportKind}`)}</span>
+              </button>
+            )}
+            {removeUidTarget && (
+              <button
+                type="button"
+                disabled={removingUid || clearing || loading}
+                onClick={() => {
+                  setMobileMoreOpen(false);
+                  setPendingRemoveUidTarget(removeUidTarget);
+                }}
+                className="w-full h-11 px-4 flex items-center gap-3 text-[13px] font-medium text-error hover:bg-error/10 disabled:opacity-45 text-left"
+              >
+                <UserX className="w-4 h-4 shrink-0" />
+                <span>{t('stats.page.header.removeUid')}</span>
               </button>
             )}
             <button
@@ -1433,6 +1552,25 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
           }
         }}
         onCancel={() => setPendingClearTarget(null)}
+      />
+
+      <ConfirmDialog
+        open={pendingRemoveUidTarget !== null}
+        title={t('stats.page.removeUid.title')}
+        message={t('stats.page.removeUid.message', {
+          label: pendingRemoveUidTarget?.label ?? '',
+        })}
+        confirmText={t('stats.page.removeUid.confirm')}
+        cancelText={t('stats.page.removeUid.cancel')}
+        destructive
+        onConfirm={() => {
+          const target = pendingRemoveUidTarget;
+          setPendingRemoveUidTarget(null);
+          if (target) {
+            void handleRemoveUid(target);
+          }
+        }}
+        onCancel={() => setPendingRemoveUidTarget(null)}
       />
     </div>
   );

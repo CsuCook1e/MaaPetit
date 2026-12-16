@@ -15,40 +15,10 @@ const fixture = vi.hoisted(() => ({
   accounts: [] as unknown[],
 }));
 
+const invokeMock = vi.hoisted(() => vi.fn());
+
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn(async (command: string) => {
-    if (command === 'get_fishing_stats') {
-      return {
-        selected_key: 'CN:100000001',
-        accounts: fixture.accounts,
-        stats: {
-          account_key: 'CN:100000001',
-          days: { '2026-12-10': { fish: {}, sessions: [{ mode: 'coastal', fish: {}, catches: 3 }] } },
-          totals: {
-            total_catches: 1234,
-            total_casts: 1500,
-            total_gold_catches: 12,
-            total_radiant_catches: 3,
-            total_new_catches: 2,
-            total_duration_secs: 7200,
-            total_sessions: 9,
-            active_days: 4,
-            best_catches_per_hour: 80,
-            first_recorded_at: '2026-12-01T10:00:00+08:00',
-            fish: fixture.fish,
-            by_mode: {
-              coastal: {
-                sessions: 5, completed: 5, casts: 900, catches: 800, gold_catches: 6, purple_catches: 4,
-                gold_rarity_catches: 2, radiant_catches: 2, new_catches: 1, unidentified_catches: 0,
-                eats: 0, escaped: 0, timeouts: 0, duration_secs: 3600, last_run_at: '2026-12-10T12:00:00+08:00',
-              },
-            },
-          },
-        },
-      };
-    }
-    return { selected_key: 'CN:100000001', accounts: [], stats: { kinds: {} } };
-  }),
+  invoke: invokeMock,
 }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@/utils/paths', async (importOriginal) => ({
@@ -72,9 +42,24 @@ vi.mock('@/components/ui/SelectDropdown', () => ({
       props.options.map((option) => React.createElement('span', { key: option.value }, option.label))),
 }));
 vi.mock('@/components/ConfirmDialog', () => ({
-  ConfirmDialog: (props: { open: boolean; title: string; message: string; confirmText: string; cancelText: string }) =>
+  ConfirmDialog: (props: {
+    open: boolean;
+    title: string;
+    message: string;
+    confirmText: string;
+    cancelText: string;
+    onConfirm?: () => void;
+    onCancel?: () => void;
+  }) =>
     props.open
-      ? React.createElement('div', { role: 'dialog' }, props.title, props.message, props.confirmText, props.cancelText)
+      ? React.createElement(
+          'div',
+          { role: 'dialog' },
+          props.title,
+          props.message,
+          React.createElement('button', { type: 'button', onClick: props.onConfirm }, props.confirmText),
+          React.createElement('button', { type: 'button', onClick: props.onCancel }, props.cancelText),
+        )
       : null,
 }));
 // Panels/cards owned by other files are stubbed so this test only covers TaskStatsPage's own copy.
@@ -142,6 +127,58 @@ beforeEach(() => {
     { key: 'CN:100000001', uid: '100000001', label: 'UID 100000001', days_count: 2, updated_at: '2026-12-10T12:00:00+08:00' },
     { key: 'default', uid: null, label: '默认记录', days_count: 5, updated_at: '2026-12-01T12:00:00+08:00' },
   ];
+  invokeMock.mockReset();
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === 'get_fishing_stats') {
+      return {
+        selected_key: 'CN:100000001',
+        multi_account_enabled: true,
+        accounts: fixture.accounts,
+        stats: {
+          account_key: 'CN:100000001',
+          days: { '2026-12-10': { fish: {}, sessions: [{ mode: 'coastal', fish: {}, catches: 3 }] } },
+          totals: {
+            total_catches: 1234,
+            total_casts: 1500,
+            total_gold_catches: 12,
+            total_radiant_catches: 3,
+            total_new_catches: 2,
+            total_duration_secs: 7200,
+            total_sessions: 9,
+            active_days: 4,
+            best_catches_per_hour: 80,
+            first_recorded_at: '2026-12-01T10:00:00+08:00',
+            fish: fixture.fish,
+            by_mode: {
+              coastal: {
+                sessions: 5, completed: 5, casts: 900, catches: 800, gold_catches: 6, purple_catches: 4,
+                gold_rarity_catches: 2, radiant_catches: 2, new_catches: 1, unidentified_catches: 0,
+                eats: 0, escaped: 0, timeouts: 0, duration_secs: 3600, last_run_at: '2026-12-10T12:00:00+08:00',
+              },
+            },
+          },
+        },
+      };
+    }
+    if (command === 'delete_stats_account') {
+      const remaining = fixture.accounts.filter((a) => (a as { key: string }).key !== 'CN:100000001');
+      return {
+        fishing: {
+          selected_key: 'default',
+          multi_account_enabled: true,
+          accounts: remaining,
+          stats: { account_key: 'default', days: {}, totals: { total_catches: 0, fish: {} } },
+        },
+        harvest: {
+          selected_key: 'default',
+          multi_account_enabled: true,
+          accounts: remaining,
+          stats: { kinds: {} },
+        },
+      };
+    }
+    return { selected_key: 'CN:100000001', multi_account_enabled: true, accounts: [], stats: { kinds: {} } };
+  });
 });
 
 afterEach(async () => {
@@ -178,6 +215,20 @@ describe('TaskStatsPage localization', () => {
     const dialog = dom.document.body.elements('div').find((el) => el.getAttribute('role') === 'dialog');
     expect(dialog?.textContent).toContain('UID 100000001');
     expect(dialog?.textContent ?? '').not.toMatch(CJK);
+    // Cancel clear dialog, then verify Remove UID dialog is localized without CJK and invokes backend command.
+    await React.act(async () => buttonByText(dom, language === 'vi-VN' ? 'Hủy' : 'Cancel')!.click());
+    const removeBtn = buttonByText(dom, language === 'vi-VN' ? 'Xóa UID' : 'Remove UID');
+    expect(removeBtn).toBeDefined();
+    await React.act(async () => removeBtn!.click());
+    const removeDialog = dom.document.body.elements('div').find((el) => el.getAttribute('role') === 'dialog');
+    expect(removeDialog?.textContent).toContain('UID 100000001');
+    expect(removeDialog?.textContent ?? '').not.toMatch(CJK);
+    const confirmRemoveBtn = removeDialog!
+      .elements('button')
+      .find((b) => b.textContent.trim() === (language === 'vi-VN' ? 'Xác nhận xóa' : 'Remove UID'));
+    expect(confirmRemoveBtn).toBeDefined();
+    await React.act(async () => confirmRemoveBtn!.click());
+    expect(invokeMock).toHaveBeenCalledWith('delete_stats_account', { accountKey: 'CN:100000001' });
   });
 
   it('matches the species search box against localized names in Vietnamese', async () => {
@@ -195,7 +246,7 @@ describe('TaskStatsPage localization', () => {
   it('keeps the original Chinese copy in zh-CN', async () => {
     const dom = await renderPage('zh-CN');
     const daily = allCopy(dom);
-    for (const text of ['日报', '总览', '渔获报告', '赶海报告', '捕虫报告', '2026 年 12 月', '今天', '清空统计', 'UID 100000001（2 天）', '默认记录（5 天）']) {
+    for (const text of ['日报', '总览', '渔获报告', '赶海报告', '捕虫报告', '2026 年 12 月', '今天', '清空统计', '移除 UID', 'UID 100000001（2 天）', '默认记录（5 天）']) {
       expect(daily).toContain(text);
     }
     expect(daily).toContain('导出本地钓鱼统计 JSON');
