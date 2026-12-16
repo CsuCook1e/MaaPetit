@@ -71,7 +71,7 @@ STAGE2_COOLDOWN_SEC = 0.06
 MIRACLE_FEAST_PAUSE_SEC = 1.5
 QUANTITY_MAX_PLUS_CLICKS = 6
 QUANTITY_PLUS_CLICK_DELAY_SEC = 0.12
-QUANTITY_PLUS_CURSOR_PARK_DX = 36
+QUANTITY_PLUS_CURSOR_PARK_DX = 84
 QUANTITY_SLIDER_DRAG_DURATION_MS = 180
 QUANTITY_SLIDER_DRAG_END_HOLD_MS = 80
 QUANTITY_SLIDER_MIN_DRAG_PX = 12
@@ -170,9 +170,13 @@ def _maximize_batch_quantity(
     if plus_btn is None:
         return (cur_frame, cur_btn, 0, None)
 
-    # Fast path: drag the orange slider knob straight to the right end of the track.
-    # Releasing at `drag_end` keeps the cursor left of `+` so the verification capture
-    # never suffers cursor occlusion or hover-highlight distortion on `+`.
+    # Fast path: drag the orange slider knob straight to the right end of the track,
+    # then park the foreground cursor well left of `+` before capturing so a down-right
+    # cursor sprite tail never clips `+` if the drag stops short of MAX.
+    can_park = callable(getattr(runtime, "move", None)) and not getattr(runtime, "allow_background", False)
+    pre_park_delay = min(0.03, delay) if can_park else delay
+    remaining_delay = delay - pre_park_delay
+
     swipe_fn = getattr(runtime, "swipe", None)
     if callable(swipe_fn):
         knob = vision.detect_quantity_slider_knob(cur_frame, cur_btn, plus_btn)
@@ -185,13 +189,23 @@ def _maximize_batch_quantity(
                     knob.drag_end[1],
                     duration_ms=QUANTITY_SLIDER_DRAG_DURATION_MS,
                     end_hold_ms=QUANTITY_SLIDER_DRAG_END_HOLD_MS,
-                    post_delay=delay,
+                    post_delay=pre_park_delay,
                 )
             )
             if runtime.stopped:
                 return (cur_frame, cur_btn, actions_done + int(dragged), None)
             if dragged:
                 actions_done += 1
+                if can_park:
+                    _park_cursor_away_from_plus(
+                        runtime,
+                        plus_btn.click_point,
+                        horizontal_scale=vision.horizontal_scale(),
+                    )
+                    if remaining_delay > 0:
+                        runtime.sleep(remaining_delay)
+                    if runtime.stopped:
+                        return (cur_frame, cur_btn, actions_done, None)
                 cur_frame = runtime.capture()
                 hq = vision.detect_high_quality_warning(cur_frame, allow_structural_fallback=False)
                 if hq is not None:
@@ -206,8 +220,6 @@ def _maximize_batch_quantity(
     while actions_done < budget and plus_btn is not None:
         if runtime.stopped or cur_btn is None or not cur_btn.enabled:
             break
-        can_park = callable(getattr(runtime, "move", None)) and not getattr(runtime, "allow_background", False)
-        pre_park_delay = min(0.03, delay) if can_park else delay
         runtime.click(
             plus_btn.click_point[0],
             plus_btn.click_point[1],
@@ -222,7 +234,6 @@ def _maximize_batch_quantity(
                 plus_btn.click_point,
                 horizontal_scale=vision.horizontal_scale(),
             )
-            remaining_delay = delay - pre_park_delay
             if remaining_delay > 0:
                 runtime.sleep(remaining_delay)
             if runtime.stopped:

@@ -65,6 +65,7 @@ def _draw_quantity_bar(
     radius_y: int = 17,
     knob_offset: int | None = None,
     draw_fill_bar: bool = False,
+    fill_bar_half_h: int = 9,
     draw_floating_bubble: bool = False,
 ) -> tuple[int, int]:
     """Draw a synthetic cooking quantity slider capsule with active or dimmed `+` button."""
@@ -76,10 +77,10 @@ def _draw_quantity_bar(
         track_left = cx - 190
         track_right = cx - 37
         knob_cx = cx - knob_offset
-        # Dark slider groove (19 px tall, matching normalized 720p captures)
-        cv2.rectangle(canvas, (track_left, cy - 9), (track_right, cy + 9), (28, 34, 33), -1)
+        # Dark slider groove (~19 px in 16:10, up to ~21 px in 16:9)
+        cv2.rectangle(canvas, (track_left, cy - fill_bar_half_h), (track_right, cy + fill_bar_half_h), (28, 34, 33), -1)
         if draw_fill_bar and knob_cx > track_left:
-            cv2.rectangle(canvas, (track_left, cy - 9), (knob_cx, cy + 9), (87, 205, 251), -1)
+            cv2.rectangle(canvas, (track_left, cy - fill_bar_half_h), (knob_cx, cy + fill_bar_half_h), (87, 205, 251), -1)
         if draw_floating_bubble:
             # Floating quantity badge (~30 px above knob center)
             cv2.rectangle(canvas, (knob_cx - 22, cy - 38), (knob_cx + 22, cy - 21), (87, 205, 251), -1)
@@ -1571,20 +1572,22 @@ class TestCookingVision(unittest.TestCase):
         self.assertLess(knob.drag_end[0], plus.box[0])
         self.assertEqual(knob.drag_end[1], plus.click_point[1])
 
-        # 2. Qty=3 mid-track with an attached 19 px orange fill bar to the left of the knob.
-        f_mid = self._make_main_screen([purple_bgr, purple_bgr], enabled=True)
-        _draw_quantity_bar(
-            f_mid,
-            plus_enabled=True,
-            knob_offset=105,
-            draw_fill_bar=True,
-            draw_floating_bubble=True,
-        )
-        knob_mid = self.vision.detect_quantity_slider_knob(f_mid)
-        self.assertIsNotNone(knob_mid)
-        assert knob_mid is not None
-        self.assertLessEqual(abs(knob_mid.center[0] - (plus_pt[0] - 105)), 2)
-        self.assertLessEqual(abs(knob_mid.center[1] - plus_pt[1]), 2)
+        # 2. Qty=3 mid-track with an attached orange fill bar to the left (both 19 px and 21 px tall).
+        for fill_half_h in (9, 10):
+            f_mid = self._make_main_screen([purple_bgr, purple_bgr], enabled=True)
+            _draw_quantity_bar(
+                f_mid,
+                plus_enabled=True,
+                knob_offset=105,
+                draw_fill_bar=True,
+                fill_bar_half_h=fill_half_h,
+                draw_floating_bubble=True,
+            )
+            knob_mid = self.vision.detect_quantity_slider_knob(f_mid)
+            self.assertIsNotNone(knob_mid)
+            assert knob_mid is not None
+            self.assertLessEqual(abs(knob_mid.center[0] - (plus_pt[0] - 105)), 2)
+            self.assertLessEqual(abs(knob_mid.center[1] - plus_pt[1]), 2)
 
         # 3. 16:10 vertically compressed knob (radius_y=15) also detected cleanly.
         f_16_10 = self._make_main_screen([purple_bgr, purple_bgr], enabled=True)
@@ -1702,10 +1705,13 @@ class TestCookingVision(unittest.TestCase):
             self.assertGreater(sx2, sx1 + 120)
             self.assertLess(sx2, plus_pt[0] - 20)
             self.assertEqual(sy2, plus_pt[1])
-        # Round 1 first click must be `开始烹饪` (no `+` click); Round 2 fallback parked cursor off `+`.
+        # Round 1 first click must be `开始烹饪` (no `+` click); cursor parked well left of `+`
+        # after each drag and after the Round 2 `+` fallback click.
         self.assertGreater(rt.clicks[0][0], 1050)
-        self.assertEqual(len(rt.moves), 1)
-        self.assertLess(rt.moves[0][0], plus_pt[0] - 25)
+        self.assertEqual(len(rt.moves), 3)
+        for mx, my in rt.moves:
+            self.assertLess(mx, plus_pt[0] - 60)
+            self.assertEqual(my, plus_pt[1])
 
         # Safety: if dragging the slider pulls a purple slot into a `blue`-capped run, abort before Start.
         f_n_qty1 = self._make_main_screen([normal_bgr, normal_bgr])
@@ -1766,9 +1772,9 @@ class TestCookingVision(unittest.TestCase):
                 if self.phase == "done":
                     return f_ins
                 frame = (f_base_plus if self.qty < 5 else f_base_max).copy()
-                # If the cursor is left parked on `+`, draw an in-game pointer blob occluding `+`.
-                if abs(self.cursor[0] - plus_pt[0]) <= 18 and abs(self.cursor[1] - plus_pt[1]) <= 18:
-                    cv2.circle(frame, self.cursor, 14, (40, 160, 230), -1)
+                # Draw a realistic top-left-hotspot in-game cursor extending down-right from `self.cursor`.
+                cx, cy = self.cursor
+                cv2.rectangle(frame, (cx, cy), (cx + 26, cy + 28), (40, 160, 230), -1)
                 return frame
 
             def click(self, x: int, y: int, *, post_delay: float = 0.0) -> bool:
@@ -1819,7 +1825,7 @@ class TestCookingVision(unittest.TestCase):
         self.assertEqual(res.quantity_clicks, 4)
         self.assertEqual(len(rt.moves), 4)
         for mx, my in rt.moves:
-            self.assertLess(mx, plus_pt[0] - 25)
+            self.assertLess(mx, plus_pt[0] - 60)
             self.assertEqual(my, plus_pt[1])
 
 

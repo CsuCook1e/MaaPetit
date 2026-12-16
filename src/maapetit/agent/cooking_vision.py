@@ -126,9 +126,9 @@ QUANTITY_PLUS_CONTRAST_MIN = 45.0
 
 # Quantity slider orange circular knob anchored left of the `+` button (1280x720 normalized).
 # Vertical ROI half-height (+/-19 px) strictly stays inside the dark slider capsule below the
-# floating quantity number bubble (~30 px above the knob), while a 21 px vertical morphological
-# opening removes any ~19 px orange track fill bar when quantity > 1 so the circular knob core
-# stays isolated at its exact center.
+# floating quantity number bubble (~30 px above the knob), while a 23 px vertical morphological
+# opening removes orange track fill bars (~19 px in 16:10, up to ~21 px in 16:9) when
+# quantity > 1 so the circular knob core stays isolated at its exact center.
 QUANTITY_SLIDER_ROI_LEFT_OFFSET = 225
 QUANTITY_SLIDER_ROI_RIGHT_OFFSET = 24
 QUANTITY_SLIDER_ROI_HALF_H = 19
@@ -137,10 +137,10 @@ QUANTITY_SLIDER_ORANGE_H_MIN = 12
 QUANTITY_SLIDER_ORANGE_H_MAX = 34
 QUANTITY_SLIDER_ORANGE_S_MIN = 100
 QUANTITY_SLIDER_ORANGE_V_MIN = 170
-QUANTITY_SLIDER_OPEN_H = 21
+QUANTITY_SLIDER_OPEN_H = 23
 QUANTITY_SLIDER_MIN_W = 12
 QUANTITY_SLIDER_MAX_W = 44
-QUANTITY_SLIDER_MIN_H = 21
+QUANTITY_SLIDER_MIN_H = 23
 QUANTITY_SLIDER_MAX_H = 38
 QUANTITY_SLIDER_MIN_AREA = 220
 QUANTITY_SLIDER_MIN_FILL = 0.55
