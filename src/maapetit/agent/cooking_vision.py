@@ -1230,14 +1230,20 @@ class CookingVision:
         right_ok = float((np.linalg.norm(right_btn - btn_ref, axis=2) <= 30.0).mean())
         return left_ok >= 0.55 and right_ok >= 0.55
 
-    def _match_hq_modal_structure(self, frame: Frame) -> bool:
-        """Language-independent structural check for the centered high-quality confirm modal."""
+    def _match_hq_modal_scale(self, frame: Frame) -> float | None:
+        """Return the matched vertical scale for the centered high-quality confirm modal, or None."""
         f = frame.astype(np.float32)
         px = lambda value: panel_x(value, self.horizontal_scale())  # noqa: E731
         sy = self.vertical_scale()
         if self._check_hq_modal_bands(f, px, sy):
-            return True
-        return sy < 0.999 and self._check_hq_modal_bands(f, px, 1.0)
+            return sy
+        if sy < 0.999 and self._check_hq_modal_bands(f, px, 1.0):
+            return 1.0
+        return None
+
+    def _match_hq_modal_structure(self, frame: Frame) -> bool:
+        """Language-independent structural check for the centered high-quality confirm modal."""
+        return self._match_hq_modal_scale(frame) is not None
 
     def detect_high_quality_warning(
         self,
@@ -1251,7 +1257,6 @@ class CookingVision:
 
         title_cc = 0.0
         scale = self.horizontal_scale()
-        sy = self.vertical_scale()
         hq_title_gray = self._scaled(self._hq_title_gray)
         if hq_title_gray is not None:
             tx, ty, tw, th = self.panel_roi(HQ_TITLE_ROI, vertical_anchors=(360,))
@@ -1278,7 +1283,8 @@ class CookingVision:
                     int(cancel_point[1]),
                 )
 
-        structural = self._match_hq_modal_structure(frame)
+        structural_scale = self._match_hq_modal_scale(frame)
+        structural = structural_scale is not None
         matched = (
             (title_cc >= HQ_TITLE_CC_THRESHOLD and cancel_cc >= HQ_CANCEL_CC_THRESHOLD)
             or (structural and (title_cc >= HQ_STRUCTURAL_TITLE_CC or cancel_cc >= HQ_STRUCTURAL_CANCEL_CC))
@@ -1290,12 +1296,11 @@ class CookingVision:
         # Fallback points are calibrated 1280x720 panel coordinates; detected points are
         # already in the frame. Map only the fallbacks so every consumer gets frame-space
         # coordinates and `Runtime.click` stays correct.
-        fallback_y = HQ_CANCEL_FALLBACK[1]
-        if sy < 0.999 and (cancel_point == HQ_CANCEL_FALLBACK or confirm_point == HQ_CONFIRM_FALLBACK):
-            f = frame.astype(np.float32)
-            px = lambda value: panel_x(value, scale)  # noqa: E731
-            if self._check_hq_modal_bands(f, px, sy):
-                fallback_y = round(360 + (HQ_CANCEL_FALLBACK[1] - 360) * sy)
+        fallback_y = (
+            round(360 + (HQ_CANCEL_FALLBACK[1] - 360) * structural_scale)
+            if structural_scale is not None and structural_scale < 0.999
+            else HQ_CANCEL_FALLBACK[1]
+        )
         if cancel_point is HQ_CANCEL_FALLBACK or cancel_point == HQ_CANCEL_FALLBACK:
             cancel_point = (panel_x(HQ_CANCEL_FALLBACK[0], scale), fallback_y)
         if confirm_point is HQ_CONFIRM_FALLBACK or confirm_point == HQ_CONFIRM_FALLBACK:
@@ -1461,6 +1466,8 @@ class CookingSkipController:
                         primary_score=title_score,
                         secondary_score=0.0,
                     )
+                self._reward_fade_since = None
+            else:
                 self._reward_fade_since = None
             return CookingStepDecision("none", "idle")
 

@@ -2107,6 +2107,65 @@ class TestAutoCookStallAnd16x10(unittest.TestCase):
         self.assertEqual(res.rounds, 0)
         self.assertEqual(res.stop_reason, "round_timeout")
 
+    def test_auto_cook_caps_deadline_on_unclosable_skip_screen(self) -> None:
+        """Continuous `[Esc] 跳过` hits must still hit hard deadlines in both preflight and round loops."""
+        f_menu = self._make_main_16x9()
+        f_skip = np.full((720, 1280, 3), (60, 70, 80), dtype=np.uint8)
+        _paste_rgba(f_skip, self.esc_rgba, 1127, 31)
+        _paste_rgba(f_skip, self.ico_rgba, 1229, 30)
+
+        class _ClockedRuntime(_FakeAutoCookRuntime):
+            def __init__(self, frames: list[np.ndarray]):
+                super().__init__(frames)
+                self.clock = 400.0
+
+        # Case 1: stuck skip screen during round loop hits hard `round_timeout`.
+        rt_round = _ClockedRuntime([f_menu, f_menu, f_menu, f_skip])
+
+        def _tick_round() -> float:
+            rt_round.clock += 1.0
+            return rt_round.clock
+
+        with patch("maapetit.agent.action.cooking.task_time.monotonic", side_effect=_tick_round):
+            res_round = run_auto_cook_loop(
+                rt_round,
+                self.vision_16x9,
+                max_rounds=1,
+                auto_max_batch=False,
+                settle_sec=0.0,
+                double_check_sec=0.0,
+                poll_sec=0.0,
+                round_clear_timeout_sec=10.0,
+            )
+
+        self.assertTrue(res_round.succeeded)
+        self.assertEqual(res_round.rounds, 0)
+        self.assertEqual(res_round.stop_reason, "round_timeout")
+        self.assertGreater(res_round.esc_presses, 0)
+
+        # Case 2: stuck skip screen during preflight hits hard `cooking_ui_not_found`.
+        rt_preflight = _ClockedRuntime([f_skip])
+
+        def _tick_preflight() -> float:
+            rt_preflight.clock += 1.0
+            return rt_preflight.clock
+
+        with patch("maapetit.agent.action.cooking.task_time.monotonic", side_effect=_tick_preflight):
+            res_preflight = run_auto_cook_loop(
+                rt_preflight,
+                self.vision_16x9,
+                max_rounds=1,
+                auto_max_batch=False,
+                settle_sec=0.0,
+                double_check_sec=0.0,
+                poll_sec=0.0,
+                start_wait_sec=3.0,
+            )
+
+        self.assertFalse(res_preflight.succeeded)
+        self.assertEqual(res_preflight.stop_reason, "cooking_ui_not_found")
+        self.assertGreater(res_preflight.esc_presses, 0)
+
     def test_skip_detected_over_bright_snow_on_16x10(self) -> None:
         """16:10 vertical squeeze (0.9y) must scale `[Esc]` & `⏭` templates/masks so bright sky/snow still matches."""
         from maapetit.agent.vision import anisotropic_scale

@@ -369,10 +369,13 @@ def run_auto_cook_loop(
             allow_standalone_reward=True,
             check_menu_guards=False,
         )
+        step_sleep = poll_sec
+        deadline_now = now
         if decision.action == "esc":
             if now >= next_esc_at:
                 if decision.kind == "stage2" and preflight_screenshot.try_capture(runtime, frame):
                     start_deadline = max(start_deadline, task_time.monotonic() + 4.0)
+                    hard_start_deadline = max(hard_start_deadline, start_deadline + 12.0)
                     continue
                 if decision.kind == "skip":
                     runtime.press_key(VK_ESCAPE, post_delay=0.08)
@@ -385,16 +388,15 @@ def run_auto_cook_loop(
                 next_esc_at = now_done + decision.cooldown
                 if decision.kind != "stage2":
                     start_deadline = min(hard_start_deadline, max(start_deadline, now_done + 4.0))
-            runtime.sleep(min(poll_sec, STAGE2_POLL_INTERVAL_SEC) if preflight_ctrl.phase == "stage2" else poll_sec)
-            continue
-        if decision.kind in ("reward_fade", "reward_closing"):
-            runtime.sleep(min(poll_sec, STAGE2_POLL_INTERVAL_SEC) if decision.kind == "reward_fade" else poll_sec)
-            continue
+                deadline_now = now_done
+            step_sleep = min(poll_sec, STAGE2_POLL_INTERVAL_SEC) if preflight_ctrl.phase == "stage2" else poll_sec
+        elif decision.kind in ("reward_fade", "reward_closing"):
+            step_sleep = min(poll_sec, STAGE2_POLL_INTERVAL_SEC) if decision.kind == "reward_fade" else poll_sec
 
-        if now >= start_deadline:
+        if deadline_now >= start_deadline:
             runtime.log("未检测到烹饪界面与「开始烹饪」按钮，请先在灶台打开烹饪界面并选好菜谱后再启动。")
             return AutoCookResult(False, rounds, "cooking_ui_not_found", hq_cancels, esc_presses)
-        runtime.sleep(poll_sec)
+        runtime.sleep(step_sleep)
 
     while not runtime.stopped:
         if max_rounds > 0 and rounds >= max_rounds:
@@ -625,6 +627,8 @@ def run_auto_cook_loop(
                 round_finished = True
                 break
 
+            step_sleep = poll_sec
+            deadline_now = now
             # Stage 1 Esc skip -> Stage 2 rapid clicks -> Stage 3 reward dismissal.
             if btn is None:
                 disabled_streak = 0
@@ -661,22 +665,19 @@ def run_auto_cook_loop(
                         next_esc_at = now_done + decision.cooldown
                         if decision.kind != "stage2":
                             round_deadline = min(hard_round_deadline, max(round_deadline, now_done + 10.0))
+                        deadline_now = now_done
                     step_sleep = (
                         min(poll_sec, STAGE2_POLL_INTERVAL_SEC)
                         if skip_ctrl.phase == "stage2"
                         else poll_sec
                     )
-                    runtime.sleep(step_sleep)
-                    continue
-                if decision.kind in ("reward_fade", "reward_closing"):
+                elif decision.kind in ("reward_fade", "reward_closing"):
                     seen_cook_overlay = True
                     step_sleep = (
                         min(poll_sec, STAGE2_POLL_INTERVAL_SEC)
                         if decision.kind == "reward_fade"
                         else poll_sec
                     )
-                    runtime.sleep(step_sleep)
-                    continue
             else:
                 # Still sitting on the main screen without leaving.
                 if not btn.enabled:
@@ -725,7 +726,7 @@ def run_auto_cook_loop(
                         aborted = True
                         break
 
-            if now >= round_deadline:
+            if deadline_now >= round_deadline:
                 stop_reason = "round_timeout"
                 runtime.log(f"等待本轮烹饪结算超时（已完成 {rounds} 轮），自动做菜安全停止。")
                 aborted = True
@@ -737,7 +738,7 @@ def run_auto_cook_loop(
                 aborted = True
                 break
 
-            runtime.sleep(poll_sec)
+            runtime.sleep(step_sleep)
 
         if aborted or not round_finished:
             break
