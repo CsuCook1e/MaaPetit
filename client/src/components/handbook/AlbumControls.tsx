@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import {
@@ -25,6 +25,7 @@ import { DialogFrame } from '../ui/DialogFrame';
 export function AlbumControls() {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const overwriteConfirmRef = useRef<HTMLDivElement>(null);
   const { busy, stopping, speed, overwrite, sections, lines, lastPlan, pendingPlan } = useAlbum();
   const choices = [t('album.safe'), t('album.normal'), t('album.fast'), t('album.turbo')];
   const sectionLabels: Record<AlbumSectionKey, string> = {
@@ -32,6 +33,18 @@ export function AlbumControls() {
     plant: t('album.sectionPlant'),
     dishes: t('album.sectionDishes'),
   };
+
+  useEffect(() => {
+    if (open && pendingPlan) {
+      overwriteConfirmRef.current?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [open, pendingPlan]);
+
+  const triggerLabel = busy
+    ? t('album.running')
+    : pendingPlan
+      ? t('album.pendingTrigger')
+      : t('album.trigger');
 
   return (
     <>
@@ -41,17 +54,20 @@ export function AlbumControls() {
         className={clsx(
           'mp-btn mp-btn-sm shrink-0 whitespace-nowrap',
           busy && 'border-[var(--mp-selected-border)] bg-[var(--mp-accent-soft)] text-accent',
+          !busy && pendingPlan && 'border-warning/60 bg-warning/10 text-warning font-semibold',
         )}
         title={t('album.tip')}
-        aria-label={busy ? t('album.running') : t('album.trigger')}
+        aria-label={triggerLabel}
         onClick={() => setOpen(true)}
       >
         {busy ? (
           <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+        ) : pendingPlan ? (
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-warning" />
         ) : (
           <ScanLine className="w-3.5 h-3.5 shrink-0 text-accent" />
         )}
-        <span className="hidden sm:inline">{busy ? t('album.running') : t('album.trigger')}</span>
+        <span className="hidden sm:inline">{triggerLabel}</span>
       </button>
 
       <DialogFrame
@@ -171,6 +187,7 @@ export function AlbumControls() {
 
           {pendingPlan && (
             <div
+              ref={overwriteConfirmRef}
               role="alert"
               data-testid="album-overwrite-confirm"
               className="rounded-[8px] border border-warning/50 bg-warning/10 p-3 space-y-2.5"

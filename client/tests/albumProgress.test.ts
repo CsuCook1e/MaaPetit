@@ -235,6 +235,55 @@ describe('albumProgress', () => {
     expect(saved).toContain(sampleInsect[0].id);
   });
 
+  it('disables fuzzy edit-distance-1 matching in strict overwrite mode', () => {
+    const longDish = CUISINE_RECIPES.find((r) => r.name.length >= 4)!;
+    const oneCharTypo = longDish.name.slice(0, -1) + 'X';
+
+    // Incremental mode still recovers unique 1-char OCR typo
+    const incrementalPlan = planAlbumSync({ dishes: { count: 1, names: [oneCharTypo] } }, false);
+    expect(incrementalPlan.summaries[0].matched).toBe(1);
+
+    // Overwrite mode rejects fuzzy match and blocks destructive replace on mismatch
+    expect(() => planAlbumSync({ dishes: { count: 1, names: [oneCharTypo] } }, true)).toThrow();
+  });
+
+  it('migrates legacy flower/recipe IDs and tolerates corrupted localStorage', () => {
+    // Legacy flower key 'daisy:champagne' migrates to 'daisy:pastel_pink'
+    // Legacy recipe ID '绵密麦奶' migrates to '绵绵麦奶'
+    storage.setItem('maapetit-flower-owned-v1', JSON.stringify(['daisy:champagne']));
+    storage.setItem('maapetit-cuisine-owned-v1', JSON.stringify(['绵密麦奶']));
+    storage.setItem('maapetit-crop-owned-v1', '{corrupted-json');
+
+    const pastelDaisy = [...flowerTargets.values()].find(
+      (item) => item.family === 'daisy' && item.color === 'pastel_pink',
+    )!;
+    const migratedDish = CUISINE_RECIPES.find((r) => r.id === '绵绵麦奶')!;
+
+    const plan = planAlbumSync(
+      {
+        flower: {
+          count: 1,
+          names: [getFlowerIconName(pastelDaisy.family, pastelDaisy.color)],
+        },
+        dishes: {
+          count: 1,
+          names: [migratedDish.name],
+        },
+        crop: {
+          count: 1,
+          names: [sampleCrop[0].name],
+        },
+      },
+      true,
+    );
+
+    // Migrated legacy IDs match scanned entries -> zero spurious removals!
+    expect(plan.totalRemoved).toBe(0);
+    // Corrupted crop storage was tolerated and replaced cleanly
+    commitAlbumSync(plan);
+    expect(JSON.parse(storage.getItem('maapetit-crop-owned-v1')!)).toEqual([sampleCrop[0].id]);
+  });
+
   it('rolls back earlier storage writes atomically when a later key fails', () => {
     storage.setItem('maapetit-crop-owned-v1', JSON.stringify([sampleCrop[1].id]));
     storage.failOnKey = 'maapetit-cuisine-owned-v1';

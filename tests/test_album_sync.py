@@ -151,3 +151,87 @@ def test_scanner_passes_reference_rois_with_explicit_anchor(tmp_path, monkeypatc
     rt.ocr.assert_called_once_with(roi=(0, 0, 475, 85), frame=frame, anchor="hud")
     rt.hud_roi.assert_not_called()
 
+
+def test_publish_retries_transient_sharing_error_and_cleans_tmp(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr(album, "data_directory", lambda _root: tmp_path)
+    monkeypatch.setattr(album.time, "sleep", lambda _s: None)
+    scanner = album.Scanner(Mock(), "c" * 32, 1)
+
+    real_replace = Path.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(self: Path, target):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise PermissionError(13, "WinError 32: file in use")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    scanner.report("step 1")
+    assert attempts["count"] == 3
+    cache = json.loads(scanner.path.read_text(encoding="utf8"))
+    assert cache["lines"] == ["step 1"]
+    assert list(scanner.path.parent.glob("*.tmp")) == []
+
+
+def test_publish_skips_non_critical_sharing_error_but_raises_on_critical(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr(album, "data_directory", lambda _root: tmp_path)
+    monkeypatch.setattr(album.time, "sleep", lambda _s: None)
+    rt = Mock()
+    scanner = album.Scanner(rt, "d" * 32, 1)
+
+    def locked_replace(self: Path, _target):
+        raise PermissionError(13, "WinError 5: access denied")
+
+    monkeypatch.setattr(Path, "replace", locked_replace)
+
+    # Non-critical progress update skips gracefully and cleans temp file
+    scanner.report("progress")
+    assert rt.log.called
+    assert list(scanner.path.parent.glob("*.tmp")) == []
+
+    # Terminal / critical write raises after exhausting retries and still cleans temp file
+    with pytest.raises(PermissionError):
+        scanner.report("finished", status="succeeded")
+    assert list(scanner.path.parent.glob("*.tmp")) == []
+
+
+def test_header_crop_detects_left_hud_change_on_21x9_ultrawide():
+    vp_21x9 = GameViewport((3440, 1440), top=0, height=1440)
+    a = np.full((720, 1280, 3), 240, dtype=np.uint8)
+    b = a.copy()
+    # Mutate the left HUD header band in the normalized 21:9 frame (x=10..150, y=15..60).
+    # `to_uniform_ui()` crops this edge region out, so `header_crop` must inspect `norm`.
+    b[15:60, 10:150] = 30
+
+    assert np.array_equal(album.to_uniform_ui(a, vp_21x9), album.to_uniform_ui(b, vp_21x9))
+    diff = float(
+        np.abs(
+            album.header_crop(a, vp_21x9).astype(np.float32)
+            - album.header_crop(b, vp_21x9).astype(np.float32)
+        ).mean()
+    )
+    assert diff > 20.0
+
+
+def test_drain_finished_jobs_surfaces_background_error_early():
+    from concurrent.futures import Future
+
+    ok_job: Future[None] = Future()
+    ok_job.set_result(None)
+    bad_job: Future[None] = Future()
+    bad_job.set_exception(ValueError("stitch failed"))
+    pending_job: Future[None] = Future()
+
+    jobs = {"fish": ok_job, "land": bad_job, "star": pending_job}
+    with pytest.raises(ValueError, match="stitch failed"):
+        album.Scanner._drain_finished_jobs(jobs)
+    assert "fish" not in jobs
+    assert "land" not in jobs
+    assert "star" in jobs
+
+

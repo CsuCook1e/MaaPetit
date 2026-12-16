@@ -7,10 +7,13 @@ multi-aspect viewports (16:9, 16:10 fullscreen, 21:9 ultrawide), and selective s
 from __future__ import annotations
 
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
+import os
 import re
 from threading import Event, RLock
+import time
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -96,6 +99,29 @@ def to_uniform_ui(frame: Frame, viewport: GameViewport | None = None) -> Frame:
         expanded_h = max(h, int(round(h / vp.vertical_scale)))
         return cv2.resize(frame, (w, expanded_h), interpolation=cv2.INTER_LINEAR)
     return frame
+
+
+def header_crop(norm_frame: Frame, viewport: GameViewport | None = None) -> Frame:
+    """Slice the top-left HUD title bar from a normalized 1280x720 frame.
+
+    Using the normalized frame with `vp.hud_roi(...)` keeps the header anchored on
+    the left screen edge on 21:9 ultrawide (where `to_uniform_ui()` crops the left
+    HUD margin away).
+    """
+    vp = viewport or REFERENCE_VIEWPORT
+    hx, hy, hw, hh = vp.hud_roi((10, 10, 250, 58))
+    vs = vp.vertical_scale
+    y0 = max(0, int(round(hy * vs)))
+    y1 = min(norm_frame.shape[0], max(y0 + 1, int(round((hy + hh) * vs))))
+    x0 = max(0, hx)
+    x1 = min(norm_frame.shape[1], max(x0 + 1, hx + hw))
+    return norm_frame[y0:y1, x0:x1].copy()
+
+
+def _is_windows_sharing_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    return getattr(exc, "winerror", None) in (5, 32)
 
 
 def difference(a: Frame, b: Frame) -> float:
@@ -279,31 +305,59 @@ class Scanner:
         with self.lock:
             self.results[tab] = dict(count=count, names=names)
             label = TAB_LABELS.get(tab, tab)
-            self.report(f"{label} · 已缓存识别结果（识别 {len(names)} / 图鉴 {count}）")
+            self.report(
+                f"{label} · 已缓存识别结果（识别 {len(names)} / 图鉴 {count}）",
+                critical=True,
+            )
 
-    def report(self, message: str, *, status: str | None = None) -> None:
+    def report(
+        self,
+        message: str,
+        *,
+        status: str | None = None,
+        critical: bool = False,
+    ) -> None:
         with self.lock:
             if status is not None:
                 self.status = status
-            self._publish(message)
+            self._publish(message, critical=critical or status is not None)
 
-    def _publish(self, message: str) -> None:
+    def _publish(self, message: str, *, critical: bool = False) -> None:
         self.lines.append(message)
-        temp = self.path.with_suffix(".tmp")
-        temp.write_text(
-            json.dumps(
-                dict(
-                    session=self.session,
-                    status=self.status,
-                    sections=list(self.section_keys),
-                    lines=self.lines[-120:],
-                    results=self.results,
-                ),
-                ensure_ascii=False,
+        payload = json.dumps(
+            dict(
+                session=self.session,
+                status=self.status,
+                sections=list(self.section_keys),
+                lines=self.lines[-120:],
+                results=self.results,
             ),
-            encoding="utf8",
+            ensure_ascii=False,
         )
-        temp.replace(self.path)
+        temp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+        max_attempts = 10 if critical else 6
+        try:
+            temp.write_text(payload, encoding="utf8")
+            for attempt in range(max_attempts):
+                try:
+                    temp.replace(self.path)
+                    return
+                except OSError as exc:
+                    if not _is_windows_sharing_error(exc):
+                        raise
+                    if attempt + 1 < max_attempts:
+                        time.sleep(0.02 * (attempt + 1))
+                        continue
+                    if not critical:
+                        self.rt.log(f"图鉴同步进度写入被读取占用，已跳过本次刷新：{exc}", detail=True)
+                        return
+                    raise
+        finally:
+            try:
+                if temp.exists():
+                    temp.unlink()
+            except OSError:
+                pass
 
     def check(self) -> None:
         if self.rt.stopped:
@@ -367,13 +421,14 @@ class Scanner:
 
     def walk(
         self,
+        norm_frame: Frame,
         uniform_frame: Frame,
         name: str,
         down: bool,
-    ) -> tuple[Frame, list[Frame]]:
+    ) -> tuple[Frame, Frame, list[Frame]]:
         frames = [uniform_frame] if down else []
         repeats = 0
-        header = uniform_frame[10:68, 10:260].copy()
+        header = header_crop(norm_frame, self.rt.viewport)
         for step in range(65):
             self.check()
             vp = self.rt.viewport
@@ -395,67 +450,78 @@ class Scanner:
                 post_delay=wait,
             ):
                 raise RuntimeError("拖动失败。")
-            _, prev, _ = self._capture_uniform()
-            best, candidate = float("inf"), prev
+            prev_norm, prev, vp = self._capture_uniform()
+            best, candidate_norm, candidate = float("inf"), prev_norm, prev
             for attempt in range(18):
                 self.check()
                 self.rt.sleep(0.15)
-                _, after, _ = self._capture_uniform()
+                after_norm, after, vp = self._capture_uniform()
                 delta = difference(prev, after)
                 if delta < STABLE_DELTA:
-                    candidate = after
+                    candidate_norm, candidate = after_norm, after
                     break
                 if attempt >= 6 and delta < best:
-                    best, candidate = delta, after
+                    best, candidate_norm, candidate = delta, after_norm, after
                 if attempt == 11 and self.speed:
                     self.speed -= 1
                     self.report("检测到持续滚动，已自动降低速度。")
-                prev = after
-            if float(cv2.absdiff(header, candidate[10:68, 10:260]).mean()) > 20.0:
-                _, candidate, label, _ = self.title()
+                prev_norm, prev = after_norm, after
+            current_header = header_crop(candidate_norm, vp)
+            if (
+                current_header.shape != header.shape
+                or float(cv2.absdiff(header, current_header).mean()) > 20.0
+            ):
+                candidate_norm, candidate, label, _ = self.title()
                 if name not in label:
                     raise ValueError("页面已切换，停止输入。")
-                header = candidate[10:68, 10:260].copy()
+                header = header_crop(candidate_norm, self.rt.viewport)
             if unchanged(uniform_frame, candidate):
                 repeats += 1
             else:
                 repeats = 0
                 if down:
                     frames.append(candidate)
-            uniform_frame = candidate
+            norm_frame, uniform_frame = candidate_norm, candidate
             if repeats == BOUNDARY_REPEATS:
-                return uniform_frame, frames
+                return norm_frame, uniform_frame, frames
             if step % 4 == 0:
                 self.report(f"{name} · {'下滑' if down else '回到顶部'} {step + 1}")
         raise RuntimeError("未找到列表边界。")
 
+    @staticmethod
+    def _drain_finished_jobs(jobs: dict[str, Future[None]]) -> None:
+        for done_tab in [tab for tab, job in jobs.items() if job.done()]:
+            jobs.pop(done_tab).result()
+
     def run(self) -> None:
         self.report("正在连接万象收藏…")
         cancelled = Event()
-        jobs = {}
+        jobs: dict[str, Future[None]] = {}
         active_sections = [s for s in SECTIONS if s[0] in self.section_keys]
         with ThreadPoolExecutor(max_workers=1) as pool:
             try:
                 reader = Reader(self.rt.context)
                 for idx, (sec_key, section, x, y, ocr_roi, tabs) in enumerate(active_sections):
                     self.check()
+                    self._drain_finished_jobs(jobs)
                     on_home, home_frame = self._is_main_home()
                     if not on_home or home_frame is None:
                         raise ValueError("请在游戏中打开万象收藏首页，保持默认分组。")
                     self._click_home_section(home_frame, section, x, y, ocr_roi)
-                    _, uniform, text, count = self.title()
+                    norm, uniform, text, count = self.title()
                     if section not in text:
                         raise ValueError("无法进入" + section)
                     for tab, name, button in tabs:
+                        self._drain_finished_jobs(jobs)
                         if name not in text and button:
                             vp = self.rt.viewport
                             self.click(vp.panel_x(button), int(round(45 * vp.vertical_scale)))
-                            _, uniform, text, count = self.title()
+                            norm, uniform, text, count = self.title()
                         if name not in text:
                             raise ValueError("未识别到" + name)
                         self.report(f"开始扫描 {name} · 已收集 {count}")
-                        uniform, _ = self.walk(uniform, name, False)
-                        uniform, frames = self.walk(uniform, name, True)
+                        norm, uniform, _ = self.walk(norm, uniform, name, False)
+                        norm, uniform, frames = self.walk(norm, uniform, name, True)
                         jobs[tab] = pool.submit(
                             self.recognize,
                             reader,
@@ -469,7 +535,7 @@ class Scanner:
                     if idx + 1 < len(active_sections):
                         vp = self.rt.viewport
                         self.click(vp.hud_x(1222), int(round(40 * vp.vertical_scale)))
-                for job in jobs.values():
+                for job in list(jobs.values()):
                     while not job.done():
                         self.check()
                         self.rt.sleep(0.15)

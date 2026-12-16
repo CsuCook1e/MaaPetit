@@ -2,7 +2,7 @@ import i18n from '@/i18n';
 import { dispatchWorkbenchProgressReload } from '@/hooks/useSaveWorkbenchProgress';
 import { creatures } from './handbookCreatures';
 import { CROP_CATALOG } from './cropPlantingData';
-import { CUISINE_RECIPES } from './cuisineRecipes';
+import { CUISINE_RECIPES, LEGACY_RECIPE_ID_MAP } from './cuisineRecipes';
 import { flowerTargets } from './handbookFlowers';
 import { flowerKey, getFlowerIconName } from './flowerHybrid';
 
@@ -97,6 +97,7 @@ function resolveTab(
   tab: AlbumTab,
   results: AlbumResults,
   entries: readonly [string, Id][],
+  allowFuzzy: boolean,
 ): { ids: Id[]; summary: AlbumTabSummary } | null {
   const result = results[tab];
   if (!result) return null;
@@ -124,7 +125,7 @@ function resolveTab(
     if (!clean) continue;
     const alias = OCR_ALIASES.get(clean);
     let matchedId = byNormalized.get(clean) ?? (alias ? byNormalized.get(normalizeName(alias)) : undefined);
-    if (matchedId === undefined && clean.length >= 3) {
+    if (allowFuzzy && matchedId === undefined && clean.length >= 3) {
       let fuzzyMatch: Id | undefined;
       let ambiguous = false;
       for (const [candidate, candidateId] of normalizedEntries) {
@@ -158,30 +159,76 @@ function resolveTab(
   };
 }
 
+const KNOWN_CREATURE_IDS = new Set<Id>(creatures.map((c) => c.id));
+const KNOWN_CROP_IDS = new Set<Id>(CROP_CATALOG.flatMap((c) => c.fruits.map((f) => f.id)));
+const KNOWN_FLOWER_IDS = new Set<Id>(
+  Array.from(flowerTargets.values(), ({ family, color }) => flowerKey(family, color)),
+);
+const KNOWN_CUISINE_IDS = new Set<Id>(CUISINE_RECIPES.map((r) => r.id));
+
+/** Read and normalize existing workbench progress, matching legacy ID migration and corrupt-JSON tolerance. */
+function readStoredOwnedIds(
+  group: AlbumStorageChange['group'],
+  raw: string | null,
+  knownIds: ReadonlySet<Id>,
+): Set<Id> {
+  if (!raw) return new Set();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return new Set();
+  }
+  if (!Array.isArray(parsed)) return new Set();
+
+  const normalized = new Set<Id>();
+  for (const item of parsed) {
+    if (group === 'crop') {
+      if (typeof item === 'number' && Number.isSafeInteger(item) && knownIds.has(item)) {
+        normalized.add(item);
+      }
+      continue;
+    }
+    if (typeof item !== 'string') continue;
+    let id = item;
+    if (group === 'flower' && id === 'daisy:champagne') {
+      id = 'daisy:pastel_pink';
+    } else if (group === 'cuisine') {
+      id = LEGACY_RECIPE_ID_MAP[id] ?? id;
+    }
+    if (knownIds.has(id)) {
+      normalized.add(id);
+    }
+  }
+  return normalized;
+}
+
 /**
  * Compute an album sync plan without mutating `localStorage`.
  *
  * - Incremental mode (`overwrite = false`): merges matched IDs even if individual names fail OCR,
- *   returning unmatched diagnostics in `summaries` instead of discarding the entire scan.
- * - Overwrite mode (`overwrite = true`): requires exact count match on every scanned tab of a
- *   group before allowing deletions, protecting manual progress against partial scans or OCR misses.
+ *   allowing unique edit-distance-1 recovery and returning unmatched diagnostics in `summaries`.
+ * - Overwrite mode (`overwrite = true`): disables fuzzy edit-distance matching and requires exact
+ *   count match on every scanned tab before allowing deletions, protecting manual progress.
  */
 export function planAlbumSync(results: AlbumResults, overwrite: boolean): AlbumSyncPlan {
   const completedTabs = ALBUM_TABS.filter((tab) => results[tab] !== undefined);
   if (!completedTabs.length) throw new Error(i18n.t('album.empty'));
 
+  const allowFuzzy = !overwrite;
   const creatureCatalog = (kind: string): [string, string][] =>
     creatures.filter((c) => c.kind === kind).map((c) => [c.names['zh-CN'], c.id]);
 
   const resolved: Partial<Record<AlbumTab, { ids: Id[]; summary: AlbumTabSummary }>> = {
-    fish: resolveTab('fish', results, creatureCatalog('fish')) ?? undefined,
-    land: resolveTab('land', results, creatureCatalog('insect')) ?? undefined,
-    star: resolveTab('star', results, creatureCatalog('shore')) ?? undefined,
+    fish: resolveTab('fish', results, creatureCatalog('fish'), allowFuzzy) ?? undefined,
+    land: resolveTab('land', results, creatureCatalog('insect'), allowFuzzy) ?? undefined,
+    star: resolveTab('star', results, creatureCatalog('shore'), allowFuzzy) ?? undefined,
     crop:
       resolveTab(
         'crop',
         results,
         CROP_CATALOG.flatMap((c) => c.fruits.map((f) => [f.name, f.id] as [string, number])),
+        allowFuzzy,
       ) ?? undefined,
     flower:
       resolveTab(
@@ -196,12 +243,14 @@ export function planAlbumSync(results: AlbumResults, overwrite: boolean): AlbumS
           }
           return pairs;
         }),
+        allowFuzzy,
       ) ?? undefined,
     dishes:
       resolveTab(
         'dishes',
         results,
         CUISINE_RECIPES.map((r) => [r.name, r.id]),
+        allowFuzzy,
       ) ?? undefined,
   };
 
@@ -229,12 +278,12 @@ export function planAlbumSync(results: AlbumResults, overwrite: boolean): AlbumS
   const groupSpecs: {
     group: AlbumStorageChange['group'];
     tabs: readonly AlbumTab[];
-    numeric: boolean;
+    knownIds: ReadonlySet<Id>;
   }[] = [
-    { group: 'creature', tabs: ['fish', 'land', 'star'], numeric: false },
-    { group: 'crop', tabs: ['crop'], numeric: true },
-    { group: 'flower', tabs: ['flower'], numeric: false },
-    { group: 'cuisine', tabs: ['dishes'], numeric: false },
+    { group: 'creature', tabs: ['fish', 'land', 'star'], knownIds: KNOWN_CREATURE_IDS },
+    { group: 'crop', tabs: ['crop'], knownIds: KNOWN_CROP_IDS },
+    { group: 'flower', tabs: ['flower'], knownIds: KNOWN_FLOWER_IDS },
+    { group: 'cuisine', tabs: ['dishes'], knownIds: KNOWN_CUISINE_IDS },
   ];
 
   const changes: AlbumStorageChange[] = [];
@@ -248,20 +297,7 @@ export function planAlbumSync(results: AlbumResults, overwrite: boolean): AlbumS
 
     const key = `maapetit-${spec.group}-owned-v1`;
     const before = localStorage.getItem(key);
-    let old: unknown;
-    try {
-      old = JSON.parse(before ?? '[]');
-    } catch {
-      throw new Error(i18n.t('album.invalid'));
-    }
-    if (
-      !Array.isArray(old) ||
-      old.some((id) => (spec.numeric ? !Number.isSafeInteger(id) : typeof id !== 'string'))
-    ) {
-      throw new Error(i18n.t('album.invalid'));
-    }
-
-    const oldSet = new Set<Id>(old as Id[]);
+    const oldSet = readStoredOwnedIds(spec.group, before, spec.knownIds);
     const nextSet = new Set<Id>(replaceGroup ? mergedIds : [...oldSet, ...mergedIds]);
     let added = 0;
     let removed = 0;
