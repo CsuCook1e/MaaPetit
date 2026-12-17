@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Literal
 
+from maapetit.agent.message_log import write_message
 from maapetit.agent.task_control import task_time
 
 
@@ -28,7 +29,7 @@ def _parse_non_negative_int(raw: object, default: int = 0) -> int:
 class FishingStopPolicy:
     """Resolved stop limits for a single fishing run."""
 
-    mode: Literal["coastal", "inland_lake"]
+    mode: Literal["spot", "coastal", "inland_lake", "path"]
     custom_enabled: bool = False
     target_catches: int = 0
     max_duration_minutes: int = 0
@@ -71,7 +72,7 @@ class FishingStopPolicy:
 def parse_fishing_stop_policy(
     params: dict[str, object],
     *,
-    mode: Literal["coastal", "inland_lake"],
+    mode: Literal["spot", "coastal", "inland_lake", "path"],
     patrol_only: bool = False,
 ) -> FishingStopPolicy:
     """Parse stop conditions from `custom_action_param` with full legacy compatibility."""
@@ -185,3 +186,19 @@ def format_stop_reason_tag(stop_reason: str) -> str:
     """Format an optional parenthetical stop-reason tag for summary logs."""
     reason = str(stop_reason or "").strip()
     return f"（{reason}）" if reason else ""
+
+
+def stop_after_fish_escape(runtime, adapter, cast_index: int) -> None:
+    """Publish the escape message and use the tasker's existing stop operation."""
+    if runtime.stopped:
+        return
+    adapter.release()
+    message = f"第 {cast_index} 竿跑鱼，已停止任务。"
+    write_message(message, message)
+    entry = "MaaPetit_FishingEscapeStop"
+    try:
+        runtime.context.run_task(entry, {
+            entry: {"focus": {"Node.Action.Starting": message}},
+        })
+    finally:
+        runtime.context.tasker.post_stop()

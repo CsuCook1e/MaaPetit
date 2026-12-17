@@ -53,7 +53,7 @@ ROOT = app_root()
 SCHEMA_VERSION = 1
 MAX_DAYS = 400
 MAX_SESSIONS_PER_DAY = 200
-VALID_MODES = ("spot", "coastal", "bazaar_bridge", "inland_lake", "assist")
+VALID_MODES = ("spot", "coastal", "bazaar_bridge", "inland_lake", "path", "assist")
 # One-time cleanup for v0.2.6-beta.1 issue #268 (`FishingSessionTracker.sync()`
 # shadowing `new_catches` with total `catches`).
 POLLUTED_NEW_CATCHES_MIGRATION_ID = "cleanup_v026_beta1_new_catches"
@@ -1630,6 +1630,7 @@ class FishingSessionTracker:
         self.new_catches = 0
         self.eats = 0
         self.escaped = 0
+        self.unrecovered_escapes = 0
         self.timeouts = 0
         self.red_pauses = 0
         self.fish: Counter[str] = Counter()
@@ -1765,6 +1766,7 @@ class FishingSessionTracker:
         self.new_catches = 0
         self.eats = 0
         self.escaped = 0
+        self.unrecovered_escapes = 0
         self.timeouts = 0
         self.red_pauses = 0
         self.fish = Counter()
@@ -2117,6 +2119,18 @@ class FishingSessionTracker:
             self._last_flush_mono = now_m
             self._flushed_once = True
         return ok
+
+    def record_unrecovered_escape(
+        self,
+        *,
+        casts: int,
+        escaped: int | None = None,
+        timeouts: int | None = None,
+    ) -> None:
+        """Record one escape that ended without a catch after any eligible recasts."""
+        self.unrecovered_escapes += 1
+        self.sync(casts=casts, escaped=escaped, timeouts=timeouts)
+        self.flush(force=True)
 
     def flush(self, *, force: bool = False, status: str = "running", stop_reason: str = "", ended_at: str | None = None) -> bool:
         if status == "running":

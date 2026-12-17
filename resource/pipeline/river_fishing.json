@@ -1,0 +1,17 @@
+{
+  "MaaPetit_RiverFishing": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.river_fishing",
+    "custom_action_param": {
+      "max_catches": 0,
+      "auto_eat": true,
+      "record_harvest": true,
+      "target_quality": "all",
+      "cast_strategy": "flick_cast",
+      "auto_claim_footprints": false,
+      "stop_on_escape": false
+    },
+    "timeout": 7200000
+  }
+}

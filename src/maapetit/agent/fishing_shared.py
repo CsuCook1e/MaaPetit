@@ -15,6 +15,7 @@ from maapetit.agent import debug_hud, fishing_vision as _fv
 from maapetit.agent.fishing_vision import (
     BiteHit,
     CENTER_TOAST_ROI,
+    is_line_snap_after_reel,
     MAX_EAT_ATTEMPTS,
     NO_STAMINA_KEYWORDS,
     ReelNetworkStatus,
@@ -642,6 +643,7 @@ class CastReelPolicy:
     escaped_retract_log_fmt: str
     incomplete_reel_log_fmt: str
     red_line_bounds: tuple[int, int, int, int]
+    check_line_snap: bool = False
 
 
 @dataclass(frozen=True)
@@ -917,6 +919,14 @@ def finish_cast_and_reel(
         if reel_result.dialogue_frame is not None:
             dialogue_catch_frame = reel_result.dialogue_frame
         toast_catch_frames = reel_result.catch_toast_frames
+        if (
+            policy.check_line_snap
+            and not runtime.stopped
+            and reel_outcome == "caught"
+            and is_line_snap_after_reel(runtime, toast_detected=reel_result.toast_detected)
+        ):
+            runtime.log(f"第 {cast_idx} 竿检测到断线/脱钩提示，不计入钓获条数。", detail=True)
+            return CastEscaped()
 
     if runtime.stopped or reel_outcome == "stopped":
         return CastStopped()

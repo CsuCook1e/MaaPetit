@@ -113,6 +113,7 @@ ADAPTIVE_FISH_BRANCHES: tuple[str, ...] = (
 
 FISH_TARGET_QUALITIES = ("all", "gold_priority", "gold_only")
 RECAST_SEARCH_RADIUS_PX = 260.0
+ESCAPE_RECAST_LIMIT = 3
 COASTAL_FISH_MAX_Y = 665
 _CAST_TARGET_SNAP_RADIUS = 210.0
 _CAST_TARGET_CAMERA_SHIFT_REANCHOR_RADIUS = 460.0
@@ -160,6 +161,12 @@ COASTAL_CAST_STRATEGY_SPECS: dict[str, CoastalCastStrategySpec] = {
         verify_fish_before_release=True,
         predictive_lead=False,
         direct_first_move=True,
+    ),
+    "classic": CoastalCastStrategySpec(
+        key="classic",
+        label_zh="经典预判（原版）",
+        verify_fish_before_release=False,
+        predictive_lead=True,
     ),
 }
 
@@ -2130,6 +2137,8 @@ def detect_fish_shadows(
     exclude_xy: tuple[float, float] | None = None,
     pier_mask: Frame | None = None,
     use_ai: bool = True,
+    detector=None,
+    detector_frame: Frame | None = None,
 ) -> list[FishShadow]:
     """Detect fish shadows, schools, and gold-rimmed fish across all weather/lighting modes.
 
@@ -2147,7 +2156,7 @@ def detect_fish_shadows(
 
     hud = _fish_hud_mask(bgr)
     if use_ai:
-        fish_ai = get_fish_detector()
+        fish_ai = get_fish_detector() if detector is None else detector
         if fish_ai is not None:
             # Gate detections tightly to segmented open ocean (22px nearshore buffer covers
             # 100% of real shallow-edge fish while rejecting wet-sand beach creatures such as
@@ -2158,7 +2167,7 @@ def detect_fish_shadows(
             conf_fish = max(0.16, min(0.45, 0.20 * s_fish))
             conf_gold = max(0.20, min(0.55, 0.26 * s_gold))
             ai_hits = fish_ai.detect(
-                bgr,
+                bgr if detector_frame is None else detector_frame,
                 conf_fish=conf_fish,
                 conf_gold=conf_gold,
                 min_y=65,
@@ -4637,15 +4646,42 @@ def _confirm_verified_hit(
     ) is not None
     drift = math.hypot(anchor[0] - preview_xy[0], anchor[1] - preview_xy[1])
     stable_lock = drift <= _COASTAL_CAST_RECHECK_DRIFT
+    if (
+        cur_target is not None
+        and cur_target.is_gold
+        and stable_lock
+        and recheck_ret is not None
+        and recheck_ret.state == "hit"
+    ):
+        from maapetit.agent.river_vision import river_gold_lock
+        if river_gold_lock(cur_target, anchor, relocated, recheck_fish, quality_policy):
+            evidence.record_hit(frame, recheck_ret)
+            runtime.log("河鱼巡逻：金边鱼落点连续两帧实线锁定，直接下钩。")
+            return _ExitHitLocked(ret=recheck_ret, aim_frame=frame, target=cur_target)
     can_cast_without_detection = stable_lock and relocated is None and not wrong_quality
     if recheck_ret is not None and recheck_ret.state == "hit" and (nearby is not None or can_cast_without_detection):
         confirmed_target = cur_target
         if nearby is not None:
             edge_x, edge_y = nearby.cx - recheck_ret.cx, nearby.cy - recheck_ret.cy
             edge_dist = math.hypot(edge_x, edge_y)
+            from maapetit.agent.river_vision import RIVER_PATROL_ACTIVE
+            in_river_ordinary = (
+                bool(RIVER_PATROL_ACTIVE.get())
+                and not require_gold
+                and not (cur_target is not None and cur_target.is_gold)
+            )
+            ret_vx = recheck_ret.cx - 640.0
+            ret_vy = recheck_ret.cy - 455.0
+            outward_clamped = (
+                in_river_ordinary
+                and math.hypot(ret_vx / 325.0, ret_vy / 150.0) >= 0.88
+                and (edge_x * ret_vx + edge_y * ret_vy) > 0.0
+            )
+            min_center_offset = 46.0 if in_river_ordinary else _COASTAL_CAST_CENTER_MIN_OFFSET
             if (
                 center_nudges_done == 0
-                and edge_dist >= _COASTAL_CAST_CENTER_MIN_OFFSET
+                and not outward_clamped
+                and edge_dist >= min_center_offset
                 and monotonic_fn() + _COASTAL_CAST_CENTER_RECHECK_HEADROOM_S < aim_deadline
             ):
                 step = min(_COASTAL_CAST_CENTER_STEP_FRACTION, _COASTAL_CAST_CENTER_MAX_STEP / edge_dist)
@@ -4850,6 +4886,7 @@ def aim_and_cast_reticle(
     predictive_lead: bool = True,
     direct_first_move: bool = False,
     unhide_upward_on_miss: bool = False,
+    initial_frame: Frame | None = None,
 ) -> AimResult:
     """Hold Left Mouse Button and closed-loop steer the cast reticle onto a fish until solid HIT.
 
@@ -4895,7 +4932,7 @@ def aim_and_cast_reticle(
     init_now = task_time.monotonic()
     active_tracker = tracker if tracker is not None else CoastalAdaptiveTracker()
     trial = active_tracker._flick_trial if trace_approach else None
-    evidence = _AimEvidence(last_frame=runtime.capture())
+    evidence = _AimEvidence(last_frame=initial_frame if initial_frame is not None else runtime.capture())
     servo = _ReticleServo(active_tracker, runtime.capture_vertical_scale, flick=trace_approach)
     if trace_approach and not active_tracker.allow_flick():
         direct_pending = False

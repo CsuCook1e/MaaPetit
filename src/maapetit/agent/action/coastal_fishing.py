@@ -722,6 +722,7 @@ _COASTAL_CAST_REEL_POLICY = CastReelPolicy(
     escaped_retract_log_fmt="第 {cast_idx} 竿落点附近鱼影已游走，提前收竿重寻。",
     incomplete_reel_log_fmt="第 {cast_idx} 竿收线未完成（{reel_outcome}），恢复巡逻。",
     red_line_bounds=COAST_RED_LINE_ROI,
+    check_line_snap=True,
 )
 
 
@@ -856,6 +857,7 @@ class CoastalFishingAction(CustomAction):
         screenshot_dir: Path | None = None,
         mask_screenshot_uid: bool = True,
         drop_xy: tuple[int, int] | None = None,
+        drop_fish_detector=None,
         tracker: CoastalAdaptiveTracker,
         detect_reticle: Callable[[Frame], CastReticle | None] | None = None,
         duration_expired_fn: Callable[[], bool] = _never_expired,
@@ -881,8 +883,11 @@ class CoastalFishingAction(CustomAction):
                 return False
             last_escape_check_at = now_b
             dx0, dy0 = drop_xy
-            ocean_b = segment_open_ocean(frame, tracker=tracker)
-            detected_b = detect_fish_shadows(frame, ocean_mask=ocean_b, max_y=COASTAL_FISH_MAX_Y, tracker=tracker)
+            if drop_fish_detector is not None:
+                detected_b = drop_fish_detector(frame)
+            else:
+                ocean_b = segment_open_ocean(frame, tracker=tracker)
+                detected_b = detect_fish_shadows(frame, ocean_mask=ocean_b, max_y=COASTAL_FISH_MAX_Y, tracker=tracker)
             nearby = [f for f in detected_b if ((f.cx - dx0) ** 2 + (f.cy - dy0) ** 2) ** 0.5 <= 185.0]
             if not nearby:
                 no_nearby_fish_streak += 1

@@ -115,6 +115,21 @@ from maapetit.agent.ui_overlays import (
 from maapetit.agent.vision import anisotropic_scale
 from maapetit.paths import app_root
 
+LINE_SNAP_KEYWORDS = (
+    "鱼线断了", "鱼线崩断", "断线", "鱼跑了", "逃走了", "脱钩",
+    "line has snapped", "line snapped", "line has broken", "line broke",
+    "fish got away", "fish escaped", "fish has escaped",
+)
+
+
+def is_line_snap_after_reel(runtime, *, toast_detected: bool) -> bool:
+    """Check for a line snap only when the reel ended without a catch toast."""
+    if toast_detected or not callable(getattr(runtime, "find_text", None)):
+        return False
+    return runtime.find_text(
+        LINE_SNAP_KEYWORDS, roi=CENTER_TOAST_ROI, frame=runtime.capture(), ignore_case=True
+    ) is not None
+
 if TYPE_CHECKING:
     from maapetit.agent.coastal_vision import CastReticle
     from maapetit.agent.daily.exploration import DialogueHit
@@ -897,7 +912,9 @@ def finish_catch_dialogue(
     hit = detect_dialogue(frame)
     name = None
     radiant = False
-    for _ in range(8):
+    from maapetit.agent.gold_fish_screenshot import save_fish_showcase, showcase_deadline
+    deadline = showcase_deadline()
+    for page in range(8):
         if runtime.stopped:
             break
         # Wait for two-line catch/radiant typewriter animation to finish (up to ~2.16s).
@@ -911,6 +928,8 @@ def finish_catch_dialogue(
             if screenshot_dir is not None:
                 _save_radiant_screenshot(runtime, frame, screenshot_dir, mask_uid=mask_screenshot_uid)
 
+        if page == 0:
+            save_fish_showcase(runtime, frame, detect_dialogue, name, deadline=deadline)
         runtime.press_key("skip", post_delay=0.45)
         if runtime.stopped:
             break
