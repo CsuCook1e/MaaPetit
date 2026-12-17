@@ -636,7 +636,7 @@ def is_friend_catch_toast(
     Requires BOTH the upward-shifted main white line AND the dimmer neutral sub-line sitting
     inside the dark pill so single-line self toasts and slide-up stack transitions do not false-hit.
     """
-    if frame.ndim != 3:
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3:
         return False
     h, w = frame.shape[:2]
     if w != 1280 or h != 720:
