@@ -116,7 +116,7 @@ class _RiverAimWindow:
     def timeout(self, target) -> float:
         if not self.eligible(target) or len(self.recent) < 4:
             return 4.5
-        return min(4.5, max(3.0, max(self.recent) + 1.0))
+        return min(4.5, max(2.6, max(self.recent) + 0.9))
 
     def observe(self, target, result, elapsed: float) -> None:
         if result.cancel_reason == "timeout":
@@ -658,7 +658,7 @@ class RiverPatrol:
             # Without a reticle the horizontal cancel sweep rotates the
             # walking camera. Pull down along the already-maxed pitch.
             ocean_side="left" if fish.cx < 640 else "right", cancel_direction="down",
-            fallback_hold_s=0.18,
+            fallback_hold_s=0.14,
             timeout_s=self.aim_window.timeout(fish),
             fish_detector=self._scan_gold if fish.is_gold else self._aim_scan,
             target_quality=self.quality, tracker=self.tracker,

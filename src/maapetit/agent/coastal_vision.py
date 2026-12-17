@@ -4481,7 +4481,12 @@ def _execute_cancel_pull(
             clear_source = True
         return (True, clear_source)
 
-    if exit_state.abort_triggered and evidence.last_ret is not None and evidence.last_ret.state == "red":
+    if (
+        (exit_state.abort_triggered or verify_fish_before_release)
+        and evidence.last_ret is not None
+        and evidence.last_ret.state == "red"
+    ):
+        evidence.record_red(evidence.last_frame, evidence.last_ret)
         return _ReleaseCancelled(reason=reason, on_red=True, target=target)
 
     # Drag reticle onto dry land (`red`) before release so unreachable casts cancel cleanly.
@@ -4609,15 +4614,21 @@ def _confirm_verified_hit(
     abort_check: Callable[[Frame, CastReticle | None], str | None] | None,
     move_fn: Callable[..., object],
     monotonic_fn: Callable[[], float],
+    reuse_frame: Frame | None = None,
+    reuse_ret: CastReticle | None = None,
 ) -> _VerifiedHitOutcome:
     """Recheck a coastal solid-ring lock before release, nudging once if off-center."""
     cur_target = _phase_target(phase)
     preview_xy = (ret.cx, ret.cy)
-    frame = runtime.capture()
-    evidence.last_frame = frame
-    evidence.last_aim_frame = frame
-    recheck_ret = detect_reticle(frame, preview_xy)
-    evidence.last_ret = recheck_ret
+    if reuse_frame is not None and reuse_ret is not None:
+        frame = reuse_frame
+        recheck_ret: CastReticle | None = reuse_ret
+    else:
+        frame = runtime.capture()
+        evidence.last_frame = frame
+        evidence.last_aim_frame = frame
+        recheck_ret = detect_reticle(frame, preview_xy)
+        evidence.last_ret = recheck_ret
     if abort_check is not None:
         abort_reason = abort_check(frame, recheck_ret)
         if abort_reason:
@@ -4905,10 +4916,12 @@ def aim_and_cast_reticle(
     """
     from maapetit.agent.fishing_vision import CENTER_TOAST_ROI, NO_STAMINA_KEYWORDS, set_left_hold
     from maapetit.agent.navigation.controller import relative_camera
+    from maapetit.agent.river_vision import RIVER_PATROL_ACTIVE
     from maapetit.agent.task_control import task_time
 
     if mode != "strict":
         raise ValueError(f"Unsupported fishing aim mode: {mode}")
+    in_river_patrol = bool(RIVER_PATROL_ACTIVE.get())
     track_coastal_target = initial_target is not None and (
         ocean_side in ("left", "right") or direct_first_move
     )
@@ -4945,6 +4958,7 @@ def aim_and_cast_reticle(
     cached_ocean: Frame | None = None
     missing_ret_streak = 0
     center_nudges_done = 0
+    river_red_streak = 0
 
     def _detect_reticle(img: Frame, hint: tuple[int, int] | None = None) -> CastReticle | None:
         return detect_runtime_reticle(coastal, runtime, img, hint_xy=hint)
@@ -4973,7 +4987,7 @@ def aim_and_cast_reticle(
     plan: _ReleasePlan
     set_left_hold(adapter, True, allow_background=False)
     try:
-        runtime.sleep(max(0.18, min(0.25, fallback_hold_s)))
+        runtime.sleep(max(0.12, min(0.25, fallback_hold_s)))
         aim_started_at = task_time.monotonic()
         aim_deadline = aim_started_at + timeout_s
         loop_exit: _LoopExit | None = None
@@ -5166,6 +5180,11 @@ def aim_and_cast_reticle(
             rechecked = False
             if ret.state == "hit" and hit_allowed and verify_fish_before_release:
                 rechecked = True
+                reuse_river_hit = (
+                    in_river_patrol
+                    and quality_policy != "gold_only"
+                    and not (cur_target is not None and cur_target.is_gold)
+                )
                 recheck_res = _confirm_verified_hit(
                     ret=ret,
                     phase=phase,
@@ -5181,6 +5200,8 @@ def aim_and_cast_reticle(
                     abort_check=abort_check,
                     move_fn=relative_camera,
                     monotonic_fn=task_time.monotonic,
+                    reuse_frame=frame if reuse_river_hit else None,
+                    reuse_ret=ret if reuse_river_hit else None,
                 )
                 if not isinstance(recheck_res, _RecheckContinue):
                     loop_exit = recheck_res
@@ -5237,6 +5258,18 @@ def aim_and_cast_reticle(
                     quality_policy=quality_policy,
                     runtime=runtime,
                 )
+
+            if in_river_patrol and not direct_pending:
+                if ret.state == "red":
+                    river_red_streak += 1
+                    if river_red_streak >= 3:
+                        runtime.log("河鱼巡逻：落点连续 3 步停留在不可抛红圈，快速放弃该目标。", detail=True)
+                        loop_exit = _ExitNeedCancelPull(
+                            reason="out_of_range", abort_triggered=False, target=cur_target,
+                        )
+                        break
+                else:
+                    river_red_streak = 0
 
             clamp_outcome = _update_clamp_state(phase, ret, servo, runtime=runtime)
             if isinstance(clamp_outcome, _ExitNeedCancelPull):
@@ -5301,7 +5334,9 @@ def aim_and_cast_reticle(
             if trace_approach:
                 response = _CastResponse(task_time.monotonic() + _CAST_RESPONSE_TIMEOUT_S, near=near_correction)
             settling = step_outcome.direct
-            runtime.sleep(_CAST_DIRECT_SETTLE_S if settling else _CAST_AIM_STEP_SETTLE_S)
+            direct_sleep = 0.085 if in_river_patrol else _CAST_DIRECT_SETTLE_S
+            step_sleep = 0.050 if in_river_patrol else _CAST_AIM_STEP_SETTLE_S
+            runtime.sleep(direct_sleep if settling else step_sleep)
 
         if loop_exit is None:
             if runtime.stopped:
