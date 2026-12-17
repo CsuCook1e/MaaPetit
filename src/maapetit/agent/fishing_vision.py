@@ -2348,6 +2348,7 @@ def run_reel_loop(
     heartbeat_release_s: float = HDR_HEARTBEAT_RELEASE_S,
     dismiss_blocking_popup: Callable[[Frame], bool] | None = None,
     check_network_disconnect: Callable[[Frame], ReelNetworkStatus | None] | None = None,
+    poll_s: float = 0.055,
 ) -> ReelResult:
     """Shared reeling state machine for all fishing modes and resident assist.
 
@@ -2379,6 +2380,7 @@ def run_reel_loop(
     )
     eff_hb_hold = max(0.15, float(heartbeat_hold_s))
     eff_hb_release = max(0.035, float(heartbeat_release_s))
+    eff_poll_s = max(0.020, min(0.080, float(poll_s)))
     hud_checkable = vision.tool_tab_ready or vision.rod_action_ready
 
     reel_start = now_fn()
@@ -2656,7 +2658,7 @@ def run_reel_loop(
             # start a brand-new aim/cast from idle); hold steady one more frame to confirm exit.
             if tab_visible_streak > 0:
                 _emit_reel_hud("tab_confirm", f"检测到空闲界面 · 复核收竿 ({tab_visible_streak}/2)")
-                if sleep_fn(0.05) is False:
+                if sleep_fn(min(0.05, max(0.022, eff_poll_s * 0.8))) is False:
                     outcome = "stopped"
                     break
                 continue
@@ -2766,7 +2768,7 @@ def run_reel_loop(
                         lmb_down=True,
                     )
                     iter_s = max(0.0, now_fn() - loop_start)
-                    wait_s = min(0.055, max(0.015, eff_hb_hold - held_s))
+                    wait_s = min(eff_poll_s, max(0.015, eff_hb_hold - held_s))
                     adaptive_wait_s = max(0.005, wait_s - iter_s)
                     if sleep_fn(adaptive_wait_s) is False:
                         outcome = "stopped"
@@ -2781,7 +2783,7 @@ def run_reel_loop(
                         lmb_down=True,
                     )
                     iter_s = max(0.0, now_fn() - loop_start)
-                    adaptive_wait_s = max(0.005, 0.055 - iter_s)
+                    adaptive_wait_s = max(0.005, eff_poll_s - iter_s)
                     if sleep_fn(adaptive_wait_s) is False:
                         outcome = "stopped"
                         break

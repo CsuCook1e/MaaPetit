@@ -705,6 +705,8 @@ class RiverPatrol:
             reset_escape=reset_escape,
             defer_harvest_ocr=self.stats.record_harvest,
             on_bite_wait_idle=lambda _elapsed: self._flush_pending_ocr(max_items=1),
+            bite_poll_s=0.030,
+            reel_poll_s=0.030,
         )
 
     def _fish(self, fish, patrol_frame, *, skip_first_footing_check=False):

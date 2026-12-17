@@ -470,6 +470,7 @@ def wait_for_bite(
     check_escape: Callable[[Frame, float, float], bool] = _never_escaped,
     reset_escape: Callable[[], None] = _noop,
     on_idle_tick: Callable[[float], None] | None = None,
+    poll_s: float = 0.06,
 ) -> BiteWaitOutcome:
     """Wait for the golden hook bite icon while monitoring popups, network disconnects, and escape."""
     bite_deadline = task_time.monotonic() + bite_timeout
@@ -634,7 +635,7 @@ def wait_for_bite(
                     "hit": False,
                 },
             )
-        runtime.sleep(0.06)
+        runtime.sleep(max(0.02, float(poll_s)))
 
     if runtime.stopped:
         return BiteStopped()
@@ -845,10 +846,15 @@ def finish_cast_and_reel(
     reset_escape: Callable[[], None] = _noop,
     defer_harvest_ocr: bool = False,
     on_bite_wait_idle: Callable[[float], None] | None = None,
+    bite_poll_s: float = 0.06,
+    reel_poll_s: float = 0.055,
 ) -> CastReelOutcome:
     """Confirm cast, wait for bite, reel in with red-line guard, and settle catch dialogue/OCR."""
+    confirm_poll_s = min(0.12, max(0.05, float(bite_poll_s) * 2.0))
     with timed("cast"):
-        confirm = confirm_cast_entered(runtime, vision, food_vision=food_vision)
+        confirm = confirm_cast_entered(
+            runtime, vision, food_vision=food_vision, poll_s=confirm_poll_s,
+        )
     if isinstance(confirm, CastConfirmStopped):
         return CastStopped()
     if isinstance(confirm, CastConfirmStamina):
@@ -872,6 +878,7 @@ def finish_cast_and_reel(
             check_escape=check_escape,
             reset_escape=reset_escape,
             on_idle_tick=on_bite_wait_idle,
+            poll_s=bite_poll_s,
         )
     if isinstance(bite_res, BiteStopped):
         return CastStopped()
@@ -945,6 +952,7 @@ def finish_cast_and_reel(
                     on_fatal=_on_fatal,
                     dismiss_overlay_fn=dismiss_overlay,
                 ),
+                poll_s=reel_poll_s,
             )
         reel_outcome = reel_result.outcome
         red_pauses = reel_result.red_events
