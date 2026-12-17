@@ -344,6 +344,7 @@ def confirm_cast_entered(
     vision: FishingVisionProtocol,
     *,
     initial_frame: Frame | None = None,
+    food_vision: FoodVisionProtocol | None = None,
     timeout_s: float = 2.2,
     poll_s: float = 0.12,
 ) -> CastConfirmOutcome:
@@ -358,8 +359,14 @@ def confirm_cast_entered(
         runtime.sleep(poll_s)
         check_frame = runtime.capture()
         if not vision.is_tool_visible(check_frame):
+            need_stamina_ocr = (
+                food_vision is None
+                or not food_vision.ready
+                or is_zero_hunger(food_vision, check_frame)
+            )
             has_stamina_toast = (
-                runtime.find_text(
+                need_stamina_ocr
+                and runtime.find_text(
                     NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=check_frame, ignore_case=True
                 )
                 is not None
@@ -462,6 +469,7 @@ def wait_for_bite(
     network_guard: NetworkReconnectGuard | None = None,
     check_escape: Callable[[Frame, float, float], bool] = _never_escaped,
     reset_escape: Callable[[], None] = _noop,
+    on_idle_tick: Callable[[float], None] | None = None,
 ) -> BiteWaitOutcome:
     """Wait for the golden hook bite icon while monitoring popups, network disconnects, and escape."""
     bite_deadline = task_time.monotonic() + bite_timeout
@@ -525,6 +533,13 @@ def wait_for_bite(
             return BiteStopped() if runtime.stopped else BiteDetected(hit=hit, frame=frame)
         if detector.detect(frame) is not None:
             return BiteStopped() if runtime.stopped else BiteEarlyDialogue(frame=frame)
+
+        if on_idle_tick is not None:
+            elapsed_b = now_b - bite_start
+            if 0.25 <= elapsed_b <= 1.40:
+                on_idle_tick(elapsed_b)
+                if runtime.stopped:
+                    return BiteStopped()
 
         if (now_b - last_popup_check_at) >= 1.2:
             last_popup_check_at = now_b
@@ -654,6 +669,8 @@ class CastCaught:
     is_radiant: bool = False
     is_new: bool = False
     stopped: bool = False
+    pending_toast_frames: tuple[Frame, ...] = field(default=(), compare=False, repr=False)
+    red_pauses: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -725,6 +742,7 @@ def settle_catch_outcome(
     screenshot_dir: Path | None = None,
     mask_screenshot_uid: bool = True,
     incomplete_reel_log_fmt: str | None = None,
+    defer_harvest_ocr: bool = False,
 ) -> SettleCatchOutcome:
     """Settle a completed reel (`new_catch` / `caught` / incomplete) without mutating harvest counters."""
     if reel_outcome == "new_catch":
@@ -758,6 +776,17 @@ def settle_catch_outcome(
 
     if reel_outcome == "caught":
         catch_rarity, catch_badge_bgr = _fv.inspect_catch_toast_rarity(toast_frames)
+        if defer_harvest_ocr and toast_frames and screenshot_dir is None:
+            return CastCaught(
+                name=None,
+                rarity=catch_rarity,
+                badge_bgr=catch_badge_bgr,
+                is_radiant=False,
+                is_new=False,
+                stopped=bool(runtime.stopped),
+                pending_toast_frames=tuple(toast_frames),
+                red_pauses=red_pauses,
+            )
         caught_name, caught_radiant = None, False
         if record_harvest or screenshot_dir is not None or detect_radiant:
             if not toast_frames:
@@ -814,10 +843,12 @@ def finish_cast_and_reel(
     network_guard: NetworkReconnectGuard | None = None,
     check_escape: Callable[[Frame, float, float], bool] = _never_escaped,
     reset_escape: Callable[[], None] = _noop,
+    defer_harvest_ocr: bool = False,
+    on_bite_wait_idle: Callable[[float], None] | None = None,
 ) -> CastReelOutcome:
     """Confirm cast, wait for bite, reel in with red-line guard, and settle catch dialogue/OCR."""
     with timed("cast"):
-        confirm = confirm_cast_entered(runtime, vision)
+        confirm = confirm_cast_entered(runtime, vision, food_vision=food_vision)
     if isinstance(confirm, CastConfirmStopped):
         return CastStopped()
     if isinstance(confirm, CastConfirmStamina):
@@ -840,6 +871,7 @@ def finish_cast_and_reel(
             network_guard=network_guard,
             check_escape=check_escape,
             reset_escape=reset_escape,
+            on_idle_tick=on_bite_wait_idle,
         )
     if isinstance(bite_res, BiteStopped):
         return CastStopped()
@@ -950,4 +982,5 @@ def finish_cast_and_reel(
             screenshot_dir=screenshot_dir,
             mask_screenshot_uid=mask_screenshot_uid,
             incomplete_reel_log_fmt=policy.incomplete_reel_log_fmt,
+            defer_harvest_ocr=defer_harvest_ocr,
         )

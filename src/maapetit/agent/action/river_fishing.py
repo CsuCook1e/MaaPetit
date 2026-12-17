@@ -35,6 +35,7 @@ from maapetit.agent.fishing_stop import (
 from maapetit.agent.fishing_vision import (
     FishingVision, dismiss_fishing_blocking_popup,
     ensure_fishing_rod_equipped, has_fishing_blocking_popup_cue, is_idle_hud,
+    recognize_catch_info,
 )
 from maapetit.agent.food_vision import FoodVision
 from maapetit.agent.game_view import DisplayProfile
@@ -82,6 +83,19 @@ _ESCAPE_MISS_STREAK = 3
 _ESCAPE_EMPTY_MISS_STREAK = 5
 _ESCAPE_MIN_WATER_PX_FOR_EMPTY = 10000
 _ESCAPE_WEAK_CONF_FISH = 0.16
+
+
+@dataclass
+class _PendingCatchOcr:
+    """Buffered normal catch whose harvest OCR + ledger write is pipelined into the next bite wait."""
+
+    cast_idx: int
+    toast_frames: tuple
+    patrol_frame: object
+    is_gold: bool
+    rarity: str | None
+    red_pauses: int
+    casts: int
 
 
 @dataclass
@@ -360,9 +374,53 @@ class RiverPatrol:
         self.recheck_after_catch = False
         self.cancelled_target = None
         self.aim_window = _RiverAimWindow()
+        self._pending_ocr: deque[_PendingCatchOcr] = deque()
         self.next_pitch = self.next_hunger = self.skip_fish_until = 0.
 
+    @property
+    def _effective_catches(self) -> int:
+        return self.stats.catches + len(self._pending_ocr)
+
+    def _flush_pending_ocr(self, max_items: int | None = None) -> None:
+        """Run buffered catch OCR + ledger writes on the main thread (typically during next bite wait)."""
+        r, st = self.runtime, self.stats
+        processed = 0
+        while self._pending_ocr and (max_items is None or processed < max_items):
+            item = self._pending_ocr.popleft()
+            processed += 1
+            caught_name = None
+            caught_radiant = False
+            if st.record_harvest and item.toast_frames:
+                try:
+                    info = recognize_catch_info(
+                        r,
+                        toast_frames=item.toast_frames,
+                        live_fallback=False,
+                    )
+                    caught_name = info.name
+                    caught_radiant = info.is_radiant
+                except Exception:
+                    caught_name = None
+                    caught_radiant = False
+            name_tag = f"（{caught_name}）" if caught_name else ""
+            radiant_tag = "【焕彩】" if caught_radiant else ""
+            r.log(
+                f"第 {item.cast_idx} 竿成功收竿{name_tag}{radiant_tag}（红线控线 {item.red_pauses} 次）。",
+                detail=True,
+            )
+            st.try_detect_account(r, frame=item.patrol_frame)
+            st.record_catch(
+                caught_name if st.record_harvest else None,
+                is_gold=item.is_gold,
+                rarity=item.rarity,
+                is_radiant=caught_radiant,
+                is_new=False,
+                red_pauses=item.red_pauses,
+                casts=item.casts,
+            )
+
     def finish(self):
+        self._flush_pending_ocr()
         status = "completed" if self.completed else "interrupted"
         if self.runtime.stopped:
             status = "stopped"
@@ -525,14 +583,14 @@ class RiverPatrol:
             self.runtime.sleep(.13)
             self.facing = side
             moved_facing = True
-        caught = self.stats.catches
+        caught = self._effective_catches
         self._fish(confirmed, fresh, skip_first_footing_check=not moved_facing)
-        self.recheck_after_catch = not self.on_bank and self.stats.catches > caught
-        if skipped is not None and self.stats.catches == caught:
+        self.recheck_after_catch = not self.on_bank and self._effective_catches > caught
+        if skipped is not None and self._effective_catches == caught:
             skipped.append(confirmed)
-        if not self.reason and not self.runtime.stopped and not self.stop.check(self.stats.catches):
+        if not self.reason and not self.runtime.stopped and not self.stop.check(self._effective_catches):
             # Shorter settle when chaining catches in the same pond (#673 pacing).
-            self.runtime.sleep(.22 if self.stats.catches > caught else .35)
+            self.runtime.sleep(.22 if self._effective_catches > caught else .35)
             # A normal cast preserves the patrol heading. One correction
             # replaces the full initial twelve-step camera sweep.
             self._pitch(steps=1)
@@ -543,30 +601,30 @@ class RiverPatrol:
         r = self.runtime
         self.on_bank = True
         self.facing = None
-        before = self.stats.catches
+        before = self._effective_catches
         misses = 0
         skipped = []
         try:
             while not r.stopped and not self.reason:
-                miss_limit = 2 if self.stats.catches == before else 3
+                miss_limit = 2 if self._effective_catches == before else 3
                 if misses >= miss_limit:
                     break
-                if self.stop.check(self.stats.catches):
+                if self.stop.check(self._effective_catches):
                     break
                 frame = self._idle_frame()
                 if frame is None:
                     break
-                caught = self.stats.catches
+                caught = self._effective_catches
                 self._try_fish(frame, skipped)
-                misses = 0 if self.stats.catches > caught else misses + 1
+                misses = 0 if self._effective_catches > caught else misses + 1
                 if misses:
                     r.sleep(.12)
         finally:
             self.on_bank = False
             self.facing = None
         if not r.stopped and not self.reason:
-            r.log(f"河鱼巡逻平地钓获 {self.stats.catches - before} 条，准备退回主路。", detail=True)
-            miss_limit = 2 if self.stats.catches == before else 3
+            r.log(f"河鱼巡逻平地钓获 {self._effective_catches - before} 条，准备退回主路。", detail=True)
+            miss_limit = 2 if self._effective_catches == before else 3
             if misses >= miss_limit:
                 self.reason = self.route.restore_bank_heading(frame) or ""
         return self.reason
@@ -627,6 +685,8 @@ class RiverPatrol:
             network_guard=self.network,
             check_escape=check_escape,
             reset_escape=reset_escape,
+            defer_harvest_ocr=self.stats.record_harvest,
+            on_bite_wait_idle=lambda _elapsed: self._flush_pending_ocr(max_items=1),
         )
 
     def _fish(self, fish, patrol_frame, *, skip_first_footing_check=False):
@@ -649,6 +709,22 @@ class RiverPatrol:
             if isinstance(outcome, CastCaught):
                 st.casts += 1
                 self.stop.note_catch()
+                if outcome.pending_toast_frames:
+                    self._pending_ocr.append(
+                        _PendingCatchOcr(
+                            cast_idx=st.casts,
+                            toast_frames=outcome.pending_toast_frames,
+                            patrol_frame=patrol_frame,
+                            is_gold=fish.is_gold,
+                            rarity=outcome.rarity,
+                            red_pauses=outcome.red_pauses,
+                            casts=st.casts,
+                        )
+                    )
+                    if len(self._pending_ocr) > 2:
+                        self._flush_pending_ocr(max_items=1)
+                    return
+                self._flush_pending_ocr()
                 st.try_detect_account(r, frame=patrol_frame)
                 st.record_catch(outcome.name if st.record_harvest else None, is_gold=fish.is_gold,
                                 rarity=outcome.rarity, is_radiant=outcome.is_radiant,
@@ -768,8 +844,9 @@ class RiverPatrol:
         started = False
         missing = 0
         while not r.stopped and not self.reason:
-            reached = self.stop.check(self.stats.catches)
+            reached = self.stop.check(self._effective_catches)
             if reached:
+                self._flush_pending_ocr()
                 self.reason, self.completed = reached, True
                 break
             frame = self._idle_frame()
