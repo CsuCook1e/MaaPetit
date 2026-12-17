@@ -289,14 +289,9 @@ class FishDetectorAI:
             return []
 
         # Optional water-proximity guardrail (rejects inland traps while allowing nearshore fish).
-        water_dist: Frame | None = None
-        if water_mask is not None and max_water_dist_px is not None:
-            if int(np.count_nonzero(water_mask)) > 0:
-                water_dist = cv2.distanceTransform(
-                    (water_mask == 0).astype(np.uint8) * 255, cv2.DIST_L2, 3
-                )
-            else:
-                return []
+        check_water_dist = water_mask is not None and max_water_dist_px is not None
+        max_water_dist_f = float(max_water_dist_px) if max_water_dist_px is not None else 0.0
+        water_dist_r = int(math.ceil(max_water_dist_f)) if check_water_dist else 0
 
         px, py = float(player_xy[0]), float(player_xy[1])
         results: list[FishDetection] = []
@@ -332,9 +327,21 @@ class FishDetectorAI:
             if pier_mask is not None and pier_mask[iy, ix] > 0:
                 continue
 
-            if water_dist is not None and max_water_dist_px is not None:
-                if float(water_dist[iy, ix]) > float(max_water_dist_px):
-                    continue
+            if check_water_dist and water_mask is not None:
+                if water_mask[iy, ix] == 0:
+                    if water_dist_r <= 0:
+                        continue
+                    y0 = max(0, iy - water_dist_r)
+                    y1 = min(h, iy + water_dist_r + 1)
+                    x0 = max(0, ix - water_dist_r)
+                    x1 = min(w, ix + water_dist_r + 1)
+                    ys, xs = np.nonzero(water_mask[y0:y1, x0:x1])
+                    if ys.size == 0:
+                        continue
+                    dy = ys.astype(np.float32) + (y0 - iy)
+                    dx = xs.astype(np.float32) + (x0 - ix)
+                    if float(np.min(dx * dx + dy * dy)) > max_water_dist_f * max_water_dist_f:
+                        continue
             elif water_mask is not None and max_water_dist_px is None:
                 # Strict water containment (used by Galactic Bazaar canal mask)
                 if water_mask[iy, ix] == 0:

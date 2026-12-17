@@ -855,7 +855,7 @@ def _dxgi_hardware_adapters() -> list[int]:
                            ctypes.POINTER(ctypes.c_void_p))
         enum_adapters1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.UINT,
                                             ctypes.POINTER(ctypes.c_void_p))(vtbl[12])
-        out: list[int] = []
+        out: list[tuple[int, int]] = []
         idx = 0
         while idx < 8:
             adapter = ctypes.c_void_p(0)
@@ -872,7 +872,7 @@ def _dxgi_hardware_adapters() -> list[int]:
                 if get_desc1(adapter, ctypes.byref(desc)) == 0:
                     is_software = (int(desc.Flags) & 0x2) != 0 or "Basic Render" in desc.Description
                     if not is_software:
-                        out.append(idx)
+                        out.append((idx, int(desc.DedicatedVideoMemory)))
             except Exception:
                 pass
             finally:
@@ -882,7 +882,9 @@ def _dxgi_hardware_adapters() -> list[int]:
                     except Exception:
                         pass
             idx += 1
-        return out
+        # Prefer high-VRAM discrete GPUs (e.g. RTX dGPU) over low-VRAM iGPUs while preserving index order on ties.
+        out.sort(key=lambda pair: (-pair[1], pair[0]))
+        return [idx for idx, _ in out]
     except Exception as exc:
         _LOG.debug("DXGI 枚举失败，回退默认设备顺序: %s", exc)
         return []
