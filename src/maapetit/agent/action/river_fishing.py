@@ -589,11 +589,16 @@ class RiverPatrol:
         if skipped is not None and self._effective_catches == caught:
             skipped.append(confirmed)
         if not self.reason and not self.runtime.stopped and not self.stop.check(self._effective_catches):
-            # Shorter settle when chaining catches in the same pond (#673 pacing).
-            self.runtime.sleep(.22 if self._effective_catches > caught else .35)
-            # A normal cast preserves the patrol heading. One correction
-            # replaces the full initial twelve-step camera sweep.
-            self._pitch(steps=1)
+            if self._effective_catches > caught:
+                # Idle HUD already confirmed across two reel-exit frames; overlap the single
+                # top-down pitch nudge with a compact settle window (~0.08s vs 0.37s).
+                self.adapter.check()
+                relative_camera(self.runtime.controller, 0, 240, humanize=False)
+                self.runtime.sleep(.08)
+                self.next_pitch = task_time.monotonic() + 2.
+            else:
+                self.runtime.sleep(.25)
+                self._pitch(steps=1)
         return True
 
     def _fish_bank(self):
