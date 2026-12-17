@@ -67,6 +67,7 @@ _RIVER_CAST_REEL_POLICY = CastReelPolicy(
 )
 # Ordinary AI targets only. Keep the lower-level scan for tracking a cast.
 RIVER_FISH_MIN_PERCENT = 27.0
+_STATIONARY_FAST_CONFIRM_PERCENT = 48.0
 
 # Pond ripple-guard and early-retract timing (ported from upstream #649 / #665 / #805).
 _RIPPLE_CHECK_AFTER_S = 1.0
@@ -540,47 +541,59 @@ class RiverPatrol:
         self.recheck_after_catch = False
         if not targets:
             if retry:
-                self.runtime.sleep(.18)
+                self.runtime.sleep(.12)
             return retry
         was_walking = self.route.walking
         sample = self.route.sample
         self.route.stop()
-        self.runtime.sleep(.16 if was_walking else .06)
-        fresh = self.runtime.capture()
-        if not is_idle_hud(self.vision, fresh):
-            return True
-        coast = self.route.settle_approach(sample, fresh, task_time.monotonic()) if was_walking else 0.
-        dy_coast = max(0., min(110., coast * 2.))
-        # A moving school can drop out during braking. Other candidates
-        # from the same pair of frames still have a valid two-frame match.
-        current = self._filter_targets(self._targets(fresh), skipped)
-        confirmed = self._confirm_target(targets, current, dy_coast=dy_coast, was_walking=was_walking)
-        if confirmed is None and was_walking and not self.on_bank and self._can_fish(fresh):
-            # Already stopped inside the pond station: take one settled frame
-            # so a single-frame flicker or extra coast does not skip the pond.
-            self.runtime.sleep(.10)
-            settled = self.runtime.capture()
-            if not is_idle_hud(self.vision, settled):
+        fast_stationary = (
+            not was_walking
+            and (retry or self.on_bank)
+            and targets[0].source in ("ai_fish", "ai_gold")
+            and (targets[0].is_gold or targets[0].peak_contrast >= _STATIONARY_FAST_CONFIRM_PERCENT)
+        )
+        if fast_stationary:
+            confirmed = targets[0]
+            fresh = frame
+            confirm_msg = f"同站高置信单帧锁定{'左' if confirmed.cx < 640 else '右'}侧鱼影（{confirmed.peak_contrast:.0f}%），立即瞄准。"
+        else:
+            self.runtime.sleep(.16 if was_walking else .06)
+            fresh = self.runtime.capture()
+            if not is_idle_hud(self.vision, fresh):
                 return True
-            current2 = self._filter_targets(self._targets(settled), skipped)
-            confirmed = (self._confirm_target(current, current2)
-                         or self._confirm_target(targets, current2, dy_coast=dy_coast, was_walking=True))
-            if confirmed is not None:
-                fresh = settled
-        if confirmed is None:
-            if not retry and self._can_fish(fresh):
-                self.skip_fish_until = task_time.monotonic() + .55
-            return True
+            coast = self.route.settle_approach(sample, fresh, task_time.monotonic()) if was_walking else 0.
+            dy_coast = max(0., min(110., coast * 2.))
+            # A moving school can drop out during braking. Other candidates
+            # from the same pair of frames still have a valid two-frame match.
+            current = self._filter_targets(self._targets(fresh), skipped)
+            confirmed = self._confirm_target(targets, current, dy_coast=dy_coast, was_walking=was_walking)
+            if confirmed is None and was_walking and not self.on_bank and self._can_fish(fresh):
+                # Already stopped inside the pond station: take one settled frame
+                # so a single-frame flicker or extra coast does not skip the pond.
+                self.runtime.sleep(.10)
+                settled = self.runtime.capture()
+                if not is_idle_hud(self.vision, settled):
+                    return True
+                current2 = self._filter_targets(self._targets(settled), skipped)
+                confirmed = (self._confirm_target(current, current2)
+                             or self._confirm_target(targets, current2, dy_coast=dy_coast, was_walking=True))
+                if confirmed is not None:
+                    fresh = settled
+            if confirmed is None:
+                if not retry and self._can_fish(fresh):
+                    self.skip_fish_until = task_time.monotonic() + .55
+                return True
+            confirm_msg = f"两帧确认{'左' if confirmed.cx < 640 else '右'}侧鱼影，停步瞄准。"
         if self.runtime.stopped or self.stop.is_duration_reached():
             return True
-        self.runtime.log(f"两帧确认{'左' if confirmed.cx < 640 else '右'}侧鱼影，停步瞄准。", detail=True)
+        self.runtime.log(confirm_msg, detail=True)
         # Face the pond without yawing the camera. Keep this facing until
         # we move or switch banks. _fish rechecks the footing after the tap.
         side = "left" if confirmed.cx < 640 else "right"
         moved_facing = False
         if side != self.facing:
-            self.route.hold(self.adapter, (side,), .06)
-            self.runtime.sleep(.13)
+            self.route.hold(self.adapter, (side,), .05)
+            self.runtime.sleep(.09)
             self.facing = side
             moved_facing = True
         caught = self._effective_catches
