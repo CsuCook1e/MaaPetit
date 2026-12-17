@@ -23,6 +23,7 @@ from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.game_view import GameViewport, REFERENCE_VIEWPORT
 from maapetit.agent.img_types import Frame
+from maapetit.agent.navigation.models import GameWindowClosed
 from maapetit.agent.registration import agent_action
 from maapetit.agent.runtime_paths import data_directory
 from maapetit.agent.task_control import TaskStopped
@@ -124,10 +125,14 @@ def _is_windows_sharing_error(exc: OSError) -> bool:
 
 
 def difference(a: Frame, b: Frame) -> float:
+    if a.shape != b.shape:
+        raise ValueError("扫描期间游戏窗口尺寸发生变化，请保持窗口大小稳定后重试。")
     bot = a.shape[0] - 110
     span = bot - 100
     rows = 30
     trim = (span // rows) * rows
+    if trim <= 0 or a.shape[1] < 1180:
+        return float(cv2.absdiff(a, b).mean())
     diff = cv2.absdiff(a[100 : 100 + trim, 90:1180, 1], b[100 : 100 + trim, 90:1180, 1])
     return float(np.median(diff.reshape(rows, trim // rows, -1).mean(axis=(1, 2))))
 
@@ -152,8 +157,11 @@ def join_frames(frames: list[Frame]) -> Frame:
     previous = frames[0]
     strips = [previous[:bot_cut]]
     for frame in frames[1:]:
+        if frame.shape != previous.shape:
+            raise ValueError("扫描期间游戏窗口尺寸发生变化，请保持窗口大小稳定后重试。")
         best_score = -1.0
         best_shift = 0
+        best_near_dup_score = -1.0
         # Try bottom band first; fall back to an upper band if the bottom band is sparse/blank.
         for tpl_bot in (bot_cut, bot_cut - 140):
             tpl_top = tpl_bot - tpl_h
@@ -168,12 +176,20 @@ def join_frames(frames: list[Frame]) -> Frame:
                 cv2.TM_CCOEFF_NORMED,
             )
             _, score, _, (_, y) = cv2.minMaxLoc(scores)
-            shift = (tpl_top - top_cut) - y
-            if score > best_score:
-                best_score, best_shift = float(score), int(shift)
-            if score >= 0.90 and 3 <= shift < max_shift:
-                break
+            score_f = float(score)
+            shift = int((tpl_top - top_cut) - y)
+            if 3 <= shift < max_shift:
+                if score_f > best_score:
+                    best_score, best_shift = score_f, shift
+                if score_f >= 0.90:
+                    break
+            elif -120 <= shift <= 2 and score_f > best_near_dup_score:
+                best_near_dup_score = score_f
         if best_score < MIN_OVERLAP_SCORE or not 3 <= best_shift < max_shift:
+            # Skip near-duplicate / Unity ScrollRect elastic overscroll rebound frames
+            # instead of aborting the whole tab.
+            if best_near_dup_score >= 0.93:
+                continue
             raise ValueError("画面重叠不足，请降低拖动速度并保持默认分组。")
         strips.append(frame[bot_cut - best_shift : bot_cut])
         previous = frame
@@ -183,13 +199,18 @@ def join_frames(frames: list[Frame]) -> Frame:
 def nameplates(image: Frame, tab: str) -> Iterable[Frame]:
     """Yield cropped nameplate patches for every unlocked slot in a stitched uniform-UI image."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    height = len(image)
+    # Exclude the top title bar (y < 75) and bottom milestone bar (y >= height - 110);
+    # the first group anchor circle can start around y = 89 in uniform 1280-wide UI.
+    anchor_top = min(75, height)
+    anchor_bot = max(anchor_top, height - 110)
     contours = cv2.findContours(
-        (gray[:, :118] < 120).astype("uint8"),
+        (gray[anchor_top:anchor_bot, :118] < 120).astype("uint8"),
         cv2.RETR_EXTERNAL,
         cv2.CHAIN_APPROX_SIMPLE,
     )[0]
     raw_anchors = sorted(
-        y + 15
+        y + anchor_top + 15
         for x, y, w, h in map(cv2.boundingRect, contours)
         if 77 <= x <= 83 and 27 <= w <= 34 and 27 <= h <= 34
     )
@@ -203,7 +224,6 @@ def nameplates(image: Frame, tab: str) -> Iterable[Frame]:
     creature = tab in ("fish", "land", "star")
     columns = (167, 351, 535, 719, 903, 1087)
     pitch = 194 if creature else 198
-    height = len(image)
     for top, bottom in zip(
         anchors, anchors[1:] + [height - (70 if creature else 0)]
     ):
@@ -214,7 +234,9 @@ def nameplates(image: Frame, tab: str) -> Iterable[Frame]:
                         np.count_nonzero(gray[y - 13 : y + 14, x - 70 : x + 70] < 140)
                         > 45
                     ):
-                        yield image[max(0, y - 17) : min(height, y + 18), x - 85 : x + 85]
+                        yield image[
+                            max(0, y - 17) : min(height, y + 18), x - 85 : x + 85
+                        ].copy()
                 else:
                     icon = image[max(0, y - 128) : max(0, y - 42), x - 60 : x + 60]
                     if icon.size == 0:
@@ -226,7 +248,9 @@ def nameplates(image: Frame, tab: str) -> Iterable[Frame]:
                         >= 500
                     ):
                         z = y + (9 if tab == "dishes" else 0)
-                        yield image[max(0, z - 13) : min(height, z + 15), x - 90 : x + 90]
+                        yield image[
+                            max(0, z - 13) : min(height, z + 15), x - 90 : x + 90
+                        ].copy()
 
 
 def normalize_sections_param(raw: object) -> tuple[str, ...]:
@@ -246,12 +270,16 @@ def normalize_sections_param(raw: object) -> tuple[str, ...]:
 
 
 class Reader:
-    """Run OCR on supplied uniform-UI crops through a cloned agent context, without game input."""
+    """Run OCR on supplied uniform-UI crops through the active agent context, without game input."""
 
     def __init__(self, context):
-        self.context = context.clone()
+        # Keep OCR strictly on the main agent thread using the live callback context;
+        # MaaFramework Agent IPC uses a single shared ZMQ socket and is not thread-safe.
+        self.context = context
 
     def read_name(self, patch: Frame) -> str:
+        if patch.size == 0 or patch.shape[0] == 0 or patch.shape[1] == 0:
+            return ""
         enlarged = cv2.resize(patch, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
         height, width = enlarged.shape[:2]
         entry = "MaaPetit_Daily_OCR"
@@ -260,9 +288,16 @@ class Reader:
         )
         if not detail:
             return ""
-        return "".join(
-            str(hit.text) for hit in detail.filtered_results if isinstance(hit, OCRResult)
+        hits = detail.filtered_results or detail.all_results or ()
+        text = "".join(
+            str(hit.text) for hit in hits if isinstance(hit, OCRResult)
         ).strip()
+        if text:
+            return text
+        best = getattr(detail, "best_result", None)
+        if isinstance(best, OCRResult):
+            return str(best.text).strip()
+        return ""
 
 
 class Scanner:
@@ -298,17 +333,20 @@ class Scanner:
         frames: list[Frame],
         count: int,
     ) -> None:
-        label = TAB_LABELS[tab]
+        label = TAB_LABELS.get(tab, tab)
         self.check()
         self.report(f"{label} · 已截取 {len(frames)} 屏，正在拼接")
-        patches = list(nameplates(join_frames(frames), tab))
-        self.report(f"{label} · 正在识别 0/{len(patches)}")
+        stitched = join_frames(frames)
+        patches = list(nameplates(stitched, tab))
+        del stitched
+        total = len(patches)
+        self.report(f"{label} · 正在识别 0/{total}")
         names: list[str] = []
-        for patch in patches:
+        for idx, patch in enumerate(patches, start=1):
             self.check()
             names.append(reader.read_name(patch))
-            if len(names) % 10 == 0:
-                self.report(f"{label} · 正在识别 {len(names)}/{len(patches)}")
+            if idx % 10 == 0:
+                self.report(f"{label} · 正在识别 {idx}/{total}")
         self.check()
         self.results[tab] = dict(count=count, names=names)
         self.report(
@@ -377,6 +415,7 @@ class Scanner:
     def click(self, x: int, y: int) -> None:
         self.check()
         if not self.rt.click(x, y, post_delay=1.0):
+            self.check()
             raise RuntimeError("点击失败，请确认游戏窗口在前台。")
 
     def _is_main_home(self) -> tuple[bool, Frame | None]:
@@ -393,6 +432,16 @@ class Scanner:
             self.rt.sleep(0.25)
         return False, None
 
+    def _return_to_main_home(self) -> None:
+        for _ in range(3):
+            self.check()
+            vp = self.rt.viewport
+            self.click(vp.hud_x(1222), int(round(40 * vp.vertical_scale)))
+            on_home, _ = self._is_main_home()
+            if on_home:
+                return
+        raise ValueError("未能返回万象收藏首页，请检查游戏画面状态。")
+
     def _click_home_section(
         self,
         frame: Frame,
@@ -407,22 +456,29 @@ class Scanner:
             cx, cy = hit.center
             self.click(cx, cy)
             return
-        self.click(vp.panel_x(fallback_x), int(round(fallback_y * vp.vertical_scale)))
+        fallback_scaled_y = int(round(360 + (fallback_y - 360) * vp.vertical_scale))
+        self.click(vp.panel_x(fallback_x), fallback_scaled_y)
 
-    def title(self) -> tuple[Frame, Frame, str, int]:
-        for _ in range(5):
+    def title(self, expected: str | None = None) -> tuple[Frame, Frame, str, int]:
+        popup_dismissals = 0
+        attempts = 0
+        while attempts < 6:
             self.check()
             norm, uniform, _ = self._capture_uniform()
-            if has_reward_popup(self.rt, norm):
+            if popup_dismissals < 3 and has_reward_popup(self.rt, norm):
                 dismiss_encyclopedia_reward(self.rt)
+                popup_dismissals += 1
                 continue
             text = "".join(
                 h.text for h in self.rt.ocr(roi=(0, 0, 475, 85), frame=norm, anchor="hud")
             )
             count = re.search(r"(\d+)\s*/\s*(\d+)", text)
-            if count:
+            if count and (expected is None or expected in text):
                 return norm, uniform, text, int(count[1])
+            attempts += 1
             self.rt.sleep(0.25)
+        if expected is not None:
+            raise ValueError(f"未识别到{expected}，请确认游戏使用简体中文并保持在万象收藏界面。")
         raise ValueError("未识别到图鉴标题或进度，请确认游戏使用简体中文。")
 
     def walk(
@@ -435,7 +491,7 @@ class Scanner:
         frames = [uniform_frame] if down else []
         repeats = 0
         header = header_crop(norm_frame, self.rt.viewport)
-        for step in range(65):
+        for step in range(100):
             self.check()
             vp = self.rt.viewport
             duration, wait, distance = SPEEDS[self.speed]
@@ -446,7 +502,7 @@ class Scanner:
                 if down
                 else (int(round(200 * vs)), int(round(515 * vs)))
             )
-            if not self.rt.swipe(
+            swiped = self.rt.swipe(
                 swipe_x,
                 start_y,
                 swipe_x,
@@ -454,25 +510,39 @@ class Scanner:
                 duration_ms=duration,
                 end_hold_ms=60,
                 post_delay=wait,
-            ):
-                raise RuntimeError("拖动失败。")
+            )
+            if not swiped:
+                self.check()
+                self.rt.sleep(0.25)
+                self.check()
+                if not self.rt.swipe(
+                    swipe_x,
+                    start_y,
+                    swipe_x,
+                    end_y,
+                    duration_ms=duration,
+                    end_hold_ms=60,
+                    post_delay=wait,
+                ):
+                    self.check()
+                    raise RuntimeError("拖动失败，请确认游戏窗口在前台。")
             prev_norm, prev, vp = self._capture_uniform()
-            best, candidate_norm, candidate = float("inf"), prev_norm, prev
+            best, candidate_norm, candidate, candidate_vp = float("inf"), prev_norm, prev, vp
             for attempt in range(18):
                 self.check()
                 self.rt.sleep(0.15)
                 after_norm, after, vp = self._capture_uniform()
                 delta = difference(prev, after)
                 if delta < STABLE_DELTA:
-                    candidate_norm, candidate = after_norm, after
+                    candidate_norm, candidate, candidate_vp = after_norm, after, vp
                     break
                 if attempt >= 6 and delta < best:
-                    best, candidate_norm, candidate = delta, after_norm, after
-                if attempt == 11 and self.speed:
+                    best, candidate_norm, candidate, candidate_vp = delta, after_norm, after, vp
+                if down and attempt == 11 and self.speed:
                     self.speed -= 1
                     self.report("检测到持续滚动，已自动降低速度。")
                 prev_norm, prev = after_norm, after
-            current_header = header_crop(candidate_norm, vp)
+            current_header = header_crop(candidate_norm, candidate_vp)
             if (
                 current_header.shape != header.shape
                 or float(cv2.absdiff(header, current_header).mean()) > 20.0
@@ -481,13 +551,15 @@ class Scanner:
                 if name not in label:
                     raise ValueError("页面已切换，停止输入。")
                 header = header_crop(candidate_norm, self.rt.viewport)
+            if candidate.shape != uniform_frame.shape:
+                raise ValueError("扫描期间游戏窗口尺寸发生变化，请保持窗口大小稳定后重试。")
             if unchanged(uniform_frame, candidate):
                 repeats += 1
             else:
                 repeats = 0
                 if down:
                     frames.append(candidate)
-            norm_frame, uniform_frame = candidate_norm, candidate
+                norm_frame, uniform_frame = candidate_norm, candidate
             if repeats == BOUNDARY_REPEATS:
                 return norm_frame, uniform_frame, frames
             if step % 4 == 0:
@@ -517,16 +589,17 @@ class Scanner:
             if not on_home or home_frame is None:
                 raise ValueError("请在游戏中打开万象收藏首页，保持默认分组。")
             self._click_home_section(home_frame, section, x, y, ocr_roi)
-            norm, uniform, text, count = self.title()
+            norm, uniform, text, count = self.title(expected=section)
             if section not in text:
                 raise ValueError("无法进入" + section)
             for tab, name, button in tabs:
+                self.check()
                 if sec_key == "creature" and tab not in self.creature_tabs:
                     continue
                 if name not in text and button:
                     vp = self.rt.viewport
                     self.click(vp.panel_x(button), int(round(45 * vp.vertical_scale)))
-                    norm, uniform, text, count = self.title()
+                    norm, uniform, text, count = self.title(expected=name)
                 if name not in text:
                     raise ValueError("未识别到" + name)
                 if self._matches_local(tab, text, count):
@@ -539,19 +612,33 @@ class Scanner:
                         self.skipped[tab] = count
                         self.report(f"{name} · 游戏与本地均为 {count}，跳过滚动扫描")
                         continue
+                if count == 0:
+                    # Re-verify header once to avoid skipping a tab if OCR dropped a leading digit.
+                    self.rt.sleep(0.25)
+                    norm, uniform, text, count = self.title(expected=name)
+                if count == 0:
+                    self.results[tab] = dict(count=0, names=[])
+                    self.report(f"{name} · 当前未收集，已跳过滚动。", critical=True)
+                    continue
                 self.report(f"开始扫描 {name} · 已收集 {count}")
                 norm, uniform, _ = self.walk(norm, uniform, name, False)
                 norm, uniform, frames = self.walk(norm, uniform, name, True)
-                # Cloned contexts still share the Agent IPC channel. Finish all OCR
-                # and publish this tab before requesting the next screenshot.
+                # Agent IPC uses a single shared ZMQ channel. Finish all OCR and
+                # publish this tab on the main thread before requesting the next screenshot.
                 self.recognize(reader, tab, frames, count)
                 del frames
             # Return to main encyclopedia home if another section follows
             if idx + 1 < len(active_sections):
-                vp = self.rt.viewport
-                self.click(vp.hud_x(1222), int(round(40 * vp.vertical_scale)))
+                self._return_to_main_home()
         self.check()
         self.report("扫描完成，正在匹配手册。", status="succeeded")
+
+
+def _safe_terminal_report(scanner: Scanner, message: str, *, status: str) -> None:
+    try:
+        scanner.report(message, status=status)
+    except OSError as exc:
+        scanner.rt.log(f"图鉴同步终态写入失败：{exc}", detail=True, after_stop=True)
 
 
 @agent_action("maapetit.album_sync")
@@ -561,7 +648,11 @@ class AlbumSyncAction(CustomAction):
         session = str(params.get("session", ""))
         if not re.fullmatch(r"[a-f0-9]{32}", session):
             return False
-        speed = max(0, min(3, int(params.get("speed", 1))))
+        raw_speed = params.get("speed")
+        try:
+            speed = max(0, min(3, int(1 if raw_speed is None else raw_speed)))
+        except (TypeError, ValueError):
+            speed = 1
         section_keys = normalize_sections_param(params.get("sections"))
         scanner = Scanner(
             Runtime(context), session, speed, section_keys=section_keys,
@@ -571,10 +662,14 @@ class AlbumSyncAction(CustomAction):
         try:
             scanner.run()
             return True
-        except TaskStopped:
-            scanner.report("图鉴同步已停止。", status="stopped")
+        except TaskStopped as exc:
+            message = str(exc).strip() or "图鉴同步已停止。"
+            _safe_terminal_report(scanner, message, status="stopped")
             raise
         except Exception as exc:
-            scanner.report(str(exc), status="failed")
+            if not isinstance(exc, GameWindowClosed) and scanner.rt.stopped:
+                _safe_terminal_report(scanner, "图鉴同步已停止。", status="stopped")
+                raise TaskStopped("图鉴同步已停止。") from exc
+            _safe_terminal_report(scanner, str(exc), status="failed")
             scanner.rt.log(f"图鉴同步失败：{exc}")
             return False

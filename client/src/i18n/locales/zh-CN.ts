@@ -4126,6 +4126,11 @@ export default {
     saved: '同步完成：生物 {{creatures}}、作物 {{crops}}、花 {{flowers}}、菜肴 {{dishes}}',
     partialSaved: '已同步 {{size}} 个标签页，共匹配 {{matched}} 项（新增 {{added}} 项）',
     savedWithUnmatched: '已保存 {{matched}} 项（新增 {{added}} 项），另有 {{unmatched}} 项未能匹配',
+    retrying: '正在重新匹配...',
+    keepOneSection: '至少保留一个同步分类',
+    unmatchedMore: '另有 {{count}} 项未完整显示',
+    driftRefreshed: '检测到本地进度已变化，已按最新记录重新计算待移除数量（{{removed}} 条），请再次确认覆盖',
+    driftCancelled: '检测到本地进度已变化，已取消本次覆盖，请重新点击「重放上次结果」确认',
   },
   docs: {
     center: '文档中心',

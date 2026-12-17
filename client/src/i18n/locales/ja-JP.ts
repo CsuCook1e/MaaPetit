@@ -4156,6 +4156,11 @@ export default {
     saved: '同期完了：生き物 {{creatures}}、作物 {{crops}}、花 {{flowers}}、料理 {{dishes}}',
     partialSaved: '{{size}} タブを同期しました：{{matched}} 件一致（新規 {{added}} 件）',
     savedWithUnmatched: '{{matched}} 件を保存しました（新規 {{added}} 件）。{{unmatched}} 件は未一致でした',
+    retrying: '再照合中...',
+    keepOneSection: '少なくとも1つのカテゴリを選択してください',
+    unmatchedMore: '他 {{count}} 件を省略',
+    driftRefreshed: '待機中にローカル進捗が変更されました。解除予定数（{{removed}} 件）を再計算したため、もう一度確認してください。',
+    driftCancelled: '待機中にローカル進捗が変更されたため上書きを中止しました。「前回の結果を再適用」から再度確認してください。',
   },
   docs: {
     center: 'ドキュメント',

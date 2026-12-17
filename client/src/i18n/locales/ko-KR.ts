@@ -4144,6 +4144,11 @@ export default {
     saved: '동기화 완료: 생물 {{creatures}}, 작물 {{crops}}, 꽃 {{flowers}}, 요리 {{dishes}}',
     partialSaved: '{{size}}개 탭 동기화 완료: {{matched}}개 매칭 (신규 {{added}}개)',
     savedWithUnmatched: '{{matched}}개 저장 완료 (신규 {{added}}개), {{unmatched}}개는 매칭되지 않았습니다',
+    retrying: '다시 매칭 중...',
+    keepOneSection: '동기화 분류를 최소 1개 이상 선택하세요',
+    unmatchedMore: '외 {{count}}개 더 있음',
+    driftRefreshed: '대기 중 로컬 진행도가 변경되어 제거 예정 수({{removed}}개)를 다시 계산했습니다. 다시 확인해 주세요.',
+    driftCancelled: '대기 중 로컬 진행도가 변경되어 덮어쓰기를 취소했습니다. "지난 결과 다시 적용"으로 다시 확인해 주세요.',
   },
   docs: {
     center: '문서 센터',

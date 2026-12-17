@@ -4111,6 +4111,11 @@ export default {
     saved: '同步完成：生物 {{creatures}}、作物 {{crops}}、花 {{flowers}}、菜餚 {{dishes}}',
     partialSaved: '已同步 {{size}} 個分頁，共比對 {{matched}} 項（新增 {{added}} 項）',
     savedWithUnmatched: '已儲存 {{matched}} 項（新增 {{added}} 項），另有 {{unmatched}} 項未能比對',
+    retrying: '正在重新比對...',
+    keepOneSection: '至少保留一個同步分類',
+    unmatchedMore: '另有 {{count}} 項未完整顯示',
+    driftRefreshed: '偵測到本機進度已變動，已依最新紀錄重新計算待移除數量（{{removed}} 筆），請再次確認覆蓋',
+    driftCancelled: '偵測到本機進度已變動，已取消本次覆蓋，請重新點擊「重播上次結果」確認',
   },
   docs: {
     center: '文件中心',

@@ -25,6 +25,15 @@ impl Process {
         self.0.try_wait()
     }
 
+    /// Terminate the child process immediately without detaching its SDK client.
+    /// Used on forced-stop timeouts so the IPC peer closes and `MaaTasker` unwinds
+    /// before `AgentClient::disconnect` / `Destroy` runs.
+    pub(crate) fn kill_now(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+        }
+    }
+
     /// Native connect blocks. Keep a cancellation path to the child before it can
     /// be published in the instance, without calling SDK methods concurrently.
     pub(crate) fn handshake<T>(
@@ -80,6 +89,10 @@ impl Agent {
             client: Client(client),
             process,
         }
+    }
+
+    pub(crate) fn kill_process(&mut self) {
+        self.process.kill_now();
     }
 
     fn disconnect(self) -> Process {

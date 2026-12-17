@@ -2,6 +2,7 @@ import * as React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   commitAlbumSync,
+  formatAlbumSyncMessage,
   planAlbumSync,
   saveAlbum,
   type AlbumResults,
@@ -10,7 +11,7 @@ import { creatures } from '@/utils/handbookCreatures';
 import { CROP_CATALOG } from '@/utils/cropPlantingData';
 import { CUISINE_RECIPES } from '@/utils/cuisineRecipes';
 import { flowerTargets } from '@/utils/handbookFlowers';
-import { flowerKey, getFlowerIconName } from '@/utils/flowerHybrid';
+import { flowerKey, getAllBaseFlowerKeys, getFlowerIconName } from '@/utils/flowerHybrid';
 import {
   useSaveWorkbenchProgress,
   WORKBENCH_PROGRESS_RELOAD_EVENT,
@@ -112,6 +113,7 @@ describe('albumProgress', () => {
     )!;
     storage.setItem('maapetit-creature-owned-v1', JSON.stringify([existingCreature.id]));
     storage.setItem('maapetit-crop-owned-v1', JSON.stringify([sampleCrop[1].id]));
+    storage.setItem('maapetit-flower-owned-v1', JSON.stringify([]));
 
     const results: AlbumResults = {
       fish: { count: 1, names: [sampleFish[0].names['zh-CN']] },
@@ -159,6 +161,7 @@ describe('albumProgress', () => {
   });
 
   it.each([false, true])('matches mixed scripts on all six tabs (overwrite=%s)', (overwrite) => {
+    storage.setItem('maapetit-flower-owned-v1', '[]');
     const results = {
       fish: { count: 2, names: ['银鯧', '黑珍珠鳉'] },
       land: { count: 2, names: ['紅星藍弄蝶', '酢浆灰蝶'] },
@@ -418,5 +421,66 @@ describe('albumProgress', () => {
     expect(setItemSpy).toHaveBeenCalledTimes(1);
 
     await React.act(async () => root.unmount());
+  });
+
+  it('aligns unset flower storage with base flower defaults across incremental and overwrite modes', () => {
+    const baseKeys = new Set(getAllBaseFlowerKeys());
+    const hybridFlower = [...flowerTargets.values()].find(
+      (f) => !baseKeys.has(flowerKey(f.family, f.color)),
+    )!;
+    const hybridKey = flowerKey(hybridFlower.family, hybridFlower.color);
+
+    // Incremental mode on unset flower storage preserves all default base flowers and adds hybrid.
+    const incPlan = planAlbumSync(
+      {
+        flower: {
+          count: 1,
+          names: [getFlowerIconName(hybridFlower.family, hybridFlower.color)],
+        },
+      },
+      false,
+    );
+    expect(incPlan.totalRemoved).toBe(0);
+    commitAlbumSync(incPlan);
+    const savedInc = JSON.parse(storage.getItem('maapetit-flower-owned-v1')!);
+    expect(savedInc).toContain(hybridKey);
+    expect(savedInc.length).toBeGreaterThan(baseKeys.size);
+
+    // Overwrite mode on unset flower storage counts base flowers as removals and writes "[]" for 0.
+    storage.removeItem('maapetit-flower-owned-v1');
+    const zeroOverwrite = planAlbumSync({ flower: { count: 0, names: [] } }, true);
+    expect(zeroOverwrite.totalRemoved).toBeGreaterThan(0);
+    expect(zeroOverwrite.changes).toHaveLength(1);
+    commitAlbumSync(zeroOverwrite);
+    expect(storage.getItem('maapetit-flower-owned-v1')).toBe('[]');
+  });
+
+  it('matches simplified/variant creature aliases deterministically even in strict overwrite mode', () => {
+    const plan = planAlbumSync(
+      {
+        fish: { count: 2, names: ['黑珍珠鳉', '黄金突额隆头鱼'] },
+        land: { count: 1, names: ['酢浆灰蝶'] },
+      },
+      true,
+    );
+    expect(plan.totalMatched).toBe(3);
+    expect(plan.totalUnmatched).toBe(0);
+    expect(plan.totalShortfall).toBe(0);
+  });
+
+  it('surfaces blank OCR shortfalls and rejects null tab payloads', () => {
+    const plan = planAlbumSync(
+      {
+        dishes: { count: 2, names: [sampleDish[0].name, '   '] },
+      },
+      false,
+    );
+    expect(plan.summaries[0].blankCount).toBe(1);
+    expect(plan.totalShortfall).toBe(1);
+    expect(formatAlbumSyncMessage(plan)).toMatch(/album\.savedWithUnmatched|1/);
+
+    expect(() =>
+      planAlbumSync({ dishes: null } as unknown as AlbumResults, false),
+    ).toThrow();
   });
 });

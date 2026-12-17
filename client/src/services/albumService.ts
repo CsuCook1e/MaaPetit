@@ -39,6 +39,7 @@ export interface AlbumReview {
 
 type AlbumState = {
   busy: boolean;
+  retrying: boolean;
   stopping: boolean;
   speed: number;
   overwrite: boolean;
@@ -53,6 +54,7 @@ type AlbumState = {
 
 export const useAlbum = create<AlbumState>(() => ({
   busy: false,
+  retrying: false,
   stopping: false,
   speed: 1,
   overwrite: false,
@@ -66,11 +68,18 @@ export const useAlbum = create<AlbumState>(() => ({
 }));
 
 let cancellation: AbortController | null = null;
+let lastReportResults: AlbumResults | null = null;
 
 function notifyToast(kind: 'success' | 'error' | 'warning', message: string): void {
   void import('sonner').then(({ toast }) => {
     toast[kind](message);
   });
+}
+
+function safeReportLines(report: AlbumSyncReport | null | undefined): string[] {
+  return Array.isArray(report?.lines)
+    ? report.lines.filter((line): line is string => typeof line === 'string')
+    : [];
 }
 
 async function readAlbumReport(session: string): Promise<AlbumSyncReport | null> {
@@ -80,22 +89,31 @@ async function readAlbumReport(session: string): Promise<AlbumSyncReport | null>
   return apiGet<AlbumSyncReport | null>(`/album-sync?session=${encodeURIComponent(session)}`);
 }
 
+export function setAlbumOverwrite(overwrite: boolean): void {
+  if (useAlbum.getState().busy) return;
+  lastReportResults = null;
+  useAlbum.setState({ overwrite, pendingPlan: null, review: null });
+}
+
 export function toggleAlbumSection(section: AlbumSectionKey): void {
   const { sections, busy } = useAlbum.getState();
   if (busy) return;
   const exists = sections.includes(section);
   if (exists && sections.length <= 1) return;
   const next = exists ? sections.filter((item) => item !== section) : [...sections, section];
-  useAlbum.setState({ sections: next });
+  lastReportResults = null;
+  useAlbum.setState({ sections: next, pendingPlan: null });
 }
 
 export function toggleCreatureTab(tab: CreatureTab): void {
   const { creatureTabs, busy } = useAlbum.getState();
   if (busy || (creatureTabs.includes(tab) && creatureTabs.length === 1)) return;
+  lastReportResults = null;
   useAlbum.setState({
     creatureTabs: creatureTabs.includes(tab)
       ? creatureTabs.filter((key) => key !== tab)
       : [...creatureTabs, tab],
+    pendingPlan: null,
   });
 }
 
@@ -114,10 +132,14 @@ function reviewFailedScan(report: AlbumSyncReport, overwrite: boolean): void {
 
 function applyReport(report: AlbumSyncReport, overwrite: boolean) {
   if (!report.results) throw new Error(i18n.t('album.noCache'));
-  if (!Object.keys(report.results).length && report.status === 'succeeded' &&
-      Object.keys(report.skipped ?? {}).length) {
+  const reportLines = safeReportLines(report);
+  if (
+    !Object.keys(report.results).length &&
+    report.status === 'succeeded' &&
+    Object.keys(report.skipped ?? {}).length
+  ) {
     const message = i18n.t('album.skippedAll');
-    useAlbum.setState({ lines: [...report.lines, message], lastPlan: null });
+    useAlbum.setState({ lines: [...reportLines, message], lastPlan: null });
     notifyToast('success', message);
     return;
   }
@@ -139,10 +161,10 @@ function applyReport(report: AlbumSyncReport, overwrite: boolean) {
         }
         plan = planAlbumSync(results, false);
         const message = i18n.t('album.recalled', { count: hits.length });
-        report = { ...report, results, lines: [...report.lines, message] };
+        report = { ...report, results, lines: [...reportLines, message] };
       }
     }
-    applyAlbumPlan(plan, report.lines);
+    applyAlbumPlan(plan, safeReportLines(report), report.results ?? undefined);
     if (!overwrite) offerReview(plan.summaries);
   } catch (error) {
     if (error instanceof AlbumMismatchError) {
@@ -155,7 +177,7 @@ function applyReport(report: AlbumSyncReport, overwrite: boolean) {
         if (unmatched.length > names.length) names.push('…');
         return `${counts} · ${i18n.t('album.blockedUnmatched')}: ${names.join('、')}`;
       });
-      useAlbum.setState({ lines: [...report.lines, details.join('\n')], lastPlan: null });
+      useAlbum.setState({ lines: [...safeReportLines(report), details.join('\n')], lastPlan: null });
     }
     throw error;
   }
@@ -213,7 +235,12 @@ export function applyAlbumChoices(
   }
 }
 
-export function applyAlbumPlan(plan: AlbumSyncPlan, reportLines?: string[]): void {
+export function applyAlbumPlan(
+  plan: AlbumSyncPlan,
+  reportLines?: string[],
+  sourceResults?: AlbumResults,
+): void {
+  lastReportResults = sourceResults ?? null;
   if (plan.totalRemoved > 0) {
     const notice = i18n.t('album.pendingOverwriteToast', { removed: plan.totalRemoved });
     useAlbum.setState((state) => ({
@@ -236,7 +263,40 @@ export function confirmPendingAlbumOverwrite(): void {
   const { pendingPlan } = useAlbum.getState();
   if (!pendingPlan) return;
   try {
+    const drifted = pendingPlan.changes.some(
+      (change) => localStorage.getItem(change.key) !== change.before,
+    );
+    if (drifted) {
+      if (lastReportResults) {
+        const refreshed = planAlbumSync(lastReportResults, pendingPlan.overwrite);
+        if (refreshed.totalRemoved > 0) {
+          const notice = i18n.t('album.driftRefreshed', { removed: refreshed.totalRemoved });
+          useAlbum.setState((state) => ({
+            lines: [...state.lines, notice],
+            pendingPlan: refreshed,
+          }));
+          notifyToast('warning', notice);
+          return;
+        }
+        const message = commitAlbumSync(refreshed);
+        lastReportResults = null;
+        useAlbum.setState((state) => ({
+          lines: [...state.lines, message],
+          lastPlan: refreshed,
+          pendingPlan: null,
+        }));
+        notifyToast('success', message);
+        return;
+      }
+      const notice = i18n.t('album.driftCancelled');
+      lastReportResults = null;
+      useAlbum.setState((state) => ({ lines: [...state.lines, notice], pendingPlan: null }));
+      notifyToast('warning', notice);
+      return;
+    }
+
     const message = commitAlbumSync(pendingPlan);
+    lastReportResults = null;
     useAlbum.setState((state) => ({
       lines: [...state.lines, message],
       lastPlan: pendingPlan,
@@ -245,12 +305,14 @@ export function confirmPendingAlbumOverwrite(): void {
     notifyToast('success', message);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    lastReportResults = null;
     useAlbum.setState((state) => ({ lines: [...state.lines, message], pendingPlan: null }));
     notifyToast('error', message);
   }
 }
 
 export function cancelPendingAlbumOverwrite(): void {
+  lastReportResults = null;
   useAlbum.setState((state) => ({
     lines: [...state.lines, i18n.t('album.cancelled')],
     pendingPlan: null,
@@ -259,9 +321,15 @@ export function cancelPendingAlbumOverwrite(): void {
 
 export async function retryAlbum(): Promise<void> {
   if (useAlbum.getState().busy) return;
-  useAlbum.setState({ busy: true, pendingPlan: null, review: null, lastPlan: null });
+  lastReportResults = null;
+  useAlbum.setState({ busy: true, retrying: true, pendingPlan: null, review: null, lastPlan: null });
   try {
-    const session = localStorage.getItem(LAST_SESSION_KEY);
+    let session: string | null = null;
+    try {
+      session = localStorage.getItem(LAST_SESSION_KEY);
+    } catch {
+      session = null;
+    }
     const report = session ? await readAlbumReport(session) : null;
     if (!report?.results) throw new Error(i18n.t('album.noCache'));
     const { overwrite } = useAlbum.getState();
@@ -275,7 +343,7 @@ export async function retryAlbum(): Promise<void> {
     useAlbum.setState((state) => ({ lines: [...state.lines, message] }));
     notifyToast('error', message);
   } finally {
-    useAlbum.setState({ busy: false });
+    useAlbum.setState({ busy: false, retrying: false });
   }
 }
 
@@ -297,8 +365,14 @@ export async function startAlbum(): Promise<void> {
   const session = randomUUID().replace(/-/g, '');
   cancellation = new AbortController();
   const signal = cancellation.signal;
+  const onGlobalStop = () => stopAlbum();
+  if (typeof document !== 'undefined') {
+    document.addEventListener('mxu-stop-tasks', onGlobalStop);
+  }
+  lastReportResults = null;
   useAlbum.setState({
     busy: true,
+    retrying: false,
     stopping: false,
     review: null,
     lastPlan: null,
@@ -314,7 +388,7 @@ export async function startAlbum(): Promise<void> {
     try {
       const report = await readAlbumReport(session);
       if (report && !finished && !signal.aborted) {
-        useAlbum.setState({ lines: report.lines });
+        useAlbum.setState({ lines: safeReportLines(report) });
       }
     } catch {
       /* Next poll or final read will retry. */
@@ -335,24 +409,32 @@ export async function startAlbum(): Promise<void> {
       allowWeb: true,
       pollIntervalMs: 750,
       onStarted: () => {
-        localStorage.setItem(LAST_SESSION_KEY, session);
+        try {
+          localStorage.setItem(LAST_SESSION_KEY, session);
+        } catch {
+          /* Ignore storage quota or private-mode restriction when persisting last session id. */
+        }
       },
       poll: pollStatus,
       failureDetail: async () => {
         finished = true;
         const report = await readAlbumReport(session).catch(() => null);
         if (report && !signal.aborted) reviewFailedScan(report, overwrite);
-        if (report?.lines?.length) {
-          useAlbum.setState({ lines: report.lines });
-          if (report.status === 'failed') return report.lines[report.lines.length - 1] || i18n.t('album.failed');
+        const lines = safeReportLines(report);
+        if (lines.length) {
+          useAlbum.setState({ lines });
+          if (report?.status === 'failed') {
+            return lines[lines.length - 1] || i18n.t('album.failed');
+          }
         }
         return i18n.t('album.failed');
       },
       onSuccess: async () => {
         finished = true;
         const report = await readAlbumReport(session);
-        if (signal.aborted) return;
-        if (report) useAlbum.setState({ lines: report.lines });
+        if (signal.aborted) throw new Error(i18n.t('album.stopped'));
+        const lines = safeReportLines(report);
+        if (report) useAlbum.setState({ lines });
         if (!report?.results || report.status !== 'succeeded') throw new Error(i18n.t('album.failed'));
         applyReport(report, overwrite);
       },
@@ -364,9 +446,18 @@ export async function startAlbum(): Promise<void> {
         }));
       },
     });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    useAlbum.setState((state) => ({
+      lines: state.lines[state.lines.length - 1] === message ? state.lines : [...state.lines, message],
+    }));
+    notifyToast('error', message);
   } finally {
     finished = true;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('mxu-stop-tasks', onGlobalStop);
+    }
     cancellation = null;
-    useAlbum.setState({ busy: false, stopping: false });
+    useAlbum.setState({ busy: false, retrying: false, stopping: false });
   }
 }

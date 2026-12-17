@@ -1,25 +1,49 @@
 import json
 from threading import get_ident
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from maa.define import OCRResult, Rect
 
 from maapetit.agent.action import album_sync as album
 from maapetit.agent.game_view import DisplayProfile, GameViewport, parse_game_frame
+from maapetit.agent.task_control import TaskStopped
 
 
-def test_ocr_uses_only_the_supplied_crop():
+def test_ocr_uses_active_context_without_cloning_and_supports_fallbacks():
     context = Mock()
-    clone = context.clone.return_value
-    clone.run_recognition.return_value = None
+    context.run_recognition.return_value = None
     reader = album.Reader(context)
+    context.clone.assert_not_called()
+
+    # Empty crop short-circuits without calling OCR
+    assert reader.read_name(np.zeros((0, 100, 3), dtype=np.uint8)) == ""
+    context.run_recognition.assert_not_called()
+
     assert reader.read_name(np.zeros((20, 100, 3), dtype=np.uint8)) == ""
-    entry, frame, override = clone.run_recognition.call_args.args
+    entry, frame, override = context.run_recognition.call_args.args
     assert entry == "MaaPetit_Daily_OCR"
     assert frame.shape == (60, 300, 3)
     assert override[entry]["roi"] == [0, 0, 300, 60]
-    assert len(clone.method_calls) == 1
+
+    # Falls back from filtered_results to all_results and best_result
+    hit_all = OCRResult(text="草鱼", score=0.95, box=Rect(x=0, y=0, w=20, h=10))
+    context.run_recognition.return_value = SimpleNamespace(
+        filtered_results=[],
+        all_results=[hit_all],
+        best_result=None,
+    )
+    assert reader.read_name(np.zeros((20, 100, 3), dtype=np.uint8)) == "草鱼"
+
+    hit_best = OCRResult(text="黑珍珠鳉", score=0.9, box=Rect(x=0, y=0, w=20, h=10))
+    context.run_recognition.return_value = SimpleNamespace(
+        filtered_results=[],
+        all_results=[],
+        best_result=hit_best,
+    )
+    assert reader.read_name(np.zeros((20, 100, 3), dtype=np.uint8)) == "黑珍珠鳉"
 
 
 def test_cancel_keeps_finished_sections_and_uses_data_directory(tmp_path, monkeypatch):
@@ -236,6 +260,223 @@ def creature_scanner(tmp_path, monkeypatch):
     return scanner
 
 
+def test_join_frames_ignores_band1_zero_shift_poisoning():
+    rng = np.random.default_rng(11)
+    image = np.full((950, 1280, 3), 240, dtype=np.uint8)
+    # Upper-middle band scrolls cleanly by 150px.
+    image[240:440, 120:1120] = rng.integers(20, 230, (200, 1000, 3), dtype=np.uint8)
+    frame0 = image[:800].copy()
+    frame1 = image[150:950].copy()
+    # Inject a stationary HUD/divider bar inside Band 1 (y=550..690) at the exact same y
+    # in both frames so Band 1 peaks at shift=0 with score=1.0 while Band 2 matches at shift=150.
+    static_bar = rng.integers(40, 200, (140, 1080, 3), dtype=np.uint8)
+    frame0[550:690, 90:1170] = static_bar
+    frame1[550:690, 90:1170] = static_bar
+
+    stitched = album.join_frames([frame0, frame1])
+    assert stitched.shape == (950, 1280, 3)
+
+
+def test_join_frames_skips_elastic_bounce_duplicate_frame():
+    rng = np.random.default_rng(19)
+    image = np.full((1100, 1280, 3), 235, dtype=np.uint8)
+    image[90:1010, 90:1170] = rng.integers(20, 230, (920, 1080, 3), dtype=np.uint8)
+    f0 = image[10:810]
+    # Simulate a slight Unity ScrollRect elastic rebound (-6 px) before advancing +150 px.
+    f_bounce = image[4:804]
+    f1 = image[160:960]
+
+    stitched = album.join_frames([f0, f_bounce, f1])
+    assert stitched.shape == (950, 1280, 3)
+
+
+def test_join_frames_rejects_window_resize_mid_scan():
+    f0 = np.zeros((720, 1280, 3), dtype=np.uint8)
+    f1 = np.zeros((800, 1280, 3), dtype=np.uint8)
+    with pytest.raises(ValueError, match="窗口尺寸"):
+        album.join_frames([f0, f1])
+
+
+def test_nameplates_ignores_top_and_bottom_hud_circles():
+    canvas = np.full((700, 1280, 3), 242, dtype=np.uint8)
+    # Fake dark 30x30 icons in top HUD (y=20..50) and bottom HUD (y=630..660)
+    canvas[20:50, 80:110] = 30
+    canvas[630:660, 80:110] = 30
+    # Real group anchor inside list viewport
+    canvas[120:150, 80:110] = 35
+    # Unlocked slot at row 1 (y = 135 + 194 = 329, x = 167)
+    canvas[322:336, 130:200] = 40
+
+    patches = list(album.nameplates(canvas, "fish"))
+    assert len(patches) == 1
+    assert patches[0].base is None
+
+
+def test_title_retries_until_expected_tab_appears_and_separates_popup_budget(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(album, "data_directory", lambda _root: tmp_path)
+    popup_states = iter([True, True, False, False, False])
+    dismissed = {"count": 0}
+    monkeypatch.setattr(album, "has_reward_popup", lambda _rt, _f: next(popup_states, False))
+    monkeypatch.setattr(
+        album,
+        "dismiss_encyclopedia_reward",
+        lambda _rt: dismissed.__setitem__("count", dismissed["count"] + 1) or True,
+    )
+
+    rt = Mock()
+    rt.stopped = False
+    rt.viewport = GameViewport((1920, 1080), top=0, height=1080)
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rt.capture.return_value = frame
+    rt.ocr.side_effect = [
+        [Mock(text="生物 水生 76/76")],
+        [Mock(text="生物 水生 76/76")],
+        [Mock(text="生物 陆地 48/96")],
+    ]
+    scanner = album.Scanner(rt, "e" * 32, 1)
+
+    _, _, text, count = scanner.title(expected="陆地")
+    assert text == "生物 陆地 48/96"
+    assert count == 48
+    assert dismissed["count"] == 2
+    assert rt.ocr.call_count == 3
+
+
+def test_run_executes_serially_skips_zero_count_and_retries_home_return(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(album, "data_directory", lambda _root: tmp_path)
+    monkeypatch.setattr(album, "has_reward_popup", lambda _rt, _f: False)
+
+    main_thread = get_ident()
+    ocr_threads: list[int] = []
+
+    frame = np.full((720, 1280, 3), 240, dtype=np.uint8)
+    canvas = np.full((720, 1280, 3), 242, dtype=np.uint8)
+    canvas[120:150, 80:110] = 35
+    canvas[322:336, 130:200] = 40
+    canvas[210:275, 135:195] = (30, 200, 240)
+
+    context = Mock()
+
+    def fake_run_recognition(entry, img, override):
+        ocr_threads.append(get_ident())
+        return SimpleNamespace(
+            filtered_results=[OCRResult(text="草鱼", score=0.99, box=Rect(x=0, y=0, w=10, h=10))],
+            all_results=[],
+            best_result=None,
+        )
+
+    context.run_recognition.side_effect = fake_run_recognition
+
+    rt = Mock()
+    rt.stopped = False
+    rt.context = context
+    rt.viewport = GameViewport((1920, 1080), top=0, height=1080)
+    rt.capture.return_value = frame
+    rt.click.return_value = True
+    rt.find_text.return_value = None
+
+    scanner = album.Scanner(rt, "f" * 32, 1, section_keys=("creature", "dishes"))
+
+    home_sequence = iter(
+        [
+            (True, frame),   # initial creature home check
+            (False, None),   # first return click misses
+            (True, frame),   # second return click succeeds
+            (True, frame),   # dishes home check
+        ]
+    )
+    monkeypatch.setattr(scanner, "_is_main_home", lambda: next(home_sequence))
+
+    title_sequence = iter(
+        [
+            (frame, canvas, "生物 水生 1/76", 1),
+            (frame, canvas, "生物 陆地 0/96", 0),
+            (frame, canvas, "生物 陆地 0/96", 0),  # count==0 confirmation
+            (frame, canvas, "生物 海岸 0/20", 0),
+            (frame, canvas, "生物 海岸 0/20", 0),  # count==0 confirmation
+            (frame, canvas, "菜肴 1/146", 1),
+        ]
+    )
+    monkeypatch.setattr(scanner, "title", lambda expected=None: next(title_sequence))
+
+    walked_tabs: list[tuple[str, bool]] = []
+
+    def fake_walk(norm, uniform, name, down):
+        walked_tabs.append((name, down))
+        return norm, uniform, [canvas] if down else []
+
+    monkeypatch.setattr(scanner, "walk", fake_walk)
+
+    scanner.run()
+
+    context.clone.assert_not_called()
+    assert ocr_threads == [main_thread, main_thread]
+    assert walked_tabs == [("水生", False), ("水生", True), ("菜肴", False), ("菜肴", True)]
+    cache = json.loads(scanner.path.read_text(encoding="utf8"))
+    assert cache["status"] == "succeeded"
+    assert cache["results"] == {
+        "fish": {"count": 1, "names": ["草鱼"]},
+        "land": {"count": 0, "names": []},
+        "star": {"count": 0, "names": []},
+        "dishes": {"count": 1, "names": ["草鱼"]},
+    }
+
+
+def test_action_preserves_task_stopped_reason_and_handles_stop_race(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(album, "data_directory", lambda _root: tmp_path)
+    action = album.AlbumSyncAction()
+    raw_run = getattr(action.run, "__wrapped__")
+    argv = SimpleNamespace(
+        node_name="AlbumSync",
+        custom_action_param=json.dumps(
+            {"session": "1" * 32, "speed": None, "sections": ["creature"]}
+        ),
+    )
+
+    rt_stopped_reason = Mock(stopped=False)
+    monkeypatch.setattr(album, "Runtime", lambda _ctx: rt_stopped_reason)
+    monkeypatch.setattr(
+        album.Scanner,
+        "run",
+        lambda self: (_ for _ in ()).throw(TaskStopped("窗口分辨率不受支持")),
+    )
+    with pytest.raises(TaskStopped, match="窗口分辨率不受支持"):
+        raw_run(action, Mock(), argv)
+    cache = json.loads((tmp_path / "cache" / "album-sync.json").read_text(encoding="utf8"))
+    assert cache["status"] == "stopped"
+    assert cache["lines"][-1] == "窗口分辨率不受支持"
+
+    # Non-fatal exception raised after stop flag is set is classified as stopped, not failed.
+    rt_race = Mock(stopped=True)
+    monkeypatch.setattr(album, "Runtime", lambda _ctx: rt_race)
+    monkeypatch.setattr(
+        album.Scanner,
+        "run",
+        lambda self: (_ for _ in ()).throw(RuntimeError("拖动失败")),
+    )
+    with pytest.raises(TaskStopped):
+        raw_run(action, Mock(), argv)
+    cache = json.loads((tmp_path / "cache" / "album-sync.json").read_text(encoding="utf8"))
+    assert cache["status"] == "stopped"
+    assert cache["lines"][-1] == "图鉴同步已停止。"
+
+    # Terminal cache OSError must not mask TaskStopped.
+    monkeypatch.setattr(
+        album.Scanner,
+        "report",
+        lambda self, *args, **kwargs: (_ for _ in ()).throw(PermissionError("locked")),
+    )
+    with pytest.raises(TaskStopped):
+        raw_run(action, Mock(), argv)
+    assert rt_race.log.called
+
+
 def test_ocr_and_navigation_share_one_thread_and_cache_before_switch(creature_scanner):
     scanner = creature_scanner
     thread = get_ident()
@@ -251,9 +492,10 @@ def test_ocr_and_navigation_share_one_thread_and_cache_before_switch(creature_sc
         events.append(list(cache["results"]))
         return True
 
-    scanner.rt.context.clone.return_value.run_recognition.side_effect = recognize
+    scanner.rt.context.run_recognition.side_effect = recognize
     scanner.rt.click.side_effect = click
     scanner.run()
+    scanner.rt.context.clone.assert_not_called()
     assert events == ["ocr", ["fish"], "ocr", ["fish", "land"], "ocr"]
     assert scanner.status == "succeeded"
 
@@ -264,7 +506,7 @@ def test_stop_during_ocr_does_not_publish_partial_tab_or_click(creature_scanner)
     def stop(*args):
         scanner.rt.stopped = True
 
-    scanner.rt.context.clone.return_value.run_recognition.side_effect = stop
+    scanner.rt.context.run_recognition.side_effect = stop
     with pytest.raises(album.TaskStopped):
         scanner.run()
     scanner.rt.click.assert_not_called()
@@ -273,7 +515,7 @@ def test_stop_during_ocr_does_not_publish_partial_tab_or_click(creature_scanner)
 
 def test_ocr_error_aborts_before_switch(creature_scanner):
     scanner = creature_scanner
-    scanner.rt.context.clone.return_value.run_recognition.side_effect = ValueError("OCR failed")
+    scanner.rt.context.run_recognition.side_effect = ValueError("OCR failed")
     with pytest.raises(ValueError, match="OCR failed"):
         scanner.run()
     scanner.rt.click.assert_not_called()
@@ -283,7 +525,7 @@ def test_ocr_error_aborts_before_switch(creature_scanner):
 def test_selected_creature_tab_only(creature_scanner):
     scanner = creature_scanner
     scanner.creature_tabs = frozenset({"land"})
-    scanner.rt.context.clone.return_value.run_recognition.return_value = None
+    scanner.rt.context.run_recognition.return_value = None
     scanner.run()
     assert list(scanner.results) == ["land"]
     scanner.rt.click.assert_called_once_with(640, 45, post_delay=1.0)
@@ -299,7 +541,8 @@ def test_all_skipped_needs_two_matching_headers_and_no_swipes(creature_scanner):
     scanner.run()
     scanner.walk.assert_not_called()
     scanner.rt.click.assert_not_called()
-    scanner.rt.context.clone.return_value.run_recognition.assert_not_called()
+    scanner.rt.context.run_recognition.assert_not_called()
+    scanner.rt.context.clone.assert_not_called()
     cache = json.loads(scanner.path.read_text(encoding="utf8"))
     assert cache["status"] == "succeeded"
     assert cache["results"] == {}
@@ -315,7 +558,7 @@ def test_mixed_scan_publishes_only_changed_tabs(creature_scanner):
     }
     fish, land, shore = scanner.title.side_effect
     scanner.title.side_effect = [fish, fish, land, shore, shore]
-    scanner.rt.context.clone.return_value.run_recognition.return_value = None
+    scanner.rt.context.run_recognition.return_value = None
     scanner.run()
     cache = json.loads(scanner.path.read_text(encoding="utf8"))
     assert cache["status"] == "succeeded"
@@ -330,7 +573,7 @@ def test_changed_second_read_forces_scan(creature_scanner):
     scanner.creature_counts = {"fish": {"owned": 1, "total": 139}}
     first = next(scanner.title.side_effect)
     scanner.title.side_effect = [first, (*first[:2], "水生生物 2/139", 2)]
-    scanner.rt.context.clone.return_value.run_recognition.return_value = None
+    scanner.rt.context.run_recognition.return_value = None
     scanner.run()
     assert scanner.results["fish"]["count"] == 2
     assert scanner.skipped == {}

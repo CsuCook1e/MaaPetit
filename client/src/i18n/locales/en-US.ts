@@ -4196,6 +4196,11 @@ export default {
     saved: 'Sync complete: {{creatures}} creatures, {{crops}} crops, {{flowers}} flowers, {{dishes}} dishes',
     partialSaved: 'Synced {{size}} tabs: {{matched}} matched ({{added}} added)',
     savedWithUnmatched: 'Saved {{matched}} matched entries ({{added}} added); {{unmatched}} entries could not be matched',
+    retrying: 'Re-matching...',
+    keepOneSection: 'Keep at least one category selected',
+    unmatchedMore: '{{count}} more not shown',
+    driftRefreshed: 'Local progress changed while waiting. Recalculated removals ({{removed}}); please confirm again.',
+    driftCancelled: 'Local progress changed while waiting. Overwrite cancelled; replay the last result to review.',
   },
   docs: {
     center: 'Docs Center',

@@ -785,7 +785,6 @@ async fn start_single_agent(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        #[cfg(target_os = "macos")]
         cmd.env("MAAPETIT_DATA_DIR", maapetit_storage::get_app_data_dir()?);
 
         #[cfg(windows)]
@@ -1311,6 +1310,25 @@ pub fn stop_agent(maa_state: &Arc<MaaState>, instance_id: &str) -> Result<(), St
         std::mem::take(&mut instance.agents)
     };
     crate::agent::disconnect_agents(&maa_state.runs, agents);
+    Ok(())
+}
+
+/// 仅终止实例当前关联的 Agent 子进程，而不提前断开或销毁 SDK Client。
+/// 用于强制停止超时场景：先关闭 IPC 对端让 `MaaTasker` 尽快退出运行态，
+/// 待 `group.running()` 返回 false 后再由 `stop_agent` 安全断开并销毁 Client。
+pub fn terminate_agent_processes(
+    maa_state: &Arc<MaaState>,
+    instance_id: &str,
+) -> Result<(), String> {
+    info!(
+        "terminate_agent_processes called for instance: {}",
+        instance_id
+    );
+    let mut instances = maa_state.instances.lock().map_err(|e| e.to_string())?;
+    let instance = instances.get_mut(instance_id).ok_or("Instance not found")?;
+    for agent in &mut instance.agents {
+        agent.kill_process();
+    }
     Ok(())
 }
 

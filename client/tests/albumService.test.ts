@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => ({
     init: vi.fn(async () => {}),
     createInstance: vi.fn(async () => {}),
     beginManual: vi.fn(async () => 'run-album-42'),
+    keepPreparationAlive: vi.fn(() => vi.fn()),
     connectController: vi.fn(async () => 101),
     loadResource: vi.fn(async () => [201]),
     startTasks: vi.fn(async () => [301]),
@@ -115,8 +116,16 @@ vi.mock('@/utils/piEnv', () => ({
 }));
 
 import {
-  applyAlbumChoices, applyAlbumPlan, confirmPendingAlbumOverwrite, retryAlbum,
-  startAlbum, stopAlbum, toggleCreatureTab, useAlbum,
+  applyAlbumChoices,
+  applyAlbumPlan,
+  confirmPendingAlbumOverwrite,
+  retryAlbum,
+  setAlbumOverwrite,
+  startAlbum,
+  stopAlbum,
+  toggleAlbumSection,
+  toggleCreatureTab,
+  useAlbum,
 } from '@/services/albumService';
 import { clearCorrections, correctionCount, recallChoices } from '@/utils/albumCorrections';
 import { planAlbumSync, readCreatureCounts } from '@/utils/albumProgress';
@@ -148,6 +157,7 @@ describe('albumService lifecycle', () => {
     });
     useAlbum.setState({
       busy: false,
+      retrying: false,
       stopping: false,
       speed: 1,
       overwrite: false,
@@ -159,6 +169,10 @@ describe('albumService lifecycle', () => {
       pendingPlan: null,
       review: null,
     });
+    mocks.appState.globalOptionValues = {};
+    mocks.appState.maaVersion = '5.0.0';
+    mocks.stopInstanceTasks.mockResolvedValue(true);
+    mocks.isTauri.mockReturnValue(false);
   });
 
   afterEach(() => {
@@ -378,6 +392,7 @@ describe('albumService lifecycle', () => {
 
   it('only adds selected names, rejecting duplicate or stale choices and unrelated guesses', async () => {
     const key = 'maapetit-flower-owned-v1';
+    storage.setItem(key, '[]');
     storage.setItem('maapetit-album-session-v1', 'b'.repeat(32));
     const results = { flower: { count: 4, names: ['白雏菊', '錯雏菊', '某雏菊', '无相关候选XYZ'] } };
     mocks.apiGet.mockResolvedValue({ status: 'succeeded', lines: [], results });
@@ -419,6 +434,7 @@ describe('albumService lifecycle', () => {
 
   it('remembers only opted-in successful choices and never bypasses overwrite checks', async () => {
     const key = 'maapetit-flower-owned-v1';
+    storage.setItem(key, '[]');
     storage.setItem('maapetit-album-session-v1', 'a'.repeat(32));
     const results = { flower: { count: 1, names: ['錯雏菊'] } };
     mocks.apiGet.mockResolvedValue({ status: 'succeeded', lines: [], results });
@@ -428,7 +444,7 @@ describe('albumService lifecycle', () => {
     await retryAlbum();
     applyAlbumChoices(useAlbum.getState().review!, new Map([[0, '黄雏菊']]), true);
     expect(correctionCount()).toBe(1);
-    storage.removeItem(key);
+    storage.setItem(key, '[]');
     await retryAlbum();
     expect(useAlbum.getState().review).toBeNull();
     expect(storage.getItem(key)).toBe('["daisy:yellow"]');
@@ -446,6 +462,7 @@ describe('albumService lifecycle', () => {
   });
 
   it('does not learn a selection when saving progress fails', async () => {
+    storage.setItem('maapetit-flower-owned-v1', '[]');
     storage.setItem('maapetit-album-session-v1', 'a'.repeat(32));
     const results = { flower: { count: 1, names: ['錯雏菊'] } };
     mocks.apiGet.mockResolvedValue({ status: 'succeeded', lines: [], results });
@@ -455,7 +472,7 @@ describe('albumService lifecycle', () => {
     applyAlbumChoices(review, new Map([[0, '黄雏菊']]), true);
     expect(useAlbum.getState().review).toBe(review);
     expect(correctionCount()).toBe(0);
-    expect(storage.getItem('maapetit-flower-owned-v1')).toBeNull();
+    expect(storage.getItem('maapetit-flower-owned-v1')).toBe('[]');
   });
 
   it('ignores malformed, stale, wrong-tab, ambiguous and colliding memories', () => {
@@ -516,5 +533,120 @@ describe('albumService lifecycle', () => {
     await vi.waitFor(() => {
       expect(mocks.toastWarning).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('re-reads store state after syncDisplayProfile and keeps preparation alive', async () => {
+    const stopKeepAlive = vi.fn();
+    mocks.maaService.keepPreparationAlive.mockReturnValueOnce(stopKeepAlive);
+    mocks.syncDisplayProfile.mockImplementationOnce(async () => {
+      mocks.appState.globalOptionValues = { DisplayProfile: { caseName: 'Fullscreen16x10' } };
+      mocks.appState.maaVersion = '5.4.0';
+      return 'Fullscreen16x10';
+    });
+    mocks.waitForTaskResult.mockResolvedValueOnce('succeeded');
+    mocks.apiGet.mockResolvedValue({
+      status: 'succeeded',
+      lines: ['扫描完成'],
+      results: { dishes: { count: 1, names: [sampleDishes[0].name] } },
+    });
+
+    await startAlbum();
+
+    expect(mocks.maaService.keepPreparationAlive).toHaveBeenCalledWith(
+      'maapetit-album-sync',
+      'run-album-42',
+    );
+    expect(stopKeepAlive).toHaveBeenCalled();
+    expect(mocks.generateTaskPipelineOverride).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Object),
+      'Win32',
+      'Base',
+      { DisplayProfile: { caseName: 'Fullscreen16x10' } },
+    );
+    expect(mocks.buildPiEnvVars).toHaveBeenCalledWith(
+      expect.objectContaining({ maaVersion: '5.4.0' }),
+    );
+  });
+
+  it('skips destroyInstance and focusWindow when stopInstanceTasks reports still running', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.stopInstanceTasks.mockResolvedValueOnce(false);
+    mocks.waitForTaskResult.mockResolvedValueOnce('failed');
+    mocks.invoke.mockResolvedValue(null);
+
+    await startAlbum();
+
+    expect(mocks.maaService.destroyInstance).not.toHaveBeenCalled();
+    expect(mocks.focusWindow).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalled();
+  });
+
+  it('aborts active album sync on global mxu-stop-tasks event', async () => {
+    const doc = new EventTarget();
+    vi.stubGlobal('document', doc);
+    mocks.waitForTaskResult.mockImplementationOnce(
+      (_id: number, options?: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    );
+
+    const pending = startAlbum();
+    await vi.waitFor(() => {
+      expect(mocks.maaService.startTasks).toHaveBeenCalledTimes(1);
+    });
+    doc.dispatchEvent(new Event('mxu-stop-tasks'));
+    await pending;
+
+    expect(mocks.stopInstanceTasks).toHaveBeenCalledWith(
+      'maapetit-album-sync',
+      'run-album-42',
+      'stop',
+    );
+    expect(useAlbum.getState().busy).toBe(false);
+  });
+
+  it('clears stale pendingPlan on option toggle and refreshes on localStorage drift before overwrite', () => {
+    storage.setItem(
+      'maapetit-cuisine-owned-v1',
+      JSON.stringify([sampleDishes[0].id, sampleDishes[1].id]),
+    );
+    const results = { dishes: { count: 1, names: [sampleDishes[0].name] } };
+    const plan = planAlbumSync(results, true);
+    applyAlbumPlan(plan, ['扫描完成'], results);
+    expect(useAlbum.getState().pendingPlan?.totalRemoved).toBe(1);
+
+    // Manual edit in workbench while waiting for confirmation adds a third dish.
+    const thirdDish = CUISINE_RECIPES[2];
+    storage.setItem(
+      'maapetit-cuisine-owned-v1',
+      JSON.stringify([sampleDishes[0].id, sampleDishes[1].id, thirdDish.id]),
+    );
+
+    // First confirmation detects drift and recalculates removal count (2) instead of blindly writing.
+    confirmPendingAlbumOverwrite();
+    expect(useAlbum.getState().pendingPlan?.totalRemoved).toBe(2);
+    expect(JSON.parse(storage.getItem('maapetit-cuisine-owned-v1')!)).toHaveLength(3);
+
+    // Second confirmation with stable storage commits cleanly.
+    confirmPendingAlbumOverwrite();
+    expect(useAlbum.getState().pendingPlan).toBeNull();
+    expect(JSON.parse(storage.getItem('maapetit-cuisine-owned-v1')!)).toEqual([sampleDishes[0].id]);
+
+    // Option toggles clear pending overwrite confirmations.
+    storage.setItem(
+      'maapetit-cuisine-owned-v1',
+      JSON.stringify([sampleDishes[0].id, sampleDishes[1].id]),
+    );
+    applyAlbumPlan(planAlbumSync(results, true), ['扫描完成'], results);
+    expect(useAlbum.getState().pendingPlan).not.toBeNull();
+    setAlbumOverwrite(false);
+    expect(useAlbum.getState().pendingPlan).toBeNull();
+
+    applyAlbumPlan(planAlbumSync(results, true), ['扫描完成'], results);
+    expect(useAlbum.getState().pendingPlan).not.toBeNull();
+    toggleAlbumSection('creature');
+    expect(useAlbum.getState().pendingPlan).toBeNull();
   });
 });

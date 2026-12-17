@@ -4158,6 +4158,11 @@ export default {
     saved: 'Đồng bộ xong: {{creatures}} sinh vật, {{crops}} cây trồng, {{flowers}} hoa, {{dishes}} món ăn',
     partialSaved: 'Đã đồng bộ {{size}} thẻ: khớp {{matched}} mục (thêm mới {{added}})',
     savedWithUnmatched: 'Đã lưu {{matched}} mục khớp (thêm mới {{added}}); có {{unmatched}} mục không khớp',
+    retrying: 'Đang khớp lại...',
+    keepOneSection: 'Hãy giữ ít nhất một danh mục được chọn',
+    unmatchedMore: 'còn {{count}} mục chưa hiển thị',
+    driftRefreshed: 'Tiến độ cục bộ đã thay đổi trong lúc chờ. Đã tính lại số mục sẽ bỏ chọn ({{removed}}); vui lòng xác nhận lại.',
+    driftCancelled: 'Tiến độ cục bộ đã thay đổi trong lúc chờ. Đã hủy ghi đè; hãy nhấn "Áp dụng lại bộ đệm cũ" để kiểm tra lại.',
   },
   docs: {
     center: 'Trung tâm tài liệu',
