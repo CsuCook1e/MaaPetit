@@ -764,7 +764,7 @@ export default {
     closeMultiTabConfirmMessage: '確定要關閉 {{count}} 個配置嗎？',
   },
 
-  // 視窗控制按钮
+  // 視窗控制按鈕
   windowControls: {
     minimize: '最小化',
     maximize: '最大化',
@@ -979,6 +979,17 @@ export default {
     fishingOverlayPosBottomCenter: '底部置中',
     fishingOverlayPosBottomRight: '右下',
     fishingOverlayPosCustom: '自訂拖曳位置（相對遊戲視窗 {{x}}, {{y}}）',
+    fishingOverlayDesktopOnlyHint:
+      '桌面放置模式下：常駐顯示時即使未啟動遊戲或遊戲最小化也保持桌面顯示；僅釣魚時顯示則在自動釣魚期間顯示',
+    fishingOverlayPlacementMode: '放置區域',
+    fishingOverlayPlacementModeHint:
+      '選擇「電腦桌面」後，靈動島不再附著在遊戲畫面內，可自由拖曳到電腦桌面任意位置或副螢幕並自動記憶；若目前位置被前景遊戲畫面覆蓋則自動避讓隱藏',
+    fishingOverlayPlacementGame: '跟隨遊戲畫面',
+    fishingOverlayPlacementDesktop: '電腦桌面（不遮擋遊戲）',
+    fishingOverlayDesktopDragTip:
+      '支援跨多螢幕自由拖曳：開啟預覽或顯示狀態下按住靈動島即可拖放到桌面任意位置並自動儲存座標',
+    fishingOverlayDesktopPosition: '桌面預設位置（也可直接拖曳自訂）',
+    fishingOverlayPosDesktopCustom: '桌面自訂位置（螢幕座標 {{x}}, {{y}}）',
     fishingOverlayResetPos: '重設位置',
     fishingOverlayDefaultState: '預設展開形態',
     fishingOverlayExpanded: '展開完整日報',
@@ -1105,7 +1116,7 @@ export default {
     checkboxMaximumExceeded:
       '{{scope}}的選項「{{option}}」最多只能選擇 {{max}} 項，目前選擇了 {{count}} 項',
     inputValidationFailed: '{{scope}}的選項「{{option}}」設定無效：{{reason}}',
-    // 自動連接相关
+    // 自動連接相關
     autoConnect: {
       searching: '搜尋裝置...',
       searchingWindow: '搜尋視窗...',
@@ -1141,7 +1152,7 @@ export default {
     noCompatibleTasks: '沒有相容於目前控制器和資源的任務',
   },
 
-  // 任務项
+  // 任務項目
   taskItem: {
     crownCompleted: "已完成",
     crownClaimable: "待領獎",
@@ -1177,8 +1188,8 @@ export default {
     cannotEditRunningTask: '已執行或正在執行的任務無法編輯選項',
     // 描述內容載入
     loadingDescription: '載入描述中...',
-    loadedFromFile: '內容来自本機檔案',
-    loadedFromUrl: '內容来自網路',
+    loadedFromFile: '內容來自本機檔案',
+    loadedFromUrl: '內容來自網路',
     loadDescriptionFailed: '載入失敗',
     // 任務執行狀態
     status: {
@@ -1280,8 +1291,8 @@ export default {
     flickResetEmpty: '目前模式沒有校準紀錄。',
     flickResetFailed: '重設失敗，請確認任務已停止且資料目錄可寫入。',
     loadingDescription: '載入描述中...',
-    loadedFromFile: '內容来自本機檔案',
-    loadedFromUrl: '內容来自網路',
+    loadedFromFile: '內容來自本機檔案',
+    loadedFromUrl: '內容來自網路',
     loadDescriptionFailed: '載入失敗',
     searchPlaceholder: '搜尋選項...',
     noMatchingOptions: '無匹配選項',
@@ -1740,6 +1751,7 @@ export default {
     connect: '連線',
     invalidCode: '配對碼無效或已過期',
     unavailable: '無法連線至服務',
+    originForbidden: '此存取來源未獲允許，請檢查主機位址或「允許區域網路存取」設定。',
     allowLanAccessHint: 'HTTP 明文傳輸，僅限信任的網路。',
     lanWarningTitle: '允許區域網路透過 HTTP 存取？',
     lanWarning: '同一網路中的其他人可能攔截配對碼、工作階段與遊戲截圖，甚至控制 MaaPetit。請只在信任的家用網路中開啟，切勿暴露至公網。',
@@ -1820,7 +1832,7 @@ export default {
     recoveryFailed: '設定檔已損壞且沒有可用的備份，已重設為預設設定',
   },
 
-  // 欢迎彈窗
+  // 歡迎彈窗
   welcome: {
     fromSettingsHint: "來自設定 · 關於「檢視歡迎資訊」",
     dismiss: '我知道了',
@@ -1893,11 +1905,11 @@ export default {
     channel: '更新頻道',
     channelStable: '正式版',
     channelBeta: '公測版',
-    cdk: 'Mirror酱 CDK',
+    cdk: 'Mirror醬 CDK',
     cdkPlaceholder: '輸入您的 CDK（可選）',
-    serviceName: 'Mirror酱',
+    serviceName: 'Mirror醬',
     cdkHintAfterLink:
-      ' 是獨立的第三方更新加速服務。CDK 僅用於從 Mirror酱 CDN 下載「{{projectName}}」的更新包，不影響軟體功能，也不是「{{projectName}}」的收費項目；未填寫 CDK 時會自動回退到 GitHub 免費線路。CDK 需在 Mirror酱訂閱取得，部分訂閱收益會回饋專案開發者。',
+      ' 是獨立的第三方更新加速服務。CDK 僅用於從 Mirror醬 CDN 下載「{{projectName}}」的更新包，不影響軟體功能，也不是「{{projectName}}」的收費項目；未填寫 CDK 時會自動回退到 GitHub 免費線路。CDK 需在 Mirror醬訂閱取得，部分訂閱收益會回饋專案開發者。',
     getCdk: '沒有CDK？立即訂閱',
     cdkHint: '請檢查您的 CDK 是否正確或已過期',
     slowDownloadHint: '其他管道',
@@ -1975,7 +1987,7 @@ export default {
     retry: '重試',
     preparingDownload: '準備下載...',
     downloadFromGitHub: '透過 海外渠道（GitHub）下載',
-    downloadFromMirrorChyan: '透過 Mirror酱 CDN 下載',
+    downloadFromMirrorChyan: '透過 Mirror醬 CDN 下載',
     // 更新安裝
     installing: '正在安裝更新...',
     installComplete: '安裝完成',
@@ -2012,7 +2024,7 @@ export default {
     updateCompleteMessage: '已成功更新到最新版本',
     previousVersion: '更新前版本',
     gotIt: '知道了',
-    // MirrorChyan API 錯誤码
+    // MirrorChyan API 錯誤碼
     errors: {
       1001: '參數不正確，請檢查設定',
       7001: 'CDK 已過期，請續費或更換 CDK',
@@ -2174,18 +2186,18 @@ export default {
     retry: '重試',
   },
 
-  // VC++ 執行库
+  // VC++ 執行庫
   vcredist: {
     missingBadge: "缺少執行階段元件",
     downloadingFile: "正在下載 {{filename}}",
     downloadBlockedHint: "若下載受阻，可點擊下方按鈕手動重試或前往微軟官方頁面取得。",
     title: '缺少執行庫或版本過舊',
     description: 'MaaFramework 需要最新版本的 Microsoft Visual C++ 執行庫才能正常工作。',
-    downloading: '正在下載執行库...',
+    downloading: '正在下載執行庫...',
     downloadFailed: '下載失敗',
     waitingInstall: '正在等待安裝完成，請在彈出的安裝程式中完成安裝...',
     retrying: '正在重新載入...',
-    success: '執行库安裝成功！',
+    success: '執行庫安裝成功！',
     stillFailed: '安裝完成，但載入仍然失敗。請重啟電腦後再試。',
     restartHint: '如果問題仍然存在，請重啟電腦後再試。',
     manualDownload: '手動下載',
@@ -2231,7 +2243,7 @@ export default {
     patchOverlayToast:
       '偵測到目錄殘留增量包檔案（changes.json），建議使用軟體內自動更新或覆蓋完整包，避免檔案錯亂。',
     downloadFull: '前往下載完整包',
-    hint: '小提示：建議解壓到一個專門的資料夾，比如「D:\\MaaXXX」，别放桌面或者下載資料夾，那樣更方便管理。',
+    hint: '小提示：建議解壓到一個專門的資料夾，比如「D:\\MaaXXX」，別放桌面或者下載資料夾，那樣更方便管理。',
     exit: '退出程式',
   },
   // 代理設定
@@ -2240,7 +2252,7 @@ export default {
     url: '代理位址',
     urlPlaceholder: '例如：http://127.0.0.1:7890',
     urlHint: '支援 HTTP/SOCKS5，留空時自動跟隨系統代理或直連',
-    urlHintDisabled: '已填寫 Mirror酱 CDK，代理功能已停用',
+    urlHintDisabled: '已填寫 Mirror醬 CDK，代理功能已停用',
     invalid: '代理位址格式不正確',
     examples: '示例格式',
   },
@@ -3702,6 +3714,43 @@ export default {
         basis: '口徑：單魚回收價依 1/2/3 星（{{p1}}%:{{p2}}%:{{p3}}%）機率加權；時魚湯每鍋 2 條合規魚 × {{mult}}（不含隱藏大成功/完美隨機觸發）。',
         keptRadiant: '保留煥彩 {{n}} 條（不計變現）',
         unpriced: '未識別/暫無價目 {{n}} 條未計入',
+      },
+      compare: {
+        title: '單次場次與版本對比',
+        subtitle: '依單次自動釣魚紀錄與 App 版本號直觀對比效率、上魚率與失敗率變化',
+        tabLabel: '對比維度',
+        tabSessions: '場次對比',
+        tabVersions: '版本對比',
+        modeFilterLabel: '依釣魚模式篩選對比',
+        allModes: '全部模式',
+        emptySessions: '目前模式下暫無可對比的單次釣魚紀錄',
+        emptyVersions: '目前模式下暫無可依版本統計的釣魚紀錄',
+        chartTitle: '近期 {{n}} 場效率對比（條/時）',
+        chartHint: '點擊柱條設為對比項 B',
+        avgRateBadge: '加權均效 {{n}} 條/時',
+        selectA: '選擇基準場次 A',
+        selectB: '選擇對比場次 B',
+        quickPrev: '最新 vs 上一場',
+        quickBest: '對比最佳',
+        needTwoSessions: '完成至少 2 場自動釣魚後，即可解鎖雙場次 A vs B 深度對比',
+        versionSummary: '版本變化：{{latest}} 對比 {{prev}}',
+        latestBadge: '最新',
+        bestBadge: '最高效',
+        versionSample: '{{sessions}} 場 · {{catches}} 條 · {{duration}}',
+        bestSessionRate: '單場最高效率',
+        singleVersionHint: '升級至新版本並完成釣魚後，將自動展示跨版本效率、上魚率與失敗率對比',
+        legacyVersion: '歷史未標記版本',
+        rateShort: '{{n}} 條/時',
+        catchesShort: '{{n}} 條',
+        sessionVersionTitle: '紀錄於應用程式版本 {{ver}}',
+        metrics: {
+          cph: '釣魚效率',
+          catchRatePct: '上魚率',
+          failRatePct: '失敗率',
+          revenuePerHour: '時均預估收益',
+          catches: '單場漁獲',
+          durationMins: '單場耗時',
+        },
       },
       dashboard: {
         scope: {

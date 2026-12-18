@@ -582,6 +582,19 @@ describe('albumService lifecycle', () => {
     expect(mocks.toastError).toHaveBeenCalled();
   });
 
+  it('skips destroyInstance and focusWindow when stopInstanceTasks rejects', async () => {
+    mocks.isTauri.mockReturnValue(true);
+    mocks.stopInstanceTasks.mockRejectedValueOnce(new Error('IPC stop failed'));
+    mocks.waitForTaskResult.mockResolvedValueOnce('failed');
+    mocks.invoke.mockResolvedValue(null);
+
+    await startAlbum();
+
+    expect(mocks.maaService.destroyInstance).not.toHaveBeenCalled();
+    expect(mocks.focusWindow).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalledWith('IPC stop failed');
+  });
+
   it('aborts active album sync on global mxu-stop-tasks event', async () => {
     const doc = new EventTarget();
     vi.stubGlobal('document', doc);

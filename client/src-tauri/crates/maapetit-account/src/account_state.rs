@@ -253,9 +253,15 @@ fn valid_album_sync_session(session: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+#[cfg(windows)]
 fn is_transient_sharing_error(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::PermissionDenied
         || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+#[cfg(not(windows))]
+fn is_transient_sharing_error(_err: &std::io::Error) -> bool {
+    false
 }
 
 fn read_album_sync_file(path: &Path) -> Result<Option<Value>, AlbumSyncError> {

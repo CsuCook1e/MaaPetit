@@ -307,6 +307,12 @@ export interface ExternalNotificationDeliverySettings {
   sendWhenComplete: boolean; // 运行结束且未记录失败证据时发送
   sendWhenStopped: boolean;
   sendWhenError: boolean; // 有任务失败时发送
+  /** 是否允许通过 QQ/微信 机器人私聊发送只读查询指令；缺省关闭（需主动开启） */
+  botCommands?: boolean;
+  /** 是否允许通过 Bot 私聊远程启动/停止自动流；需同时开启 botCommands，缺省关闭 */
+  botControl?: boolean;
+  /** 旧版指令控制开关键，仅兼容读取 */
+  qqCommands?: boolean;
   /** Include coastal radiant catches in external notifications. Missing legacy values default to true. */
   sendOnRadiantCatch?: boolean;
   detailLevel: 'compact' | 'detailed';
@@ -326,6 +332,8 @@ export const defaultExternalNotificationSettings: ExternalNotificationSettings =
     sendWhenStopped: false,
     sendWhenError: true,
     sendOnRadiantCatch: true,
+    botCommands: false,
+    botControl: false,
     detailLevel: 'detailed',
     includeFishingStats: true,
   },
@@ -345,6 +353,9 @@ export type FishingOverlayPosition =
   | 'bottom-center'
   | 'custom';
 
+/** 钓鱼悬浮窗放置区域：跟随游戏画面内 / 独立放置于电脑桌面（不遮挡游戏画面） */
+export type FishingOverlayPlacementMode = 'game' | 'desktop';
+
 /** 钓鱼悬浮窗显示时机 */
 export type FishingOverlayShowMode = 'fishing' | 'always';
 
@@ -363,12 +374,18 @@ export interface FishingOverlaySettings {
   enabled: boolean;
   /** 显示时机：仅钓鱼挂机时显示 / 游戏运行时常驻 */
   showMode: FishingOverlayShowMode;
+  /** 放置区域：跟随游戏画面 / 电脑桌面自由放置（不显示在游戏画面上） */
+  placementMode: FishingOverlayPlacementMode;
   /** 停靠位置预设或自由拖动自定义位置 */
   position: FishingOverlayPosition;
-  /** 自定义位置下相对游戏窗口客户区左上角的逻辑像素 X 偏移 */
+  /** 游戏画面模式下相对游戏窗口客户区左上角的逻辑像素 X 偏移 */
   customX?: number;
-  /** 自定义位置下相对游戏窗口客户区左上角的逻辑像素 Y 偏移 */
+  /** 游戏画面模式下相对游戏窗口客户区左上角的逻辑像素 Y 偏移 */
   customY?: number;
+  /** 电脑桌面模式下自由拖动后的绝对屏幕物理像素 X 坐标（支持多屏） */
+  desktopCustomX?: number;
+  /** 电脑桌面模式下自由拖动后的绝对屏幕物理像素 Y 坐标（支持多屏） */
+  desktopCustomY?: number;
   /** 是否收起为单行紧凑条 */
   collapsed: boolean;
   /** 鼠标穿透锁定：true 全窗穿透（按住 Alt 悬停抬头临时解锁）；false 智能抬头交互 */
@@ -393,6 +410,7 @@ export interface FishingOverlaySettings {
 export const defaultFishingOverlaySettings: FishingOverlaySettings = {
   enabled: false,
   showMode: 'fishing',
+  placementMode: 'game',
   position: 'top-center',
   collapsed: false,
   clickThroughLocked: false,

@@ -20,6 +20,7 @@ from maa.define import OCRResult
 
 from maapetit.agent.claim_assist import dismiss_encyclopedia_reward, has_reward_popup
 from maapetit.agent.client_config import parse_custom_param
+from maapetit.agent.creature_catalog import lookup_creature
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.game_view import GameViewport, REFERENCE_VIEWPORT
 from maapetit.agent.img_types import Frame
@@ -27,6 +28,7 @@ from maapetit.agent.navigation.models import GameWindowClosed
 from maapetit.agent.registration import agent_action
 from maapetit.agent.runtime_paths import data_directory
 from maapetit.agent.task_control import TaskStopped
+from maapetit.agent.zh_text import normalize_zh_ocr, normalize_zh_recipe_name, to_simplified
 from maapetit.paths import app_root
 
 # duration (ms), settling time (s), swipe distance in uniform 1280-wide UI pixels
@@ -184,14 +186,18 @@ def join_frames(frames: list[Frame]) -> Frame:
         best_score = -1.0
         best_shift = 0
         best_near_dup_score = -1.0
+        band2_tested = False
+        band2_near_dup_score = -1.0
         # Try bottom band first; fall back to an upper band if the bottom band is sparse/blank.
-        for tpl_bot in (bot_cut, bot_cut - 140):
+        for band_idx, tpl_bot in enumerate((bot_cut, bot_cut - 140)):
             tpl_top = tpl_bot - tpl_h
             if tpl_top < top_cut:
                 continue
             tpl = previous[tpl_top:tpl_bot, 90:1170]
             if float(tpl.std()) < 3.5:
                 continue
+            if band_idx == 1:
+                band2_tested = True
             scores = cv2.matchTemplate(
                 frame[top_cut:bot_cut, 90:1170],
                 tpl,
@@ -211,6 +217,8 @@ def join_frames(frames: list[Frame]) -> Frame:
             elif -120 <= shift <= 2:
                 if score_f > best_near_dup_score:
                     best_near_dup_score = score_f
+                if band_idx == 1 and score_f > band2_near_dup_score:
+                    band2_near_dup_score = score_f
                 # On periodic all-locked "???" rows scrolled by a full row pitch,
                 # shift=0..2 can tie or edge out the true forward shift. Check the
                 # forward-only slice so a real scroll is not dropped as a duplicate.
@@ -232,9 +240,11 @@ def join_frames(frames: list[Frame]) -> Frame:
                             break
         if best_score < MIN_OVERLAP_SCORE or not 3 <= best_shift < max_shift:
             # Skip near-duplicate / Unity ScrollRect elastic overscroll rebound frames
-            # instead of aborting the whole tab.
-            if best_near_dup_score >= 0.93 or (
-                best_near_dup_score >= MIN_OVERLAP_SCORE
+            # instead of aborting the whole tab. Require Band 2 confirmation when Band 2
+            # is textured so a stationary overlay in Band 1 cannot mask true overscroll.
+            near_dup_score = band2_near_dup_score if band2_tested else best_near_dup_score
+            if near_dup_score >= 0.93 or (
+                near_dup_score >= MIN_OVERLAP_SCORE
                 and difference(previous, frame) < STABLE_DELTA * 2
             ):
                 continue
@@ -345,6 +355,19 @@ class Reader:
             return str(best.text).strip()
         return ""
 
+    @staticmethod
+    def _canonicalize_name(tab: str, raw_name: str) -> str:
+        text = raw_name.strip()
+        if not text:
+            return ""
+        if tab in ("fish", "land", "star"):
+            entry = lookup_creature(text)
+            if entry is not None:
+                return entry.name
+            return to_simplified(text)
+        if tab in ("dishes", "crop"):
+            return normalize_zh_recipe_name(text)
+        return to_simplified(text)
 
 class Scanner:
     def __init__(
@@ -393,7 +416,7 @@ class Scanner:
         names: list[str] = []
         for idx, patch in enumerate(patches, start=1):
             self.check()
-            names.append(reader.read_name(patch))
+            names.append(Reader._canonicalize_name(tab, reader.read_name(patch)))
             if idx % 10 == 0:
                 self.report(f"{label} · 正在识别 {idx}/{total}")
         self.check()
@@ -475,7 +498,9 @@ class Scanner:
 
     def _read_header(self, frame: Frame, *, home: bool = False) -> str:
         hits = self.rt.ocr(roi=self._header_roi(home=home), frame=frame, anchor="hud")
-        return " ".join(str(hit.text).strip() for hit in hits if str(hit.text).strip())
+        return normalize_zh_ocr(
+            " ".join(str(hit.text).strip() for hit in hits if str(hit.text).strip())
+        )
 
     def _is_encyclopedia_subpage(self, frame: Frame) -> bool:
         text = self._read_header(frame, home=False)

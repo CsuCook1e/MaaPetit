@@ -143,7 +143,7 @@ export async function runWorkbenchTask({
   } finally {
     window.clearInterval(timer);
     stopKeepAlive?.();
-    let stopped = true;
+    let stopped = !runId;
     try {
       if (runId) {
         stopped = await stopInstanceTasks(

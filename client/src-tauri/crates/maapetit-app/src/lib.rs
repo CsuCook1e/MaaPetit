@@ -238,6 +238,7 @@ mod tests {
 }
 
 mod automatic_targets;
+mod no_catch;
 mod delivery;
 mod delivery_history;
 pub use delivery_history::{notification_delivery_history, test_notification, DeliveryHistorySnapshot};
@@ -254,5 +255,6 @@ pub mod preflight;
 pub mod prepare;
 pub mod report;
 mod runner;
+pub mod bot;
 pub mod schedule;
 pub use runner::{begin_manual, begin_manual_until, shutdown, start_interactive, unattended};

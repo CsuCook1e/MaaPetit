@@ -815,3 +815,19 @@ def test_join_frames_stitches_periodic_locked_rows_scrolled_by_one_pitch():
     f1 = canvas[198:998].copy()
     stitched = album.join_frames([f0, f1])
     assert stitched.shape == (998, 1280, 3)
+
+
+def test_join_frames_raises_when_band1_static_bar_masks_overscroll():
+    rng = np.random.default_rng(43)
+    # Two unrelated textured views (simulating overscroll past max_shift), sharing
+    # an identical stationary overlay inside Band 1 (y=550..690).
+    f0 = np.full((800, 1280, 3), 240, dtype=np.uint8)
+    f1 = np.full((800, 1280, 3), 240, dtype=np.uint8)
+    f0[120:540, 120:1120] = rng.integers(20, 230, (420, 1000, 3), dtype=np.uint8)
+    f1[120:540, 120:1120] = rng.integers(20, 230, (420, 1000, 3), dtype=np.uint8)
+    static_bar = rng.integers(40, 200, (140, 1080, 3), dtype=np.uint8)
+    f0[550:690, 90:1170] = static_bar
+    f1[550:690, 90:1170] = static_bar
+
+    with pytest.raises(ValueError, match="画面重叠不足"):
+        album.join_frames([f0, f1])

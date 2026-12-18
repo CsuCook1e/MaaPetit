@@ -45,6 +45,7 @@ from maapetit.agent.navigation.models import GameWindowClosed
 from maapetit.agent.scheduling import PeriodicSchedule
 from maapetit.agent.task_control import TaskStopped, active_session
 from maapetit.agent.vision import anisotropic_scale
+from maapetit.agent.zh_text import normalize_zh_ocr
 
 if TYPE_CHECKING:
     from maapetit.agent.claim_assist import CollectionAssistVision
@@ -104,11 +105,11 @@ _CHOICE_NORM_RE = re.compile(r"[\s·•:：，,。.!！?？~～…]+")
 
 
 def _normalize_pickup_text(text: str) -> str:
-    return _PICKUP_SEP_RE.sub("", text or "")
+    return _PICKUP_SEP_RE.sub("", normalize_zh_ocr(text or ""))
 
 
 def _normalize_choice_text(text: str) -> str:
-    return _CHOICE_NORM_RE.sub("", text or "")
+    return _CHOICE_NORM_RE.sub("", normalize_zh_ocr(text or ""))
 
 
 def parse_pickup_keywords(raw: str | Iterable[str] | None) -> tuple[str, ...]:
@@ -2646,7 +2647,14 @@ class Exploration(Runtime):
                         else:
                             jump_prompt_missing_streak = 0
                             if not jump_prompt_consumed:
-                                if jump_binding.kind == "mouse":
+                                dialogue_detected = (
+                                    not dialogue_on
+                                    and self._detector.ready
+                                    and self._detector.detect(frame, include_waiting=True) is not None
+                                )
+                                if dialogue_detected:
+                                    last_dialogue_seen_at = wall_time.monotonic()
+                                elif jump_binding.kind == "mouse":
                                     jump_acted = adapter.click_mouse(jump_binding.code, seconds=0.04)
                                 else:
                                     jump_acted = bool(
