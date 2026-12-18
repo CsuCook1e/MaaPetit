@@ -259,6 +259,10 @@ pub struct InstanceRuntime {
     pub(super) stop: StopSignal,
     /// 任务运行状态（后端管理，单一真相来源）
     pub task_run_state: TaskRunState,
+    /// 当前分段之后仍待执行的分段数（为 0 时最后一个任务结束才触发整轮完成事件）
+    pub(super) remaining_segments: usize,
+    /// 仅属于当前分段 Tasker 的原生任务 ID（供 TaskGroup 查询状态，避免跨分段查旧 ID）
+    pub(super) segment_task_ids: Vec<i64>,
 }
 
 impl InstanceRuntime {
@@ -468,10 +472,18 @@ pub struct TaskStart {
     pub pi_envs: Option<HashMap<String, String>>,
     pub reset_state: bool,
     pub controller_info: Option<ControllerInfo>,
+    /// 本分段之后尚未提交的分段数量（用于抑制中间分段提前触发 tasks-completed）。
+    pub remaining_segments: usize,
+    /// 首批提交时为后续分段预置 `"pending"` 状态的选中任务 ID 列表。
+    pub extra_pending_selected_ids: Vec<String>,
+    /// 多分段运行时首段传给遥测的完整任务名列表。
+    pub all_task_names: Option<Vec<String>>,
 }
 
 /// A single handoff from a prepared client to the host-owned run.
 pub struct Prepared {
     pub request: TaskStart,
     pub reply: Sender<Result<Vec<i64>, String>>,
+    /// Host-private continuation payload (multi-segment launch & reconnect plan).
+    pub extra: Option<Box<dyn std::any::Any + Send>>,
 }

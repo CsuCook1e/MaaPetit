@@ -150,14 +150,14 @@ Hidden/developer tasks exist for developer testing and manual UI snapshot calibr
 | `CoastalFishing` | Coastal Patrol Fishing | `Compass` | `fishing_coastal` (`true`), `close_game` (`false`) |
 | `BazaarBridgeFishing` | Bazaar Bridge Fishing | `Compass` | `fishing_bazaar_bridge` (`true`), `close_game` (`false`) |
 
-## Pretasks & Tasks Reference
+## Tasks Reference
 
 > [!NOTE]
-> `start_game` is declared under `pretask` in `tasks/StartGame.json` rather than `task`. On Windows it runs `./python/python.exe -m maapetit.agent.start_game`. In `config/mxu-MaaPetit.json` and `ai/mcp_server.py`, its task identifier is prefixed as `__MXU_PRETASK__start_game`. Resident Assist (`MaaPetit_Exploration`) runs from its dedicated sidebar toggle rather than a queue `task` entry, reading its 13 switches from `tasks/Exploration.json`.
+> `start_game` is declared under `task` in `tasks/StartGame.json` so it can be placed anywhere in the queue (including after `close_game` for mid-queue restarts). Legacy config entries named `__MXU_PRETASK__start_game` or `__MXU_PRETASK__start_game_macos` are automatically migrated to `start_game`. When a segment starts at `start_game`, the host runs `maapetit.agent.start_game` and reconnects the controller before continuing subsequent tasks. Resident Assist (`MaaPetit_Exploration`) runs from its dedicated sidebar toggle rather than a queue `task` entry, reading its 13 switches from `tasks/Exploration.json`.
 
 | Name | Source File | Pipeline `entry` | Group | Default Check | Options |
 | --- | --- | --- | --- | --- | --- |
-| `start_game` (`pretask`) | `tasks/StartGame.json` | `MaaPetit_StartGame` | Pretask | `true` | `StartGameProgram`, `StartGameTimeout` |
+| `start_game` | `tasks/StartGame.json` | `MaaPetit_StartGame` | `game_control` | `true` | `StartGameProgram`, `StartGameTimeout` |
 | `claim_mail` | `tasks/Routine.json` | `MaaPetit_ClaimMail` | `routine` | `true` | `Mail_DeleteRead` |
 | `claim_events` | `tasks/Routine.json` | `MaaPetit_ClaimEvents` | `routine` | `true` | None |
 | `claim_footprints` | `tasks/Routine.json` | `MaaPetit_ClaimFootprints` | `routine` | `true` | None |

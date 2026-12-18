@@ -666,6 +666,9 @@ pub async fn maa_start_tasks(
             pi_envs,
             reset_state: reset_state.unwrap_or(true),
             controller_info,
+            remaining_segments: 0,
+            extra_pending_selected_ids: Vec::new(),
+            all_task_names: None,
         },
         saved_revision,
     )?;

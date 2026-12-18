@@ -140,6 +140,41 @@ async fn discover(
                 hdr_proxy: None,
             }))
         }
+        Some("MacOS") => {
+            let macos = &definition["macos"];
+            let windows = maa::find_win32_windows(
+                maa,
+                None,
+                macos["title_regex"].as_str().map(str::to_owned),
+            )
+            .await?;
+            let mut candidates = windows.iter().filter(|v| {
+                device["windowName"]
+                    .as_str()
+                    .is_none_or(|s| s.is_empty() || s == v.window_name)
+            });
+            let Some(window) = candidates.next() else {
+                return Ok(None);
+            };
+            if candidates.next().is_some() {
+                return Err("多个窗口匹配，无法自动选择".into());
+            }
+            let screencap = match macos["screencap"].as_str().unwrap_or("ScreenCaptureKit") {
+                "ScreenCaptureKit" => 1,
+                _ => return Err("未知截图方式".into()),
+            };
+            let input = match macos["input"].as_str().unwrap_or("GlobalEvent") {
+                "GlobalEvent" => 1,
+                "PostToPid" => 2,
+                _ => return Err("未知输入方式".into()),
+            };
+            Ok(Some(ControllerConfig::MacOS {
+                handle: window.handle,
+                screencap_method: screencap,
+                input_method: input,
+                display_short_side: side,
+            }))
+        }
         Some("Linux") if definition["linux"]["pipewire_source"] == "Gamescope" => {
             let mut instances = maa::find_gamescope_instances(maa).await?;
             let display = device["gamescopeDisplayNo"].as_u64();

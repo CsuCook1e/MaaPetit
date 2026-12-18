@@ -11,6 +11,12 @@ pub struct BuiltinTask {
 
 const ORDINARY: &[BuiltinTask] = &[
     BuiltinTask {
+        key: "start_game",
+        entry: "MaaPetit_StartGame",
+        zh: "启动游戏",
+        en: "Launch Game",
+    },
+    BuiltinTask {
         key: "claim_mail",
         entry: "MaaPetit_ClaimMail",
         zh: "领取飞件箱",
@@ -190,6 +196,17 @@ impl SubmittedJobs {
             .entry(id)
             .and_modify(|slot| *slot = None)
             .or_insert(Some((position, task)));
+    }
+
+    pub fn extend_shifted(&mut self, offset: usize, other: &Self) {
+        for (&id, slot) in &other.0 {
+            match slot {
+                Some((position, task)) => self.register(id, offset + position, *task),
+                None => {
+                    self.0.insert(id, None);
+                }
+            }
+        }
     }
 
     pub fn lookup(&self, id: i64) -> Option<(usize, Option<BuiltinTask>)> {

@@ -56,6 +56,7 @@ import {
   stripPlaintextSecretsForDegradedImport,
 } from '@/utils/lockedSecrets';
 import { isPretaskName } from '@/types/pretasks';
+import { normalizeLegacyTaskName } from '@/utils/startGameTask';
 import { loggers } from '@/utils/logger';
 import { toast } from 'sonner';
 import clsx from 'clsx';
@@ -195,7 +196,8 @@ function useImportConfigActions(instanceId: string) {
 
       const importedTasks = payload.selectedTasks
         .map((task) => {
-          const taskDef = mergedDefs.find((t) => t.name === task.taskName);
+          const normalizedTaskName = normalizeLegacyTaskName(task.taskName);
+          const taskDef = mergedDefs.find((t) => t.name === normalizedTaskName);
           if (!taskDef) {
             loggers.config.warn(
               `导入标签页配置时，任务 "${task.taskName}" 在当前 Project Interface 中不存在，已跳过`,
@@ -217,6 +219,7 @@ function useImportConfigActions(instanceId: string) {
 
           return {
             ...task,
+            taskName: normalizedTaskName,
             id: generateId(),
             optionValues: mergedValues,
             expanded: true,

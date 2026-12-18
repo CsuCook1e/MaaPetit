@@ -54,6 +54,19 @@ pub struct Record {
     pub(super) tasks: Box<[(i64, TaskStatus)]>,
 }
 
+/// Aggregated native execution evidence across one or more connected segments.
+#[derive(Default)]
+pub(crate) struct RunEvidence {
+    pub(crate) expected: usize,
+    pub(crate) tasks: Vec<(i64, TaskStatus)>,
+    pub(crate) submitted: maapetit_maa::SubmittedJobs,
+    pub(crate) fishing_tasks: Vec<i64>,
+    pub(crate) fishing_complete: bool,
+    pub(crate) stopped: bool,
+    pub(crate) exit_requested: bool,
+    pub(crate) failed: bool,
+}
+
 impl Run {
     pub(super) fn id(&self) -> &str {
         &self.id.0
@@ -75,6 +88,40 @@ impl Run {
             trigger: self.trigger,
             started_at: self.started_at,
             policy,
+        }
+    }
+
+    /// Consume exactly one run from aggregated segment evidence. Missing jobs never count as successes.
+    pub(crate) fn finish_evidence(self, result: Result<&RunEvidence, Outcome>) -> Record {
+        let (expected, tasks, outcome) = match result {
+            Ok(evidence) => {
+                let outcome = if evidence.stopped {
+                    Outcome::Stopped
+                } else if !evidence.failed
+                    && evidence.expected == evidence.tasks.len()
+                    && evidence
+                        .tasks
+                        .iter()
+                        .all(|(_, s)| matches!(s, TaskStatus::Succeeded))
+                {
+                    Outcome::Completed
+                } else {
+                    Outcome::Failed
+                };
+                (
+                    evidence.expected,
+                    evidence.tasks.clone().into_boxed_slice(),
+                    outcome,
+                )
+            }
+            Err(outcome) => (0, Box::default(), outcome),
+        };
+        Record {
+            run: self,
+            finished_at: chrono::Utc::now().timestamp_millis(),
+            expected,
+            tasks,
+            outcome,
         }
     }
 

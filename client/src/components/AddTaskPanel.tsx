@@ -36,6 +36,7 @@ import {
   MXU_WEBHOOK_TASK_NAME,
 } from '@/types/specialTasks';
 import { getPretaskItems, pretaskName, pretaskItemId, buildPretaskDef } from '@/types/pretasks';
+import { isStartGameTaskName } from '@/utils/startGameTask';
 import {
   generateId,
   isBackgroundModeEnabled,
@@ -420,8 +421,13 @@ export function AddTaskPanel({ desktopMode = false, onDone }: AddTaskPanelProps 
     // 先添加任务到列表
     addTaskToInstance(instance.id, task);
 
-    // 如果实例正在运行，立即调用 PostTask 追加到执行队列
-    if (instance.isRunning && instance.activeRunId && !isDeveloperTask(task)) {
+    // 如果实例正在运行，立即调用 PostTask 追加到执行队列（开发者任务与需重连控制器的启动游戏任务不支持运行中追加）
+    if (
+      instance.isRunning &&
+      instance.activeRunId &&
+      !isDeveloperTask(task) &&
+      !isStartGameTaskName(task.name)
+    ) {
       try {
         // 使用 getState() 获取最新状态（zustand 状态更新是同步的）
         const latestState = useAppStore.getState();

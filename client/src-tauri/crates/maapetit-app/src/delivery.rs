@@ -185,23 +185,21 @@ impl Summary {
         }
     }
 
-    pub(super) fn final_fishing(&mut self, record: &Record, group: &maapetit_maa::TaskGroup) {
-        if group.expected() != group.ids().len() {
+    pub(super) fn final_fishing_evidence(
+        &mut self,
+        record: &Record,
+        evidence: &crate::history::RunEvidence,
+    ) {
+        if !evidence.fishing_complete
+            || evidence.expected != evidence.tasks.len()
+            || evidence.fishing_tasks.is_empty()
+        {
             return;
         }
-        let entries = [
-            FishingMode::Coastal,
-            FishingMode::InlandLake,
-            FishingMode::BazaarBridge,
-        ]
-        .map(FishingMode::entry);
-        let tasks = group.ids_for_entries(&entries);
-        self.fishing = tasks
-            .filter(|tasks| !tasks.is_empty())
-            .map(|tasks| FishingEvidence {
-                run: record.run.id().into(),
-                tasks,
-            });
+        self.fishing = Some(FishingEvidence {
+            run: record.run.id().into(),
+            tasks: evidence.fishing_tasks.clone(),
+        });
     }
 
     async fn fishing_stats(

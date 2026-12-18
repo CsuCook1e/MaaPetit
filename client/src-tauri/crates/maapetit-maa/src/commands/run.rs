@@ -317,6 +317,8 @@ impl Reservation {
                 stop: Default::default(),
             };
             runtime.task_run_state = Default::default();
+            runtime.remaining_segments = 0;
+            runtime.segment_task_ids.clear();
             runtime.stop = reservation.stop.clone();
             runtime.active_run = Some(run);
             runtime.preparing = true;
@@ -365,8 +367,7 @@ impl Reservation {
         );
         Some(
             runtime
-                .task_run_state
-                .pending_task_ids
+                .segment_task_ids
                 .clone()
                 .into_boxed_slice(),
         )
@@ -382,6 +383,8 @@ impl Drop for Reservation {
                     runtime.active_run = None;
                     runtime.preparing = false;
                     runtime.connection = None;
+                    runtime.remaining_segments = 0;
+                    runtime.segment_task_ids.clear();
                 }
             }
         }
@@ -398,6 +401,120 @@ impl Reservation {
             return Err("MXU_PRE_ACTION_CANCELLED".into());
         }
         Ok(())
+    }
+
+    /// Transition an active run back to preparation before launching and reconnecting a later segment.
+    /// Drops any retired native tasker/controller handles outside the instance and pool locks.
+    pub fn begin_next_segment(&self) -> Result<(), String> {
+        self.check()?;
+        let retired = {
+            let mut instances = self.state.instances.lock().map_err(|e| e.to_string())?;
+            let runtime = instances
+                .get_mut(&self.instance)
+                .ok_or("Instance not found")?;
+            if runtime.active_run.as_ref().map(|r| r.id.as_str()) != Some(self.id.as_str())
+                || runtime.stop.requested()
+            {
+                return Err("MXU_PRE_ACTION_CANCELLED".into());
+            }
+            let mut pool = self
+                .state
+                .controller_pool
+                .lock()
+                .map_err(|e| e.to_string())?;
+            runtime.preparing = true;
+            runtime.connection = None;
+            runtime.segment_task_ids.clear();
+            runtime.start_generation = runtime.start_generation.wrapping_add(1);
+            let old_tasker = runtime.tasker.take();
+            let old_ctrl = runtime.controller.take();
+            let old_config = runtime.controller_config.take();
+            let unused = old_config
+                .filter(|old| {
+                    !instances
+                        .values()
+                        .any(|i| i.controller_config.as_ref() == Some(old))
+                })
+                .and_then(|old| pool.remove(&old));
+            (old_tasker, old_ctrl, unused)
+        };
+        drop(retired);
+        Ok(())
+    }
+
+    /// Update one task's displayed status during inter-segment preparation (e.g. launching the game).
+    pub fn set_task_status(&self, selected_id: &str, status: &str, events: &crate::EventBus) {
+        let updated = self
+            .state
+            .instances
+            .lock()
+            .ok()
+            .and_then(|mut instances| {
+                let runtime = instances.get_mut(&self.instance)?;
+                if runtime.active_run.as_ref().map(|r| r.id.as_str()) != Some(self.id.as_str()) {
+                    return None;
+                }
+                runtime
+                    .task_run_state
+                    .statuses
+                    .insert(selected_id.to_owned(), status.to_owned());
+                Some(())
+            })
+            .is_some();
+        if updated {
+            crate::emit_state_changed(events, &self.instance, "task-progress");
+        }
+    }
+
+    /// Close out remaining segments when a multi-segment run stops or fails before submitting later segments.
+    pub fn finalize_incomplete(
+        &self,
+        failed_selected_id: Option<&str>,
+        stopped: bool,
+        events: &crate::EventBus,
+    ) {
+        let finalized = self
+            .state
+            .instances
+            .lock()
+            .ok()
+            .and_then(|mut instances| {
+                let runtime = instances.get_mut(&self.instance)?;
+                if runtime.active_run.as_ref().map(|r| r.id.as_str()) != Some(self.id.as_str()) {
+                    return None;
+                }
+                runtime.remaining_segments = 0;
+                runtime.preparing = false;
+                if let Some(sel) = failed_selected_id {
+                    runtime
+                        .task_run_state
+                        .statuses
+                        .insert(sel.to_owned(), "failed".to_owned());
+                }
+                for status in runtime.task_run_state.statuses.values_mut() {
+                    if status == "running" {
+                        *status = "failed".to_owned();
+                    } else if status == "pending" {
+                        *status = if stopped {
+                            "failed".to_owned()
+                        } else {
+                            "idle".to_owned()
+                        };
+                    }
+                }
+                runtime.task_run_state.overall_status = Some("Failed".to_owned());
+                Some(())
+            })
+            .is_some();
+        if finalized {
+            if stopped {
+                maapetit_telemetry::on_run_cancelled(&self.instance);
+            } else {
+                maapetit_telemetry::on_run_finished(&self.instance);
+            }
+            crate::emit_state_changed(events, &self.instance, "task-progress");
+            crate::emit_state_changed(events, &self.instance, "tasks-completed");
+        }
     }
 }
 
@@ -495,10 +612,19 @@ impl TaskGroup {
         events: std::sync::Arc<crate::EventBus>,
         mut request: crate::TaskStart,
     ) -> Result<Self, String> {
+        let is_continuation = !request.reset_state;
         if request.instance_id != reservation.instance {
+            if is_continuation {
+                reservation.finalize_incomplete(None, false, &events);
+            }
             return Err("实例与预约不一致".into());
         }
-        reservation.check()?;
+        if let Err(err) = reservation.check() {
+            if is_continuation {
+                reservation.finalize_incomplete(None, true, &events);
+            }
+            return Err(err);
+        }
         {
             let mut instances = reservation
                 .state
@@ -508,7 +634,14 @@ impl TaskGroup {
             let runtime = instances
                 .get_mut(&reservation.instance)
                 .ok_or("Instance not found")?;
-            runtime.check_setup(Some(&reservation.id))?;
+            if let Err(err) = runtime.check_setup(Some(&reservation.id)) {
+                drop(instances);
+                if is_continuation {
+                    let stopped = reservation.check().is_err();
+                    reservation.finalize_incomplete(None, stopped, &events);
+                }
+                return Err(err);
+            }
             runtime.preparing = false;
             runtime.connection = None;
         }
@@ -520,7 +653,13 @@ impl TaskGroup {
             })
             .to_string(),
         );
-        let jobs = match super::maa_agent::start_tasks(events, &reservation.state, request).await {
+        let jobs = match super::maa_agent::start_tasks(
+            Arc::clone(&events),
+            &reservation.state,
+            request,
+        )
+        .await
+        {
             Ok(jobs) => jobs,
             Err(error) => {
                 let state = Arc::clone(&reservation.state);
@@ -534,7 +673,11 @@ impl TaskGroup {
                     Err(join_err) => log::warn!("Agent cleanup join failed: {join_err}"),
                     Ok(Ok(())) => {}
                 }
-                reservation.check()?;
+                let cancelled = reservation.check();
+                if is_continuation {
+                    reservation.finalize_incomplete(None, cancelled.is_err(), &events);
+                }
+                cancelled?;
                 return Err(error);
             }
         };
@@ -751,6 +894,13 @@ impl TaskGroup {
         self.jobs.ids = ids;
         false
     }
+
+    /// Release this segment's native tasker/power handles while preserving the active run reservation.
+    pub fn into_reservation(self) -> Reservation {
+        let Self { jobs, reservation } = self;
+        drop(jobs);
+        reservation
+    }
 }
 
 #[cfg(test)]
@@ -800,9 +950,12 @@ mod update_activity_tests {
             pi_envs: None,
             reset_state: true,
             controller_info: None,
+            remaining_segments: 0,
+            extra_pending_selected_ids: vec![],
+            all_task_names: None,
         };
         state
-            .submit_prepared("run", Prepared { request, reply })
+            .submit_prepared("run", Prepared { request, reply, extra: None })
             .unwrap();
         use crate::StopReason::*;
         for reason in [PreparationFailed, PreparationCancelled, Expired, ExplorationRestart] {

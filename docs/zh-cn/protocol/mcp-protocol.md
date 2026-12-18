@@ -90,7 +90,7 @@
 
 - **请求参数**：`{}`（无参数）
 - **返回结构**：对象数组，每项包含：
-  - `name`（`string`）：任务标识（预任务 `start_game` 在此导出为 `"__MXU_PRETASK__start_game"`）。
+  - `name`（`string`）：任务标识（如 `"start_game"`、`"claim_mail"`；读写接口同时兼容历史别名 `"__MXU_PRETASK__start_game"`）。
   - `label` / `description`（`string`）：已按 `zh_cn`（回退 `en_us`）解析后的多语言标题与说明。
   - `group`（`string[]`）：所属分组列表。
   - `default_enabled`（`bool`）：对应清单中的 `default_check`。
@@ -125,7 +125,7 @@
 
 - **请求参数**：
   - `page`（`string`，必填）：配置页名称（或 `id`）。
-  - `task`（`string`，必填）：任务名（如 `"claim_mail"` 或 `"__MXU_PRETASK__start_game"`）。
+  - `task`（`string`，必填）：任务名（如 `"claim_mail"` 或 `"start_game"`）。
   - `enabled`（`boolean`，必填）：`true` 为勾选，`false` 为取消。
 - **返回字段**：`{"task": "<task>", "enabled": <bool>, "backup": "config/ai-backups/mxu-MaaPetit-...json"}`。
 - **常见报错**：软件正在运行、配置页无此任务（需先调 `add_task`）、`enabled` 非布尔类型。

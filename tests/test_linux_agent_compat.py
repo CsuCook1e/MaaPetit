@@ -434,14 +434,17 @@ class InterfaceLinuxBindingTests(unittest.TestCase):
                 for linux_ctrl in ("petit_linux_gamescope", "petit_linux_portal"):
                     self.assertNotIn(linux_ctrl, task["controller"], filename)
 
-    def test_start_game_pretask_uses_the_packaged_module(self) -> None:
+    def test_start_game_task_uses_the_packaged_module(self) -> None:
         from importlib.util import find_spec
 
         data = json.loads((ROOT / "tasks" / "StartGame.json").read_text(encoding="utf-8"))
-        pretask = next(task for task in data["pretask"] if task["name"] == "start_game")
-        self.assertEqual(pretask["exec"], "./python/python.exe")
-        self.assertEqual(pretask["args"], ["-m", "maapetit.agent.start_game"])
-        self.assertIsNotNone(find_spec(pretask["args"][1]))
+        self.assertNotIn("pretask", data)
+        task = next(item for item in data["task"] if item["name"] == "start_game")
+        self.assertEqual(task["entry"], "MaaPetit_StartGame")
+        self.assertEqual(task["group"], ["game_control"])
+        self.assertEqual(task["controller"], ["petit_windows", "petit_macos"])
+        self.assertTrue(task["default_check"])
+        self.assertIsNotNone(find_spec("maapetit.agent.start_game"))
 
     def test_linux_controller_i18n_keys_exist(self) -> None:
         expected = {

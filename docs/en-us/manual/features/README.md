@@ -64,10 +64,10 @@ Built-in **Special Tasks** let you chain custom workflow steps between game task
 
 ## Auto Launch & Auto Close
 
-Add these from **Add Task -> Game Control** (or **Pre-tasks**) for end-to-end unattended daily claims:
+Add these from **Add Task -> Game Control** and reorder them freely for unattended runs or mid-queue game restarts:
 
-- **Launch Game** (`start_game`, Pre-task): Runs before regular queue items. Leave **Official Launcher Path** empty to auto-detect `launcher.exe` (or browse to it manually). Handles launcher updates, game restarts, and main-screen entry within **Launch Timeout (seconds)** (`30` to `900`, default `900`). The timeout clock pauses automatically whenever the game window loses focus.
-- **Close Game** (`close_game`): Place at the bottom of your queue. **Close Method** defaults to `Graceful close, force kill on timeout (Recommended)` (or `Graceful close only`). Force-termination targets only the specific *Petit Planet* process ID attached to the current session and never kills unrelated windows by name.
+- **Launch Game** (`start_game`): Runs as a regular queue task in list order—place it at the top to launch before other tasks, or place it after **Close Game** to relaunch the client, reconnect to the new window, and continue remaining tasks. Leave **Official Launcher Path** empty to auto-detect `launcher.exe` (or browse to it manually). Handles launcher updates, game restarts, and main-screen entry within **Launch Timeout (seconds)** (`30` to `900`, default `900`). The timeout clock pauses automatically whenever the game window loses focus.
+- **Close Game** (`close_game`): Place at the bottom of your queue or before **Launch Game** to restart mid-queue. **Close Method** defaults to `Graceful close, force kill on timeout (Recommended)` (or `Graceful close only`). Force-termination targets only the specific *Petit Planet* process ID attached to the current session and never kills unrelated windows by name.
 
 ## Schedules & Run Result Notifications
 

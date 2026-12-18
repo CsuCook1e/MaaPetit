@@ -1119,6 +1119,7 @@ pub fn run_task(
             return Err("无效任务编号".into());
         }
 
+        instance.segment_task_ids.push(task_id);
         instance.task_run_state.register(task_id, selected_task_id);
         if let Some(mut posting) = begin_posting(instance_id) {
             posting.register(

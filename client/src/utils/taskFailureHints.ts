@@ -7,7 +7,9 @@ export interface TaskFailureHintInput {
 
 export function taskFailureHintKey(entryName: string) {
   switch (entryName) {
+    case 'start_game':
     case '__MXU_PRETASK__start_game':
+    case '__MXU_PRETASK__start_game_macos':
       return 'taskRuntime.failureHints.start_game';
     case 'daily_routine':
       return 'taskRuntime.failureHints.daily_routine';

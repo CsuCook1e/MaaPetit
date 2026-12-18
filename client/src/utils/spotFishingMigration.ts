@@ -10,6 +10,7 @@ import type { OptionValue, ProjectInterface } from '@/types/interface';
 import { isPretaskName } from '@/types/pretasks';
 import { isMxuSpecialTask } from '@/types/specialTasks';
 import { isTaskAvailable } from '@/utils/developerTasks';
+import { isStartGameTaskName } from '@/utils/startGameTask';
 import type { TabExportPayload } from '@/utils/tabExportImport';
 
 type Flow = Omit<SavedInstance, 'id' | 'name'>;
@@ -20,7 +21,12 @@ type Context = {
 };
 
 function isHelper(name: string) {
-  return isPretaskName(name) || isMxuSpecialTask(name) || name === 'close_game';
+  return (
+    isPretaskName(name) ||
+    isMxuSpecialTask(name) ||
+    isStartGameTaskName(name) ||
+    name === 'close_game'
+  );
 }
 
 /** Keep the original object when no migration was necessary. Never auto-select pond fishing. */
