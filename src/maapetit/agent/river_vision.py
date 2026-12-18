@@ -179,16 +179,10 @@ def bank_offset(frame):
     return pond_offset(frame)
 
 
-def _white_lane(hsv):
-    """Expand only the printed centreline on soil to the lane fit's scale."""
-    white = _print_mask(hsv)
-    soil = cv2.inRange(hsv, (0, 60, 32), (25, 255, 222))
-    soil |= cv2.inRange(hsv, (0, 0, 15), (179, 120, 95))
-    soil |= cv2.inRange(hsv, (0, 0, 15), (179, 55, 135))
-    across = np.ones((1, 12), np.uint8)
-    sides = cv2.dilate(soil, across, anchor=(11, 0)) & cv2.dilate(soil, across, anchor=(0, 0))
-    ends = cv2.dilate(soil, across.T, anchor=(0, 11)) & cv2.dilate(soil, across.T, anchor=(0, 0))
-    stripe = white & (sides | ends)
+_WHITE_LINE_AI_CACHE: tuple[np.ndarray, np.ndarray | None] | None = None
+
+
+def _finalize_white_stripe(stripe: np.ndarray) -> np.ndarray:
     stripe[142:246, 263:377] = 0  # avatar and equipment
     stripe[:50, 380:] = stripe[:120, :202] = stripe[255:, 550:] = stripe[296:, :113] = 0
     stripe = cv2.morphologyEx(stripe, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
@@ -198,10 +192,66 @@ def _white_lane(hsv):
     return cv2.dilate(keep.astype(np.uint8)[labels], np.ones((17, 25), np.uint8))
 
 
+def _white_lane(hsv):
+    """Expand only the printed centreline on soil to the lane fit's scale."""
+    white = _print_mask(hsv)
+    soil = cv2.inRange(hsv, (0, 60, 32), (25, 255, 222))
+    soil |= cv2.inRange(hsv, (0, 0, 15), (179, 120, 95))
+    soil |= cv2.inRange(hsv, (0, 0, 15), (179, 55, 135))
+    # Snow/night lighting shifts dirt soil to cool purple-brown (H~121-133, S~68-108, V~96-142),
+    # cleanly separated from grass (H~40-96) and pond water (H~75-108).
+    soil |= cv2.inRange(hsv, (115, 25, 20), (179, 145, 170))
+    across = np.ones((1, 12), np.uint8)
+    sides = cv2.dilate(soil, across, anchor=(11, 0)) & cv2.dilate(soil, across, anchor=(0, 0))
+    ends = cv2.dilate(soil, across.T, anchor=(0, 11)) & cv2.dilate(soil, across.T, anchor=(0, 0))
+    return _finalize_white_stripe(white & (sides | ends))
+
+
+def _white_lane_ai(frame: np.ndarray) -> np.ndarray | None:
+    """Fallback soil-gated white-line mask via inland_seg.onnx v7 for extreme weather/lighting."""
+    if frame is None or frame.ndim != 3 or frame.shape[0] < 64 or frame.shape[1] < 64:
+        return None
+    try:
+        from maapetit.agent.inland_ai import get_inland_segmenter
+        seg = get_inland_segmenter("v7")
+    except Exception:
+        return None
+    if seg is None or not seg.ready:
+        return None
+    res = seg.segment(frame)
+    if res is None or res.white_line_px < 120:
+        return None
+    wl = cv2.resize(res.white_line_mask, (640, 360), interpolation=cv2.INTER_AREA)
+    stripe = (wl >= 64).astype(np.uint8) * 255
+    if res.soil_mask is not None and res.soil_px >= 200:
+        so = cv2.resize(res.soil_mask, (640, 360), interpolation=cv2.INTER_AREA)
+        soil = (so >= 64).astype(np.uint8) * 255
+        across = np.ones((1, 22), np.uint8)
+        sides = cv2.dilate(soil, across, anchor=(21, 0)) & cv2.dilate(soil, across, anchor=(0, 0))
+        ends = cv2.dilate(soil, across.T, anchor=(0, 21)) & cv2.dilate(soil, across.T, anchor=(0, 0))
+        stripe = stripe & (sides | ends)
+    return _finalize_white_stripe(stripe)
+
+
+def _white_lane_ai_cached(frame: np.ndarray) -> np.ndarray | None:
+    global _WHITE_LINE_AI_CACHE
+    cache = _WHITE_LINE_AI_CACHE
+    if cache is not None and cache[0] is frame:
+        return cache[1]
+    ai_mask = _white_lane_ai(frame)
+    _WHITE_LINE_AI_CACHE = (frame, ai_mask)
+    return ai_mask
+
+
 def _tile_mask(frame):
     hsv = _scene_hsv(frame)
     if WHITE_LINE.get():
-        return _white_lane(hsv)
+        mask = _white_lane(hsv)
+        if cv2.countNonZero(mask[:255, :]) < 1800:
+            ai_mask = _white_lane_ai_cached(frame)
+            if ai_mask is not None and cv2.countNonZero(ai_mask[:255, :]) > cv2.countNonZero(mask[:255, :]):
+                return cv2.bitwise_or(mask, ai_mask)
+        return mask
     # At night the banks and water turn teal. Using the daylight range
     # here joins the yellow flowers to the blue tiles at the top of the ramp.
     if _night_palette(hsv):
