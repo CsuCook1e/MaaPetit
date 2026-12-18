@@ -130,10 +130,17 @@ def _pale_mask(hsv):
 def _print_mask(hsv):
     # The same print on the grass marks a fishing spur, never a through road.
     # Under shadow it turns grey, and at night it turns blue.
-    white = cv2.inRange(hsv, (0, 0, 125), (179, 75, 255))
-    # At dusk the blue-tinted stroke behind the boots drops to V=125
-    # against grass at V=40. Keep the local contrast and geometry checks.
-    white |= cv2.inRange(hsv, (94, 0, 105), (117, 185, 255))
+    if _night_palette(hsv):
+        # At night/snow the printed line turns cool blue-white (H=90..125) or bright neutral white.
+        # Excluding dim yellow-green grass flower patches (H~28..47, S~45..65, V~126..136) prevents
+        # them from fusing into an adjacent horizontal soil branch at T-junctions.
+        white = cv2.inRange(hsv, (0, 0, 145), (179, 35, 255))
+        white |= cv2.inRange(hsv, (90, 0, 105), (125, 185, 255))
+    else:
+        white = cv2.inRange(hsv, (0, 0, 125), (179, 75, 255))
+        # At dusk the blue-tinted stroke behind the boots drops to V=125
+        # against grass at V=40. Keep the local contrast and geometry checks.
+        white |= cv2.inRange(hsv, (94, 0, 105), (117, 185, 255))
     contrast = cv2.morphologyEx(hsv[..., 2], cv2.MORPH_TOPHAT, np.ones((21, 21), np.uint8))
     white[contrast < 39] = 0
     return white
