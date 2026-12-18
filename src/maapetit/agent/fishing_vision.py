@@ -1059,6 +1059,7 @@ class ReelResult:
     dialogue_frame: Frame | None = None
     catch_toast_frames: tuple[Frame, ...] = ()
     toast_detected: bool = False
+    accidental_reticle: bool = False
 
 
 def _lines_compatible(
@@ -2286,6 +2287,11 @@ class _ReelToastBuffer:
     def detected(self) -> bool:
         return bool(self._scored)
 
+    @property
+    def landing_confirmed(self) -> bool:
+        """True once the left-side fish-gain toast persisted across >=2 scans (fish already landed)."""
+        return len(self._scored) >= 2
+
     def observe(self, img: Frame, ts: float) -> None:
         if (ts - self._reel_start) < 0.35:
             return
@@ -2396,6 +2402,9 @@ def run_reel_loop(
     last_red_seen_at = -1e9
     next_popup_check_at = -1e9
     last_net_check_at = -1e9
+    last_reticle_check_at = reel_start
+    reticle_seen_streak = 0
+    accidental_reticle = False
     used_background = False
     hold_started_at: float | None = None
     outcome = "timeout"
@@ -2663,10 +2672,35 @@ def run_reel_loop(
                     break
                 continue
 
+            # Priority 3.5: Anti-recast guard in BOTH SDR and HDR modes.
+            # A cast-aiming reticle never exists while reeling a hooked fish; if one persists
+            # across 2 checks while LMB is held (e.g. a red-line pulse re-pressed LMB right as
+            # idle returned), abort immediately instead of holding an aim for the full 45s timeout.
+            if (
+                detect_reticle is not None
+                and elapsed >= 1.5
+                and (now - last_reticle_check_at) >= (0.08 if reticle_seen_streak > 0 else 0.35)
+            ):
+                last_reticle_check_at = now
+                if detect_reticle(frame) is not None:
+                    reticle_seen_streak += 1
+                    if reticle_seen_streak >= 2:
+                        _hold(False)
+                        accidental_reticle = True
+                        outcome = "caught"
+                        break
+                else:
+                    reticle_seen_streak = 0
+
             # Priority 4: High-duty-cycle red-line anti-snap (160ms hold / 45ms crisp flush).
-            # Search locked region first for speed, but always fall back to full `red_line_bounds`
-            # when missed so a fish pulled closer or darting sideways in round 2/3 never goes blind.
-            if line_lock.region is not None:
+            # Once the left-side fish-gain toast is confirmed across >=2 scans, the fish is
+            # already out of the water and cannot snap; suppress red-line release/repress pulses
+            # so dusk camera-pullback soil edges never trigger an accidental idle recast.
+            if toast_buf.landing_confirmed:
+                red_seg = None
+                red_active = False
+                red_clear_streak = 0
+            elif line_lock.region is not None:
                 red_seg = _detect_red(frame, region=line_lock.region)
                 if red_seg is None:
                     red_seg = _detect_red(frame, region=red_line_bounds)
@@ -2737,7 +2771,7 @@ def run_reel_loop(
                 elif bg_model is not None:
                     bg_model.observe_safe(now, frame)
 
-                if use_hdr_heartbeat:
+                if use_hdr_heartbeat and not toast_buf.landing_confirmed:
                     held_s = (now - hold_started_at) if hold_started_at is not None else 0.0
                     if held_s >= eff_hb_hold:
                         # A cast-aiming reticle never exists while reeling a hooked fish; if one
@@ -2745,6 +2779,7 @@ def run_reel_loop(
                         # -> release and exit immediately instead of looping cast/retract.
                         if detect_reticle is not None and detect_reticle(frame) is not None:
                             _hold(False)
+                            accidental_reticle = True
                             outcome = "caught"
                             break
                         _emit_reel_hud(
@@ -2804,6 +2839,7 @@ def run_reel_loop(
         dialogue_frame=dialogue_frame,
         catch_toast_frames=toast_buf.select(now_fn()) if outcome in ("caught", "new_catch") else (),
         toast_detected=toast_buf.detected,
+        accidental_reticle=accidental_reticle,
     )
 
 

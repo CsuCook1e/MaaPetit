@@ -960,6 +960,26 @@ def finish_cast_and_reel(
             dialogue_catch_frame = reel_result.dialogue_frame
         toast_catch_frames = reel_result.catch_toast_frames
         if (
+            not runtime.stopped
+            and (reel_result.accidental_reticle or reel_outcome == "timeout")
+            and (vision.tool_tab_ready or vision.rod_action_ready)
+        ):
+            # Releasing LMB from an accidental cast-aim hold over water casts the bobber into
+            # the pond; retract immediately so patrol never stalls waiting for idle HUD.
+            runtime.sleep(0.45)
+            post_frame = runtime.capture() if not runtime.stopped else None
+            if (
+                post_frame is not None
+                and not _fv.is_idle_hud(vision, post_frame)
+                and detector.detect(post_frame) is None
+                and not _fv.has_fishing_blocking_popup_cue(post_frame)
+            ):
+                from maapetit.agent.network_recovery import detect_center_prompt_modal
+
+                if not detect_center_prompt_modal(post_frame):
+                    if _fv.retract_cast_and_wait(runtime, adapter, vision, timeout_s=2.4, retries=2):
+                        runtime.log("收线退出后检测到鱼线仍在水中，已自动补收竿恢复待机界面。", detail=True)
+        if (
             policy.check_line_snap
             and not runtime.stopped
             and reel_outcome == "caught"
