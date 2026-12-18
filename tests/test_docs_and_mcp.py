@@ -710,6 +710,54 @@ class McpProcessAndDeveloperGuardTests(unittest.TestCase):
                     save_mock.assert_not_called()
                 self.assertEqual(cfg_path.read_bytes(), original_bytes)
 
+    def test_start_game_is_listed_as_normal_task_and_accepts_legacy_pretask_alias(self):
+        listed = {item["name"]: item for item in mcp_server.list_tasks({})}
+        self.assertIn("start_game", listed)
+        self.assertNotIn("__MXU_PRETASK__start_game", listed)
+        self.assertEqual(listed["start_game"]["group"], ["game_control"])
+        self.assertTrue(listed["start_game"]["default_enabled"])
+
+        opts_canonical = mcp_server.get_task_options({"task": "start_game"})
+        opts_legacy = mcp_server.get_task_options({"task": "__MXU_PRETASK__start_game"})
+        self.assertEqual(
+            [opt["key"] for opt in opts_canonical["options"]],
+            ["StartGameProgram", "StartGameTimeout"],
+        )
+        self.assertEqual(opts_legacy, opts_canonical)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "mxu-MaaPetit.json"
+            cfg_data = {
+                "settings": {"setupVersion": "0.2.6"},
+                "instances": [{
+                    "id": "default",
+                    "name": "默认配置",
+                    "tasks": [
+                        {
+                            "id": "sg1",
+                            "taskName": "__MXU_PRETASK__start_game",
+                            "enabled": True,
+                            "optionValues": {
+                                "StartGameTimeout": {"type": "input", "values": {"seconds": "240"}},
+                            },
+                        },
+                    ],
+                }],
+            }
+            cfg_path.write_text(json.dumps(cfg_data, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(mcp_server, "CONFIG", cfg_path), \
+                 mock.patch.object(mcp_server, "running", return_value=False):
+                status = mcp_server.get_setup_status({})
+                self.assertEqual(
+                    status["pages"][0]["tasks"],
+                    [{"task": "start_game", "enabled": True}],
+                )
+                with_current = mcp_server.get_task_options({"task": "start_game", "page": "默认配置"})
+                self.assertEqual(
+                    with_current["current"]["StartGameTimeout"],
+                    {"type": "input", "values": {"seconds": "240"}},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

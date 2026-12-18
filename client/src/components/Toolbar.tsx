@@ -81,6 +81,10 @@ import {
 import { reserveDailyWindow } from '@/services/explorationService';
 import { starVisitBusy, stopStarVisit, useStarVisitStore } from '@/services/starVisitService';
 import { isTaskSelectedForRun, filterTasksForRun } from '@/utils/taskRunFilter';
+import {
+  buildStartGameLaunchCommand,
+  isStartGameTaskName,
+} from '@/utils/startGameTask';
 import { isTaskAvailable } from '@/utils/developerTasks';
 import { isTauri } from '@/utils/paths';
 import { onStateChanged } from '@/services/wsService';
@@ -568,7 +572,7 @@ export function Toolbar({
           (controller.type === 'Linux' && controller.linux?.pipewire_source === 'Gamescope')) &&
         compatibleTasks.every(task =>
           !getMxuSpecialTask(task.taskName) &&
-          (!isPretaskName(task.taskName) || task.taskName === '__MXU_PRETASK__start_game'),
+          (!isPretaskName(task.taskName) || isStartGameTaskName(task.taskName)),
         );
 
       // 只有依赖 Windows 交互式桌面的实际控制器才受锁屏限制。
@@ -674,6 +678,67 @@ export function Toolbar({
               message: t('action.pretaskFailed', { error: String(err) }),
             });
             if (requiredPretask) throw err;
+          }
+        }
+
+        // 若首个普通任务为「启动游戏」，在连接控制器前先拉起游戏并进入主界面；
+        // 排在队列中段的「启动游戏」由宿主在对应分段切换时执行拉起与重连。
+        const leadingNormalTask = compatibleTasks.find((task) => !isPretaskName(task.taskName));
+        if (leadingNormalTask && isStartGameTaskName(leadingNormalTask.taskName)) {
+          const launchTaskDef = projectInterface?.task.find(
+            (item) => item.name === leadingNormalTask.taskName,
+          );
+          const displayName =
+            leadingNormalTask.customName ||
+            (launchTaskDef?.label ? resolveI18nText(launchTaskDef.label, translations) : '') ||
+            leadingNormalTask.taskName;
+          const { program, args } = buildStartGameLaunchCommand(
+            leadingNormalTask,
+            projectInterface,
+          );
+          try {
+            log.info(`实例 ${targetInstance.name}: 执行启动游戏引导:`, program, args);
+            addLog(targetId, {
+              type: 'info',
+              message: t('action.pretaskStarting', { name: displayName }),
+            });
+            if (!isTauri()) {
+              await flushSaveConfigAsync();
+            }
+            throwIfPreActionStopped(targetId);
+            const exitCode = await maaService.runPretask(
+              targetId,
+              runId,
+              program,
+              args,
+              basePath,
+              true,
+              leadingNormalTask.id,
+            );
+            throwIfPreActionStopped(targetId);
+            if (exitCode !== 0) {
+              log.warn(`实例 ${targetInstance.name}: 启动游戏退出码非零:`, exitCode);
+              addLog(targetId, {
+                type: 'warning',
+                message: t('action.pretaskExitCode', { code: exitCode }),
+              });
+              throw new Error(`${displayName}: ${t('action.pretaskExitCode', { code: exitCode })}`);
+            }
+            addLog(targetId, {
+              type: 'success',
+              message: t('action.pretaskCompleted', { name: displayName }),
+            });
+            needsReconnect = true;
+          } catch (err) {
+            if ((err instanceof Error ? err.message : String(err)) === PRE_ACTION_CANCELLED_ERROR) {
+              throw err;
+            }
+            log.error(`实例 ${targetInstance.name}: 启动游戏失败:`, err);
+            addLog(targetId, {
+              type: 'error',
+              message: t('action.pretaskFailed', { error: String(err) }),
+            });
+            throw err;
           }
         }
 
@@ -1338,8 +1403,16 @@ export function Toolbar({
         }
         const runnableTasks: RunnableTask[] = [];
         const orderedTasks = [
-          ...compatibleTasks.filter((task) => getPretaskItem(projectInterface, task.taskName)?.entry),
-          ...compatibleTasks.filter((task) => !getPretaskItem(projectInterface, task.taskName)?.entry),
+          ...compatibleTasks.filter(
+            (task) =>
+              !isStartGameTaskName(task.taskName) &&
+              getPretaskItem(projectInterface, task.taskName)?.entry,
+          ),
+          ...compatibleTasks.filter(
+            (task) =>
+              isStartGameTaskName(task.taskName) ||
+              !getPretaskItem(projectInterface, task.taskName)?.entry,
+          ),
         ];
         for (const selectedTask of orderedTasks) {
           const pretask = getPretaskItem(projectInterface, selectedTask.taskName);
@@ -1372,7 +1445,10 @@ export function Toolbar({
         // 会读取更新后的设置，Agent 侧只读取不再反复回写配置。
         let runFrameSize: string | undefined;
         await syncDisplayProfile(targetId, (size) => { runFrameSize = size; });
-        if (useSavedPlan) await flushSaveConfigAsync();
+        const hasMidQueueStartGame = runnableTasks
+          .slice(1)
+          .some((item) => isStartGameTaskName(item.taskName));
+        if (useSavedPlan || hasMidQueueStartGame) await flushSaveConfigAsync();
 
         const taskNames = new Map<string, string>();
         const taskConfigs: TaskConfig[] = runnableTasks.map(

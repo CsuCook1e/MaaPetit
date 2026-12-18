@@ -20,7 +20,7 @@ MaaPetit 采用 MaaFramework ProjectInterface v2 规范（`interface_version: 2`
 | `options/Runtime.json` | `global_option`, `setting`, `option` | 游戏窗口失焦行为（`FocusLostBehavior`）、任务运行期间防止自动睡眠（`TaskKeepAwake`）、画面比例配置（`GameDisplayProfile`）与鼠标/镜头移动风格（`MouseMotionSpeed`） |
 | `options/Gathering.json` | `option` | 采集相关选项 |
 | `options/MacOSHost.json` | `option` | macOS 宿主相关选项 |
-| `tasks/StartGame.json` | `pretask`, `option` | 队列前置预任务 `start_game`（启动官方启动器并进入主界面） |
+| `tasks/StartGame.json` | `task`, `option` | 游戏启动任务 `start_game`（按队列位置拉起官方启动器、重连窗口并进入主界面） |
 | `tasks/Routine.json` | `option`, `task` | 飞件箱、活动中心、足迹手册、万象收藏、星空街市交游、自动寻路、兑换码共 7 项日常任务 |
 | `tasks/Fishing.json` | `option`, `task` | 鱼塘自动钓鱼、海岸巡逻钓鱼、星空街市绕桥钓鱼，以及开发任务 `coastal_patrol_test` 与 `inspect_daily_ui` |
 | `tasks/Cooking.json` | `option`, `task` | 自动做菜 `auto_cook`、商店批量购买食材 `shop_bulk_buy` 及其品质范围、轮数与购买参数选项 |
@@ -114,20 +114,13 @@ MaaPetit 在 `interface.json` 中声明 1 个 Windows 控制器与 2 个 Linux �
 
 ## 任务与预任务全表
 
-### 预任务（`pretask`）
-
-`pretask` 在任务队列正式启动前独立运行。客户端在 `config/mxu-MaaPetit.json` 中将其持久化为虚拟任务名 `__MXU_PRETASK__start_game`。
-
-| 名称 | 中文标签 | 定义文件 | 分组 | 默认勾选 | 入口节点 `entry` | 执行脚本与特殊属性 | 关联选项 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `start_game` | 启动游戏 | `tasks/StartGame.json` | `game_control` | `true` | `MaaPetit_StartGame` | `./python/python.exe -m maapetit.agent.start_game`；`required: true`, `cancel_on_stop: true` | `StartGameProgram`, `StartGameTimeout` |
-
 ### 正式任务与开发任务（`task`）
 
-仓库当前共声明 19 个 `task`（其中 14 个面向普通用户，5 个标记 `"developer_only": true`）：
+`start_game` 已调整为普通任务（保留对历史配置 `__MXU_PRETASK__start_game` / `__MXU_PRETASK__start_game_macos` 的自动兼容迁移），可排在队列任意位置；宿主在执行到 `start_game` 分段时自动调用 `./python/python.exe -m maapetit.agent.start_game` 完成启动器拉起与窗口重连。
 
 | 任务 `name` | 中文标签 | 定义文件 | 分组 | 默认勾选 | 开发者专属 | 入口节点 `entry` | 关联选项 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| `start_game` | 启动游戏 | `tasks/StartGame.json` | `game_control` | `true` | 否 | `MaaPetit_StartGame` | `StartGameProgram`, `StartGameTimeout` |
 | `claim_mail` | 领取飞件箱 | `tasks/Routine.json` | `routine` | `true` | 否 | `MaaPetit_ClaimMail` | `Mail_DeleteRead` |
 | `claim_events` | 活动中心签到与领奖 | `tasks/Routine.json` | `routine` | `true` | 否 | `MaaPetit_ClaimEvents` | 无 |
 | `claim_footprints` | 领取足迹手册 | `tasks/Routine.json` | `routine` | `true` | 否 | `MaaPetit_ClaimFootprints` | 无 |

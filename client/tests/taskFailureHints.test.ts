@@ -8,7 +8,13 @@ describe('buildTaskFailureHint', () => {
       'taskRuntime.failureHints.daily_routine',
     );
     expect(
+      buildTaskFailureHint({ entryName: 'start_game', taskLabel: '启动游戏' }),
+    ).toBe('taskRuntime.failureHints.start_game');
+    expect(
       buildTaskFailureHint({ entryName: '__MXU_PRETASK__start_game', taskLabel: '启动游戏' }),
+    ).toBe('taskRuntime.failureHints.start_game');
+    expect(
+      buildTaskFailureHint({ entryName: '__MXU_PRETASK__start_game_macos', taskLabel: '启动游戏' }),
     ).toBe('taskRuntime.failureHints.start_game');
     expect(buildTaskFailureHint({ entryName: 'crop_market_check', taskLabel: '作物' })).toBe(
       'taskRuntime.failureHints.crop_market_check',

@@ -1,5 +1,11 @@
 //! Launch only an action already registered locally or declared by the project.
-use super::options::{items, Options};
+use super::{
+    options::{
+        is_start_game_task_config, is_start_game_task_name, items, LaunchSpec, Options,
+        START_GAME_ENTRY, START_GAME_TASK_NAME,
+    },
+    Continuation,
+};
 use maapetit_config::{AppConfigState, Snapshot};
 use maapetit_maa::{self as maa, EventBus, MaaState};
 use serde_json::{json, Value};
@@ -61,49 +67,156 @@ pub async fn start_game(
     id: &str,
     run: &str,
     timeout: u16,
+    task_id: Option<&str>,
 ) -> Result<i32, String> {
     let snapshot = project.snapshot();
     let instance = items(&snapshot.value["instances"])
         .iter()
         .find(|v| v["id"] == id)
         .ok_or("未知实例")?;
-    launch_game(project, maa, id, run, timeout, instance).await
+    let path = find_saved_start_game_path(instance, task_id);
+    let spec = LaunchSpec {
+        path,
+        timeout,
+        selected_task_id: task_id.map(str::to_owned),
+    };
+    launch_game(project, maa, id, run, &spec).await
 }
 
-async fn launch_game(
+fn find_saved_start_game_task<'a>(
+    instance: &'a Value,
+    task_id: Option<&str>,
+) -> Option<&'a Value> {
+    let tasks = items(&instance["tasks"]);
+    task_id
+        .and_then(|id| {
+            tasks.iter().find(|task| {
+                task["id"].as_str() == Some(id)
+                    && task["taskName"]
+                        .as_str()
+                        .is_some_and(is_start_game_task_name)
+            })
+        })
+        .or_else(|| {
+            tasks.iter().find(|task| {
+                task["taskName"]
+                    .as_str()
+                    .is_some_and(is_start_game_task_name)
+            })
+        })
+}
+
+fn find_saved_start_game_path(instance: &Value, task_id: Option<&str>) -> String {
+    find_saved_start_game_task(instance, task_id)
+        .and_then(|t| t["optionValues"]["StartGameProgram"]["values"]["path"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn parse_timeout_from_override(override_json: &str) -> Option<u16> {
+    let parsed: Value = serde_json::from_str(override_json).ok()?;
+    let extract = |obj: &Value| {
+        let raw = obj
+            .get(START_GAME_ENTRY)?
+            .get("custom_action_param")?
+            .get("timeout")?;
+        if let Some(n) = raw.as_u64() {
+            u16::try_from(n).ok()
+        } else if let Some(s) = raw.as_str() {
+            s.trim().parse::<u16>().ok()
+        } else {
+            None
+        }
+    };
+    match &parsed {
+        Value::Object(_) => extract(&parsed),
+        Value::Array(list) => list.iter().rev().find_map(extract),
+        _ => None,
+    }
+}
+
+fn resolve_interactive_launch_spec(
+    instance: &Value,
+    task: &maa::TaskConfig,
+) -> Result<LaunchSpec, String> {
+    let saved_task = find_saved_start_game_task(instance, task.selected_task_id.as_deref());
+    let path = saved_task
+        .and_then(|t| t["optionValues"]["StartGameProgram"]["values"]["path"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let timeout = parse_timeout_from_override(&task.pipeline_override)
+        .or_else(|| {
+            saved_task
+                .and_then(|t| t["optionValues"]["StartGameTimeout"]["values"]["seconds"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u16>().ok())
+        })
+        .unwrap_or(900);
+    if !(30..=900).contains(&timeout) {
+        return Err("启动等待时间超出范围".into());
+    }
+    Ok(LaunchSpec {
+        path,
+        timeout,
+        selected_task_id: task.selected_task_id.clone(),
+    })
+}
+
+pub(super) async fn launch_game(
     project: &AppConfigState,
     maa: &MaaState,
     id: &str,
     run: &str,
-    timeout: u16,
-    instance: &Value,
+    spec: &LaunchSpec,
 ) -> Result<i32, String> {
-    if !(30..=900).contains(&timeout) {
+    if !(30..=900).contains(&spec.timeout) {
         return Err("启动等待时间超出范围".into());
     }
     let pi = project.project().ok_or("项目未加载")?;
-    let launch = pi
+    let (exec, mut args, cancel_on_stop) = if let Some(launch) = pi
         .pre_tasks
         .iter()
-        .find(|def| def["name"] == "start_game")
-        .ok_or("项目未声明启动任务")?;
-    let path = items(&instance["tasks"])
+        .find(|def| def["name"] == START_GAME_TASK_NAME)
+    {
+        let args = items(&launch["args"])
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned).ok_or("无效启动参数"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let exec = launch["exec"].as_str().ok_or("无效启动程序")?.to_owned();
+        (exec, args, launch["cancel_on_stop"].as_bool())
+    } else if pi
+        .tasks
         .iter()
-        .find(|task| task["taskName"] == "__MXU_PRETASK__start_game")
-        .and_then(|t| t["optionValues"]["StartGameProgram"]["values"]["path"].as_str())
-        .unwrap_or_default();
-    let mut args = items(&launch["args"])
-        .iter()
-        .map(|v| v.as_str().map(str::to_owned).ok_or("无效启动参数"))
-        .collect::<Result<Vec<_>, _>>()?;
-    args.push(json!({"StartGameProgram":{"path":path},"StartGameTimeout":{"seconds":timeout.to_string()}}).to_string());
+        .any(|def| def["name"] == START_GAME_TASK_NAME)
+    {
+        let exec = super::project_agents(pi.agents)
+            .ok()
+            .and_then(|agents| agents.into_iter().next().map(|a| a.child_exec))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "./python/python.exe".to_owned());
+        (
+            exec,
+            vec!["-m".to_owned(), "maapetit.agent.start_game".to_owned()],
+            Some(true),
+        )
+    } else {
+        return Err("项目未声明启动任务".into());
+    };
+    args.push(
+        json!({
+            "StartGameProgram": {"path": spec.path},
+            "StartGameTimeout": {"seconds": spec.timeout.to_string()}
+        })
+        .to_string(),
+    );
     maapetit_core::run_pretask(
         maa.preparation_signal(id, run)?,
         id.into(),
-        launch["exec"].as_str().ok_or("无效启动程序")?.into(),
+        exec,
         args,
         Some(project.base().to_string_lossy().into_owned()),
-        launch["cancel_on_stop"].as_bool(),
+        cancel_on_stop,
     )
     .await
 }
@@ -183,7 +296,7 @@ impl<'a> Saved<'a> {
     pub(super) fn scheduled_start(
         &self,
         maa: &MaaState,
-    ) -> Result<(maa::TaskStart, Option<u16>), String> {
+    ) -> Result<(super::RunPlan, Option<LaunchSpec>), String> {
         let project = self.options.project;
         let config = &self.snapshot.value;
         let reminders = super::preflight::reminders(
@@ -195,17 +308,37 @@ impl<'a> Saved<'a> {
             return Err(format!("运行前检查需要确认: {reminders:?}"));
         }
         let queue = self.queue(None)?;
+        let first_launch = queue.first_launch().cloned();
+        let mut segments = queue.segments.into_iter();
+        let Some(first_seg) = segments.next() else {
+            return Err("实例和任务不能为空".into());
+        };
+        let mut continuations = Vec::new();
+        for seg in segments {
+            let launch = seg.launch.ok_or("分段缺少启动配置")?;
+            continuations.push(Continuation {
+                launch,
+                tasks: seg.tasks,
+            });
+        }
+        let reconnect = (!continuations.is_empty())
+            .then(|| self.reconnect_context())
+            .transpose()?;
         let request = maa::TaskStart {
             instance_id: self.id.to_owned(),
-            tasks: queue.tasks,
+            tasks: first_seg.tasks,
             agent_configs: Some(self.agents()?),
             cwd: String::new(),
             tcp_compat_mode: config["settings"]["tcpCompatMode"] == true,
             pi_envs: Some(self.environment(maa)?),
             reset_state: true,
             controller_info: None,
+            remaining_segments: 0,
+            extra_pending_selected_ids: Vec::new(),
+            all_task_names: None,
         };
-        Ok((request, queue.launch))
+        let plan = super::RunPlan::parse_segments(self.store, request, continuations, reconnect)?;
+        Ok((plan, first_launch))
     }
 
     pub(super) fn check_current(&self) -> Result<(), String> {
@@ -243,12 +376,22 @@ impl<'a> Saved<'a> {
         Ok(paths)
     }
 
+    /// Immutable reconnect snapshot used by mid-queue `start_game` continuations.
+    pub(super) fn reconnect_context(&self) -> Result<ReconnectContext, String> {
+        Ok(ReconnectContext {
+            controller: self.options.controller.clone(),
+            saved_device: self.instance["savedDevice"].clone(),
+            settings: self.snapshot.value["settings"].clone(),
+            resource_paths: self.resource_paths()?,
+        })
+    }
+
     pub(super) async fn connect(
         &self,
         maa: &Arc<MaaState>,
         events: &Arc<EventBus>,
         run: &str,
-        launch: Option<u16>,
+        launch: Option<&LaunchSpec>,
     ) -> Result<(), String> {
         let id = self.id;
         let stop = maa.preparation_signal(id, run)?;
@@ -259,8 +402,8 @@ impl<'a> Saved<'a> {
             self.check_current()
         };
         check()?;
-        if let Some(seconds) = launch {
-            if launch_game(self.store, maa, id, run, seconds, self.instance).await? != 0 {
+        if let Some(spec) = launch {
+            if launch_game(self.store, maa, id, run, spec).await? != 0 {
                 return Err("游戏启动失败".into());
             }
         }
@@ -310,6 +453,108 @@ impl<'a> Saved<'a> {
     }
 }
 
+/// Immutable connection & resource metadata captured at run start for mid-queue game restarts.
+#[derive(Clone)]
+pub(super) struct ReconnectContext {
+    controller: Value,
+    saved_device: Value,
+    settings: Value,
+    resource_paths: Vec<String>,
+}
+
+impl ReconnectContext {
+    pub(super) async fn reconnect_and_load(
+        &self,
+        store: &AppConfigState,
+        maa: &Arc<MaaState>,
+        events: &Arc<EventBus>,
+        id: &str,
+        permit: &maa::Reservation,
+        spec: &LaunchSpec,
+    ) -> Result<(), String> {
+        let run = permit.id();
+        let stop = permit.signal();
+        let check = || {
+            if stop.requested() || maa.runs.is_closed() {
+                return Err("MXU_PRE_ACTION_CANCELLED".into());
+            }
+            super::device::check(&self.controller)
+        };
+        check()?;
+        if launch_game(store, maa, id, run, spec).await? != 0 {
+            return Err("游戏启动失败".into());
+        }
+        check()?;
+        let config = super::device::ready(
+            maa,
+            &self.controller,
+            &self.saved_device,
+            Some(&self.settings),
+            stop,
+        )
+        .await?;
+        check()?;
+        let bus = Arc::clone(events);
+        maa::connect_controller(
+            Arc::clone(maa),
+            id.to_owned(),
+            Some(run),
+            config,
+            Arc::new(move |message, details| maa::emit_callback_event(&bus, message, details)),
+        )
+        .await?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !maa::get_instance_state(maa, id)?.connected {
+                if stop.requested() || maa.runs.is_closed() {
+                    return Err("MXU_PRE_ACTION_CANCELLED".to_string());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| "控制器连接超时")??;
+        check()?;
+        if !maa::matches_resource(maa, id, &self.resource_paths)? {
+            maa::destroy_resource(maa, id, Some(run))?;
+            let bus = Arc::clone(events);
+            let callback = Arc::new(move |message: &str, details: &str| {
+                maa::emit_callback_event(&bus, message, details)
+            });
+            let jobs = maa::load_resource(
+                maa,
+                id,
+                &self.resource_paths,
+                Some(run),
+                callback,
+                Some(events),
+            )?;
+            if jobs.len() != self.resource_paths.len() {
+                maa::destroy_resource(maa, id, Some(run))?;
+                return Err("资源提交不完整".into());
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if stop.requested() || maa.runs.is_closed() {
+                    return Err("MXU_PRE_ACTION_CANCELLED".to_string());
+                }
+                let state = maa::get_instance_state(maa, id)?;
+                if state.connected
+                    && state.resource_loaded
+                    && maa::matches_resource(maa, id, &self.resource_paths)?
+                {
+                    return Ok::<(), String>(());
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .map_err(|_| "控制器或资源初始化超时")??;
+        check()
+    }
+}
+
 /// A browser or desktop selects tasks by ID. Paths and arguments stay on the host.
 pub async fn saved(
     store: &AppConfigState,
@@ -328,10 +573,10 @@ pub async fn saved(
     let queue = saved.queue(Some(selected))?;
     let ids: Vec<_> = selected.iter().map(|id| Some(id.as_str())).collect();
     store.check_task_secrets(id, &ids)?;
-    for task in &queue.tasks {
+    for task in queue.all_tasks() {
         super::check_entry(store, &task.entry, true)?;
     }
-    saved.connect(maa, events, run, queue.launch).await?;
+    saved.connect(maa, events, run, queue.first_launch()).await?;
     if !maa::matches_resource(maa, id, &saved.resource_paths()?)? {
         maa::destroy_resource(maa, id, Some(run))?;
     }
@@ -364,18 +609,184 @@ impl super::RunPlan {
                 .iter()
                 .map(|task| task.selected_task_id.clone().ok_or("缺少任务标识"))
                 .collect::<Result<Vec<_>, _>>()?;
-            let queue = saved.queue(Some(&ids))?;
-            for (target, mut compiled) in request.tasks.iter_mut().zip(queue.tasks) {
+            let mut queue = saved.queue(Some(&ids))?;
+            if request.tasks.len() != queue.total_tasks() {
+                return Err("所选任务顺序或入口已变化".into());
+            }
+            for (target, compiled) in request.tasks.iter_mut().zip(queue.all_tasks_mut()) {
                 if target.selected_task_id != compiled.selected_task_id
                     || target.entry != compiled.entry
                 {
                     return Err("所选任务顺序或入口已变化".into());
                 }
                 compiled.options = target.options.take();
-                *target = compiled;
             }
             saved.check_current()?;
+            let mut segments = queue.segments.into_iter();
+            let Some(first_seg) = segments.next() else {
+                return Err("实例和任务不能为空".into());
+            };
+            request.tasks = first_seg.tasks;
+            let mut continuations = Vec::new();
+            for seg in segments {
+                let launch = seg.launch.ok_or("分段缺少启动配置")?;
+                continuations.push(Continuation {
+                    launch,
+                    tasks: seg.tasks,
+                });
+            }
+            let reconnect = (!continuations.is_empty())
+                .then(|| saved.reconnect_context())
+                .transpose()?;
+            return Self::parse_segments(store, request, continuations, reconnect);
         }
-        Self::parse(store, request)
+
+        // Non-saved interactive runs (e.g. macOS or queues with MXU special tasks):
+        // split at any mid-queue `start_game` (index > 0) so the host relaunches & reconnects.
+        let has_mid_start = request
+            .tasks
+            .iter()
+            .skip(1)
+            .any(is_start_game_task_config);
+        if !has_mid_start {
+            return Self::parse_segments(store, request, Vec::new(), None);
+        }
+
+        let snapshot = store.snapshot();
+        let saved = Saved::resolve(store, &snapshot, &request.instance_id)?;
+        let reconnect = saved.reconnect_context()?;
+        let all_tasks = std::mem::take(&mut request.tasks);
+        let mut first_tasks = Vec::new();
+        let mut continuations: Vec<Continuation> = Vec::new();
+        for (idx, task) in all_tasks.into_iter().enumerate() {
+            if idx > 0 && is_start_game_task_config(&task) {
+                let launch = resolve_interactive_launch_spec(saved.instance, &task)?;
+                continuations.push(Continuation {
+                    launch,
+                    tasks: vec![task],
+                });
+            } else if let Some(current) = continuations.last_mut() {
+                current.tasks.push(task);
+            } else {
+                first_tasks.push(task);
+            }
+        }
+        request.tasks = first_tasks;
+        Self::parse_segments(store, request, continuations, Some(reconnect))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maapetit_maa::TaskConfig;
+
+    #[test]
+    fn parse_timeout_reads_object_and_array_overrides() {
+        assert_eq!(
+            parse_timeout_from_override(r#"{"MaaPetit_StartGame":{"custom_action_param":{"timeout":240}}}"#),
+            Some(240)
+        );
+        assert_eq!(
+            parse_timeout_from_override(r#"[{"Other":{}},{"MaaPetit_StartGame":{"custom_action_param":{"timeout":"180"}}}]"#),
+            Some(180)
+        );
+        assert_eq!(parse_timeout_from_override(r#"[]"#), None);
+    }
+
+    #[test]
+    fn interactive_splits_mid_queue_start_game_for_saved_and_non_saved_runs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let data = std::env::temp_dir().join(format!("maapetit-prepare-{}", uuid::Uuid::new_v4()));
+        let store = AppConfigState::open(&root, &data);
+        let saved_config = json!({
+            "version": "1.0",
+            "settings": {},
+            "instances": [{
+                "id": "inst-1",
+                "controllerName": "petit_windows",
+                "resourceName": "default",
+                "tasks": [
+                    {"id": "t1", "taskName": "close_game", "enabled": true, "optionValues": {}},
+                    {"id": "t2", "taskName": "__MXU_SLEEP__", "enabled": true, "optionValues": {}},
+                    {
+                        "id": "t3",
+                        "taskName": "start_game",
+                        "enabled": true,
+                        "optionValues": {
+                            "StartGameProgram": {"type": "input", "values": {"path": "C:/HYP/launcher.exe"}},
+                            "StartGameTimeout": {"type": "input", "values": {"seconds": "210"}}
+                        }
+                    },
+                    {"id": "t4", "taskName": "claim_mail", "enabled": true, "optionValues": {}}
+                ]
+            }]
+        });
+        store.commit(0, saved_config).unwrap();
+        let maa = MaaState::default();
+
+        // Non-saved interactive run (contains MXU_SLEEP): still splits at mid-queue start_game.
+        let plan = crate::RunPlan::interactive(
+            &maa,
+            &store,
+            maa::TaskStart {
+                instance_id: "inst-1".into(),
+                tasks: vec![
+                    TaskConfig {
+                        entry: "MaaPetit_CloseGame".into(),
+                        pipeline_override: "[]".into(),
+                        selected_task_id: Some("t1".into()),
+                        task_name: Some("close_game".into()),
+                        options: None,
+                    },
+                    TaskConfig {
+                        entry: "MXU_SLEEP".into(),
+                        pipeline_override: "{}".into(),
+                        selected_task_id: Some("t2".into()),
+                        task_name: Some("__MXU_SLEEP__".into()),
+                        options: None,
+                    },
+                    TaskConfig {
+                        entry: "MaaPetit_StartGame".into(),
+                        pipeline_override: r#"[{"MaaPetit_StartGame":{"custom_action_param":{"timeout":210}}}]"#.into(),
+                        selected_task_id: Some("t3".into()),
+                        task_name: Some("start_game".into()),
+                        options: None,
+                    },
+                    TaskConfig {
+                        entry: "MaaPetit_ClaimMail".into(),
+                        pipeline_override: "[]".into(),
+                        selected_task_id: Some("t4".into()),
+                        task_name: Some("claim_mail".into()),
+                        options: None,
+                    },
+                ],
+                agent_configs: None,
+                cwd: String::new(),
+                tcp_compat_mode: false,
+                pi_envs: None,
+                reset_state: true,
+                controller_info: None,
+                remaining_segments: 0,
+                extra_pending_selected_ids: Vec::new(),
+                all_task_names: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(plan.first.tasks.len(), 2);
+        assert_eq!(plan.first.remaining_segments, 1);
+        assert_eq!(plan.first.extra_pending_selected_ids, vec!["t3", "t4"]);
+        let cont = plan.continuation.expect("expected continuation plan");
+        assert_eq!(cont.continuations.len(), 1);
+        assert_eq!(cont.continuations[0].launch.path, "C:/HYP/launcher.exe");
+        assert_eq!(cont.continuations[0].launch.timeout, 210);
+        assert_eq!(cont.continuations[0].launch.selected_task_id.as_deref(), Some("t3"));
+        assert_eq!(cont.continuations[0].tasks.len(), 2);
+        assert!(crate::check_entry(&store, START_GAME_ENTRY, false).is_err());
+        assert!(crate::check_entry(&store, START_GAME_ENTRY, true).is_ok());
+
+        let _ = std::fs::remove_dir_all(data);
     }
 }

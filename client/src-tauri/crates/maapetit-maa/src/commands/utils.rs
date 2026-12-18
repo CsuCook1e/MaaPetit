@@ -73,6 +73,7 @@ pub fn handle_task_callback(
             Some(i) => i,
             None => return,
         };
+        let remaining_segments = instance.remaining_segments;
         let state = &mut instance.task_run_state;
 
         if !state.pending_task_ids.contains(&task_id) {
@@ -94,15 +95,16 @@ pub fn handle_task_callback(
                 state.statuses.insert(selected_id, status_str.to_string());
             }
 
-            // 检查所有已入队任务是否均已完成
-            let all_completed = state.pending_task_ids.iter().all(|id| {
-                state
-                    .mappings
-                    .get(id)
-                    .and_then(|sel_id| state.statuses.get(sel_id))
-                    .map(|s| s == "succeeded" || s == "failed")
-                    .unwrap_or(false)
-            });
+            // 检查所有已入队任务是否均已完成（存在待执行后续分段时暂不触发整轮完成）
+            let all_completed = remaining_segments == 0
+                && state.pending_task_ids.iter().all(|id| {
+                    state
+                        .mappings
+                        .get(id)
+                        .and_then(|sel_id| state.statuses.get(sel_id))
+                        .map(|s| s == "succeeded" || s == "failed")
+                        .unwrap_or(false)
+                });
 
             if all_completed {
                 let has_failed = state.statuses.values().any(|s| s == "failed");
@@ -139,4 +141,58 @@ pub fn handle_task_callback(
 /// 各客户端收到后应重新拉取配置并 `importConfig`（需配合 `consumeSelfSave` 跳过自身触发）。
 pub fn emit_config_changed(events: &EventBus, revision: u64, change: Option<String>) {
     events.emit(CoreEvent::ConfigChanged { revision, change });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intermediate_segment_completion_does_not_emit_tasks_completed() {
+        let state = Arc::new(MaaState::default());
+        let events = EventBus::new(16);
+        let mut rx = events.subscribe();
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.entry("inst".into()).or_default();
+            rt.remaining_segments = 1;
+            rt.task_run_state.register(101, Some("t1"));
+            rt.task_run_state
+                .statuses
+                .insert("t2".into(), "pending".into());
+        }
+
+        handle_task_callback(&state, &events, "inst", "Tasker.Task.Succeeded", r#"{"task_id":101}"#);
+
+        let snap = state.instances.lock().unwrap();
+        let trs = &snap.get("inst").unwrap().task_run_state;
+        assert_eq!(trs.statuses.get("t1").map(String::as_str), Some("succeeded"));
+        assert_eq!(trs.overall_status.as_deref(), Some("Running"));
+        drop(snap);
+
+        let mut emitted = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let CoreEvent::StateChanged { kind, .. } = evt {
+                emitted.push(kind);
+            }
+        }
+        assert!(emitted.contains(&"task-progress".to_string()));
+        assert!(!emitted.contains(&"tasks-completed".to_string()));
+
+        // Final segment completion emits tasks-completed.
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("inst").unwrap();
+            rt.remaining_segments = 0;
+            rt.task_run_state.register(102, Some("t2"));
+        }
+        handle_task_callback(&state, &events, "inst", "Tasker.Task.Succeeded", r#"{"task_id":102}"#);
+        let mut final_emitted = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let CoreEvent::StateChanged { kind, .. } = evt {
+                final_emitted.push(kind);
+            }
+        }
+        assert!(final_emitted.contains(&"tasks-completed".to_string()));
+    }
 }

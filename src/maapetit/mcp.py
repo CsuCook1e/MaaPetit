@@ -102,6 +102,15 @@ def visible(task):
     return not HIDDEN_GROUPS.intersection(task.get("group", []))
 
 
+LEGACY_START_GAME_NAMES = frozenset({"__MXU_PRETASK__start_game", "__MXU_PRETASK__start_game_macos"})
+
+
+def canonical_task_name(name):
+    if isinstance(name, str) and name in LEGACY_START_GAME_NAMES:
+        return "start_game"
+    return name
+
+
 def task_definitions(interface):
     definitions = {task["name"]: task for task in interface["tasks"]}
     for item in interface["pretasks"]:
@@ -239,9 +248,10 @@ def page_of(config, page):
 
 
 def task_of(page, task_name):
-    tasks = [task for task in page.get("tasks", []) if task.get("taskName") == task_name]
+    target = canonical_task_name(task_name)
+    tasks = [task for task in page.get("tasks", []) if canonical_task_name(task.get("taskName")) == target]
     if not tasks:
-        raise ToolError(f"配置页「{page.get('name')}」没有任务 {task_name}，可以用 add_task 添加。")
+        raise ToolError(f"配置页「{page.get('name')}」没有任务 {target}，可以用 add_task 添加。")
     return tasks[0]
 
 
@@ -368,9 +378,9 @@ def get_setup_status(_):
     if config:
         status["first_run_notice_confirmed"] = bool(config.get("settings", {}).get("setupVersion"))
         status["pages"] = [{"name": page.get("name"), "tasks": [
-            {"task": task.get("taskName"), "enabled": task.get("enabled", False)}
+            {"task": canonical_task_name(task.get("taskName")), "enabled": task.get("enabled", False)}
             for task in page.get("tasks", [])
-            if (defn := definitions.get(task.get("taskName"))) is None or visible(defn)
+            if (defn := definitions.get(canonical_task_name(task.get("taskName")))) is None or visible(defn)
         ]} for page in config.get("instances", [])]
     return status
 
@@ -386,7 +396,8 @@ def list_tasks(_):
 
 def get_task_options(args):
     interface = load_interface()
-    task = task_definitions(interface).get(args["task"])
+    task_name = canonical_task_name(args["task"])
+    task = task_definitions(interface).get(task_name)
     if not task or not visible(task):
         raise ToolError(f"没有任务 {args['task']}，可以先调用 list_tasks。")
     keys = []
@@ -395,7 +406,7 @@ def get_task_options(args):
     result = {"options": [describe_option(key, interface["options"][key]) for key in keys]}
     page = args.get("page")
     if page:
-        saved = task_of(page_of(load_config(), page), args["task"]).get("optionValues", {})
+        saved = task_of(page_of(load_config(), page), task_name).get("optionValues", {})
         result["current"] = {key: saved[key] for key in keys if key in saved}
     return result
 
@@ -612,43 +623,46 @@ def set_task_enabled(args):
     config = writable_config()
     page = page_of(config, args["page"])
     interface = load_interface()
-    definition = task_definitions(interface).get(args["task"])
+    task_name = canonical_task_name(args["task"])
+    definition = task_definitions(interface).get(task_name)
     if not definition or not visible(definition):
         raise ToolError(f"没有任务 {args['task']}，可以先调用 list_tasks。")
-    task = task_of(page, args["task"])
+    task = task_of(page, task_name)
     if not isinstance(args["enabled"], bool):
         raise ToolError("enabled 需要 true 或 false。")
     task["enabled"] = args["enabled"]
-    return {"task": args["task"], "enabled": args["enabled"], "backup": save_config(config)}
+    return {"task": task_name, "enabled": args["enabled"], "backup": save_config(config)}
 
 
 def add_task(args):
     config = writable_config()
     page = page_of(config, args["page"])
     interface = load_interface()
-    definition = task_definitions(interface).get(args["task"])
+    task_name = canonical_task_name(args["task"])
+    definition = task_definitions(interface).get(task_name)
     if not definition or not visible(definition):
         raise ToolError(f"没有任务 {args['task']}，可以先调用 list_tasks。")
-    if any(task.get("taskName") == args["task"] for task in page.get("tasks", [])):
-        raise ToolError(f"配置页已经有任务 {args['task']}。")
-    page.setdefault("tasks", []).append({"id": uuid4().hex[:7], "taskName": args["task"], "enabled": True,
+    if any(canonical_task_name(task.get("taskName")) == task_name for task in page.get("tasks", [])):
+        raise ToolError(f"配置页已经有任务 {task_name}。")
+    page.setdefault("tasks", []).append({"id": uuid4().hex[:7], "taskName": task_name, "enabled": True,
                                          "optionValues": {}, "expanded": False})
-    return {"task": args["task"], "backup": save_config(config)}
+    return {"task": task_name, "backup": save_config(config)}
 
 
 def set_task_option(args):
     config = writable_config()
     page = page_of(config, args["page"])
     interface = load_interface()
-    definition = task_definitions(interface).get(args["task"])
+    task_name = canonical_task_name(args["task"])
+    definition = task_definitions(interface).get(task_name)
     if not definition or not visible(definition):
         raise ToolError(f"没有任务 {args['task']}，可以先调用 list_tasks。")
     allowed = []
     for key in definition.get("option", []):
         option_keys(key, interface["options"], allowed)
     if args["option"] not in allowed:
-        raise ToolError(f"任务 {args['task']} 没有选项 {args['option']}。可用选项：{allowed}")
-    task = task_of(page, args["task"])
+        raise ToolError(f"任务 {task_name} 没有选项 {args['option']}。可用选项：{allowed}")
+    task = task_of(page, task_name)
     value = checked_value(args["option"], interface["options"][args["option"]], args["value"])
     task.setdefault("optionValues", {})[args["option"]] = value
     return {"option": args["option"], "stored": value, "backup": save_config(config)}

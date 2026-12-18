@@ -306,6 +306,15 @@ const DELIVERY: &[&str] = &[
     "includeFishingStats",
 ];
 
+fn canonical_task_name(v: &Value) -> Option<&str> {
+    match v.as_str() {
+        Some("__MXU_PRETASK__start_game" | "__MXU_PRETASK__start_game_macos") => {
+            Some("start_game")
+        }
+        other => other,
+    }
+}
+
 impl AppConfigState {
     /// Project a versioned browser view, excluding credentials even after failed migration.
     pub fn web_config(&self) -> Value {
@@ -513,11 +522,19 @@ impl AppConfigState {
                 if !task["enabled"].is_boolean() {
                     return Err(Invalid("任务启用状态无效"));
                 }
-                if saved["id"].is_null() || saved["taskName"] != task["taskName"] {
+                if saved["id"].is_null()
+                    || canonical_task_name(&saved["taskName"])
+                        != canonical_task_name(&task["taskName"])
+                {
                     let name = task["taskName"].as_str().ok_or(Invalid("缺少任务名称"))?;
-                    let (scope, entry) = name
-                        .strip_prefix("__MXU_PRETASK__")
-                        .map_or(("task", name), |n| ("pretask", n));
+                    let (scope, entry) = match name {
+                        "__MXU_PRETASK__start_game" | "__MXU_PRETASK__start_game_macos" => {
+                            ("task", "start_game")
+                        }
+                        _ => name
+                            .strip_prefix("__MXU_PRETASK__")
+                            .map_or(("task", name), |n| ("pretask", n)),
+                    };
                     let declared = self
                         .interface()
                         .and_then(|p| p[scope].as_array())
@@ -737,5 +754,72 @@ mod tests {
             .contains("private"));
         assert!(store.export_config(Some("../config/mxu.json")).is_err());
         remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn web_save_preserves_local_start_game_path_when_migrating_legacy_pretask_name() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let data = temp_dir().join(format!(
+            "maapetit-start-game-web-{}-{}",
+            process_id(),
+            Local::now().timestamp_micros()
+        ));
+        let store = AppConfigState::open(&root, &data);
+        store
+            .save_config(
+                0,
+                json!({
+                    "version": "1.0",
+                    "settings": {},
+                    "instances": [{
+                        "id": "a",
+                        "tasks": [{
+                            "id": "sg1",
+                            "taskName": "__MXU_PRETASK__start_game",
+                            "enabled": true,
+                            "optionValues": {
+                                "StartGameProgram": {"type": "input", "values": {"path": "D:/HYP/launcher.exe"}},
+                                "StartGameTimeout": {"type": "input", "values": {"seconds": "900"}}
+                            }
+                        }]
+                    }]
+                }),
+            )
+            .unwrap();
+        store
+            .apply_web(
+                from_value(json!({
+                    "revision": 1,
+                    "config": {
+                        "settings": {},
+                        "instances": [{
+                            "id": "a",
+                            "tasks": [{
+                                "id": "sg1",
+                                "taskName": "start_game",
+                                "enabled": true,
+                                "optionValues": {
+                                    "StartGameProgram": {"type": "input", "values": {}},
+                                    "StartGameTimeout": {"type": "input", "values": {"seconds": "300"}}
+                                }
+                            }]
+                        }]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let saved = store.snapshot();
+        let task = &saved.value["instances"][0]["tasks"][0];
+        assert_eq!(task["taskName"], "start_game");
+        assert_eq!(
+            task["optionValues"]["StartGameProgram"]["values"]["path"],
+            "D:/HYP/launcher.exe"
+        );
+        assert_eq!(
+            task["optionValues"]["StartGameTimeout"]["values"]["seconds"],
+            "300"
+        );
+        remove_dir_all(data).unwrap();
     }
 }

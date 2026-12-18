@@ -380,6 +380,7 @@ export const isTaskCompatible = (
 
 /** 支持「后台运行」模式的纯界面领奖 / 进程控制任务 */
 const BACKGROUND_SUPPORTED_TASKS = new Set<string>([
+  'start_game',
   'claim_mail',
   'claim_events',
   'claim_footprints',

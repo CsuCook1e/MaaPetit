@@ -69,10 +69,66 @@ fn substitute(value: &mut Value, inputs: &HashMap<String, Value>) {
     }
 }
 
-/// Preparation and native submission use the same resolved options.
-pub(super) struct Queue {
+/// Canonical task name and entry point for launching/re-entering the game.
+pub(crate) const START_GAME_TASK_NAME: &str = "start_game";
+pub(crate) const START_GAME_ENTRY: &str = "MaaPetit_StartGame";
+
+pub(crate) fn canonical_task_name(name: &str) -> &str {
+    match name {
+        "__MXU_PRETASK__start_game" | "__MXU_PRETASK__start_game_macos" => START_GAME_TASK_NAME,
+        other => other,
+    }
+}
+
+pub(crate) fn is_start_game_task_name(name: &str) -> bool {
+    canonical_task_name(name) == START_GAME_TASK_NAME
+}
+
+pub(crate) fn is_start_game_task_config(task: &TaskConfig) -> bool {
+    task.entry == START_GAME_ENTRY
+        || task
+            .task_name
+            .as_deref()
+            .is_some_and(is_start_game_task_name)
+}
+
+/// Launch parameters resolved from a single `start_game` queue entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchSpec {
+    pub path: String,
+    pub timeout: u16,
+    pub selected_task_id: Option<String>,
+}
+
+/// One contiguous pipeline execution segment sharing a single connected controller.
+pub(super) struct Segment {
+    pub launch: Option<LaunchSpec>,
     pub tasks: Vec<TaskConfig>,
-    pub launch: Option<u16>,
+}
+
+/// Preparation and native submission use the same resolved, segmented queue.
+pub(super) struct Queue {
+    pub segments: Vec<Segment>,
+}
+
+impl Queue {
+    pub(super) fn first_launch(&self) -> Option<&LaunchSpec> {
+        self.segments.first().and_then(|segment| segment.launch.as_ref())
+    }
+
+    pub(super) fn total_tasks(&self) -> usize {
+        self.segments.iter().map(|segment| segment.tasks.len()).sum()
+    }
+
+    pub(super) fn all_tasks(&self) -> impl Iterator<Item = &TaskConfig> {
+        self.segments.iter().flat_map(|segment| segment.tasks.iter())
+    }
+
+    pub(super) fn all_tasks_mut(&mut self) -> impl Iterator<Item = &mut TaskConfig> {
+        self.segments
+            .iter_mut()
+            .flat_map(|segment| segment.tasks.iter_mut())
+    }
 }
 
 /// Borrow immutable declarations while compiling a single instance.
@@ -187,8 +243,8 @@ impl Options<'_> {
 
     /// Resolve only project-declared tasks. Unknown actions require local attention.
     pub fn compile(&self, instance: &Value, selected: Option<&[String]>) -> Result<Queue, String> {
-        let mut launch = None;
-        let mut tasks = Vec::new();
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut total = 0usize;
         let background = self.global["FocusLostBehavior"]["caseName"]
             .as_str()
             .or_else(|| self.project.options["FocusLostBehavior"]["default_case"].as_str())
@@ -202,7 +258,8 @@ impl Options<'_> {
             return Err("重复选择任务".into());
         }
         for saved in items(&instance["tasks"]) {
-            let name = saved["taskName"].as_str().ok_or("缺少任务名")?;
+            let raw_name = saved["taskName"].as_str().ok_or("缺少任务名")?;
+            let canonical = canonical_task_name(raw_name);
             let enabled = self.controller["name"]
                 .as_str()
                 .and_then(|key| saved["enabledByController"][key].as_bool())
@@ -216,10 +273,11 @@ impl Options<'_> {
                 continue;
             }
             if background
-                && !name.starts_with("__MXU_")
+                && !raw_name.starts_with("__MXU_")
                 && !matches!(
-                    name,
-                    "claim_mail"
+                    canonical,
+                    "start_game"
+                        | "claim_mail"
                         | "claim_events"
                         | "claim_footprints"
                         | "claim_encyclopedia"
@@ -229,8 +287,13 @@ impl Options<'_> {
             {
                 continue;
             }
-            let pre_task = name.strip_prefix("__MXU_PRETASK__");
-            let entry = pre_task.unwrap_or(name);
+            let is_start_game = canonical == START_GAME_TASK_NAME;
+            let pre_task = if is_start_game {
+                None
+            } else {
+                raw_name.strip_prefix("__MXU_PRETASK__")
+            };
+            let lookup_name = pre_task.unwrap_or(canonical);
             let definitions = if pre_task.is_some() {
                 self.project.pre_tasks
             } else {
@@ -238,10 +301,15 @@ impl Options<'_> {
             };
             let def = definitions
                 .iter()
-                .find(|v| v["name"] == entry)
-                .ok_or_else(|| format!("需要桌面端处理的任务 {name}"))?;
-            if pre_task.is_some() && entry != "start_game" {
-                return Err(format!("未知预任务 {name}"));
+                .find(|v| v["name"] == lookup_name)
+                .or_else(|| {
+                    is_start_game
+                        .then(|| self.project.pre_tasks.iter().find(|v| v["name"] == lookup_name))
+                        .flatten()
+                })
+                .ok_or_else(|| format!("需要桌面端处理的任务 {raw_name}"))?;
+            if pre_task.is_some() {
+                return Err(format!("未知预任务 {raw_name}"));
             }
             if !compatible(def, self.controller, self.resource) {
                 continue;
@@ -264,36 +332,52 @@ impl Options<'_> {
                 }
             }
             let entry = def["entry"].as_str().ok_or("缺少入口")?;
-            if pre_task.is_some() && launch.is_none() {
+            let selected_task_id = saved["id"].as_str().map(str::to_owned);
+            let config = TaskConfig {
+                entry: entry.to_owned(),
+                task_name: Some(canonical.to_owned()),
+                selected_task_id: selected_task_id.clone(),
+                pipeline_override: serde_json::to_string(&overrides).map_err(|e| e.to_string())?,
+                options: None,
+            };
+            if is_start_game {
                 let seconds = parameters
                     .get(entry)
                     .and_then(|params| params.get("timeout"));
-                launch = Some(match seconds {
+                let timeout = match seconds {
                     None => 900,
                     Some(value) => value
                         .as_u64()
                         .and_then(|n| u16::try_from(n).ok())
+                        .filter(|t| (30..=900).contains(t))
                         .ok_or("无效启动等待时间")?,
+                };
+                let path = saved["optionValues"]["StartGameProgram"]["values"]["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                segments.push(Segment {
+                    launch: Some(LaunchSpec {
+                        path,
+                        timeout,
+                        selected_task_id,
+                    }),
+                    tasks: vec![config],
+                });
+            } else if let Some(last) = segments.last_mut() {
+                last.tasks.push(config);
+            } else {
+                segments.push(Segment {
+                    launch: None,
+                    tasks: vec![config],
                 });
             }
-            tasks.push(TaskConfig {
-                entry: entry.to_owned(),
-                task_name: Some(name.to_owned()),
-                selected_task_id: saved["id"].as_str().map(str::to_owned),
-                pipeline_override: serde_json::to_string(&overrides).map_err(|e| e.to_string())?,
-                options: None,
-            });
+            total += 1;
         }
-        if selected.is_some_and(|ids| ids.len() != tasks.len()) {
+        if selected.is_some_and(|ids| ids.len() != total) {
             return Err("所选任务已变化或不兼容".into());
         }
-        // Launch entries must precede ordinary pipeline tasks, regardless of list order.
-        tasks.sort_by_key(|t| {
-            !t.task_name
-                .as_deref()
-                .is_some_and(|name| name.starts_with("__MXU_PRETASK__"))
-        });
-        Ok(Queue { tasks, launch })
+        Ok(Queue { segments })
     }
 }
 
@@ -360,39 +444,79 @@ mod tests {
         let manual = options
             .compile(&instance, Some(&["manual".into()]))
             .unwrap();
-        assert_eq!(manual.launch, None);
-        assert_eq!(manual.tasks.len(), 1);
+        assert_eq!(manual.first_launch(), None);
+        assert_eq!(manual.total_tasks(), 1);
         assert!(options.compile(&instance, Some(&["gone".into()])).is_err());
         assert!(options
             .compile(&instance, Some(&["manual".into(), "manual".into()]))
             .is_err());
-        assert_eq!(options.compile(&instance, None).unwrap().tasks.len(), 1);
+        assert_eq!(options.compile(&instance, None).unwrap().total_tasks(), 1);
         let tasks = pi
             .tasks
             .iter()
             .map(|def| json!({"taskName":def["name"],"enabled":true}))
             .collect::<Vec<_>>();
-        let pretask = options
+        let legacy_pretask = options
             .compile(
-                &json!({"tasks":[{"taskName":"__MXU_PRETASK__start_game","enabled":true,
+                &json!({"tasks":[{"id":"sg0","taskName":"__MXU_PRETASK__start_game","enabled":true,
                 "optionValues":{"StartGameTimeout":{"values":{"seconds":""}}}}]}),
                 None,
             )
             .unwrap();
-        assert_eq!(pretask.tasks[0].entry, "MaaPetit_StartGame");
-        assert_eq!(pretask.launch, Some(900));
+        assert_eq!(legacy_pretask.segments.len(), 1);
+        assert_eq!(legacy_pretask.segments[0].tasks[0].entry, "MaaPetit_StartGame");
+        assert_eq!(legacy_pretask.segments[0].tasks[0].task_name.as_deref(), Some("start_game"));
+        assert_eq!(legacy_pretask.first_launch().map(|l| l.timeout), Some(900));
         let custom = options
             .compile(
-                &json!({"tasks":[{"taskName":"__MXU_PRETASK__start_game",
+                &json!({"tasks":[{"id":"sg1","taskName":"start_game",
             "enabled":true,"optionValues":{"StartGameTimeout":{"values":{"seconds":"120"}}}}]}),
                 None,
             )
             .unwrap();
-        assert_eq!(custom.launch, Some(120));
+        assert_eq!(custom.first_launch().map(|l| l.timeout), Some(120));
+        let restart_flow = options
+            .compile(
+                &json!({"tasks":[
+                    {"id":"t1","taskName":"claim_mail","enabled":true},
+                    {"id":"t2","taskName":"close_game","enabled":true},
+                    {"id":"t3","taskName":"start_game","enabled":true,
+                     "optionValues":{"StartGameProgram":{"values":{"path":"C:/Launcher/launcher.exe"}},
+                                     "StartGameTimeout":{"values":{"seconds":"180"}}}},
+                    {"id":"t4","taskName":"fishing_coastal","enabled":true}
+                ]}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(restart_flow.segments.len(), 2);
+        assert_eq!(restart_flow.first_launch(), None);
+        assert_eq!(
+            restart_flow.segments[0]
+                .tasks
+                .iter()
+                .map(|t| t.task_name.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["claim_mail", "close_game"]
+        );
+        assert_eq!(
+            restart_flow.segments[1].launch,
+            Some(LaunchSpec {
+                path: "C:/Launcher/launcher.exe".into(),
+                timeout: 180,
+                selected_task_id: Some("t3".into()),
+            })
+        );
+        assert_eq!(
+            restart_flow.segments[1]
+                .tasks
+                .iter()
+                .map(|t| t.task_name.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["start_game", "fishing_coastal"]
+        );
         let planned = options.compile(&json!({"tasks":tasks}), None).unwrap();
         assert!(planned
-            .tasks
-            .iter()
+            .all_tasks()
             .any(|t| t.pipeline_override.contains("max_quality")));
     }
 }

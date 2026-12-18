@@ -53,7 +53,7 @@ Lists all user-visible tasks and pretasks after filtering out `HIDDEN_GROUPS` (`
 
 - **Arguments**: `{}`
 - **Returns**: array of task descriptors:
-  - `name` (`string`): task key (for example `"claim_mail"`, `"fishing_coastal"`, or `"__MXU_PRETASK__start_game"`).
+  - `name` (`string`): task key (for example `"start_game"`, `"claim_mail"`, or `"fishing_coastal"`; legacy alias `"__MXU_PRETASK__start_game"` is still accepted).
   - `label` (`string`): localized task title (`zh_cn` preferred, `en_us` fallback).
   - `description` (`string | null`): localized task summary.
   - `group` (`string[]`): group identifiers.

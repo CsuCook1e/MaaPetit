@@ -49,7 +49,11 @@ pub fn reminders(options: &Value, movement: &Value, tasks: &[Value]) -> Vec<Remi
         }
     }
     for task in tasks {
-        if task["enabled"] != true || task["taskName"] != "__MXU_PRETASK__start_game" {
+        if task["enabled"] != true
+            || !task["taskName"]
+                .as_str()
+                .is_some_and(crate::options::is_start_game_task_name)
+        {
             continue;
         }
         let option = &task["optionValues"]["StartGameProgram"];
@@ -97,9 +101,9 @@ mod tests {
         );
     }
 
-    fn launcher_reminders(path: &str) -> Vec<Reminder> {
+    fn launcher_reminders(task_name: &str, path: &str) -> Vec<Reminder> {
         let task = json!({
-            "taskName": "__MXU_PRETASK__start_game",
+            "taskName": task_name,
             "enabled": true,
             "optionValues": {"StartGameProgram": {"type": "input", "values": {"path": path}}}
         });
@@ -113,32 +117,39 @@ mod tests {
         let launcher = dir.join("launcher.exe");
         std::fs::write(&launcher, b"").unwrap();
         let path = launcher.to_str().unwrap();
-        let plain = launcher_reminders(path);
-        let quoted = launcher_reminders(&format!("  \"{path}\"  "));
+        for task_name in ["start_game", "__MXU_PRETASK__start_game"] {
+            let plain = launcher_reminders(task_name, path);
+            let quoted = launcher_reminders(task_name, &format!("  \"{path}\"  "));
+            assert!(plain.is_empty(), "{task_name}: {plain:?}");
+            assert!(quoted.is_empty(), "{task_name}: {quoted:?}");
+        }
         std::fs::remove_file(&launcher).unwrap();
-        let missing = launcher_reminders(path);
-        let directory = launcher_reminders(dir.to_str().unwrap());
+        for task_name in ["start_game", "__MXU_PRETASK__start_game"] {
+            let missing = launcher_reminders(task_name, path);
+            let directory = launcher_reminders(task_name, dir.to_str().unwrap());
+            assert_eq!(missing, [Reminder::LauncherMissing { path: path.into() }]);
+            assert!(matches!(
+                directory.as_slice(),
+                [Reminder::LauncherMissing { .. }]
+            ));
+        }
         std::fs::remove_dir(&dir).unwrap();
-
-        assert!(plain.is_empty(), "{plain:?}");
-        assert!(quoted.is_empty(), "{quoted:?}");
-        assert_eq!(missing, [Reminder::LauncherMissing { path: path.into() }]);
-        assert!(matches!(
-            directory.as_slice(),
-            [Reminder::LauncherMissing { .. }]
-        ));
     }
 
     #[test]
     fn missing_relative_launcher_still_warns() {
-        assert!(matches!(
-            launcher_reminders("missing-preflight-launcher.exe").as_slice(),
-            [Reminder::LauncherMissing { .. }]
-        ));
+        for task_name in ["start_game", "__MXU_PRETASK__start_game"] {
+            assert!(matches!(
+                launcher_reminders(task_name, "missing-preflight-launcher.exe").as_slice(),
+                [Reminder::LauncherMissing { .. }]
+            ));
+        }
     }
 
     #[test]
     fn blank_launcher_uses_auto_detection() {
-        assert!(launcher_reminders("  ").is_empty());
+        for task_name in ["start_game", "__MXU_PRETASK__start_game"] {
+            assert!(launcher_reminders(task_name, "  ").is_empty());
+        }
     }
 }

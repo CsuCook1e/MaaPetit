@@ -1047,6 +1047,9 @@ pub(super) async fn start_tasks(
         pi_envs,
         reset_state,
         controller_info,
+        remaining_segments,
+        extra_pending_selected_ids,
+        all_task_names,
     } = start;
     info!("start_tasks called");
 
@@ -1191,9 +1194,14 @@ pub(super) async fn start_tasks(
         agents.push(started);
     }
 
-    let names = reset_state.then(|| tasks.iter()
-        .map(|task| task.task_name.clone().unwrap_or_else(|| task.entry.clone()))
-        .collect::<Vec<_>>());
+    let names = reset_state.then(|| {
+        all_task_names.unwrap_or_else(|| {
+            tasks
+                .iter()
+                .map(|task| task.task_name.clone().unwrap_or_else(|| task.entry.clone()))
+                .collect::<Vec<_>>()
+        })
+    });
     debug!("[start_tasks] Submitting {} tasks...", tasks.len());
     let task_ids_ret;
     {
@@ -1210,6 +1218,8 @@ pub(super) async fn start_tasks(
             return Err("MXU_PRE_ACTION_CANCELLED".into());
         }
         instance.agents.append(&mut agents);
+        instance.remaining_segments = remaining_segments;
+        instance.segment_task_ids.clear();
         // A stop cannot slip between validating the generation and starting telemetry.
         if let Some(names) = names {
             maapetit_telemetry::on_run_start(&instance_id, &names, controller_info.as_ref());
@@ -1223,6 +1233,9 @@ pub(super) async fn start_tasks(
             state.mappings.clear();
             state.pending_task_ids.clear();
             state.current_task_index = 0;
+            for key in &extra_pending_selected_ids {
+                state.statuses.insert(key.clone(), "pending".into());
+            }
         }
         for (idx, task) in tasks.iter().enumerate() {
             debug!("[start_tasks] Preparing task {}: entry={}", idx, task.entry);
@@ -1240,6 +1253,7 @@ pub(super) async fn start_tasks(
                     {
                         regular |= task.entry != "MaaPetit_Exploration";
                     }
+                    instance.segment_task_ids.push(job.id);
                     instance
                         .task_run_state
                         .register(job.id, task.selected_task_id.as_deref());
@@ -1263,19 +1277,19 @@ pub(super) async fn start_tasks(
                 }
             }
         }
-        let task_ids = &instance.task_run_state.pending_task_ids;
-        if task_ids.is_empty() {
+        if instance.segment_task_ids.is_empty() {
             drop(telemetry_posting);
+            instance.remaining_segments = 0;
             if reset_state {
                 instance.task_run_state.overall_status = Some("Failed".into());
                 maapetit_telemetry::on_run_start_failed(&instance_id);
             }
             return Err("没有任务成功提交".into());
         }
-        task_ids_ret = task_ids.clone();
+        task_ids_ret = instance.segment_task_ids.clone();
         debug!(
             "[start_tasks] All tasks submitted, total: {} task_ids",
-            task_ids.len()
+            task_ids_ret.len()
         );
         drop(telemetry_posting);
     }

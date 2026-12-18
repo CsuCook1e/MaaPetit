@@ -146,7 +146,12 @@ export function TaskMedallion({
     );
   }
 
-  if (lower.includes('__pre_action__') || lower.includes('launch') || lower.includes('__mxu_')) {
+  if (
+    lower.includes('__pre_action__') ||
+    lower.includes('launch') ||
+    lower.includes('start_game') ||
+    lower.includes('__mxu_')
+  ) {
     return (
       <span className={clsx('mp-sys-badge', isLg && 'mp-medallion-lg', dimmed && 'opacity-55')}>
         <Play className={lucideCls} />

@@ -1,14 +1,14 @@
 //! Headless execution of saved instances without a browser or a WebView.
 use super::{
     delivery::{FishingMode, Summary},
-    history::{Outcome, Run, Trigger},
+    history::{Outcome, Run, RunEvidence, Trigger},
     options::items,
     prepare::Saved,
-    schedule, RunPlan,
+    schedule, ContinuationPlan, RunPlan,
 };
 use maapetit_config::AppConfigState;
 use maapetit_maa::{self as maa, EventBus, MaaState};
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 /// Borrow host-owned services for the lifetime of a scheduled run.
 struct Runner {
@@ -101,15 +101,18 @@ impl Runner {
             .map(|(mode, start)| (mode, start, native_id))
     }
 
-    async fn launch(&self, id: &str, permit: maa::Reservation) -> Result<maa::TaskGroup, String> {
+    async fn launch(
+        &self,
+        id: &str,
+        permit: maa::Reservation,
+    ) -> Result<(maa::TaskGroup, Option<ContinuationPlan>), String> {
         let snapshot = self.config.snapshot();
         let saved = Saved::resolve(&self.config, &snapshot, id)?;
-        let (request, launch) = saved.scheduled_start(&self.maa)?;
-        let plan = RunPlan::parse(&self.config, request)?;
+        let (plan, first_launch) = saved.scheduled_start(&self.maa)?;
         let run_id = permit.id();
         permit.check()?;
         saved
-            .connect(&self.maa, &self.events, run_id, launch)
+            .connect(&self.maa, &self.events, run_id, first_launch.as_ref())
             .await?;
         permit.check()?;
         let paths = saved.resource_paths()?;
@@ -155,7 +158,8 @@ impl Runner {
             self.events.clone(),
             maa::is_update_installing(&self.maa),
         );
-        maa::TaskGroup::submit(permit, self.events.clone(), plan.0).await
+        let group = maa::TaskGroup::submit(permit, self.events.clone(), plan.first).await?;
+        Ok((group, plan.continuation))
     }
 
     /// Admit triggers in clock order, before spawning work that may run out of order.
@@ -199,79 +203,241 @@ impl Runner {
         })
     }
 
-    /// Observe a group independently of the HTTP connection that submitted it.
+    /// Observe one or more connected segments independently of the HTTP connection that submitted them.
     async fn report(
         &self,
         id: &str,
         run: Run,
-        mut result: Result<maa::TaskGroup, Outcome>,
+        result: Result<(maa::TaskGroup, Option<ContinuationPlan>), Outcome>,
         fishing: maapetit_account::FishingRun,
     ) {
-        if let Ok(group) = &mut result {
-            #[cfg(windows)]
-            group.hold_power(
-                self.config.snapshot().value["globalOptionValues"]["TaskKeepAwake"]["caseName"]
-                    .as_str(),
-            );
-            log::info!("Started {id} with {} tasks", group.ids().len());
-            let mut timer = None;
-            let mut sending = tokio::task::JoinSet::new();
-            let mut stopping = None;
-            let mut retry = tokio::time::Instant::now();
-            let mut detached = false;
-            while group.running() {
-                if group.stopped() {
+        let mut active_reservation: Option<maa::Reservation> = None;
+        let evidence_result: Result<RunEvidence, Outcome> = match result {
+            Err(outcome) => Err(outcome),
+            Ok((mut group, continuation_plan)) => {
+                let mut evidence = RunEvidence {
+                    fishing_complete: true,
+                    ..Default::default()
+                };
+                let (mut continuations, reconnect_and_template) = match continuation_plan {
+                    Some(plan) => (
+                        VecDeque::from(plan.continuations),
+                        Some((plan.reconnect, plan.template)),
+                    ),
+                    None => (VecDeque::new(), None),
+                };
+                let mut timer = None;
+                let mut sending = tokio::task::JoinSet::new();
+
+                loop {
                     #[cfg(windows)]
-                    group.release_power();
-                    let now = tokio::time::Instant::now();
-                    let since = *stopping.get_or_insert(now);
-                    if !detached && now.duration_since(since) >= Duration::from_secs(5) {
-                        detached = true;
+                    group.hold_power(
+                        self.config.snapshot().value["globalOptionValues"]["TaskKeepAwake"]
+                            ["caseName"]
+                            .as_str(),
+                    );
+                    log::info!("Started {id} segment with {} tasks", group.ids().len());
+                    let mut stopping = None;
+                    let mut retry = tokio::time::Instant::now();
+                    let mut detached = false;
+                    while group.running() {
+                        if group.stopped() {
+                            #[cfg(windows)]
+                            group.release_power();
+                            let now = tokio::time::Instant::now();
+                            let since = *stopping.get_or_insert(now);
+                            if !detached && now.duration_since(since) >= Duration::from_secs(5) {
+                                detached = true;
+                                if let Err(error) = maa::stop_agent(&self.maa, id) {
+                                    log::warn!("Agent cleanup for {id}: {error}");
+                                }
+                            }
+                            if now >= retry {
+                                if let Err(error) = group.request_stop() {
+                                    log::warn!("Stopping {id}: {error}");
+                                }
+                                retry = now + Duration::from_millis(800);
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                        if let Some((mode, start, task)) =
+                            self.fishing_interval(id, &mut timer, &group)
+                        {
+                            while sending.try_join_next().is_some() {}
+                            if sending.is_empty() {
+                                let summary = Summary::progress(mode, start, &run, task);
+                                if let Some(plan) = summary.plan(&self.config) {
+                                    let config = Arc::clone(&self.config);
+                                    sending.spawn(async move { summary.send(&config, plan).await });
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    // The group still owns the activity guard, so a successor cannot lose its agents.
+                    if !detached {
                         if let Err(error) = maa::stop_agent(&self.maa, id) {
                             log::warn!("Agent cleanup for {id}: {error}");
                         }
                     }
-                    if now >= retry {
-                        if let Err(error) = group.request_stop() {
-                            log::warn!("Stopping {id}: {error}");
+
+                    let statuses = group.statuses();
+                    let ids = group.ids().to_vec();
+                    evidence.expected += group.expected();
+                    evidence.stopped |= group.stopped();
+                    evidence.exit_requested |= group.exit_requested();
+                    if group.expected() == ids.len() {
+                        match group.ids_for_entries(&[
+                            "MaaPetit_CoastalFishing",
+                            "MaaPetit_InlandLakeFishing",
+                            "MaaPetit_BazaarBridgeFishing",
+                        ]) {
+                            Some(found) => evidence.fishing_tasks.extend(found),
+                            None => evidence.fishing_complete = false,
                         }
-                        retry = now + Duration::from_millis(800);
+                    } else {
+                        evidence.fishing_complete = false;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-                if let Some((mode, start, task)) = self.fishing_interval(id, &mut timer, group) {
-                    while sending.try_join_next().is_some() {}
-                    if sending.is_empty() {
-                        let summary = Summary::progress(mode, start, &run, task);
-                        if let Some(plan) = summary.plan(&self.config) {
-                            let config = Arc::clone(&self.config);
-                            sending.spawn(async move { summary.send(&config, plan).await });
+                    let start_game_ids = group
+                        .ids_for_entries(&[super::options::START_GAME_ENTRY])
+                        .unwrap_or_default();
+                    let start_game_failed = ids.iter().zip(statuses.iter()).any(|(tid, status)| {
+                        start_game_ids.contains(tid)
+                            && !matches!(status, maa::TaskStatus::Succeeded)
+                    });
+                    let aborted_early = statuses
+                        .iter()
+                        .any(|status| matches!(status, maa::TaskStatus::Pending));
+                    evidence.tasks.extend(ids.into_iter().zip(statuses));
+
+                    let permit = group.into_reservation();
+                    let Some(next_seg) = continuations.pop_front() else {
+                        active_reservation = Some(permit);
+                        break;
+                    };
+                    let remaining_tasks = next_seg.tasks.len()
+                        + continuations.iter().map(|c| c.tasks.len()).sum::<usize>();
+                    if evidence.stopped
+                        || evidence.exit_requested
+                        || start_game_failed
+                        || aborted_early
+                    {
+                        evidence.expected += remaining_tasks;
+                        if !evidence.stopped {
+                            evidence.failed = true;
+                        }
+                        permit.finalize_incomplete(None, evidence.stopped, &self.events);
+                        active_reservation = Some(permit);
+                        break;
+                    }
+
+                    let Some((reconnect, template)) = reconnect_and_template.as_ref() else {
+                        evidence.expected += remaining_tasks;
+                        evidence.failed = true;
+                        permit.finalize_incomplete(
+                            next_seg.launch.selected_task_id.as_deref(),
+                            false,
+                            &self.events,
+                        );
+                        active_reservation = Some(permit);
+                        break;
+                    };
+
+                    if let Err(err) = permit.begin_next_segment() {
+                        let stopped = permit.signal().requested()
+                            || self.maa.runs.is_closed()
+                            || err == "MXU_PRE_ACTION_CANCELLED";
+                        if stopped {
+                            evidence.stopped = true;
+                        } else {
+                            log::error!("Mid-run segment reset failed for {id}: {err}");
+                            evidence.failed = true;
+                        }
+                        evidence.expected += remaining_tasks;
+                        permit.finalize_incomplete(
+                            next_seg.launch.selected_task_id.as_deref().filter(|_| !stopped),
+                            stopped,
+                            &self.events,
+                        );
+                        active_reservation = Some(permit);
+                        break;
+                    }
+
+                    if let Some(sel_id) = next_seg.launch.selected_task_id.as_deref() {
+                        permit.set_task_status(sel_id, "running", &self.events);
+                    }
+                    maa::emit_state_changed(&self.events, id, "preparing");
+
+                    if let Err(err) = reconnect
+                        .reconnect_and_load(
+                            &self.config,
+                            &self.maa,
+                            &self.events,
+                            id,
+                            &permit,
+                            &next_seg.launch,
+                        )
+                        .await
+                    {
+                        let stopped = permit.signal().requested()
+                            || self.maa.runs.is_closed()
+                            || err == "MXU_PRE_ACTION_CANCELLED";
+                        if stopped {
+                            evidence.stopped = true;
+                        } else {
+                            log::error!("Mid-run start_game launch/reconnect failed for {id}: {err}");
+                            evidence.failed = true;
+                        }
+                        evidence.expected += remaining_tasks;
+                        permit.finalize_incomplete(
+                            next_seg.launch.selected_task_id.as_deref().filter(|_| !stopped),
+                            stopped,
+                            &self.events,
+                        );
+                        active_reservation = Some(permit);
+                        break;
+                    }
+
+                    let next_request = template.next_start(next_seg.tasks, continuations.len());
+                    let stop = permit.signal().clone();
+                    match maa::TaskGroup::submit(permit, self.events.clone(), next_request).await {
+                        Ok(next_group) => {
+                            group = next_group;
+                        }
+                        Err(err) => {
+                            let stopped = stop.requested()
+                                || self.maa.runs.is_closed()
+                                || err == "MXU_PRE_ACTION_CANCELLED";
+                            if stopped {
+                                evidence.stopped = true;
+                            } else {
+                                log::error!("Mid-run segment submit failed for {id}: {err}");
+                                evidence.failed = true;
+                            }
+                            evidence.expected += remaining_tasks;
+                            break;
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(evidence)
             }
-            // The group still owns the activity guard, so a successor cannot lose its agents.
-            if !detached {
-                if let Err(error) = maa::stop_agent(&self.maa, id) {
-                    log::warn!("Agent cleanup for {id}: {error}");
-                }
-            }
-        }
-        let record = run.finish(result.as_ref().map_err(|&outcome| outcome));
-        let exit = result.as_ref().is_ok_and(maa::TaskGroup::exit_requested);
+        };
+        let record = run.finish_evidence(evidence_result.as_ref().map_err(|&outcome| outcome));
+        let exit = evidence_result
+            .as_ref()
+            .is_ok_and(|evidence| evidence.exit_requested);
         if exit {
             // Close admission while we still own the run, before a successor can start.
             self.maa.runs.close();
         }
         let mut summary = Summary::from(&record);
-        if let Ok(group) = &result {
-            summary.final_fishing(&record, group);
+        if let Ok(evidence) = &evidence_result {
+            summary.final_fishing_evidence(&record, evidence);
         }
         let notification = summary.plan(&self.config);
         drop(fishing);
-        drop(result);
+        drop(active_reservation);
         let outcome = record.outcome.preference();
         record.save(self.config.data()).await;
         log::info!("Finished {id}: {outcome}");
@@ -429,6 +595,10 @@ pub async fn begin_manual_until<F: std::future::Future<Output = ()> + Send + 'st
         let fishing = maapetit_account::track_fishing_run(run.id());
         let result = match prepared {
             Some(prepared) => {
+                let continuation = prepared
+                    .extra
+                    .and_then(|extra| extra.downcast::<ContinuationPlan>().ok())
+                    .map(|boxed| *boxed);
                 maapetit_core::integrity::trigger_fast_recheck_async(
                     runner.events.clone(),
                     maa::is_update_installing(&runner.maa),
@@ -441,7 +611,9 @@ pub async fn begin_manual_until<F: std::future::Future<Output = ()> + Send + 'st
                         .map(|group| group.ids().to_vec())
                         .map_err(Clone::clone),
                 );
-                result.map_err(|e| start_error(&id, &stop, e))
+                result
+                    .map(|group| (group, continuation))
+                    .map_err(|e| start_error(&id, &stop, e))
             }
             None => {
                 drop(permit);
@@ -463,14 +635,18 @@ pub async fn start_interactive(
 ) -> Result<Vec<i64>, String> {
     let run = match run_id {
         Some(run) => run,
-        None => begin_manual(config, events, maa, plan.0.instance_id.clone()).await?,
+        None => begin_manual(config, events, maa, plan.first.instance_id.clone()).await?,
     };
     let (reply, accepted) = tokio::sync::oneshot::channel();
+    let extra = plan
+        .continuation
+        .map(|cont| Box::new(cont) as Box<dyn std::any::Any + Send>);
     maa.submit_prepared(
         &run,
         maa::Prepared {
-            request: plan.0,
+            request: plan.first,
             reply,
+            extra,
         },
     )?;
     accepted.await.map_err(|_| "启动任务中断".to_string())?

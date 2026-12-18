@@ -100,6 +100,9 @@ pub(super) async fn start_tasks(
             pi_envs: body.pi_envs,
             reset_state: body.reset_state.unwrap_or(true),
             controller_info: body.controller_info,
+            remaining_segments: 0,
+            extra_pending_selected_ids: Vec::new(),
+            all_task_names: None,
         },
         body.saved_revision,
     );
@@ -265,9 +268,21 @@ pub(super) async fn post_click(
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum Preparation {
-    Saved { run: String, revision: u64, selected: Vec<String> },
-    StartGame { timeout: u16, run: String },
-    Action { id: String, run: String },
+    Saved {
+        run: String,
+        revision: u64,
+        selected: Vec<String>,
+    },
+    StartGame {
+        timeout: u16,
+        run: String,
+        #[serde(default, alias = "taskId")]
+        task_id: Option<String>,
+    },
+    Action {
+        id: String,
+        run: String,
+    },
 }
 
 /// Use the same host-owned preparation entrypoints as scheduled work.
@@ -277,19 +292,33 @@ pub(super) async fn prepare(
     Json(request): Json<Preparation>,
 ) -> impl IntoResponse {
     let result = match request {
-        Preparation::Saved { run, revision, selected } => {
-            maapetit_app::prepare::saved(
-                &state.app_config, &state.maa_state, &state.events,
-                &instance, &run, revision, &selected,
-            ).await.map(|()| 0)
-        }
-        Preparation::StartGame { timeout, run } => {
+        Preparation::Saved {
+            run,
+            revision,
+            selected,
+        } => maapetit_app::prepare::saved(
+            &state.app_config,
+            &state.maa_state,
+            &state.events,
+            &instance,
+            &run,
+            revision,
+            &selected,
+        )
+        .await
+        .map(|()| 0),
+        Preparation::StartGame {
+            timeout,
+            run,
+            task_id,
+        } => {
             maapetit_app::prepare::start_game(
                 &state.app_config,
                 &state.maa_state,
                 &instance,
                 &run,
                 timeout,
+                task_id.as_deref(),
             )
             .await
         }
