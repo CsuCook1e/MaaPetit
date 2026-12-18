@@ -73,7 +73,9 @@ def test_to_uniform_ui_restores_16x9_16x10_and_21x9():
 
     assert album.to_uniform_ui(frame, vp_16x9).shape == (720, 1280, 3)
     assert album.to_uniform_ui(frame, vp_16x10).shape == (800, 1280, 3)
-    assert album.to_uniform_ui(frame, vp_21x9).shape == (720, 1280, 3)
+    uniform_21x9 = album.to_uniform_ui(frame, vp_21x9)
+    assert uniform_21x9.shape == (720, 1280, 3)
+    assert uniform_21x9.base is None
 
 
 @pytest.mark.parametrize("width,height", [(1280, 720), (2560, 1600)])
@@ -165,16 +167,32 @@ def test_scanner_passes_reference_rois_with_explicit_anchor(tmp_path, monkeypatc
     ok, captured = scanner._is_main_home()
     assert ok is True
     assert captured is frame
-    rt.ocr.assert_called_once_with(roi=(0, 0, 340, 90), frame=frame, anchor="hud")
+    rt.ocr.assert_called_once_with(roi=(65, 0, 275, 78), frame=frame, anchor="hud")
     rt.hud_roi.assert_not_called()
 
     rt.ocr.reset_mock()
-    rt.ocr.return_value = [Mock(text="水生 76/76")]
+    rt.ocr.return_value = [Mock(text="水生"), Mock(text="76/76")]
     _, _, title_text, count = scanner.title()
     assert title_text == "水生 76/76"
     assert count == 76
-    rt.ocr.assert_called_once_with(roi=(0, 0, 475, 85), frame=frame, anchor="hud")
+    rt.ocr.assert_called_once_with(roi=(65, 0, 410, 74), frame=frame, anchor="hud")
     rt.hud_roi.assert_not_called()
+
+    # 16:10 scales header ROI height vertically so the first group header cannot leak in,
+    # and spaces separate adjacent OCR boxes so counts never fuse (e.g. 48/93 + 4/6).
+    rt.viewport = GameViewport((2560, 1600), top=0, height=1600)
+    rt.ocr.reset_mock()
+    rt.ocr.return_value = [Mock(text="万象收藏")]
+    ok_16x10, _ = scanner._is_main_home()
+    assert ok_16x10 is True
+    rt.ocr.assert_called_once_with(roi=(65, 0, 275, 70), frame=frame, anchor="hud")
+
+    rt.ocr.reset_mock()
+    rt.ocr.return_value = [Mock(text="花"), Mock(text="48/93"), Mock(text="4/6")]
+    _, _, flower_title, flower_count = scanner.title(expected="花")
+    assert flower_title == "花 48/93 4/6"
+    assert flower_count == 48
+    rt.ocr.assert_called_once_with(roi=(65, 0, 410, 67), frame=frame, anchor="hud")
 
 
 def test_publish_retries_transient_sharing_error_and_cleans_tmp(tmp_path, monkeypatch):
@@ -594,3 +612,206 @@ def test_invalid_selection_does_not_start_navigation(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="至少选择"):
         scanner.run()
     rt.capture.assert_not_called()
+
+
+def test_nameplates_masks_new_badge_on_locked_dish_keeps_pale_dish_and_excludes_bottom_hud():
+    canvas = np.full((600, 1280, 3), 242, dtype=np.uint8)
+    # Group anchor at cy=135 -> row 1 at y=329, row 2 at y=527 (inside bottom 70px HUD zone: 600-70-20=510)
+    canvas[120:150, 80:110] = 35
+    # Slot 0 (x=167): pale unlocked dish (15x15 = 225 saturated pixels in icon center, well outside badge)
+    canvas[235:250, 150:165] = (180, 160, 240)
+    # Slot 1 (x=351): grayscale locked dish WITH bright yellow "新" badge in top-right corner [:34, -40:]
+    canvas[210:275, 310:370] = (150, 150, 150)
+    canvas[201:233, 375:410] = (0, 220, 255)  # yellow badge in top-right corner of icon [201:287, 291:411]
+    # Row 2 (y=527, inside bottom HUD exclusion zone >= 510): colorful bottom HUD badge must be ignored
+    canvas[405:470, 130:195] = (30, 200, 240)
+
+    patches = list(album.nameplates(canvas, "dishes"))
+    assert len(patches) == 1
+
+
+def test_ensure_main_home_recovers_from_subpage_and_rejects_overworld(tmp_path, monkeypatch):
+    monkeypatch.setattr(album, "data_directory", lambda _root: tmp_path)
+    monkeypatch.setattr(album, "has_reward_popup", lambda _rt, _f: False)
+    rt = Mock(stopped=False, viewport=album.REFERENCE_VIEWPORT)
+    rt.click.return_value = True
+    subpage = np.full((720, 1280, 3), 200, dtype=np.uint8)
+    home = np.full((720, 1280, 3), 240, dtype=np.uint8)
+    rt.capture.side_effect = [subpage, subpage, subpage, subpage, home]
+    rt.ocr.side_effect = [
+        [Mock(text="生物 陆地 48/96")],
+        [Mock(text="生物 陆地 48/96")],
+        [Mock(text="生物 陆地 48/96")],
+        [Mock(text="生物 陆地 48/96")],
+        [Mock(text="生物 陆地 48/96")],  # _is_encyclopedia_subpage check
+        [Mock(text="万象收藏")],         # after back click
+    ]
+    scanner = album.Scanner(rt, "1" * 32, 1)
+    result = scanner._ensure_main_home()
+    assert result is home
+    rt.click.assert_called_once_with(1222, 40, post_delay=1.0)
+
+    # Non-encyclopedia screen must not be clicked blindly
+    rt_world = Mock(stopped=False, viewport=album.REFERENCE_VIEWPORT)
+    rt_world.capture.return_value = subpage
+    rt_world.ocr.return_value = [Mock(text="Lv.32 小镇广场")]
+    scanner_world = album.Scanner(rt_world, "2" * 32, 1)
+    with pytest.raises(ValueError, match="打开万象收藏首页"):
+        scanner_world._ensure_main_home()
+    rt_world.click.assert_not_called()
+
+
+def test_return_to_main_home_waits_for_slow_transition_without_double_clicking(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(album, "data_directory", lambda _root: tmp_path)
+    monkeypatch.setattr(album, "has_reward_popup", lambda _rt, _f: False)
+    rt = Mock(stopped=False, viewport=album.REFERENCE_VIEWPORT)
+    rt.click.return_value = True
+    fade_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    home_frame = np.full((720, 1280, 3), 240, dtype=np.uint8)
+    scanner = album.Scanner(rt, "3" * 32, 1)
+
+    home_checks = iter([(False, fade_frame), (True, home_frame)])
+    monkeypatch.setattr(scanner, "_is_main_home", lambda: next(home_checks))
+    monkeypatch.setattr(scanner, "_is_encyclopedia_subpage", lambda _f: False)
+
+    returned = scanner._return_to_main_home()
+    assert returned is home_frame
+    # Clicked exactly once: waiting for transition avoided clicking "Exit" on main home.
+    rt.click.assert_called_once_with(1222, 40, post_delay=1.0)
+    rt.sleep.assert_called_once_with(0.6)
+
+
+def test_recognize_releases_frame_references_and_accepts_tuple_creature_tabs(
+    tmp_path, monkeypatch
+):
+    import gc
+    import weakref
+
+    monkeypatch.setattr(album, "data_directory", lambda _root: tmp_path)
+    scanner = album.Scanner(
+        Mock(stopped=False),
+        "4" * 32,
+        1,
+        section_keys=("creature",),
+        creature_tabs=("fish", "star"),
+    )
+    assert scanner.creature_tabs == frozenset({"fish", "star"})
+
+    class TrackableFrame(np.ndarray):
+        pass
+
+    wref_box: list[weakref.ReferenceType[TrackableFrame]] = []
+
+    def make_frames_only():
+        arr = np.zeros((720, 1280, 3), dtype=np.uint8).view(TrackableFrame)
+        wref_box.append(weakref.ref(arr))
+        return [arr]
+
+    alive_during_ocr: list[bool] = []
+
+    class DirectCheckingReader:
+        def read_name(self, _patch):
+            gc.collect()
+            alive_during_ocr.append(wref_box[0]() is not None)
+            return "草鱼"
+
+    monkeypatch.setattr(album, "nameplates", lambda image, tab: [image[:20, :20].copy()])
+    # Passing directly from factory (as Scanner.run does) frees frames before serial OCR
+    # without mutating caller-owned lists in place.
+    scanner.recognize(DirectCheckingReader(), "fish", make_frames_only(), 1)  # type: ignore[arg-type]
+    assert alive_during_ocr == [False]
+
+    caller_list = [np.zeros((720, 1280, 3), dtype=np.uint8)]
+    reader = Mock()
+    reader.read_name.return_value = "草鱼"
+    scanner.recognize(reader, "fish", caller_list, 1)
+    assert len(caller_list) == 1
+
+
+def test_plant_entry_accepts_tab_keyword_and_retries_swallowed_pill_click(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(album, "data_directory", lambda _root: tmp_path)
+    monkeypatch.setattr(album, "has_reward_popup", lambda _rt, _f: False)
+    frame = np.full((720, 1280, 3), 240, dtype=np.uint8)
+    rt = Mock(stopped=False, viewport=album.REFERENCE_VIEWPORT)
+    rt.click.return_value = True
+    rt.context = Mock()
+    rt.context.run_recognition.return_value = None
+    scanner = album.Scanner(rt, "5" * 32, 1, section_keys=("plant",))
+    monkeypatch.setattr(scanner, "_ensure_main_home", lambda: frame)
+    monkeypatch.setattr(scanner, "_click_home_section", Mock())
+    monkeypatch.setattr(scanner, "walk", Mock(return_value=(frame, frame, [frame])))
+    monkeypatch.setattr(album, "nameplates", lambda image, tab: [image[:20, :20]])
+
+    title_calls = iter(
+        [
+            # Plant breadcrumb "植物" omitted by OCR, only "作物" visible
+            (frame, frame, "作物 1/28", 1),
+            # First pill click to "花" swallowed -> raises ValueError
+            ValueError("未识别到花"),
+            # Retry pill click succeeds
+            (frame, frame, "花 1/93", 1),
+        ]
+    )
+
+    def fake_title(expected=None):
+        item = next(title_calls)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(scanner, "title", fake_title)
+    scanner.run()
+    assert list(scanner.results) == ["crop", "flower"]
+    assert rt.click.call_count == 2
+
+
+def test_action_broken_ipc_stopped_check_still_writes_failed_terminal(tmp_path, monkeypatch):
+    monkeypatch.setattr(album, "data_directory", lambda _root: tmp_path)
+    action = album.AlbumSyncAction()
+    raw_run = getattr(action.run, "__wrapped__")
+    argv = SimpleNamespace(
+        node_name="AlbumSync",
+        custom_action_param=json.dumps({"session": "6" * 32, "speed": 1, "sections": ["dishes"]}),
+    )
+
+    class BrokenRuntime:
+        log = Mock()
+
+        @property
+        def stopped(self):
+            raise RuntimeError("ZMQ broken")
+
+    broken_rt = BrokenRuntime()
+    monkeypatch.setattr(album, "Runtime", lambda _ctx: broken_rt)
+    monkeypatch.setattr(
+        album.Scanner,
+        "run",
+        lambda self: (_ for _ in ()).throw(RuntimeError("IPC断连")),
+    )
+    assert raw_run(action, Mock(), argv) is False
+    cache = json.loads((tmp_path / "cache" / "album-sync.json").read_text(encoding="utf8"))
+    assert cache["status"] == "failed"
+    assert cache["lines"][-1] == "IPC断连"
+
+
+def test_join_frames_stitches_periodic_locked_rows_scrolled_by_one_pitch():
+    rng = np.random.default_rng(31)
+    # Build a repeating 198px row pattern (simulating all-locked "???" cards) across the
+    # template band, with a distinct left group anchor marker that scrolls down by 198px.
+    row_tile = rng.integers(80, 210, (198, 1080, 3), dtype=np.uint8)
+    canvas = np.full((1200, 1280, 3), 240, dtype=np.uint8)
+    for r in range(5):
+        y0 = 100 + r * 198
+        canvas[y0 : y0 + 198, 90:1170] = row_tile
+    # Distinct group anchor marker inside left strip (x=80..110) outside template band's x>=90?
+    # Note template band is x=90..1170, while unchanged() marker strip is x=75..235.
+    # Place anchor at x=78..88 (visible to unchanged(), outside matchTemplate x>=90).
+    canvas[260:290, 78:89] = 20
+    f0 = canvas[:800].copy()
+    f1 = canvas[198:998].copy()
+    stitched = album.join_frames([f0, f1])
+    assert stitched.shape == (998, 1280, 3)

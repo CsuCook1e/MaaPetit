@@ -1156,8 +1156,16 @@ pub(super) async fn start_tasks(
     };
     debug!("[start_tasks] Resource, controller and tasker acquired, proceeding...");
 
-    drop(stale_agents);
-    drop(stale_tasker);
+    if !stale_agents.is_empty() || stale_tasker.is_some() {
+        let _ = tokio::task::spawn_blocking(move || {
+            for agent in &mut stale_agents {
+                agent.shrink_timeout_if_dead();
+            }
+            drop(stale_agents);
+            drop(stale_tasker);
+        })
+        .await;
+    }
 
     // 检查 Tasker 初始化状态
     if !tasker.inited() {

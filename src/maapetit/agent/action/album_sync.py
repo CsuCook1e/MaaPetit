@@ -72,6 +72,26 @@ TAB_LABELS = {
     for _, _, _, _, _, tabs in SECTIONS
     for tab_key, tab_label, _ in tabs
 }
+SUBPAGE_KEYWORDS = (
+    "生物",
+    "植物",
+    "菜肴",
+    "家具",
+    "服饰",
+    "杂物",
+    "水生",
+    "陆地",
+    "海岸",
+    "作物",
+    "花",
+)
+
+
+def _expected_matches(text: str, expected: str | tuple[str, ...]) -> bool:
+    compact = text.replace(" ", "")
+    if isinstance(expected, tuple):
+        return any(token in compact for token in expected)
+    return expected in compact
 
 
 def album_sync_cache_path():
@@ -94,7 +114,7 @@ def to_uniform_ui(frame: Frame, viewport: GameViewport | None = None) -> Frame:
         expanded_w = max(w, int(round(w / vp.horizontal_scale)))
         expanded = cv2.resize(frame, (expanded_w, h), interpolation=cv2.INTER_LINEAR)
         left = max(0, (expanded_w - 1280) // 2)
-        return expanded[:, left : left + 1280]
+        return expanded[:, left : left + 1280].copy()
     if vp.vertical_scale < 0.999:
         expanded_h = max(h, int(round(h / vp.vertical_scale)))
         return cv2.resize(frame, (w, expanded_h), interpolation=cv2.INTER_LINEAR)
@@ -159,6 +179,8 @@ def join_frames(frames: list[Frame]) -> Frame:
     for frame in frames[1:]:
         if frame.shape != previous.shape:
             raise ValueError("扫描期间游戏窗口尺寸发生变化，请保持窗口大小稳定后重试。")
+        if unchanged(previous, frame):
+            continue
         best_score = -1.0
         best_shift = 0
         best_near_dup_score = -1.0
@@ -175,7 +197,10 @@ def join_frames(frames: list[Frame]) -> Frame:
                 tpl,
                 cv2.TM_CCOEFF_NORMED,
             )
-            _, score, _, (_, y) = cv2.minMaxLoc(scores)
+            # Scan reversed so exact periodic ties prefer the smaller physical scroll
+            # rather than jumping multiple identical locked rows at once.
+            _, score, _, (_, rev_y) = cv2.minMaxLoc(scores[::-1])
+            y = (scores.shape[0] - 1) - int(rev_y)
             score_f = float(score)
             shift = int((tpl_top - top_cut) - y)
             if 3 <= shift < max_shift:
@@ -183,12 +208,35 @@ def join_frames(frames: list[Frame]) -> Frame:
                     best_score, best_shift = score_f, shift
                 if score_f >= 0.90:
                     break
-            elif -120 <= shift <= 2 and score_f > best_near_dup_score:
-                best_near_dup_score = score_f
+            elif -120 <= shift <= 2:
+                if score_f > best_near_dup_score:
+                    best_near_dup_score = score_f
+                # On periodic all-locked "???" rows scrolled by a full row pitch,
+                # shift=0..2 can tie or edge out the true forward shift. Check the
+                # forward-only slice so a real scroll is not dropped as a duplicate.
+                fwd_end = (tpl_top - top_cut) - 2
+                if 0 <= shift <= 2 and fwd_end > 0:
+                    # Search reversed so periodic ties prefer the smaller physical scroll
+                    # (e.g. 1 row pitch instead of 2 row pitches).
+                    _, fwd_score, _, (_, rev_y) = cv2.minMaxLoc(scores[:fwd_end][::-1])
+                    fwd_score_f = float(fwd_score)
+                    fwd_shift = 3 + int(rev_y)
+                    if (
+                        3 <= fwd_shift < max_shift
+                        and fwd_score_f >= MIN_OVERLAP_SCORE
+                        and fwd_score_f >= score_f - 0.03
+                        and fwd_score_f > best_score
+                    ):
+                        best_score, best_shift = fwd_score_f, fwd_shift
+                        if fwd_score_f >= 0.90:
+                            break
         if best_score < MIN_OVERLAP_SCORE or not 3 <= best_shift < max_shift:
             # Skip near-duplicate / Unity ScrollRect elastic overscroll rebound frames
             # instead of aborting the whole tab.
-            if best_near_dup_score >= 0.93:
+            if best_near_dup_score >= 0.93 or (
+                best_near_dup_score >= MIN_OVERLAP_SCORE
+                and difference(previous, frame) < STABLE_DELTA * 2
+            ):
                 continue
             raise ValueError("画面重叠不足，请降低拖动速度并保持默认分组。")
         strips.append(frame[bot_cut - best_shift : bot_cut])
@@ -224,9 +272,7 @@ def nameplates(image: Frame, tab: str) -> Iterable[Frame]:
     creature = tab in ("fish", "land", "star")
     columns = (167, 351, 535, 719, 903, 1087)
     pitch = 194 if creature else 198
-    for top, bottom in zip(
-        anchors, anchors[1:] + [height - (70 if creature else 0)]
-    ):
+    for top, bottom in zip(anchors, anchors[1:] + [height - 70]):
         for y in range(top + 194, bottom - 20, pitch):
             for x in columns[: 5 if tab == "crop" else 6]:
                 if creature:
@@ -241,12 +287,12 @@ def nameplates(image: Frame, tab: str) -> Iterable[Frame]:
                     icon = image[max(0, y - 128) : max(0, y - 42), x - 60 : x + 60]
                     if icon.size == 0:
                         continue
-                    if (
-                        np.count_nonzero(
-                            cv2.cvtColor(icon, cv2.COLOR_BGR2HSV)[:, :, 1] > 70
-                        )
-                        >= 500
-                    ):
+                    sat = cv2.cvtColor(icon, cv2.COLOR_BGR2HSV)[:, :, 1]
+                    # Mask the top-right "新" badge corner so locked monochrome icons
+                    # carrying a yellow "新" tag are never mistaken for unlocked items,
+                    # while keeping a lower threshold for pale unlocked dishes/flowers.
+                    sat[:34, -40:] = 0
+                    if np.count_nonzero(sat > 70) >= 100:
                         z = y + (9 if tab == "dishes" else 0)
                         yield image[
                             max(0, z - 13) : min(height, z + 15), x - 90 : x + 90
@@ -316,7 +362,9 @@ class Scanner:
         self.speed = speed
         self.section_keys = section_keys or tuple(section[0] for section in SECTIONS)
         self.creature_tabs = CREATURE_TABS if creature_tabs is None else frozenset(
-            key for key in CREATURE_TABS if isinstance(creature_tabs, list) and key in creature_tabs
+            key
+            for key in CREATURE_TABS
+            if isinstance(creature_tabs, (list, tuple, set, frozenset)) and key in creature_tabs
         )
         self.creature_counts = creature_counts if isinstance(creature_counts, dict) else {}
         self.skipped: dict[str, int] = {}
@@ -337,6 +385,7 @@ class Scanner:
         self.check()
         self.report(f"{label} · 已截取 {len(frames)} 屏，正在拼接")
         stitched = join_frames(frames)
+        del frames
         patches = list(nameplates(stitched, tab))
         del stitched
         total = len(patches)
@@ -418,29 +467,74 @@ class Scanner:
             self.check()
             raise RuntimeError("点击失败，请确认游戏窗口在前台。")
 
+    def _header_roi(self, *, home: bool = False) -> tuple[int, int, int, int]:
+        vp = self.rt.viewport
+        if home:
+            return (65, 0, 275, max(1, int(round(78 * vp.vertical_scale))))
+        return (65, 0, 410, max(1, int(round(74 * vp.vertical_scale))))
+
+    def _read_header(self, frame: Frame, *, home: bool = False) -> str:
+        hits = self.rt.ocr(roi=self._header_roi(home=home), frame=frame, anchor="hud")
+        return " ".join(str(hit.text).strip() for hit in hits if str(hit.text).strip())
+
+    def _is_encyclopedia_subpage(self, frame: Frame) -> bool:
+        text = self._read_header(frame, home=False)
+        if not re.search(r"\d+\s*/\s*\d+", text):
+            return False
+        compact = text.replace(" ", "")
+        return "万象收藏" not in compact and any(
+            keyword in compact for keyword in SUBPAGE_KEYWORDS
+        )
+
     def _is_main_home(self) -> tuple[bool, Frame | None]:
-        for _ in range(3):
+        popup_dismissals = 0
+        checks = 0
+        last_frame: Frame | None = None
+        while checks < 4:
             self.check()
             frame = self.rt.capture()
-            if has_reward_popup(self.rt, frame):
+            last_frame = frame
+            if popup_dismissals < 3 and has_reward_popup(self.rt, frame):
                 dismiss_encyclopedia_reward(self.rt)
+                popup_dismissals += 1
                 continue
-            hits = self.rt.ocr(roi=(0, 0, 340, 90), frame=frame, anchor="hud")
-            joined = "".join(hit.text for hit in hits)
+            joined = self._read_header(frame, home=True).replace(" ", "")
             if "万象收藏" in joined and "收藏值" not in joined:
                 return True, frame
-            self.rt.sleep(0.25)
-        return False, None
+            checks += 1
+            if checks < 4:
+                self.rt.sleep(0.25)
+        return False, last_frame
 
-    def _return_to_main_home(self) -> None:
-        for _ in range(3):
+    def _return_to_main_home(self) -> Frame:
+        for attempt in range(3):
             self.check()
             vp = self.rt.viewport
             self.click(vp.hud_x(1222), int(round(40 * vp.vertical_scale)))
-            on_home, _ = self._is_main_home()
-            if on_home:
-                return
+            on_home, home_frame = self._is_main_home()
+            if on_home and home_frame is not None:
+                return home_frame
+            if attempt + 1 >= 3:
+                break
+            # Before clicking (1222, 40) again, verify we are still on a sub-page:
+            # from main home that same top-right button exits 万象收藏 completely.
+            if home_frame is not None and not self._is_encyclopedia_subpage(home_frame):
+                self.rt.sleep(0.6)
+                on_home, home_frame = self._is_main_home()
+                if on_home and home_frame is not None:
+                    return home_frame
+                if home_frame is not None and not self._is_encyclopedia_subpage(home_frame):
+                    break
         raise ValueError("未能返回万象收藏首页，请检查游戏画面状态。")
+
+    def _ensure_main_home(self) -> Frame:
+        on_home, home_frame = self._is_main_home()
+        if on_home and home_frame is not None:
+            return home_frame
+        if home_frame is not None and self._is_encyclopedia_subpage(home_frame):
+            self.report("当前位于图鉴子页，正在返回万象收藏首页…")
+            return self._return_to_main_home()
+        raise ValueError("请在游戏中打开万象收藏首页，保持默认分组。")
 
     def _click_home_section(
         self,
@@ -459,7 +553,7 @@ class Scanner:
         fallback_scaled_y = int(round(360 + (fallback_y - 360) * vp.vertical_scale))
         self.click(vp.panel_x(fallback_x), fallback_scaled_y)
 
-    def title(self, expected: str | None = None) -> tuple[Frame, Frame, str, int]:
+    def title(self, expected: str | tuple[str, ...] | None = None) -> tuple[Frame, Frame, str, int]:
         popup_dismissals = 0
         attempts = 0
         while attempts < 6:
@@ -469,16 +563,15 @@ class Scanner:
                 dismiss_encyclopedia_reward(self.rt)
                 popup_dismissals += 1
                 continue
-            text = "".join(
-                h.text for h in self.rt.ocr(roi=(0, 0, 475, 85), frame=norm, anchor="hud")
-            )
+            text = self._read_header(norm, home=False)
             count = re.search(r"(\d+)\s*/\s*(\d+)", text)
-            if count and (expected is None or expected in text):
+            if count and (expected is None or _expected_matches(text, expected)):
                 return norm, uniform, text, int(count[1])
             attempts += 1
             self.rt.sleep(0.25)
         if expected is not None:
-            raise ValueError(f"未识别到{expected}，请确认游戏使用简体中文并保持在万象收藏界面。")
+            label = expected[0] if isinstance(expected, tuple) else expected
+            raise ValueError(f"未识别到{label}，请确认游戏使用简体中文并保持在万象收藏界面。")
         raise ValueError("未识别到图鉴标题或进度，请确认游戏使用简体中文。")
 
     def walk(
@@ -547,8 +640,8 @@ class Scanner:
                 current_header.shape != header.shape
                 or float(cv2.absdiff(header, current_header).mean()) > 20.0
             ):
-                candidate_norm, candidate, label, _ = self.title()
-                if name not in label:
+                candidate_norm, candidate, label, _ = self.title(expected=name)
+                if not _expected_matches(label, name):
                     raise ValueError("页面已切换，停止输入。")
                 header = header_crop(candidate_norm, self.rt.viewport)
             if candidate.shape != uniform_frame.shape:
@@ -585,28 +678,37 @@ class Scanner:
         reader = Reader(self.rt.context)
         for idx, (sec_key, section, x, y, ocr_roi, tabs) in enumerate(active_sections):
             self.check()
-            on_home, home_frame = self._is_main_home()
-            if not on_home or home_frame is None:
-                raise ValueError("请在游戏中打开万象收藏首页，保持默认分组。")
+            home_frame = self._ensure_main_home()
             self._click_home_section(home_frame, section, x, y, ocr_roi)
-            norm, uniform, text, count = self.title(expected=section)
-            if section not in text:
+            section_expected = tuple(
+                dict.fromkeys((section, *(tab_name for _, tab_name, _ in tabs)))
+            )
+            norm, uniform, text, count = self.title(expected=section_expected)
+            if not _expected_matches(text, section_expected):
                 raise ValueError("无法进入" + section)
             for tab, name, button in tabs:
                 self.check()
                 if sec_key == "creature" and tab not in self.creature_tabs:
                     continue
-                if name not in text and button:
+                if not _expected_matches(text, name) and button:
                     vp = self.rt.viewport
-                    self.click(vp.panel_x(button), int(round(45 * vp.vertical_scale)))
-                    norm, uniform, text, count = self.title(expected=name)
-                if name not in text:
+                    for click_attempt in range(2):
+                        self.click(vp.panel_x(button), int(round(45 * vp.vertical_scale)))
+                        try:
+                            norm, uniform, text, count = self.title(expected=name)
+                        except ValueError:
+                            if click_attempt == 0:
+                                continue
+                            raise
+                        if _expected_matches(text, name):
+                            break
+                if not _expected_matches(text, name):
                     raise ValueError("未识别到" + name)
                 if self._matches_local(tab, text, count):
                     # Verify on a fresh frame before skipping a whole tab.
                     self.rt.sleep(0.2)
-                    norm, uniform, text, count = self.title()
-                    if name not in text:
+                    norm, uniform, text, count = self.title(expected=name)
+                    if not _expected_matches(text, name):
                         raise ValueError("页面已切换，停止输入。")
                     if self._matches_local(tab, text, count):
                         self.skipped[tab] = count
@@ -622,11 +724,15 @@ class Scanner:
                     continue
                 self.report(f"开始扫描 {name} · 已收集 {count}")
                 norm, uniform, _ = self.walk(norm, uniform, name, False)
-                norm, uniform, frames = self.walk(norm, uniform, name, True)
-                # Agent IPC uses a single shared ZMQ channel. Finish all OCR and
-                # publish this tab on the main thread before requesting the next screenshot.
-                self.recognize(reader, tab, frames, count)
-                del frames
+                # Do not hold a caller-side reference to the raw frame list while
+                # recognize() runs serial OCR, so `del frames` frees ~150 MB right
+                # after stitching without mutating caller-owned lists in place.
+                self.recognize(
+                    reader,
+                    tab,
+                    self.walk(norm, uniform, name, True)[2],
+                    count,
+                )
             # Return to main encyclopedia home if another section follows
             if idx + 1 < len(active_sections):
                 self._return_to_main_home()
@@ -667,7 +773,11 @@ class AlbumSyncAction(CustomAction):
             _safe_terminal_report(scanner, message, status="stopped")
             raise
         except Exception as exc:
-            if not isinstance(exc, GameWindowClosed) and scanner.rt.stopped:
+            try:
+                is_stopped = not isinstance(exc, GameWindowClosed) and scanner.rt.stopped
+            except Exception:
+                is_stopped = False
+            if is_stopped:
                 _safe_terminal_report(scanner, "图鉴同步已停止。", status="stopped")
                 raise TaskStopped("图鉴同步已停止。") from exc
             _safe_terminal_report(scanner, str(exc), status="failed")

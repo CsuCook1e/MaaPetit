@@ -95,7 +95,16 @@ impl Agent {
         self.process.kill_now();
     }
 
-    fn disconnect(self) -> Process {
+    /// Shrink the SDK timeout before disconnecting when the child has already
+    /// exited or been force-killed, avoiding a 60s wait on a dead IPC peer.
+    pub(crate) fn shrink_timeout_if_dead(&mut self) {
+        if matches!(self.process.0.try_wait(), Ok(Some(_))) {
+            let _ = self.client.0.set_timeout(1_000);
+        }
+    }
+
+    fn disconnect(mut self) -> Process {
+        self.shrink_timeout_if_dead();
         drop(self.client);
         self.process
     }

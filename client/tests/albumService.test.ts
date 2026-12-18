@@ -649,4 +649,102 @@ describe('albumService lifecycle', () => {
     toggleAlbumSection('creature');
     expect(useAlbum.getState().pendingPlan).toBeNull();
   });
+
+  it('fires warning toast instead of green success when incremental scan matches zero of non-zero expected', async () => {
+    const plan = planAlbumSync({ dishes: { count: 3, names: ['   ', '   ', '   '] } }, false);
+    applyAlbumPlan(plan, ['扫描完成']);
+    await vi.waitFor(() => {
+      expect(mocks.toastWarning).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.toastSuccess).not.toHaveBeenCalled();
+  });
+
+  it('detects drift in an unchanged group during multi-section overwrite confirmation', () => {
+    // Dishes has 1 removal; flower initially matches local storage (0 diff -> not in plan.changes).
+    storage.setItem(
+      'maapetit-cuisine-owned-v1',
+      JSON.stringify([sampleDishes[0].id, sampleDishes[1].id]),
+    );
+    storage.setItem('maapetit-flower-owned-v1', JSON.stringify(['daisy:white']));
+    const results = {
+      dishes: { count: 1, names: [sampleDishes[0].name] },
+      flower: { count: 1, names: ['白雏菊'] },
+    };
+    const plan = planAlbumSync(results, true);
+    expect(plan.changes.map((c) => c.key)).toEqual(['maapetit-cuisine-owned-v1']);
+    applyAlbumPlan(plan, ['扫描完成'], results);
+
+    // User manually ticks another flower while overwrite confirmation is waiting.
+    storage.setItem('maapetit-flower-owned-v1', JSON.stringify(['daisy:white', 'daisy:yellow']));
+    confirmPendingAlbumOverwrite();
+    // Drift in the previously-unchanged flower group is detected and recalculated (now 2 removals total)!
+    expect(useAlbum.getState().pendingPlan?.totalRemoved).toBe(2);
+    expect(JSON.parse(storage.getItem('maapetit-flower-owned-v1')!)).toEqual([
+      'daisy:white',
+      'daisy:yellow',
+    ]);
+  });
+
+  it('prunes committed candidates on failed-scan review, preserves lastPlan, and shows cached log on replay failure', async () => {
+    storage.setItem('maapetit-flower-owned-v1', '[]');
+    storage.setItem('maapetit-album-session-v1', 'c'.repeat(32));
+    useAlbum.setState({ overwrite: true });
+    mocks.apiGet.mockResolvedValue({
+      status: 'failed',
+      lines: ['水生 · 已缓存识别结果', '页面已切换，停止输入。'],
+      results: {
+        flower: { count: 2, names: ['錯雏菊', '某雏菊'] },
+      },
+    });
+    await retryAlbum();
+    // Cached failure log is surfaced before the generic failure toast/line.
+    expect(useAlbum.getState().lines).toContain('页面已切换，停止输入。');
+    const review = useAlbum.getState().review!;
+    expect(review.rows).toHaveLength(2);
+    expect(review.rows[1].candidates).toContain('黄雏菊');
+
+    applyAlbumChoices(review, new Map([[0, '黄雏菊']]));
+    // Failed-scan incremental apply does NOT fabricate a 1/1 lastPlan and prunes '黄雏菊' from row 1.
+    expect(useAlbum.getState().lastPlan).toBeNull();
+    const remaining = useAlbum.getState().review!;
+    expect(remaining.rows).toHaveLength(1);
+    expect(remaining.rows[0].candidates).not.toContain('黄雏菊');
+  });
+
+  it('prevents staged apply from remembering originally duplicate raw strings and blocks alias duplicates', async () => {
+    storage.setItem('maapetit-flower-owned-v1', '[]');
+    storage.setItem('maapetit-album-session-v1', 'd'.repeat(32));
+    // Same raw OCR string appears twice -> ambiguous, must never be remembered even across stages.
+    const dupResults = { flower: { count: 2, names: ['錯雏菊', '錯雏菊'] } };
+    mocks.apiGet.mockResolvedValue({ status: 'succeeded', lines: [], results: dupResults });
+    await retryAlbum();
+    const stage1 = useAlbum.getState().review!;
+    expect(stage1.rows).toHaveLength(2);
+    applyAlbumChoices(stage1, new Map([[0, '黄雏菊']]), true);
+    expect(correctionCount()).toBe(0);
+    const stage2 = useAlbum.getState().review!;
+    expect(stage2.rows).toHaveLength(1);
+    applyAlbumChoices(stage2, new Map([[0, '白雏菊']]), true);
+    expect(correctionCount()).toBe(0);
+
+    // Rejects picking two different labels that resolve to the same canonical flower ID.
+    const aliasReview = {
+      report: {
+        status: 'succeeded' as const,
+        lines: [],
+        results: { flower: { count: 2, names: ['白大花马齿x', '白马齿x'] } },
+      },
+      overwrite: false,
+      rows: [
+        { tab: 'flower' as const, index: 0, raw: '白大花马齿x', candidates: ['白大花马齿苋'] },
+        { tab: 'flower' as const, index: 1, raw: '白马齿x', candidates: ['白马齿苋'] },
+      ],
+    };
+    useAlbum.setState({ review: aliasReview, overwrite: false });
+    storage.setItem('maapetit-flower-owned-v1', '[]');
+    applyAlbumChoices(aliasReview, new Map([[0, '白大花马齿苋'], [1, '白马齿苋']]));
+    // Rejected as canonical duplicate -> review stays untouched and nothing written.
+    expect(useAlbum.getState().review).toBe(aliasReview);
+    expect(storage.getItem('maapetit-flower-owned-v1')).toBe('[]');
+  });
 });

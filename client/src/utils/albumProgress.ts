@@ -63,8 +63,14 @@ export interface AlbumStorageChange {
   removed: number;
 }
 
+export interface AlbumStorageSnapshot {
+  key: string;
+  before: string | null;
+}
+
 export interface AlbumSyncPlan {
   changes: AlbumStorageChange[];
+  groupSnapshots: AlbumStorageSnapshot[];
   summaries: AlbumTabSummary[];
   completedTabs: AlbumTab[];
   totalMatched: number;
@@ -72,6 +78,7 @@ export interface AlbumSyncPlan {
   totalRemoved: number;
   totalUnmatched: number;
   totalShortfall: number;
+  totalMissing: number;
   overwrite: boolean;
   partial: boolean;
 }
@@ -83,6 +90,7 @@ const OCR_ALIASES = new Map<string, string>([
   ['彩虹鱵', '彩虹鱥'],
   ['彩虹鱼', '彩虹鱥'],
   ['黄金突额隆头鱼', '金黄突额隆头鱼'],
+  ['梦幻蒜蓉海鲜咖哩', '梦幻蒜蓉海鲜咖'],
 ]);
 
 // Only character variants found in album names. Keep lookalike guesses out of overwrite mode.
@@ -107,6 +115,8 @@ const ALBUM_TRAD_TO_SIMP: Readonly<Record<string, string>> = {
   長: '长', 陸: '陆', 雛: '雏', 霧: '雾', 靚: '靓', 頂: '顶', 頸: '颈', 顏: '颜',
   風: '风', 飯: '饭', 飲: '饮', 餃: '饺', 餅: '饼', 駐: '驻', 髏: '髅', 鮑: '鲍',
   鮮: '鲜', 鳥: '鸟', 鵝: '鹅', 鶴: '鹤', 鷹: '鹰', 麥: '麦', 龜: '龟', 麵: '面',
+  蔔: '卜', 穀: '谷', 捲: '卷', 醃: '腌', 鬆: '松', 蹟: '迹', 鯗: '鲞', 遊: '游',
+  餘: '余', 薑: '姜', 乾: '干', 祕: '秘', 後: '后', 醜: '丑', 穫: '获',
 };
 
 function foldVariants(name: string): string {
@@ -222,9 +232,12 @@ function resolveTab(
       blankCount++;
       continue;
     }
-    const alias = OCR_ALIASES.get(clean);
-    let matchedId = byNormalized.get(clean) ?? (alias ? byNormalized.get(alias) : undefined)
-      ?? byVariant.get(foldVariants(clean));
+    const folded = foldVariants(clean);
+    const alias = OCR_ALIASES.get(clean) ?? OCR_ALIASES.get(folded);
+    let matchedId =
+      byNormalized.get(clean) ??
+      (alias ? (byNormalized.get(alias) ?? byVariant.get(foldVariants(alias))) : undefined) ??
+      byVariant.get(folded);
     // Fishing lookalikes (e.g. 赤紅 → 赤魟) are only safe for incremental scans.
     if (tab === 'fish' && allowFuzzy && matchedId === undefined) {
       matchedId = findFishCreatureId(clean);
@@ -232,16 +245,12 @@ function resolveTab(
     if (allowFuzzy && matchedId === undefined && [...clean].length >= 3) {
       // Allow short names only for one extra edge letter (z香鱼), not an interior edit.
       // Include longer competing names in the same uniqueness check before accepting it.
-      const folded = foldVariants(clean);
       const edge = /^(?:[a-zA-Z](\p{Script=Han}{2,})|(\p{Script=Han}{2,})[a-zA-Z])$/u.exec(folded);
       const edgeId = edge ? byVariant.get(edge[1] ?? edge[2]) : undefined;
       let fuzzyMatch = edgeId;
       for (const [candidate, candidateId] of normalizedEntries) {
         if ([...candidate].length < 3 || candidateId === fuzzyMatch) continue;
-        const near = edgeId === undefined
-          ? isEditDistanceOne(clean, candidate)
-          : isEditDistanceOne(folded, foldVariants(candidate));
-        if (!near) continue;
+        if (!isEditDistanceOne(folded, foldVariants(candidate))) continue;
         if (fuzzyMatch !== undefined) {
           fuzzyMatch = null;
           break;
@@ -343,6 +352,44 @@ function readStoredOwnedIds(
   return { ids: normalized, validStorage: true };
 }
 
+function catalogEntriesForTab(tab: AlbumTab): [string, Id][] {
+  if (tab === 'fish' || tab === 'land' || tab === 'star') {
+    const kind = CREATURE_KINDS[tab];
+    return creatures.filter((c) => c.kind === kind).map((c) => [c.names['zh-CN'], c.id]);
+  }
+  if (tab === 'crop') {
+    return CROP_CATALOG.flatMap((c) => c.fruits.map((f) => [f.name, f.id] as [string, number]));
+  }
+  if (tab === 'flower') {
+    return Array.from(flowerTargets.values()).flatMap(({ family, color }) => {
+      const iconName = getFlowerIconName(family, color);
+      const id = flowerKey(family, color);
+      const pairs: [string, string][] = [[iconName, id]];
+      if (family === 'portulaca') {
+        pairs.push([iconName.replace('大花马齿苋', '马齿苋'), id]);
+      }
+      return pairs;
+    });
+  }
+  return CUISINE_RECIPES.map((r) => [r.name, r.id]);
+}
+
+/** Resolve a catalog label (or variant alias) on a tab to its canonical item ID. */
+export function resolveAlbumItemId(tab: AlbumTab, label: string): Id | null {
+  const clean = normalizeName(label);
+  if (!clean) return null;
+  const folded = foldVariants(clean);
+  const alias = OCR_ALIASES.get(clean) ?? OCR_ALIASES.get(folded);
+  const aliasFolded = alias ? foldVariants(alias) : null;
+  for (const [entryLabel, id] of catalogEntriesForTab(tab)) {
+    const norm = normalizeName(entryLabel);
+    if (norm === clean || (alias && norm === alias)) return id;
+    const entryFolded = foldVariants(norm);
+    if (entryFolded === folded || (aliasFolded && entryFolded === aliasFolded)) return id;
+  }
+  return null;
+}
+
 /**
  * Compute an album sync plan without mutating `localStorage`.
  *
@@ -356,43 +403,11 @@ export function planAlbumSync(results: AlbumResults, overwrite: boolean): AlbumS
   if (!completedTabs.length) throw new Error(i18n.t('album.empty'));
 
   const allowFuzzy = !overwrite;
-  const creatureCatalog = (kind: string): [string, string][] =>
-    creatures.filter((c) => c.kind === kind).map((c) => [c.names['zh-CN'], c.id]);
-
-  const resolved: Partial<Record<AlbumTab, { ids: Id[]; summary: AlbumTabSummary }>> = {
-    fish: resolveTab('fish', results, creatureCatalog(CREATURE_KINDS.fish), allowFuzzy) ?? undefined,
-    land: resolveTab('land', results, creatureCatalog(CREATURE_KINDS.land), allowFuzzy) ?? undefined,
-    star: resolveTab('star', results, creatureCatalog(CREATURE_KINDS.star), allowFuzzy) ?? undefined,
-    crop:
-      resolveTab(
-        'crop',
-        results,
-        CROP_CATALOG.flatMap((c) => c.fruits.map((f) => [f.name, f.id] as [string, number])),
-        allowFuzzy,
-      ) ?? undefined,
-    flower:
-      resolveTab(
-        'flower',
-        results,
-        Array.from(flowerTargets.values()).flatMap(({ family, color }) => {
-          const iconName = getFlowerIconName(family, color);
-          const id = flowerKey(family, color);
-          const pairs: [string, string][] = [[iconName, id]];
-          if (family === 'portulaca') {
-            pairs.push([iconName.replace('大花马齿苋', '马齿苋'), id]);
-          }
-          return pairs;
-        }),
-        allowFuzzy,
-      ) ?? undefined,
-    dishes:
-      resolveTab(
-        'dishes',
-        results,
-        CUISINE_RECIPES.map((r) => [r.name, r.id]),
-        allowFuzzy,
-      ) ?? undefined,
-  };
+  const resolved: Partial<Record<AlbumTab, { ids: Id[]; summary: AlbumTabSummary }>> = {};
+  for (const tab of ALBUM_TABS) {
+    const item = resolveTab(tab, results, catalogEntriesForTab(tab), allowFuzzy);
+    if (item) resolved[tab] = item;
+  }
 
   const summaries: AlbumTabSummary[] = [];
   for (const tab of completedTabs) {
@@ -418,16 +433,18 @@ export function planAlbumSync(results: AlbumResults, overwrite: boolean): AlbumS
   ];
 
   const changes: AlbumStorageChange[] = [];
+  const groupSnapshots: AlbumStorageSnapshot[] = [];
   for (const spec of groupSpecs) {
     const present = spec.tabs.filter((tab) => resolved[tab] !== undefined);
     if (!present.length) continue;
     const allGroupTabsPresent = present.length === spec.tabs.length;
     const replaceGroup = overwrite && allGroupTabsPresent;
     const mergedIds = present.flatMap((tab) => resolved[tab]!.ids);
-    if (!replaceGroup && mergedIds.length === 0) continue;
-
     const key = `maapetit-${spec.group}-owned-v1`;
     const before = localStorage.getItem(key);
+    groupSnapshots.push({ key, before });
+    if (!replaceGroup && mergedIds.length === 0) continue;
+
     const { ids: oldSet, validStorage } = readStoredOwnedIds(spec.group, before, spec.knownIds);
     const nextSet = new Set<Id>(replaceGroup ? mergedIds : [...oldSet, ...mergedIds]);
     let added = 0;
@@ -453,15 +470,24 @@ export function planAlbumSync(results: AlbumResults, overwrite: boolean): AlbumS
     }
   }
 
+  const totalUnmatched = summaries.reduce((sum, s) => sum + s.unmatched.length, 0);
+  const totalShortfall = summaries.reduce((sum, s) => sum + Math.max(0, s.expected - s.matched), 0);
+  const totalMissing = summaries.reduce(
+    (sum, s) => sum + Math.max(s.unmatched.length, Math.max(0, s.expected - s.matched)),
+    0,
+  );
+
   return {
     changes,
+    groupSnapshots,
     summaries,
     completedTabs,
     totalMatched: summaries.reduce((sum, s) => sum + s.matched, 0),
     totalAdded: changes.reduce((sum, c) => sum + c.added, 0),
     totalRemoved: changes.reduce((sum, c) => sum + c.removed, 0),
-    totalUnmatched: summaries.reduce((sum, s) => sum + s.unmatched.length, 0),
-    totalShortfall: summaries.reduce((sum, s) => sum + Math.max(0, s.expected - s.matched), 0),
+    totalUnmatched,
+    totalShortfall,
+    totalMissing,
     overwrite,
     partial: completedTabs.length !== ALBUM_TABS.length,
   };
@@ -492,7 +518,7 @@ export function commitAlbumSync(plan: AlbumSyncPlan): string {
 
 export function formatAlbumSyncMessage(plan: AlbumSyncPlan): string {
   const summaryMap = new Map(plan.summaries.map((s) => [s.tab, s.matched]));
-  const missing = Math.max(plan.totalUnmatched, plan.totalShortfall);
+  const missing = plan.totalMissing;
   if (missing > 0) {
     return i18n.t('album.savedWithUnmatched', {
       matched: plan.totalMatched,

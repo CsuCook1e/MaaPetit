@@ -1,9 +1,11 @@
 import * as React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  AlbumMismatchError,
   commitAlbumSync,
   formatAlbumSyncMessage,
   planAlbumSync,
+  resolveAlbumItemId,
   saveAlbum,
   type AlbumResults,
 } from '@/utils/albumProgress';
@@ -482,5 +484,97 @@ describe('albumProgress', () => {
     expect(() =>
       planAlbumSync({ dishes: null } as unknown as AlbumResults, false),
     ).toThrow();
+  });
+
+  it('folds newly added traditional variants, aliases folded curry name, and supports folded fuzzy typos', () => {
+    const plan = planAlbumSync(
+      {
+        dishes: { count: 1, names: ['夢幻蒜蓉海鮮咖哩'] },
+        land: { count: 1, names: ['酢浆灰X'] },
+      },
+      false,
+    );
+    expect(plan.totalMatched).toBe(2);
+    expect(plan.totalUnmatched).toBe(0);
+    expect(plan.changes.find((c) => c.group === 'cuisine')?.next).toContain('梦幻蒜蓉海鲜咖');
+
+    // Strict overwrite mode still accepts exact folded alias without fuzzy guessing
+    const strictPlan = planAlbumSync(
+      { dishes: { count: 1, names: ['夢幻蒜蓉海鮮咖哩'] } },
+      true,
+    );
+    expect(strictPlan.totalMatched).toBe(1);
+    expect(() => planAlbumSync({ land: { count: 1, names: ['酢浆灰X'] } }, true)).toThrow(
+      AlbumMismatchError,
+    );
+  });
+
+  it('computes totalMissing per tab, tracks all covered groupSnapshots, and resolves canonical alias IDs', () => {
+    storage.setItem('maapetit-crop-owned-v1', JSON.stringify([sampleCrop[0].id]));
+    const plan = planAlbumSync(
+      {
+        crop: { count: 1, names: [sampleCrop[0].name] },
+        dishes: { count: 2, names: [sampleDish[0].name, '不存在菜名'] },
+        flower: { count: 2, names: ['   ', '   '] },
+      },
+      false,
+    );
+    // dishes: max(1 unmatched, 1 shortfall) = 1; flower: max(0 unmatched, 2 shortfall) = 2 -> totalMissing = 3
+    expect(plan.totalUnmatched).toBe(1);
+    expect(plan.totalShortfall).toBe(3);
+    expect(plan.totalMissing).toBe(3);
+    // Unchanged crop group is still present in groupSnapshots for overwrite drift checks.
+    expect(plan.groupSnapshots.map((s) => s.key)).toEqual([
+      'maapetit-crop-owned-v1',
+      'maapetit-flower-owned-v1',
+      'maapetit-cuisine-owned-v1',
+    ]);
+    expect(resolveAlbumItemId('flower', '白大花马齿苋')).toBe('portulaca:white');
+    expect(resolveAlbumItemId('flower', '白马齿苋')).toBe('portulaca:white');
+  });
+
+  it('reloads useSaveWorkbenchProgress on cross-tab storage events', async () => {
+    const dom = makeWorkbenchDom();
+    vi.stubGlobal('React', React);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('document', dom.document);
+    vi.stubGlobal('window', dom.document.defaultView);
+
+    const setItemSpy = vi.spyOn(storage, 'setItem');
+    const load = () => new Set<string>(JSON.parse(storage.getItem('maapetit-cuisine-owned-v1') ?? '[]'));
+
+    let observed: string[] = [];
+    function Harness() {
+      const [owned, setOwned] = React.useState<Set<string>>(() => load());
+      observed = [...owned];
+      useSaveWorkbenchProgress(
+        'maapetit-cuisine-owned-v1',
+        owned,
+        true,
+        undefined,
+        { load, apply: setOwned },
+      );
+      return null;
+    }
+
+    const container = dom.document.body.appendChild(dom.document.createElement('div'));
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(container as unknown as HTMLElement);
+
+    await React.act(async () => root.render(React.createElement(Harness)));
+    setItemSpy.mockClear();
+
+    await React.act(async () => {
+      storage.setItem('maapetit-cuisine-owned-v1', JSON.stringify([sampleDish[1].id]));
+      setItemSpy.mockClear();
+      const evt = new Event('storage');
+      Object.defineProperty(evt, 'key', { value: 'maapetit-cuisine-owned-v1' });
+      dom.document.defaultView!.dispatchEvent(evt);
+    });
+
+    expect(observed).toEqual([sampleDish[1].id]);
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    await React.act(async () => root.unmount());
   });
 });

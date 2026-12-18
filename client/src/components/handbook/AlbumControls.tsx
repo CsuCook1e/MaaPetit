@@ -23,7 +23,13 @@ import {
   toggleCreatureTab,
   useAlbum,
 } from '@/services/albumService';
-import { ALBUM_SECTIONS, CREATURE_TABS, readCreatureCounts, type AlbumSectionKey } from '@/utils/albumProgress';
+import {
+  ALBUM_SECTIONS,
+  CREATURE_TABS,
+  readCreatureCounts,
+  resolveAlbumItemId,
+  type AlbumSectionKey,
+} from '@/utils/albumProgress';
 import { clearCorrections, correctionCount } from '@/utils/albumCorrections';
 import { DialogFrame } from '../ui/DialogFrame';
 
@@ -56,6 +62,10 @@ export function AlbumControls() {
   };
 
   useEffect(() => {
+    if (!open) setMemoryError(false);
+  }, [open]);
+
+  useEffect(() => {
     if (open && pendingPlan) {
       overwriteConfirmRef.current?.scrollIntoView?.({ block: 'nearest' });
     }
@@ -63,9 +73,11 @@ export function AlbumControls() {
 
   const summaryPlan = pendingPlan ?? lastPlan;
   const allUnmatched = summaryPlan ? summaryPlan.summaries.flatMap((s) => s.unmatched) : [];
-  const missingCount = summaryPlan
-    ? Math.max(summaryPlan.totalUnmatched, summaryPlan.totalShortfall)
-    : 0;
+  const missingCount = summaryPlan ? summaryPlan.totalMissing : 0;
+  const summaryIsWarning = Boolean(
+    pendingPlan || (summaryPlan && summaryPlan.totalMatched === 0 && missingCount > 0),
+  );
+  const controlsLocked = busy || !!pendingPlan;
 
   const triggerLabel = busy
     ? retrying
@@ -112,7 +124,7 @@ export function AlbumControls() {
             <button
               type="button"
               className="mp-btn mp-btn-sm"
-              disabled={busy}
+              disabled={controlsLocked}
               title={t('album.retryTip')}
               onClick={() => void retryAlbum()}
             >
@@ -140,7 +152,7 @@ export function AlbumControls() {
                   type="button"
                   data-testid="album-sync-start"
                   className="mp-btn mp-btn-sm mp-btn-primary"
-                  disabled={!sections.length}
+                  disabled={!sections.length || !!pendingPlan}
                   onClick={() => void startAlbum()}
                 >
                   <Play className="w-3.5 h-3.5" />
@@ -166,7 +178,7 @@ export function AlbumControls() {
                     key={key}
                     type="button"
                     aria-pressed={selected}
-                    disabled={busy || onlyOne}
+                    disabled={controlsLocked || onlyOne}
                     title={onlyOne ? t('album.keepOneSection') : undefined}
                     onClick={() => toggleAlbumSection(key)}
                     className={clsx(
@@ -190,7 +202,7 @@ export function AlbumControls() {
                         type="checkbox"
                         className="accent-accent"
                         checked={creatureTabs.includes(tab)}
-                        disabled={busy || (creatureTabs.includes(tab) && creatureTabs.length === 1)}
+                        disabled={controlsLocked || (creatureTabs.includes(tab) && creatureTabs.length === 1)}
                         onChange={() => toggleCreatureTab(tab)}
                       />
                       {t(`album.${tab}`)}
@@ -205,7 +217,7 @@ export function AlbumControls() {
                     type="checkbox"
                     className="accent-accent"
                     checked={!overwrite && skipUnchanged}
-                    disabled={busy || overwrite}
+                    disabled={controlsLocked || overwrite}
                     onChange={(event) => useAlbum.setState({ skipUnchanged: event.target.checked })}
                   />
                   {t('album.skipUnchanged')}
@@ -246,7 +258,7 @@ export function AlbumControls() {
               <input
                 type="checkbox"
                 checked={overwrite}
-                disabled={busy}
+                disabled={controlsLocked}
                 onChange={(event) => setAlbumOverwrite(event.target.checked)}
                 className="mt-0.5 accent-accent"
               />
@@ -313,8 +325,12 @@ export function AlbumControls() {
               className="rounded-[8px] border border-border bg-bg-canvas p-3 space-y-2"
             >
               <div className="flex items-center gap-1.5 font-medium text-text-primary">
-                <CheckCircle2 className="w-3.5 h-3.5 text-success shrink-0" />
-                <span>{t('album.summaryTitle')}</span>
+                {summaryIsWarning ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-warning shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-success shrink-0" />
+                )}
+                <span>{pendingPlan ? t('album.pendingSummaryTitle') : t('album.summaryTitle')}</span>
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {summaryPlan.summaries.map((item) => (
@@ -332,7 +348,9 @@ export function AlbumControls() {
               {missingCount > 0 && (
                 <div className="text-text-muted space-y-1 pt-1 border-t border-dashed border-border">
                   <div className="font-medium text-warning">
-                    {t('album.unmatchedHint', { count: missingCount })}
+                    {allUnmatched.length > 0
+                      ? t('album.unmatchedHint', { count: missingCount })
+                      : t('album.blankUnmatchedHint', { count: missingCount })}
                   </div>
                   {allUnmatched.length > 0 && (
                     <p className="break-words leading-relaxed">
@@ -401,7 +419,13 @@ function AlbumReviewPanel({ review }: { review: AlbumReview }) {
             <div className="flex flex-wrap gap-2">
               {candidates.map((name) => {
                 const selected = choices.get(i) === name;
-                const taken = [...choices].some(([j, value]) => j !== i && review.rows[j]?.tab === tab && value === name);
+                const nameKey = resolveAlbumItemId(tab, name) ?? name;
+                const taken = [...choices].some(
+                  ([j, value]) =>
+                    j !== i &&
+                    review.rows[j]?.tab === tab &&
+                    (resolveAlbumItemId(tab, value) ?? value) === nameKey,
+                );
                 return (
                   <label key={name} className={clsx('mp-btn mp-btn-sm', taken ? 'opacity-50' : 'cursor-pointer')}>
                     <input
