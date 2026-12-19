@@ -193,6 +193,11 @@ def _finalize_white_stripe(stripe: np.ndarray) -> np.ndarray:
     stripe[142:246, 263:377] = 0  # avatar and equipment
     stripe[:50, 380:] = stripe[:120, :202] = stripe[255:, 550:] = stripe[296:, :113] = 0
     stripe = cv2.morphologyEx(stripe, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    # Bridge a narrow boot-shadow gap right behind the avatar (y=246..285) so a short
+    # exposed white-line segment stays attached to the rear road instead of failing on_paving.
+    stripe[246:285, 295:355] = cv2.morphologyEx(
+        stripe[246:285, 295:355], cv2.MORPH_CLOSE, np.ones((9, 1), np.uint8)
+    )
     _, labels, stats, _ = cv2.connectedComponentsWithStats(stripe)
     keep = (stats[:, 4] >= 42) & (np.maximum(stats[:, 2], stats[:, 3]) >= 18)
     keep[0] = False
@@ -202,7 +207,11 @@ def _finalize_white_stripe(stripe: np.ndarray) -> np.ndarray:
 def _white_lane(hsv):
     """Expand only the printed centreline on soil to the lane fit's scale."""
     white = _print_mask(hsv)
-    soil = cv2.inRange(hsv, (0, 60, 32), (25, 255, 222))
+    # Normal/shaded brown soil up to V=185, plus sunlit brown soil up to V=222 requiring
+    # S>=105 so pale warm-white snow banks (H~20..25, S~60..75, V~200..222) never match soil
+    # and self-sandwich into fake stripes fused onto horizontal T-junction roads.
+    soil = cv2.inRange(hsv, (0, 60, 32), (25, 255, 185))
+    soil |= cv2.inRange(hsv, (0, 105, 186), (25, 255, 222))
     soil |= cv2.inRange(hsv, (0, 0, 15), (179, 120, 95))
     soil |= cv2.inRange(hsv, (0, 0, 15), (179, 55, 135))
     # Snow/night lighting shifts dirt soil to cool purple-brown (H~121-133, S~68-108, V~96-142),

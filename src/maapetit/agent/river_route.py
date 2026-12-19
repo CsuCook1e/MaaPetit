@@ -395,10 +395,15 @@ class RiverRoute:
             r.sleep(.25)
         # After restarting on grass there is no recorded outward walk.
         # Move back in measured steps, only while the return arm is visible.
-        attempts = 12 if resuming else 3
+        # On snow-covered grass where the spur stripe is invisible, allow up to 3 extra
+        # steps while visibly closing the gap toward the confirmed rear junction.
+        base_attempts = 12 if resuming else 3
+        max_attempts = 12 if resuming else 6
+        prev_marker = None
+        settle_left = 2
         # The last correction can land after its triggering frame. Allow
         # two settled captures, without extending the movement budget.
-        for i in range(attempts + 2):
+        for i in range(max_attempts + 2):
             if r.stopped:
                 return "手动停止"
             frame = self._idle_capture()
@@ -417,14 +422,22 @@ class RiverRoute:
             if marker is not None and 120 <= marker <= FEET + 10 and (centred or on_paving(frame)):
                 r.log(f"河鱼巡逻已返回原路口，复查{self.turn_label}方向。", detail=True)
                 return None
-            if i >= attempts:
-                if i == attempts:
+            progressing = (
+                marker is not None
+                and marker > FEET + 10
+                and (prev_marker is None or marker <= prev_marker - 2)
+            )
+            if i >= base_attempts and (i >= max_attempts or not progressing):
+                if settle_left > 0:
+                    settle_left -= 1
                     r.sleep(.16)
-                continue
+                    continue
+                break
             if road and road.corner is not None and road.span >= 55 and 18 < abs(road.offset) < 72:
                 side = "right" if (road.offset > 0) != self.mirrored else "left"
                 self.hold(self.adapter, (side,), min(.22, abs(road.offset) / 180))
             if marker is not None and marker > FEET + 10:
+                prev_marker = marker
                 self.hold(self.adapter, ("backward",), min(.24, (marker - 209) / 175))
             r.sleep(.16)
         return "钓鱼后未能确认原路口，已停止移动"
