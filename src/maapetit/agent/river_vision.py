@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import cache
+from functools import cache, cached_property
 from math import atan, degrees
 
 import cv2
@@ -880,11 +880,19 @@ def get_river_detector():
     return _load_river_fallback_detector()
 
 
-def _night_body(patch):
+def night_pond(frame):
+    return _night_palette(_scene_hsv(frame))
+
+
+def _night_body(patch, *, shaded_bank=False):
     b, g, r = cv2.split(patch.astype(np.int16))
     blue = b - g
     body = ((b >= 40) & (b < 105) & (g >= 25) & (r < 16)
             & (blue >= 20) & (blue <= 45)).astype(np.uint8)
+    if shaded_bank:
+        # In the deep strip beside the bank the blue channel falls below
+        # 58. The surrounding water is brighter or has much less blue.
+        body |= ((blue >= 16) & (b >= 40) & (b < 58) & (g >= 25) & (r < 12)).astype(np.uint8)
     return blue, body
 
 
@@ -937,23 +945,56 @@ def bank_fish(frame, edge):
     """Supplement missing shadows in the ponds on either side at night."""
     from maapetit.agent.coastal_vision import FishShadow
 
-    if not _night_palette(_scene_hsv(frame)):
+    if isinstance(frame, PondFrame):
+        if not frame.night:
+            return []
+        frame = frame.raw
+    elif not night_pond(frame):
         return []
     result = []
     for left, right in ((105, 516), (764, 1175)):
-        blue, body = _night_body(frame[185:int(edge), left:right])
+        blue, body = _night_body(frame[185:int(edge), left:right], shaded_bank=True)
         # A school appears as several separated silhouettes around one
         # target. Join them for aiming, but count only the original pixels.
         groups = cv2.dilate(body, np.ones((31, 31), np.uint8))
         _, _, stats, _ = cv2.connectedComponentsWithStats(groups)
         for x, y, w, h, _ in stats[1:]:
-            if w > 178 or h > 195:
+            if w > 178 or h > 156:
                 continue
             roi = body[y:y+h, x:x+w]
             area = cv2.countNonZero(roi)
             if area < 260 or np.median(blue[y:y+h, x:x+w]) >= 13:
                 continue
             bx, by, bw, bh = cv2.boundingRect(roi)
+            sparse = area < .16 * bw * bh
+            tones = blue[y:y+h, x:x+w]
+            if sparse:
+                # Ripples crossing a bank shadow also form sparse groups.
+                # Keep a shaded body or a distinctly blue school, including
+                # small fish in the brighter water below a waterfall.
+                red = frame[185+y:185+y+h, left+x:left+x+w, 2]
+                if (np.count_nonzero((red < 12) & (roi != 0)) < .10 * area
+                        and np.median(tones[roi != 0]) < 28):
+                    continue
+            # At the sides of the search area, isolated pieces of a bank
+            # shadow and the waterfall's clipped edge can look like schools.
+            # Their blue excess varies much more than a shaded fish body.
+            to_left, to_right = x + bx, right - left - x - bx - bw
+            margin = min(to_left, to_right)
+            # A small shadow near the bank can break away by a full
+            # grouping width when a ripple crosses the shaded strip.
+            if margin == 0 or (area < 400 and (margin <= 31 or bh > 2 * bw)):
+                lo, hi = np.percentile(tones[roi != 0], (10, 90))
+                outer = to_left if left < 640 else to_right
+                if outer == 0 and hi < 26:
+                    red = frame[185+y:185+y+h, left+x:left+x+w, 2]
+                    if np.median(red[roi != 0]) >= 12:
+                        continue
+                inner = to_right if left < 640 else to_left
+                if inner <= 31 and 185 + y + by >= 520 and area < 400 and lo < 18:
+                    continue
+                if hi - lo >= (9 if sparse else 16):
+                    continue
             x, y = int(x + bx + left), int(y + by + 185)
             cx, cy = x + bw / 2, y + bh / 2
             if cx < 340 and cy < 224:  # task text over the upper left pond
@@ -1051,6 +1092,48 @@ def pond_water_mask(frame):
     return cv2.morphologyEx(water, cv2.MORPH_CLOSE, np.ones((29, 29), np.uint8))
 
 
+class PondFrame:
+    """Share preprocessing within one capture. Never retain it across game frames."""
+
+    def __init__(self, frame, *, water_mask=None):
+        self.raw = frame
+        self.night = night_pond(frame)
+        self.water = pond_water_mask(frame) if water_mask is None else water_mask
+
+    @cached_property
+    def enhanced(self):
+        return cv2.LUT(self.raw, _NIGHT_LUT)
+
+    def weak_ripple(self, fish):
+        """Check borderline idle detections on the original frame only."""
+        if not self.night or fish.is_gold or fish.source != "ai_fish" or fish.peak_contrast >= 50:
+            return False
+        # _night_fish_color already requires a dark body near the avatar.
+        if abs(fish.cx - 640) < 175:
+            return False
+        x, y, w, h = fish.box
+        # A bright blue reflection in the outer pond can pass the broad
+        # colour check. Include shaded fish when counting dark pixels here.
+        body = _night_body(self.raw[y:y+h, x:x+w], shaded_bank=True)[1]
+        return cv2.countNonZero(body) < max(24, .025 * body.size)
+
+    def on_footpath(self, fish):
+        # The rod's shadow trails below the boots on a printed lane. Check
+        # the real stripe, since the banks can also be visible near centre.
+        if (not self.night or not WHITE_LINE.get() or fish.is_gold
+                or fish.cy < 500 or abs(fish.cx - 640) > 128):
+            return False
+        x, y = int(fish.cx / 2), int(fish.cy / 2)
+        y0, y1 = max(0, y - 12), min(360, y + 13)
+        x0, x1 = max(0, x - 38), min(640, x + 39)
+        if y1 - y0 < 18 or x1 - x0 <= 28:
+            return False
+        stripe = _print_mask(_scene_hsv(self.raw)[y0:y1, x0:x1], night=self.night)
+        # Keep 14 px of context on either side for the existing top-hat filter.
+        widths = np.count_nonzero(stripe[:, 14:-14], axis=1)
+        return np.count_nonzero(widths >= 3) >= 18
+
+
 def river_fish(frame, tracker=None, *, select_targets=None, gold_lock=False, aiming=False, water_mask=None):
     from maapetit.agent.coastal_vision import (
         COASTAL_FISH_MAX_Y, CoastalAdaptiveTracker, detect_fish_shadows, get_fish_detector,
@@ -1058,16 +1141,18 @@ def river_fish(frame, tracker=None, *, select_targets=None, gold_lock=False, aim
 
     if tracker is None:
         tracker = CoastalAdaptiveTracker()
-    water = pond_water_mask(frame) if water_mask is None else water_mask
+    pond = frame if isinstance(frame, PondFrame) else PondFrame(frame, water_mask=water_mask)
+    raw = pond.raw
+    water = pond.water if water_mask is None else water_mask
     detector = get_river_detector() or get_fish_detector()
-    night = _night_palette(_scene_hsv(frame))
+    night = pond.night
 
     def scan(detector_frame=None, *, model=detector):
-        hits = detect_fish_shadows(frame, ocean_mask=water, max_y=COASTAL_FISH_MAX_Y,
+        hits = detect_fish_shadows(raw, ocean_mask=water, max_y=COASTAL_FISH_MAX_Y,
                                    tracker=tracker, detector=model, detector_frame=detector_frame)
         if night:
-            return [h for h in hits if _night_fish_color(frame, h, aiming=aiming)]
-        return [h for h in hits if not _day_weed(frame, h)]
+            return [h for h in hits if _night_fish_color(raw, h, aiming=aiming)]
+        return [h for h in hits if not _day_weed(raw, h)]
 
     original = scan()
     # The river model suppresses flowers but can also lose a turning gold
@@ -1075,14 +1160,14 @@ def river_fish(frame, tracker=None, *, select_targets=None, gold_lock=False, aim
     if gold_lock and not any(h.is_gold for h in original):
         base = get_fish_detector()
         if base is not None and base is not detector:
-            recovered = [h for h in scan(model=base) if h.is_gold and _gold_rim_on_body(frame, h)]
+            recovered = [h for h in scan(model=base) if h.is_gold and _gold_rim_on_body(raw, h)]
             if recovered:
                 return recovered + original
     if select_targets is None or select_targets(original) or not night or detector is None:
         return original
     # Retry this same exposure once. Water, HUD and beacon checks still use
     # the unmodified capture, as do navigation and the saved screenshots.
-    enhanced = scan(cv2.LUT(frame, _NIGHT_LUT))
+    enhanced = scan(pond.enhanced)
     return enhanced if select_targets(enhanced) else original
 
 

@@ -33,7 +33,7 @@ from maapetit.agent.fishing_stop import (
     FishingStopController, parse_fishing_stop_policy, stop_after_fish_escape,
 )
 from maapetit.agent.fishing_vision import (
-    FishingVision, dismiss_fishing_blocking_popup,
+    FishingVision, detect_incoming_call_popup, dismiss_fishing_blocking_popup,
     ensure_fishing_rod_equipped, has_fishing_blocking_popup_cue, is_idle_hud,
     recognize_catch_info,
 )
@@ -50,10 +50,10 @@ from maapetit.agent.navigation.controller import relative_camera
 from maapetit.agent.registration import agent_action
 from maapetit.agent.river_route import RiverRoute
 from maapetit.agent.river_vision import (
-    CENTER_TOLERANCE, FEET, RIVER_PATROL_ACTIVE, bank_fish, bank_heading, drop_fish, foot_line_offset,
-    pond_heading, bank_offset, WHITE_LINE, get_river_detector, grass_tip_behind, on_paving,
-    pond_water_mask, ramp_heading, read_road, river_fish, river_weak_fish, side_spur_heading,
-    slanted_bank_heading,
+    CENTER_TOLERANCE, FEET, PondFrame, RIVER_PATROL_ACTIVE, bank_fish, bank_heading, drop_fish,
+    foot_line_offset, pond_heading, bank_offset, WHITE_LINE, get_river_detector, grass_tip_behind,
+    on_paving, pond_water_mask, ramp_heading, read_road, river_fish, river_weak_fish,
+    side_spur_heading, slanted_bank_heading,
 )
 from maapetit.agent.task_control import active_clock, task_time
 
@@ -509,13 +509,17 @@ class RiverPatrol:
         # At the midpoint of a paved lane the next pair of ponds is above
         # this band. The outer grass strip ends at the wall, with no pair beyond.
         min_y = 0 if self.on_bank else 260
-        detections = self._scan(frame, min_y=min_y)
-        targets = [f for f in self._select_targets(detections) if f.cy >= min_y]
+        pond = frame if isinstance(frame, PondFrame) else PondFrame(frame)
+        detections = self._scan(pond, min_y=min_y)
+        targets = [
+            f for f in self._select_targets(detections)
+            if f.cy >= min_y and not pond.on_footpath(f) and not pond.weak_ripple(f)
+        ]
         if not targets:
-            self.empty_scan = (frame, detections)
+            self.empty_scan = (pond.raw, detections)
         if self.quality == "gold_only" or (targets and not self.on_bank):
             return targets
-        for fish in self._select_targets(bank_fish(frame, COASTAL_FISH_MAX_Y)):
+        for fish in self._select_targets(bank_fish(pond, COASTAL_FISH_MAX_Y)):
             if fish.cy >= min_y and not match_fish_shadow(targets, (fish.cx, fish.cy), max_distance=80.):
                 targets.append(fish)
         return targets
@@ -710,7 +714,8 @@ class RiverPatrol:
                 # The route just verified the idle HUD and the station.
                 # Reuse it for the initial check when no blocking popup is visible.
                 frame, first_frame = first_frame, None
-                if frame is None or has_fishing_blocking_popup_cue(frame):
+                if (frame is None or has_fishing_blocking_popup_cue(frame)
+                        or detect_incoming_call_popup(frame) is not None):
                     frame = self._idle_frame()
                 if frame is None:
                     break
@@ -942,6 +947,7 @@ class RiverPatrol:
             frame = r.capture()
             if (is_idle_hud(self.vision, frame)
                     and not has_fishing_blocking_popup_cue(frame)
+                    and detect_incoming_call_popup(frame) is None
                     and self._can_fish(frame)):
                 self.quick_returns += 1
                 self.next_pitch = task_time.monotonic() + 2.
@@ -952,6 +958,17 @@ class RiverPatrol:
             if r.stopped:
                 return None
             frame = r.capture()
+            # The rod HUD remains visible during a call, but safe eating
+            # cannot proceed until the red hang-up button disappears.
+            call = detect_incoming_call_popup(frame)
+            if call is not None:
+                self.route.stop()
+                if attempt in (0, 6) and not r.stopped:
+                    r.log("河鱼巡逻检测到友邻来电，挂断后重新检查待机画面。")
+                    r.click(*call, post_delay=.45, hold_alt=True)
+                else:
+                    r.sleep(.18)
+                continue
             if is_idle_hud(self.vision, frame) and not has_fishing_blocking_popup_cue(frame):
                 return frame
             self.route.stop()
