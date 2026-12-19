@@ -50,9 +50,10 @@ from maapetit.agent.navigation.controller import relative_camera
 from maapetit.agent.registration import agent_action
 from maapetit.agent.river_route import RiverRoute
 from maapetit.agent.river_vision import (
-    CENTER_TOLERANCE, FEET, RIVER_PATROL_ACTIVE, bank_fish, bank_heading, drop_fish, pond_heading, bank_offset,
-    WHITE_LINE, get_river_detector, grass_tip_behind, on_paving, pond_water_mask, ramp_heading, read_road,
-    river_fish, river_weak_fish, side_spur_heading, slanted_bank_heading,
+    CENTER_TOLERANCE, FEET, RIVER_PATROL_ACTIVE, bank_fish, bank_heading, drop_fish, foot_line_offset,
+    pond_heading, bank_offset, WHITE_LINE, get_river_detector, grass_tip_behind, on_paving,
+    pond_water_mask, ramp_heading, read_road, river_fish, river_weak_fish, side_spur_heading,
+    slanted_bank_heading,
 )
 from maapetit.agent.task_control import active_clock, task_time
 
@@ -68,6 +69,11 @@ _RIVER_CAST_REEL_POLICY = CastReelPolicy(
 # Ordinary AI targets only. Keep the lower-level scan for tracking a cast.
 RIVER_FISH_MIN_PERCENT = 27.0
 _STATIONARY_FAST_CONFIRM_PERCENT = 48.0
+RIVER_CAST_REACH = 570.0  # Measured rightward reach on the four-pond farm is ~573 px.
+BANK_RESCAN_SECONDS = 0.09
+RECAST_CONFIRMED_RADIUS = 300.0  # Two strong matches on the same side.
+STRONG_FISH_PERCENT = 65.0
+MATCH_RADIUS = 75.0
 
 # Pond ripple-guard and early-retract timing (ported from upstream #649 / #665 / #805).
 _RIPPLE_CHECK_AFTER_S = 1.0
@@ -320,6 +326,12 @@ def _make_river_escape_checker(
 
 @agent_action("maapetit.river_fishing")
 class RiverFishingAction(CoastalFishingAction):
+    cast_reach = RIVER_CAST_REACH
+
+    @classmethod
+    def _is_reachable_fish(cls, fish) -> bool:
+        return 115.0 <= fish.cy <= COASTAL_FISH_MAX_Y and fish.dist_to_player <= cls.cast_reach
+
     def run(self, context, argv):
         runtime = Runtime(context)
         params = parse_custom_param(argv.custom_action_param)
@@ -375,7 +387,10 @@ class RiverPatrol:
         self.on_bank = False
         self.facing = None
         self.recheck_after_catch = False
+        self.empty_scan = None
         self.cancelled_target = None
+        self.check_return = False
+        self.quick_returns = 0
         self.aim_window = _RiverAimWindow()
         self._pending_ocr: deque[_PendingCatchOcr] = deque()
         self.next_pitch = self.next_hunger = self.skip_fish_until = 0.
@@ -429,7 +444,7 @@ class RiverPatrol:
             status = "stopped"
         turns = {"left_turns" if self.route.mirrored else "right_turns": self.route.turns}
         self.stats.finish(status=status, stop_reason=self.reason or ("手动停止" if self.runtime.stopped else ""),
-                          meta={**turns, **self.stop.stats_meta()})
+                          meta={**turns, "quick_returns": self.quick_returns, **self.stop.stats_meta()})
         reason = (self.reason + "。") if self.reason else ""
         self.runtime.log(f"河鱼巡逻结束。{reason}{self.route.turn_label} {self.route.turns} 次，"
                          f"抛竿 {self.stats.casts} 次，钓获 {self.stats.catches} 条。")
@@ -494,13 +509,64 @@ class RiverPatrol:
         # At the midpoint of a paved lane the next pair of ponds is above
         # this band. The outer grass strip ends at the wall, with no pair beyond.
         min_y = 0 if self.on_bank else 260
-        targets = [f for f in self._select_targets(self._scan(frame, min_y=min_y)) if f.cy >= min_y]
+        detections = self._scan(frame, min_y=min_y)
+        targets = [f for f in self._select_targets(detections) if f.cy >= min_y]
+        if not targets:
+            self.empty_scan = (frame, detections)
         if self.quality == "gold_only" or (targets and not self.on_bank):
             return targets
         for fish in self._select_targets(bank_fish(frame, COASTAL_FISH_MAX_Y)):
             if fish.cy >= min_y and not match_fish_shadow(targets, (fish.cx, fish.cy), max_distance=80.):
                 targets.append(fish)
         return targets
+
+    def _centre_for_edge_fish(self, frame, *, fresh=None, original=None):
+        """Move toward the stripe once for a fish just beyond normal range."""
+        if (not WHITE_LINE.get() or self.route.walking
+                or self.runtime.stopped or not self._can_fish(frame)):
+            return False
+        dx = foot_line_offset(frame)
+        if dx is None or not 6 <= abs(dx) <= 26:
+            return False
+
+        def outside(hits):
+            return select_fish_shadows([
+                h for h in hits
+                if (h.cx - 640) * dx > 0 and 260 <= h.cy <= COASTAL_FISH_MAX_Y
+                and self.action.cast_reach < h.dist_to_player <= 605
+                and (h.is_gold or h.peak_contrast >= STRONG_FISH_PERCENT)
+            ], target_quality=self.quality)
+
+        # Reuse only the availability check for this exact idle image.
+        # Reacquisition, matching after a move and aim all use fresh scans.
+        cached, self.empty_scan = self.empty_scan, None
+        same = original is None and cached is not None and cached[0] is frame
+        candidates = outside(cached[1] if same else self._scan(frame))
+        if not candidates:
+            return False
+        if fresh is None:
+            self.runtime.sleep(.08)
+            fresh = self.runtime.capture()
+        if not is_idle_hud(self.vision, fresh) or not self._can_fish(fresh):
+            return False
+        fish = self._confirm_target(candidates, outside(self._scan(fresh)))
+        if fish is None or self.runtime.stopped or self.stop.is_duration_reached():
+            return False
+        if original is not None and not match_fish_shadow(
+                [fish], (original.cx, original.cy), max_distance=RECAST_SEARCH_RADIUS_PX,
+                is_gold=original.is_gold):
+            return False
+        side = "right" if dx > 0 else "left"
+        self.runtime.log(
+            f"河鱼巡逻{'右' if dx > 0 else '左'}塘边缘鱼影距角色 {fish.dist_to_player:.0f} 像素，向白线靠近后复查。",
+            detail=True,
+        )
+        self.route.hold(self.adapter, (side,), min(.16, (abs(dx) + 14) / 170))
+        self.facing = side
+        self.runtime.sleep(.20)
+        # Discard the distant coordinates. The next pair of captures must
+        # satisfy the normal footing, reach and matching checks.
+        return True
 
     def _filter_targets(self, targets, skipped=None):
         if skipped:
@@ -536,6 +602,7 @@ class RiverPatrol:
 
     def _try_fish(self, frame, skipped=None, *, road=None):
         """Return True when a second capture has invalidated the old navigation frame."""
+        self.empty_scan = None
         targets = self._filter_targets(self._targets(frame, road), skipped)
         # After a main-lane catch the next school can disappear for a
         # frame. Give it one more stationary scan before walking away.
@@ -543,6 +610,8 @@ class RiverPatrol:
         self.recheck_after_catch = False
         if not targets:
             if retry:
+                if self._centre_for_edge_fish(frame):
+                    return True
                 self.runtime.sleep(.12)
             return retry
         was_walking = self.route.walking
@@ -559,7 +628,7 @@ class RiverPatrol:
             fresh = frame
             confirm_msg = f"同站高置信单帧锁定{'左' if confirmed.cx < 640 else '右'}侧鱼影（{confirmed.peak_contrast:.0f}%），立即瞄准。"
         else:
-            self.runtime.sleep(.16 if was_walking else .06)
+            self.runtime.sleep(.16 if was_walking else (.04 if self.facing is not None else .06))
             fresh = self.runtime.capture()
             if not is_idle_hud(self.vision, fresh):
                 return True
@@ -599,12 +668,17 @@ class RiverPatrol:
             self.facing = side
             moved_facing = True
         caught = self._effective_catches
-        self._fish(confirmed, fresh, skip_first_footing_check=not moved_facing)
+        quick = self._fish(confirmed, fresh, skip_first_footing_check=not moved_facing)
         self.recheck_after_catch = not self.on_bank and self._effective_catches > caught
         if skipped is not None and self._effective_catches == caught:
             skipped.append(confirmed)
         if not self.reason and not self.runtime.stopped and not self.stop.check(self._effective_catches):
-            if self._effective_catches > caught:
+            if quick is True:
+                # Clean first-try catch: verify idle HUD + station directly on the next
+                # _idle_frame() call to skip the redundant pitch step when still aligned.
+                self.check_return = True
+                self.runtime.sleep(.08)
+            elif self._effective_catches > caught:
                 # Idle HUD already confirmed across two reel-exit frames; overlap the single
                 # top-down pitch nudge with a compact settle window (~0.08s vs 0.37s).
                 self.adapter.check()
@@ -623,6 +697,7 @@ class RiverPatrol:
         self.facing = None
         before = self._effective_catches
         misses = 0
+        shifted = False
         skipped = []
         frame = None
         try:
@@ -642,8 +717,12 @@ class RiverPatrol:
                 caught = self._effective_catches
                 self._try_fish(frame, skipped)
                 misses = 0 if self._effective_catches > caught else misses + 1
-                if misses:
-                    r.sleep(.12)
+                next_limit = 2 if self._effective_catches == before else 3
+                if misses >= next_limit and not shifted and not skipped and self._centre_for_edge_fish(frame):
+                    shifted = True
+                    misses = 0
+                if 0 < misses < next_limit:
+                    r.sleep(BANK_RESCAN_SECONDS if WHITE_LINE.get() else .12)
         finally:
             self.on_bank = False
             self.facing = None
@@ -719,7 +798,39 @@ class RiverPatrol:
             reel_poll_s=0.030,
         )
 
+    def _reacquire_cast(self, fish, recovery):
+        # Reuse the first two of the coastal routine's three captures. If
+        # both missed a fish just outside reach, the last check sees the
+        # new position. A distant sighting never authorises a recast.
+        attempt = 0
+        previous = []
+
+        def candidates(frame):
+            nonlocal attempt, previous
+            attempt += 1
+            hits = self._targets(frame)
+            if attempt == 2 and not hits and recovery is not None:
+                self._centre_for_edge_fish(recovery, fresh=frame, original=fish)
+            # Keep the original immediate match. A fish that swam a little
+            # farther needs two strong observations in the original pond.
+            nearby, outer = [], []
+            for h in hits:
+                distance_sq = (h.cx - fish.cx)**2 + (h.cy - fish.cy)**2
+                if distance_sq <= RECAST_SEARCH_RADIUS_PX**2:
+                    nearby.append(h)
+                elif (distance_sq <= RECAST_CONFIRMED_RADIUS**2 and (h.cx - 640) * (fish.cx - 640) > 0
+                      and h.is_gold == fish.is_gold and (h.is_gold or h.peak_contrast >= STRONG_FISH_PERCENT)):
+                    outer.append(h)
+                    if match_fish_shadow(previous, (h.cx, h.cy), max_distance=MATCH_RADIUS):
+                        nearby.append(h)
+            previous = outer
+            return nearby
+
+        return reacquire_nearby_fish(self.runtime, fish, candidates, first_frame=recovery,
+                                     search_radius_px=RECAST_CONFIRMED_RADIUS)
+
     def _fish(self, fish, patrol_frame, *, skip_first_footing_check=False):
+        """Return True only for a clean, first-try catch without a showcase."""
         r, st = self.runtime, self.stats
         recasts = recoveries = 0
         escaped_index = None
@@ -753,13 +864,13 @@ class RiverPatrol:
                     )
                     if len(self._pending_ocr) > 2:
                         self._flush_pending_ocr(max_items=1)
-                    return
+                    return not (outcome.is_new or recasts or recoveries)
                 self._flush_pending_ocr()
                 st.try_detect_account(r, frame=patrol_frame)
                 st.record_catch(outcome.name if st.record_harvest else None, is_gold=fish.is_gold,
                                 rarity=outcome.rarity, is_radiant=outcome.is_radiant,
                                 is_new=outcome.is_new, casts=st.casts)
-                return
+                return not (outcome.is_new or recasts or recoveries)
             if r.stopped or isinstance(outcome, (CastStopped, CastDurationReached)):
                 return
             if isinstance(outcome, CastNetworkFailed):
@@ -808,8 +919,7 @@ class RiverPatrol:
             limit = ESCAPE_RECAST_LIMIT if escaped_index is not None else 1
             if recovery is None or recasts >= limit or self.stop.is_duration_reached():
                 break
-            fresh = reacquire_nearby_fish(r, fish, self._targets, first_frame=recovery,
-                                         search_radius_px=RECAST_SEARCH_RADIUS_PX)
+            fresh = self._reacquire_cast(fish, recovery)
             if fresh is None:
                 break
             recasts += 1
@@ -827,6 +937,17 @@ class RiverPatrol:
 
     def _idle_frame(self):
         r = self.runtime
+        if self.check_return and not r.stopped:
+            self.check_return = False
+            frame = r.capture()
+            if (is_idle_hud(self.vision, frame)
+                    and not has_fishing_blocking_popup_cue(frame)
+                    and self._can_fish(frame)):
+                self.quick_returns += 1
+                self.next_pitch = task_time.monotonic() + 2.
+                return frame
+            r.sleep(.20)
+            self._pitch(steps=1)
         for attempt in range(12):
             if r.stopped:
                 return None
