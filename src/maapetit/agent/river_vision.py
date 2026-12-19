@@ -213,10 +213,15 @@ def _white_lane(hsv):
     soil = cv2.inRange(hsv, (0, 60, 32), (25, 255, 185))
     soil |= cv2.inRange(hsv, (0, 105, 186), (25, 255, 222))
     soil |= cv2.inRange(hsv, (0, 0, 15), (179, 120, 95))
-    soil |= cv2.inRange(hsv, (0, 0, 15), (179, 55, 135))
+    # Shaded neutral/cool grey soil (exclude H=26..95 yellow-green snow/grass shadows
+    # that otherwise trap sunlit snow strips right above horizontal T-junction roads).
+    soil |= cv2.inRange(hsv, (0, 0, 15), (25, 55, 135))
+    soil |= cv2.inRange(hsv, (96, 0, 15), (179, 55, 135))
     # Snow/night lighting shifts dirt soil to cool purple-brown (H~121-133, S~68-108, V~96-142),
     # cleanly separated from grass (H~40-96) and pond water (H~75-108).
     soil |= cv2.inRange(hsv, (115, 25, 20), (179, 145, 170))
+    # A bright white-mask pixel must never act as its own flanking soil.
+    soil &= ~white
     across = np.ones((1, 12), np.uint8)
     sides = cv2.dilate(soil, across, anchor=(11, 0)) & cv2.dilate(soil, across, anchor=(0, 0))
     ends = cv2.dilate(soil, across.T, anchor=(0, 11)) & cv2.dilate(soil, across.T, anchor=(0, 0))
@@ -573,7 +578,8 @@ def _road_from_mask(mask):
     # across ramps. A horizontal branch is much wider than the tile strip.
     # A following character can occlude the middle of the approach. At
     # a near horizontal crossing also sample the visible tiles by our feet.
-    near = arm and abs(arm[0]) < .21 and 120 <= 320 * arm[0] + arm[1] <= FEET
+    near_limit = FEET + 10 if WHITE_LINE.get() else FEET
+    near = arm and abs(arm[0]) < .21 and 120 <= 320 * arm[0] + arm[1] <= near_limit
     rear_start = 233 if near else 265
     for y in (*range(6, 142, 4), *range(rear_start, 355, 4)):
         options = []
