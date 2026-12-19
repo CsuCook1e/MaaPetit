@@ -402,14 +402,31 @@ class RiverRoute:
             self.runtime.sleep(.25)
         return None
 
-    def _begin_right_turn(self, bank_y=None):
+    def moving_spur_tip(self, road, frame):
+        """Cross a visible elbow without stopping when the grass mark is complete."""
+        if (not WHITE_LINE.get() or not self.fish_bank
+                or not self.walking or self.sprinting or self.ground_rate < 95
+                or not _turn_fit(road) or not 120 <= road.corner <= FEET
+                or abs(road.offset) > 18 or abs(road.yaw) > 5):
+            return None
+        lane = self.lane_view(frame)
+        if not on_paving(lane):
+            return None
+        return grass_tip(lane, road.corner)
+
+    def _begin_right_turn(self, bank_y=None, *, glide=None):
         """Approach only on measured paving. Hold still during uncertain frames."""
         previous_y = None
         checks = TURN_CHECKS
         last_step_y = None
         visited = bank_y is not None
         if visited:
-            reason = self._visit_bank(bank_y)
+            if glide is None:
+                reason = self._visit_bank(bank_y)
+            else:
+                tip, captured = glide
+                self._correct_range(bank_y)
+                reason = self._visit_bank(bank_y, tip, moving_since=captured)
             if reason:
                 return reason
         while checks:
@@ -495,13 +512,17 @@ class RiverRoute:
                 self.runtime.sleep(.07)
         return f"复查未能确认{self.turn_label}路口"
 
-    def _visit_bank(self, y, tip=None):
+    def _visit_bank(self, y, tip=None, *, moving_since=None):
         r = self.runtime
+        marked = WHITE_LINE.get()
         resuming = y > FEET + 10
         approach = 0. if resuming else ground_distance(y, 216)
         duration = 0.
-        r.log("河鱼巡逻从两塘之间的草地恢复，定位中点。" if resuming else
-              "河鱼巡逻进入路口前方草地，走到两塘中点。", detail=True)
+        if moving_since is not None:
+            r.log(f"河鱼巡逻沿白线连续进入草地，距终点 {tip:.0f} 地面像素。", detail=True)
+        else:
+            r.log("河鱼巡逻从两塘之间的草地恢复，定位中点。" if resuming else
+                  "河鱼巡逻进入路口前方草地，走到两塘中点。", detail=True)
         # Measure the tip before the avatar hides it. Old unmarked spurs
         # keep the original distance and water-based midpoint check.
         offset = tip
@@ -515,7 +536,15 @@ class RiverRoute:
                 if remaining <= CENTER_TOLERANCE:
                     break
                 step = remaining / speed
-                self.hold(self.adapter, ("forward",), step)
+                if not attempt and moving_since is not None:
+                    # Already moving. Account for capture/release latency (~140 ms at 168 px/s).
+                    elapsed = task_time.monotonic() - moving_since
+                    try:
+                        self.adapter.wait(max(0., step - elapsed - .14), restore=False)
+                    finally:
+                        self.stop()
+                else:
+                    self.hold(self.adapter, ("forward",), step)
                 duration += step
                 r.sleep(.20)
                 if r.stopped:
@@ -524,12 +553,26 @@ class RiverRoute:
             if frame is None:
                 return "手动停止" if r.stopped else "进入草地时离开待机界面"
             offset = bank_offset(frame)
+            if moving_since is not None and not attempt and (offset is None or offset < -CENTER_TOLERANCE):
+                # Recheck a hidden tip or a small overshoot once. A correction
+                # still needs a new, centred capture before selecting fish.
+                if offset is not None and -2 * CENTER_TOLERANCE <= offset:
+                    backstep = min(.20, -offset / speed)
+                    self.hold(self.adapter, ("backward",), backstep)
+                    duration -= backstep
+                r.sleep(.12)
+                frame = self._idle_capture()
+                if frame is None:
+                    return "手动停止" if r.stopped else "复查草地钓点时离开待机界面"
+                offset = bank_offset(frame)
+            if moving_since is not None and (offset is None or offset < -CENTER_TOLERANCE):
+                break
             if resuming and offset is None:
                 # At the edge of the grass only the L behind us is visible.
                 # Finish returning instead of walking out to the ponds again.
                 break
             if offset is not None and abs(offset) <= CENTER_TOLERANCE:
-                reason = self.fish_bank()
+                reason = self.fish_bank(frame) if marked else self.fish_bank()
                 if r.stopped:
                     return "手动停止"
                 if reason:
@@ -541,12 +584,15 @@ class RiverRoute:
             if step and (marker - y) / step < 85:
                 self.ground_rate = speed = 52.
             y = marker
+        if moving_since is not None and (offset is None or abs(offset) > CENTER_TOLERANCE):
+            delta = "未识别" if offset is None else f"{offset:+.0f} 地面像素"
+            r.log(f"河鱼巡逻未能确认草地钓点，偏差{delta}，返回主路。", detail=True)
         # Only retrace the grass section. For a restart on the grass, undo
         # any new movement, then use the visible marker for the rest.
         back = duration - approach / speed
         if back > 0:
             self.hold(self.adapter, ("backward",), back)
-            r.sleep(.25)
+            r.sleep(.08 if marked else .25)
         # After restarting on grass there is no recorded outward walk.
         # Move back in measured steps, only while the return arm is visible.
         # On snow-covered grass where the spur stripe is invisible, allow up to 3 extra
@@ -555,9 +601,12 @@ class RiverRoute:
         max_attempts = 12 if resuming else 6
         prev_marker = None
         settle_left = 2
+        moves = 0
+        coast_checked = False
+        rechecked = False
         # The last correction can land after its triggering frame. Allow
         # two settled captures, without extending the movement budget.
-        for i in range(max_attempts + 2):
+        while True:
             if r.stopped:
                 return "手动停止"
             frame = self._idle_capture()
@@ -570,38 +619,56 @@ class RiverRoute:
             # A shadow can obscure the tiles immediately under our boots.
             # A centred approach ending at the measured right angle is
             # enough to recheck the turn, but never authorises a cast.
+            max_offset = 26 if marked else 18
             centred = (road and not road.forward and road.corner is not None
-                       and abs(road.corner - marker) <= 6 and road.span >= 55
-                       and abs(road.offset) <= 18 and abs(road.branch_angle - road.yaw - 90) <= 6)
+                       and abs(road.corner - marker) <= 6 and road.span >= MIN_LANE_SPAN
+                       and abs(road.offset) <= max_offset and road.branch_angle is not None
+                       and abs(road.branch_angle - road.yaw - 90) <= 6)
             if marker is not None and 120 <= marker <= FEET + 10 and (centred or on_paving(frame)):
                 r.log(f"河鱼巡逻已返回原路口，复查{self.turn_label}方向。", detail=True)
                 return None
+            if marked and back > 0 and not coast_checked:
+                # Still coasting after the compact 0.08s settle. Re-measure once before correcting.
+                coast_checked = True
+                r.sleep(.17)
+                continue
+            if marker is None and not rechecked and moves < base_attempts and marked:
+                rear = slanted_bank_heading(lane)
+                angle = pond_heading(lane) if rear is not None else None
+                if angle is not None and abs(angle) >= 7 and abs(angle - rear) < 12:
+                    rechecked = True
+                    reason = self.restore_bank_heading(frame)
+                    if reason:
+                        return reason
+                    continue  # remeasure the crossing before any movement
             progressing = (
                 marker is not None
                 and marker > FEET + 10
                 and (prev_marker is None or marker <= prev_marker - 2)
             )
-            if i >= base_attempts and (i >= max_attempts or not progressing):
+            if moves >= base_attempts and (moves >= max_attempts or not progressing):
                 if settle_left > 0:
                     settle_left -= 1
                     r.sleep(.16)
                     continue
                 break
-            if road and road.corner is not None and road.span >= 55 and 18 < abs(road.offset) < 72:
+            if road and road.corner is not None and road.span >= MIN_LANE_SPAN and 18 < abs(road.offset) < 72:
                 side = "right" if (road.offset > 0) != self.mirrored else "left"
                 self.hold(self.adapter, (side,), min(.22, abs(road.offset) / 180))
             if marker is not None and marker > FEET + 10:
                 prev_marker = marker
                 self.hold(self.adapter, ("backward",), min(.24, (marker - 209) / 175))
+            moves += 1
             r.sleep(.16)
         return "钓鱼后未能确认原路口，已停止移动"
 
-    def align_camera(self, *, ramp=False, bank_y=None):
+    def align_camera(self, *, ramp=False, bank_y=None, glide=None):
         """Turn in place. At a ramp the rear strip can establish our heading."""
-        self.stop()
-        self.runtime.sleep(.12)
+        if glide is None:
+            self.stop()
+            self.runtime.sleep(.12)
         if not ramp:
-            reason = self._begin_right_turn(bank_y)
+            reason = self._begin_right_turn(bank_y, glide=glide)
             if reason:
                 return reason
         self.from_turn = None

@@ -616,7 +616,7 @@ class RiverPatrol:
                 self._pitch(steps=1)
         return True
 
-    def _fish_bank(self):
+    def _fish_bank(self, first_frame=None):
         """Fish only within the confirmed visit to the centre of the outer ponds."""
         r = self.runtime
         self.on_bank = True
@@ -624,6 +624,7 @@ class RiverPatrol:
         before = self._effective_catches
         misses = 0
         skipped = []
+        frame = None
         try:
             while not r.stopped and not self.reason:
                 miss_limit = 2 if self._effective_catches == before else 3
@@ -631,7 +632,11 @@ class RiverPatrol:
                     break
                 if self.stop.check(self._effective_catches):
                     break
-                frame = self._idle_frame()
+                # The route just verified the idle HUD and the station.
+                # Reuse it for the initial check when no blocking popup is visible.
+                frame, first_frame = first_frame, None
+                if frame is None or has_fishing_blocking_popup_cue(frame):
+                    frame = self._idle_frame()
                 if frame is None:
                     break
                 caught = self._effective_catches
@@ -973,6 +978,11 @@ class RiverPatrol:
             # Release before fish detection and OCR so they cannot carry a
             # held forward key through a junction on a slower frame.
             if self.route.walking and self.route.approaching_corner(road):
+                tip = self.route.moving_spur_tip(road, frame)
+                if tip is not None and not r.stopped and not self.stop.is_duration_reached():
+                    self.facing = None
+                    self.reason = self.route.align_camera(bank_y=road.corner, glide=(tip, now)) or ""
+                    continue
                 self.route.stop()
             self.route.sync_speed(road, frame, now)
             if not started:
