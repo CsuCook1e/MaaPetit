@@ -23,6 +23,13 @@ _NIGHT_LUT = np.rint(255 * (np.arange(256) / 255) ** .60).astype(np.uint8)
 
 
 @dataclass(frozen=True)
+class LanePreview:
+    near_deg: float
+    far_deg: float
+    end_y: int  # top of the continuous approach, excluding any detached landing
+
+
+@dataclass(frozen=True)
 class Road:
     offset: float             # lane centre relative to the player, positive right
     yaw: float                # approximate degrees to the right
@@ -31,6 +38,8 @@ class Road:
     span: float               # amount of road available for measuring yaw
     branch: float | None = None  # includes the arm beside us after a turn
     branch_angle: float | None = None  # degrees from forward, 90 for a square corner
+    front_y: float = FEET     # farthest visible point on the fitted lane (640 x 360)
+    preview: LanePreview | None = None
 
 
 def _fit(points, tolerance, minimum):
@@ -127,10 +136,11 @@ def _pale_mask(hsv):
     return cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
 
-def _print_mask(hsv):
+def _print_mask(hsv, *, night: bool | None = None):
     # The same print on the grass marks a fishing spur, never a through road.
     # Under shadow it turns grey, and at night it turns blue.
-    if _night_palette(hsv):
+    is_night = _night_palette(hsv) if night is None else night
+    if is_night:
         # At night/snow the printed line turns cool blue-white (H=90..125) or bright neutral white.
         # Excluding dim yellow-green grass flower patches (H~28..47, S~45..65, V~126..136) prevents
         # them from fusing into an adjacent horizontal soil branch at T-junctions.
@@ -141,9 +151,23 @@ def _print_mask(hsv):
         # At dusk the blue-tinted stroke behind the boots drops to V=125
         # against grass at V=40. Keep the local contrast and geometry checks.
         white |= cv2.inRange(hsv, (94, 0, 105), (117, 185, 255))
+        # At sunrise the shadow crosses both the approach and the exit.
+        # Include the near crossing in the cyan range, still requiring contrast.
+        if hsv.shape[:2] == (360, 640):
+            near = slice(FEET - 70, None)
+            white[near] |= cv2.inRange(hsv[near], (80, 76, 90), (94, 148, 188))
     contrast = cv2.morphologyEx(hsv[..., 2], cv2.MORPH_TOPHAT, np.ones((21, 21), np.uint8))
     white[contrast < 39] = 0
     return white
+
+
+def foot_line_offset(frame):
+    """Horizontal offset of the exposed paint just behind the boots."""
+    stripe = _print_mask(_scene_hsv(frame))[250:302, 275:365]
+    _, _, stats, _ = cv2.connectedComponentsWithStats(stripe)
+    offsets = [x + w / 2 - 45 for x, y, w, h, area in stats[1:]
+               if h >= 40 and w <= 18 and 4 <= area / h <= 13]
+    return offsets[0] if len(offsets) == 1 else None
 
 
 def _grass_stripe(frame, y0, y1):
@@ -184,6 +208,37 @@ def bank_offset(frame):
         if stroke and stroke[0] <= 259 and stroke[1] >= 330:
             return 0.
     return pond_offset(frame)
+
+
+def rear_spur_marker(frame):
+    """Return arm just beyond a grass stripe that starts at the boots."""
+    stripe = _grass_stripe(frame, 245, 360)
+    if not stripe or stripe[0] > 255:
+        return None
+    marker = bank_marker(frame)
+    if marker is not None and 265 <= marker <= BANK_LIMIT and 15 <= marker - stripe[1] <= 31:
+        return marker
+    return None
+
+
+def grass_tip_behind(frame):
+    """Only back up along a straight grass stripe with the junction off screen."""
+    stripe = _grass_stripe(frame, 245, 360)
+    if not stripe or stripe[0] > 265 or stripe[1] < 354:
+        return False
+    offset = foot_line_offset(frame)
+    yaw = spur_heading(frame)
+    if offset is None or abs(offset) > CENTER_TOLERANCE or yaw is None or abs(yaw) >= 7:
+        return False
+    if bank_marker(frame) is not None or bank_marker(frame[:, ::-1]) is not None:
+        return False
+    if between_ponds(frame):
+        return True
+    # At 06:00 the HUD still selects the night palette, but both ponds
+    # already match the sunrise range. Keep this fallback local to recovery.
+    hsv = _scene_hsv(frame)
+    return all(cv2.inRange(hsv[FEET-20:FEET+2, x:x+100], (74, 152, 38), (86, 188, 118)).mean() > 127.5
+               for x in (135, 405))
 
 
 _WHITE_LINE_AI_CACHE: tuple[np.ndarray, np.ndarray | None] | None = None
@@ -328,7 +383,7 @@ def _tile_mask(frame):
     return mask
 
 
-def on_paving(frame):
+def on_paving(frame, *, pond_centre=False):
     """Require tiles under the boots, not merely a visible lane in the distance."""
     if frame is None:
         return False
@@ -336,7 +391,15 @@ def on_paving(frame):
     if WHITE_LINE.get():
         # The avatar covers the stripe down to y=245. Check the first
         # exposed section, not the landing on the other side of a ramp.
-        return tiles[246:261, 310:330].mean() >= .28
+        if tiles[246:261, 310:330].mean() >= .28:
+            return True
+        # A running dust puff can cover the top of the exposed stripe.
+        # Only at a fishing station, require the next strip of marked soil
+        # AND independent confirmation by both pond edges.
+        if pond_centre and tiles[265:283, 310:330].mean() >= .50:
+            offset = pond_offset(frame)
+            return offset is not None and abs(offset) <= CENTER_TOLERANCE
+        return False
     # Keep some tiles directly underfoot even when a lane is visible nearby.
     if tiles[FEET+5:FEET+15, 311:329].mean() < .22:
         return False
@@ -374,7 +437,7 @@ def between_ponds(frame):
     return _pond_water(frame) is not None
 
 
-def ground_distance(y, origin):
+def ground_distance(y, origin=216):
     """Project a row onto the ground using the measured perspective at the feet."""
     delta = y - origin
     return -delta / (1 + .0019 * delta)
@@ -461,6 +524,82 @@ def bank_heading(frame):
     return None
 
 
+def slanted_bank_heading(frame, *, starting=False):
+    """Camera only. At a steep angle both arms can cross the same column."""
+    hsv = _scene_hsv(frame)
+    stripe = _print_mask(hsv) & _white_lane(hsv)
+    points = []
+    for x in range(382, 580, 5):
+        for start, end in _runs(stripe[60:, x]):
+            if 2 <= end - start <= 14:
+                points.append((x, 60 + (start + end) / 2))
+                break  # the lower stroke belongs to the incoming road
+    fit = _fit(points, 4, 21)
+    if fit is None:
+        return None
+    slope, intercept, xs = fit
+    if xs.min() > 409 or np.ptp(xs) < 115 or not (265 if starting else 200) <= 320 * slope + intercept <= BANK_LIMIT:
+        return None
+    yaw = degrees(atan(slope / .76))
+    if 7 <= abs(yaw) < 45:
+        return yaw
+    return None
+
+
+def spur_heading(frame):
+    """Read the long grass stripe behind the boots at the fishing station."""
+    hsv = _scene_hsv(frame)
+    stripe = _print_mask(hsv)
+    points = []
+    for y in range(249, 357, 3):
+        for start, end in _runs(stripe[y, 160:480]):
+            x = 160 + (start + end) // 2
+            if 4 <= end - start <= 16 and all(35 <= hsv[y, i, 0] <= 96 and hsv[y, i, 1] >= 92
+                                             for i in (x - 12, x + 12)):
+                points.append((y, x))
+    fit = _fit(points, 3, 20)
+    if fit is not None:
+        slope, intercept, ys = fit
+        if ys.min() <= 265 and np.ptp(ys) >= 65 and abs(slope * FEET + intercept - 320) <= 45:
+            return degrees(atan(-.76 * slope))
+    return None
+
+
+def side_spur_heading(frame):
+    """Resolve the 90° ambiguity when facing a pond at the grass tip."""
+    hsv = _scene_hsv(frame)
+    stripe = _print_mask(hsv)
+    grass = cv2.inRange(hsv, (35, 92, 24), (96, 255, 255))
+    for sign in (1, -1):
+        # x grows from the junction towards the boots in both views.
+        points = []
+        for x in range(132, 303, 3):
+            col = x if sign == 1 else 639 - x
+            for start, end in _runs(stripe[142:325, col]):
+                y = 142 + (start + end) // 2
+                if 4 <= end - start <= 12 and grass[y - 12, col] and grass[y + 12, col]:
+                    points.append((x, y))
+        fit = _fit(points, 3, 28)
+        if fit is None:
+            continue
+        slope, intercept, xs = fit
+        if (abs(slope) > .38 or np.ptp(xs) < 90 or xs.max() < 274
+                or abs(320 * slope + intercept - FEET) > 24):
+            continue
+        # The far end must line up with the painted soil elbow. A lone
+        # stripe, reflection or cross-road is insufficient for a quarter turn.
+        road = _white_lane(hsv)
+        if sign < 0:
+            road = road[:, ::-1]
+        x = round(float(xs.min())) - 28
+        y = round(slope * x + intercept)
+        elbow = road[y-60:y+61, x-15:x+16]
+        if (road[y-10:y+11, x-46:x].any(axis=0).sum() >= 34
+                and elbow.any(axis=1).sum() >= 55):
+            return sign * (90 + degrees(atan(slope / .76)))
+    return None
+
+
 def _split_ramp_heading(mask, following):
     """Track the upper landing at the uphill gap in the clockwise recording."""
     arms = []
@@ -513,9 +652,9 @@ def ramp_heading(frame, *, following_left=False):
     return 90. + degrees(atan(slope / .76))
 
 
-def read_road(frame: np.ndarray) -> Road | None:
+def read_road(frame: np.ndarray, *, preview: bool = False) -> Road | None:
     mask = _tile_mask(frame)
-    road = _road_from_mask(mask)
+    road = _road_from_mask(mask, preview=preview and WHITE_LINE.get())
     if WHITE_LINE.get():
         return road
     # A rear-only strip spans at most 120 px. A longer fit with its
@@ -571,7 +710,34 @@ def read_road(frame: np.ndarray) -> Road | None:
     return road
 
 
-def _road_from_mask(mask):
+def _lane_preview(front, inlier_rows):
+    """Read the two aim points from the fitted stripe's actual row centres."""
+    rows = set(inlier_rows.tolist())
+    strip = []
+    for y, x in reversed(front):
+        if y not in rows:
+            continue
+        # Samples are four pixels apart. Bridge two missing rows at most.
+        if strip and strip[-1][0] - y > 12:
+            break
+        strip.append((y, x))
+    # The player hides the stripe below row 138. A distant landing on
+    # its own is still useful for navigation, but cannot justify sprinting.
+    if not strip or strip[0][0] < 114 or strip[-1][0] > 90:
+        return None
+
+    def bearing(distance):
+        # 185/285 px in the upstream 720p view, halved for our 360p mask.
+        row = min(FEET - distance / 2, strip[0][0])
+        band = [(y, x) for y, x in strip if abs(y - row) <= 8]
+        dx = sum(x - 320 for _, x in band)
+        dy = sum(FEET - y for y, _ in band)
+        return degrees(atan(.76 * dx / dy))
+
+    return LanePreview(bearing(185), bearing(285), strip[-1][0])
+
+
+def _road_from_mask(mask, *, preview: bool = False) -> Road | None:
     arm = _right_branch(mask)
     points = []
     # Exclude the character and her moving shadow. Fit both sides of a gap
@@ -609,7 +775,8 @@ def _road_from_mask(mask):
         # On the uphill gap a few wall pixels below the landing can tilt
         # the fit by over 25 degrees. Keep the long uninterrupted strip.
         if points is front and len(front) >= 14:
-            cuts = [i for i in range(1, len(front)) if front[i][0] - front[i - 1][0] > 20]
+            cuts = [i for i, ((y0, x0), (y1, x1)) in enumerate(zip(front, front[1:]), 1)
+                    if y1 - y0 > 20 or (WHITE_LINE.get() and abs(x1 - x0) > 32)]
             bounds = [0, *cuts, len(front)]
             longest = max((front[i:j] for i, j in zip(bounds, bounds[1:])), key=len)
             if len(longest) >= 14:
@@ -658,7 +825,8 @@ def _road_from_mask(mask):
             corner = cross_y
     branch = arm[0] * 320 + arm[1] if arm is not None else None
     angle = 90. + degrees(atan(arm[0] / .76)) if arm is not None else None
-    return Road(offset, yaw, forward, corner, span, branch, angle)
+    ahead = _lane_preview(front, ys) if preview and forward and arm is None and span >= 55 else None
+    return Road(offset, yaw, forward, corner, span, branch, angle, float(ys.min()), ahead)
 
 
 # Ignore the player, task text and HUD when measuring ground motion.

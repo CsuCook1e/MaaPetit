@@ -4,13 +4,17 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from maapetit.agent.action.coastal_fishing import _safe_release_binding
-from maapetit.agent.fishing_vision import is_idle_hud
+from maapetit.agent.action.coastal_fishing import _PatrolSprintSync, _safe_release_binding
+from maapetit.agent.fishing_vision import (
+    FULL_ROI, _matches_blocking_overlay_texts, dismiss_fishing_blocking_popup, is_idle_hud,
+)
+from maapetit.agent.navigation.beacon_nav import _is_sprinting
 from maapetit.agent.navigation.controller import relative_camera
 from maapetit.agent.river_vision import (
     BANK_LIMIT, CENTER_TOLERANCE, FEET, bank_marker, between_ponds,
     WHITE_LINE, bank_offset, forward_speed, grass_tip, ground_distance, ground_view,
-    on_paving, pond_heading, pond_offset, ramp_heading, read_road, right_exit, right_exit_angle,
+    on_paving, pond_heading, pond_offset, ramp_heading, read_road, rear_spur_marker,
+    right_exit, right_exit_angle, side_spur_heading, slanted_bank_heading, spur_heading,
 )
 from maapetit.agent.task_control import task_time
 
@@ -21,12 +25,27 @@ TURN_CHECKS = 6
 SIDE = 28.
 SLOW_AT = 25.
 WALK_SPEED = SIDE / 5.832288  # one measured side, excluding the pause
+# The first station is 132 ground pixels (~4 tiles) past the turn.
+# Leave room to decelerate before the next pair, even on a sloping side.
+SPRINT_FROM = 5.5
+SPRINT_START_LIMIT = 12.  # don't start a one-frame sprint on the far landing
+SPRINT_END = 18.5
+WALK_LEAD_SECONDS = 0.06
+LANE_YAW_LIMIT = 12.0
+MIN_LANE_SPAN = 55
 CORNERS = ((0, 0), (0, SIDE), (SIDE, SIDE), (SIDE, 0))
 # Fast 60 Hz smooth micro-step large-angle corner turn constants (adapted from path_fishing).
 FAST_YAW_PX_PER_DEG = 16.5   # ~86.3 deg for a 90 deg corner (one-shot sweep with safe margin)
 FAST_YAW_CHUNK_DX = 140      # <= MAX_CAMERA_PIXELS; smooth 60 Hz micro-steps
 FAST_YAW_STEP_S = 0.014      # ~0.15s for a full 90 deg sweep
 FAST_YAW_MAX_DX = 1540
+
+
+def _turn_fit(road):
+    """Full elbow geometry used for a stationary camera turn."""
+    return (road is not None and road.corner is not None and not road.forward
+            and road.span >= MIN_LANE_SPAN and abs(road.offset) <= 42 and abs(road.yaw) <= 20
+            and road.branch_angle is not None and abs(road.branch_angle - road.yaw - 90) <= 6)
 
 
 class RiverRoute:
@@ -41,6 +60,7 @@ class RiverRoute:
         self.turns = self.stalls = self.corrections = 0
         self.gap_since = self.last_view = None
         self.next_steer = self.next_view = 0.
+        self.last_bearing = 0.
         # Coordinates relative to the starting corner and the initial heading.
         # A mid-lane start has no reliable distance until a corner is visible.
         self.distance = None
@@ -48,6 +68,65 @@ class RiverRoute:
         self.sample = None
         self.ground_rate = 35 * WALK_SPEED
         self.from_turn = None
+        self.sprint = None
+        self.sprinting = False
+        self.departing = False
+        self.straight_ticks = 0
+
+    def enable_sprint(self):
+        self.sprint = _PatrolSprintSync(self.runtime, self.adapter)
+
+    def _leave_first_pond(self, road, frame, now, *, stopped):
+        # Called after the fish scan. An empty pond doesn't trigger stop(),
+        # but its centre is just as useful as a completed fishing visit.
+        if (self.sprint is None or not WHITE_LINE.get()
+                or self.departing or self.sprinting or self.distance is None
+                or self.distance > 6.5 or road.corner is not None or road.branch is not None):
+            return
+        remaining = self.main_offset(frame, road)
+        if remaining is None:
+            return
+        if (abs(remaining) <= CENTER_TOLERANCE if stopped else -45 <= remaining <= 0):
+            self.departing = True
+            self.sync_speed(road, frame, now)
+
+    def sync_speed(self, road, frame, now):
+        """Use the actual HUD, never the mirrored navigation image."""
+        if self.sprint is None or self.runtime.stopped:
+            return
+        running = _is_sprinting(
+            frame,
+            vertical_scale=self.runtime.capture_vertical_scale,
+            horizontal_scale=getattr(self.runtime, "capture_horizontal_scale", 1.0),
+        )
+        ahead = road.preview if road is not None else None
+        # The near slope cuts off the first stripe well before the next
+        # pond. Require both bearings and brake before the stripe ends.
+        early = self.departing and self.distance is not None and self.distance < 11.
+        end_limit = (74 if running else 34) if early else (34 if running else 18)
+        straight = (
+            WHITE_LINE.get() and self.walking and not self.stalls
+            and self.distance is not None
+            and (self.departing or (self.from_turn is None and self.distance >= SPRINT_FROM))
+            and self.distance < (SPRINT_END if running else SPRINT_START_LIMIT)
+            and road is not None and road.forward and road.span >= 100
+            and ahead is not None and ahead.end_y <= end_limit
+            and abs(ahead.near_deg) <= (15 if running else 10)
+            and abs(ahead.far_deg) <= (12 if running else 8)
+            and abs(ahead.near_deg - ahead.far_deg) <= (8 if running else 5)
+            and road.corner is None and road.branch is None
+            and abs(road.yaw) <= (8 if running else 5)
+            and abs(road.offset) <= (20 if running else 12)
+        )
+        self.straight_ticks = self.straight_ticks + 1 if straight else 0
+        want = straight and (running or self.departing or self.straight_ticks >= 3)
+        if self.sprinting and not straight:
+            self.departing = False
+        toggled = self.sprint.sync(
+            frame, now, want=want, is_sprinting_fn=lambda _: running,
+            sleep_fn=self.runtime.sleep,
+        )
+        self.sprinting = want if toggled else running
 
     @property
     def turn_label(self):
@@ -59,14 +138,16 @@ class RiverRoute:
         return frame[:, ::-1] if self.mirrored else frame
 
     def locate(self, frame):
-        road = read_road(self.lane_view(frame))
+        road = read_road(self.lane_view(frame), preview=True)
         # On a reversed lap the incoming tiles end at a left branch. Look
         # for that junction before treating a break in the road as a ramp.
-        if (not self.turns and not self.mirrored and road and not road.forward
-                and road.corner is None and abs(road.yaw) <= 12 and on_paving(frame)):
+        if (not self.turns and not self.mirrored and road
+                and (not road.forward or (WHITE_LINE.get() and road.front_y >= 90 and road.branch is None))
+                and road.corner is None and abs(road.yaw) <= LANE_YAW_LIMIT and on_paving(frame)):
             left = read_road(frame[:, ::-1])
-            if (left and not left.forward and left.span >= 55 and left.corner is not None
-                    and 120 <= left.corner <= FEET + 10 and abs(left.yaw) <= 12):
+            first_row = 80 if WHITE_LINE.get() else 120
+            if (left and not left.forward and left.span >= MIN_LANE_SPAN and left.corner is not None
+                    and first_row <= left.corner <= FEET + 10 and abs(left.yaw) <= LANE_YAW_LIMIT):
                 self.mirrored = True
                 self.runtime.log("检测到左侧主路出口，沿逆时针方向巡逻。")
                 return left
@@ -74,7 +155,16 @@ class RiverRoute:
 
     def starting_bank(self, frame):
         """Only resume on the outer strip if its single return arm is visible."""
-        if on_paving(frame) or not between_ponds(frame):
+        if on_paving(frame):
+            return None
+        if WHITE_LINE.get():
+            # In orange light the waterfall above the avatar looks like a
+            # second branch. Only the rear paint joins the grass underfoot.
+            right, left = rear_spur_marker(frame), rear_spur_marker(frame[:, ::-1])
+            if (right is None) != (left is None):
+                self.mirrored = left is not None
+                return left if self.mirrored else right
+        if not between_ponds(frame):
             return None
         right, left = bank_marker(frame), bank_marker(frame[:, ::-1])
         if (right is None) == (left is None):
@@ -96,6 +186,10 @@ class RiverRoute:
         self.last_view = self.gap_since = None
         self.sample = None
         self.stalls = 0
+        self.straight_ticks = 0
+        self.sprinting = False
+        self.departing = False
+        self.last_bearing = 0.
 
     def _yaw(self, dx):
         self.adapter.check()
@@ -136,8 +230,12 @@ class RiverRoute:
         f = min(1., self.distance / SIDE)
         return x + (u - x) * f, y + (v - y) * f
 
+    @property
+    def walk_lead(self):
+        return self.ground_rate * WALK_LEAD_SECONDS if self.walking else 0.
+
     def observe(self, road, frame, now):
-        if (self.distance is None and road.forward and abs(road.yaw) <= 12
+        if (self.distance is None and road.forward and abs(road.yaw) <= LANE_YAW_LIMIT
                 and road.branch is not None and 205 <= road.branch <= 238):
             self.distance = 0.
             self.origin_turn = self.turns
@@ -154,7 +252,8 @@ class RiverRoute:
                     # ~170 px/s. Smooth isolated low readings on slopes.
                     self.ground_rate = .6 * self.ground_rate + .4 * min(rate, 210)
                     if self.distance is not None:
-                        self.distance += (rate / 35 if self.ground_rate < 95 else WALK_SPEED) * dt
+                        measured = self.sprinting or self.ground_rate < 95
+                        self.distance += (moved / 35 if measured else WALK_SPEED * dt)
             self.sample = view, now
         if WHITE_LINE.get():
             # The rear cross-line leaves the screen just before the pond
@@ -232,20 +331,75 @@ class RiverRoute:
             frame = self.runtime.capture()
             if is_idle_hud(self.vision, frame):
                 return frame
+            # The 06:00 reward can cover the HUD mid-return. Check once after
+            # the normal animation grace period, then remeasure on a fresh frame.
+            if attempt == 6:
+                hits = self.runtime.ocr(roi=FULL_ROI, frame=frame)
+                if (not self.runtime.stopped and
+                        _matches_blocking_overlay_texts(h.text for h in hits) == "monthly_card"):
+                    dismiss_fishing_blocking_popup(self.runtime, frame, defer_monthly_card_with_skip=True)
         return None
 
-    def restore_bank_heading(self, frame):
+    def restore_bank_heading(self, frame=None, *, side_angle=None):
         """Undo yaw left by a cast before walking back along the grass."""
-        for _ in range(3):
-            angle = pond_heading(self.lane_view(frame))
-            if angle is None or abs(angle) < 7:
-                return None
-            if not self._yaw_chunks(max(-1200, min(1200, round(angle * 13.5)))):
-                return "无法转动镜头"
-            self.runtime.sleep(.14)
-            frame = self._idle_capture()
+        marked = WHITE_LINE.get()
+        expected = None
+        turns = 0
+        missing = 0
+        while True:
+            if frame is None:
+                frame = self._idle_capture()
             if frame is None:
                 return "手动停止" if self.runtime.stopped else "返回主路时离开待机界面"
+            lane = self.lane_view(frame)
+            angle = spur_heading(lane) if marked else None
+            if angle is None and marked and not turns:
+                if side_angle is None:
+                    side_angle = side_spur_heading(lane)
+                angle = side_angle
+            if angle is None:
+                angle = pond_heading(lane)
+                # Pond edges give an angle modulo 90°. During a quarter
+                # turn, choose the axis nearest the last measured heading.
+                if angle is not None and expected is not None:
+                    angle += 90 * round((expected - angle) / 90)
+            if angle is None and marked:
+                if expected is None and bank_marker(lane) is not None:
+                    return None
+                if missing < 3:
+                    missing += 1
+                    self.runtime.sleep(.12)
+                    frame = None
+                    continue
+                return "未能确认返程方向，已停止移动"
+            if angle is None or abs(angle) < 7 or (turns == 3 and not marked):
+                return None
+            if turns >= (4 if side_angle is not None else 3):
+                return "返程镜头仍未对正，已停止移动"
+            dx = max(-1200, min(1200, round(angle * 13.5)))
+            if not self._yaw_chunks(dx):
+                return "无法转动镜头"
+            turns += 1
+            if side_angle is not None:
+                expected = angle - dx / 13.5
+            self.runtime.log(f"河鱼巡逻原地校正返程镜头 {angle:.1f}°。", detail=True)
+            self.runtime.sleep(.14)
+            frame = None
+
+    def restart_facing_pond(self, frame, angle):
+        reason = self.restore_bank_heading(frame, side_angle=angle)
+        if reason:
+            return reason
+        # At the white tip the return arm can be below the screen. Only
+        # back up on a measured, straight grass stripe between both ponds.
+        frame = self._idle_capture()
+        if frame is None:
+            return "手动停止" if self.runtime.stopped else "返回主路时离开待机界面"
+        yaw = spur_heading(frame)
+        if (yaw is not None and abs(yaw) < 7 and between_ponds(frame) and not on_paving(frame)
+                and bank_marker(frame) is None and bank_marker(frame[:, ::-1]) is None):
+            self.hold(self.adapter, ("backward",), .22)
+            self.runtime.sleep(.25)
         return None
 
     def _begin_right_turn(self, bank_y=None):
@@ -487,9 +641,16 @@ class RiverRoute:
                     following_left = True
             else:
                 error = right_exit_angle(frame)
-            if lane and abs(error) <= 5:
+            if lane and error is not None and abs(error) <= 5:
                 aligned += 1
-                if aligned >= 2:
+                clear_exit = (
+                    not ramp and WHITE_LINE.get() and road is not None
+                    and road.forward and road.span >= 100
+                    and abs(error) <= 2.5 and abs(road.offset) <= 12
+                    and (road.branch is None
+                         or (road.branch_angle is not None and abs(road.branch_angle - 90) <= 5))
+                )
+                if clear_exit or aligned >= 2:
                     self.corrections = 0
                     if ramp:
                         self.runtime.log("已沿坡道两侧的主路对正镜头，继续巡逻。" if following_left
@@ -535,6 +696,34 @@ class RiverRoute:
             self.runtime.sleep(.06)
         return "坡道上未能对正主路" if ramp else "转弯后未能对正主路"
 
+    def _steer_dx(self, road):
+        ahead = road.preview
+        if ahead is None:
+            self.last_bearing = 0.
+            bearing = road.yaw + road.offset * .32
+            gain = 6.5
+        else:
+            # The near point brings us back onto the stripe. The farther
+            # point keeps a small lateral error from swinging the camera.
+            bearing = .6 * ahead.near_deg + .4 * ahead.far_deg
+            previous = self.last_bearing
+            self.last_bearing = bearing if abs(bearing) > 4 else 0.
+            if previous * bearing < 0:
+                gain = 3.5
+            elif previous * bearing > 0 and abs(bearing) >= 8:
+                gain = 7.
+            else:
+                gain = 5.5
+        return max(-140, min(140, round(bearing * gain))) if abs(bearing) > 4 else 0
+
+    def needs_ramp_alignment(self, road):
+        # Only the straight, painted approach behind us is visible here.
+        # Ignore junctions, short fragments and a partially completed turn.
+        return (WHITE_LINE.get() and road is not None
+                and not road.forward and road.corner is None and road.branch is None
+                and road.front_y >= 265 and road.span >= 60 and abs(road.yaw) <= 18
+                and (abs(road.offset) > 18 or abs(road.yaw) > 5))
+
     def advance(self, road, frame):
         """Maintain the forward key across captures until a real stop."""
         now = task_time.monotonic()
@@ -556,7 +745,22 @@ class RiverRoute:
                 return "连续前进后路面没有移动"
         if self.corrections >= 6:
             return "多次调整后仍偏离主路"
-        if abs(road.offset) > 34 and road.span >= 60 and abs(road.yaw) <= 12:
+        if self.needs_ramp_alignment(road):
+            self.stop()
+            self.corrections += 1
+            self.runtime.log(f"河鱼坡口复核，白线偏移 {road.offset * 2:+.0f} 像素，"
+                             f"方向 {road.yaw:+.1f}°，第 {self.corrections} 次校正。")
+            if abs(road.offset) > 18 and abs(road.yaw) <= LANE_YAW_LIMIT:
+                # The raised side of the ramp blocks a pure sidestep.
+                # Return towards its base before crossing onto the stripe.
+                side = "right" if (road.offset > 0) != self.mirrored else "left"
+                keys = ("backward", side) if abs(road.offset) > 34 else (side,)
+                self.hold(self.adapter, keys, min(.26, abs(road.offset) / 180))
+            elif not self._yaw_chunks(max(-750, min(750, round(road.yaw * 13.5)))):
+                return "无法对正坡道来路"
+            self.runtime.sleep(.18)
+            return None
+        if abs(road.offset) > 34 and road.span >= 60 and abs(road.yaw) <= LANE_YAW_LIMIT:
             self.stop()
             self.corrections += 1
             direction = "right" if (road.offset > 0) != self.mirrored else "left"
@@ -573,7 +777,7 @@ class RiverRoute:
             if self.gap_since is None:
                 self.gap_since = now
             gap_limit = 5.6 if self.ground_rate < 95 else 1.7
-            if now - self.gap_since > gap_limit or abs(road.yaw) > 12:
+            if now - self.gap_since > gap_limit or abs(road.yaw) > LANE_YAW_LIMIT:
                 self.stop()
                 return "坡道前方没有重新出现主路"
         else:
@@ -587,17 +791,21 @@ class RiverRoute:
             return None
         self.corrections = 0
         # Bias toward the centre while moving. Only use sidesteps for large offsets.
-        if road.forward and now >= self.next_steer:
-            bearing = road.yaw + road.offset * .32
-            if abs(bearing) > 4:
-                if not self._yaw(max(-140, min(140, round(bearing * 6.5)))):
+        if not road.forward:
+            self.last_bearing = 0.
+        elif now >= self.next_steer:
+            dx = self._steer_dx(road)
+            if dx:
+                if not self._yaw(dx):
                     self.stop()
                     return "无法调整镜头"
                 self.next_steer = now + .20
-        if not self.walking:
+        stopped = not self.walking
+        if stopped:
             if self.distance is not None:
                 self.sample = ground_view(frame), now
             self.adapter._down(self.forward)
+        self._leave_first_pond(road, frame, now, stopped=stopped)
         self.runtime.sleep(.045 if road.corner is not None else .065)
         return None
 

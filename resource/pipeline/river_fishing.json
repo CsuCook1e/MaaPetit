@@ -10,7 +10,8 @@
       "target_quality": "all",
       "cast_strategy": "flick_cast",
       "auto_claim_footprints": false,
-      "stop_on_escape": false
+      "stop_on_escape": false,
+      "sprint_mode": "smart"
     },
     "timeout": 7200000
   }

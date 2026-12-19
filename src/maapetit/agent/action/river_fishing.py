@@ -51,8 +51,8 @@ from maapetit.agent.registration import agent_action
 from maapetit.agent.river_route import RiverRoute
 from maapetit.agent.river_vision import (
     CENTER_TOLERANCE, FEET, RIVER_PATROL_ACTIVE, bank_fish, bank_heading, drop_fish, pond_heading, bank_offset,
-    WHITE_LINE, get_river_detector, on_paving, pond_water_mask, ramp_heading, read_road, river_fish,
-    river_weak_fish,
+    WHITE_LINE, get_river_detector, grass_tip_behind, on_paving, pond_water_mask, ramp_heading, read_road,
+    river_fish, river_weak_fish, side_spur_heading, slanted_bank_heading,
 )
 from maapetit.agent.task_control import active_clock, task_time
 
@@ -351,6 +351,8 @@ class RiverPatrol:
         self.food = FoodVision()
         self.network = NetworkReconnectGuard.from_context(runtime.context, params=params)
         self.route = RiverRoute(runtime, self.adapter, self.vision, action._hold_keys_timed)
+        if params.get("sprint_mode", "smart") == "smart":
+            self.route.enable_sprint()
         self.stop = stop
         self.quality = normalize_fish_target_quality(params.get("target_quality", "all"))
         self.strategy = resolve_coastal_cast_strategy(params.get("cast_strategy"))
@@ -466,7 +468,7 @@ class RiverPatrol:
             distance = bank_offset(frame)
             return distance is not None and abs(distance) <= CENTER_TOLERANCE
         road = road or read_road(self.route.lane_view(frame))
-        if road is None or abs(road.yaw) > 12 or not on_paving(frame):
+        if road is None or abs(road.yaw) > 12 or not on_paving(frame, pond_centre=True):
             return False
         distance = self.route.main_offset(frame, road)
         if distance is None:
@@ -643,7 +645,10 @@ class RiverPatrol:
         if not r.stopped and not self.reason:
             r.log(f"河鱼巡逻平地钓获 {self._effective_catches - before} 条，准备退回主路。", detail=True)
             miss_limit = 2 if self._effective_catches == before else 3
-            if misses >= miss_limit:
+            if WHITE_LINE.get():
+                # The last target check can move the camera after its input frame.
+                self.reason = self.route.restore_bank_heading() or ""
+            elif misses >= miss_limit:
                 self.reason = self.route.restore_bank_heading(frame) or ""
         return self.reason
 
@@ -861,6 +866,8 @@ class RiverPatrol:
         self.route.fish_bank = self._fish_bank
         guide = "土路白线" if WHITE_LINE.get() else "浅色砖路"
         r.log(f"河鱼巡逻已拉到最高俯视，沿{guide}按 28×28 方形巡逻，根据路口方向转弯。")
+        if self.route.sprint is not None:
+            r.log("河鱼巡逻已启用智能弯道控速，定位路口后在钓点之间加速。")
         started = False
         missing = 0
         while not r.stopped and not self.reason:
@@ -879,11 +886,25 @@ class RiverPatrol:
             road = self.route.locate(frame)
             behind = (road and not road.forward and road.corner is not None
                       and FEET + 10 < road.corner <= 302 and road.span >= 36)
+            if road is None or behind:
+                self.route.sync_speed(None, frame, now)
             if not started and (road is None or behind or not road.forward) and missing == 0 and not on_paving(frame):
+                if WHITE_LINE.get() and road is None:
+                    side = side_spur_heading(frame)
+                    if side is not None:
+                        self.reason = self.route.restart_facing_pond(frame, side) or ""
+                        missing += 1
+                        continue
                 # After an interrupted return, the two arms of the junction
                 # can be diagonal at the bottom of the frame.
                 angle = pond_heading(frame)
                 rear = road.branch_angle - 90 if behind else bank_heading(frame)
+                if rear is None and WHITE_LINE.get() and angle is not None and abs(angle) >= 7:
+                    rear = slanted_bank_heading(frame, starting=True)
+                    if rear is None:
+                        left = slanted_bank_heading(frame[:, ::-1], starting=True)
+                        if left is not None:
+                            rear = -left
                 if rear is None and road is None:
                     rear = ramp_heading(frame)
                 if angle is not None and rear is not None and abs(angle) >= 7 and abs(angle - rear) < 12:
@@ -903,14 +924,30 @@ class RiverPatrol:
                     self.reason = self.route.align_camera(bank_y=bank_y) or ""
                     missing = 0
                     continue
+                if (not started and missing < 2 and road is None
+                        and WHITE_LINE.get() and not on_paving(frame) and grass_tip_behind(frame)):
+                    self.route.stop()
+                    if r.stopped:
+                        break
+                    r.log("检测到脚后草地白线延伸至画面外，短退后复查路口。")
+                    self.route.hold(self.adapter, ("backward",), .26)
+                    r.sleep(.25)
+                    missing += 1
+                    continue
             # Restart at a ramp entrance where only the approach is visible.
             # Require a centred lane behind us, paving at our feet and no
             # right exit. The normal 1.7 s limit for the gap still applies.
             at_ramp = (not started and road and not road.forward and road.branch is None
                        and road.span >= 70 and abs(road.offset) <= 18 and abs(road.yaw) <= 5
                        and on_paving(frame))
-            if road is None or (not started and (road.span < 55 or not (
-                    road.forward or road.corner or at_ramp or self.route.mid_corner(road, self.route.lane_view(frame))))):
+            valid_start = started or (road and (
+                self.route.needs_ramp_alignment(road)
+                or (road.span >= 55 and (
+                    road.forward or road.corner or at_ramp
+                    or self.route.mid_corner(road, self.route.lane_view(frame))
+                ))
+            ))
+            if road is None or not valid_start:
                 self.route.stop()
                 missing += 1
                 lane = self.route.lane_view(frame)
@@ -937,6 +974,7 @@ class RiverPatrol:
             # held forward key through a junction on a slower frame.
             if self.route.walking and self.route.approaching_corner(road):
                 self.route.stop()
+            self.route.sync_speed(road, frame, now)
             if not started:
                 self.stats.try_detect_account(r, frame=frame)
                 started = True
