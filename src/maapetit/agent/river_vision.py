@@ -241,7 +241,25 @@ def grass_tip_behind(frame):
                for x in (135, 405))
 
 
-_WHITE_LINE_AI_CACHE: tuple[np.ndarray, np.ndarray | None] | None = None
+_INLAND_SEG_CACHE: tuple[np.ndarray, object] | None = None
+
+
+def _segment_inland_cached(frame: np.ndarray):
+    """Run inland_seg v7 at most once per frame object, shared by white-line and water fallbacks."""
+    global _INLAND_SEG_CACHE
+    if frame is None or frame.ndim != 3 or frame.shape[0] < 64 or frame.shape[1] < 64:
+        return None
+    cache = _INLAND_SEG_CACHE
+    if cache is not None and cache[0] is frame:
+        return cache[1]
+    try:
+        from maapetit.agent.inland_ai import get_inland_segmenter
+        seg = get_inland_segmenter("v7")
+    except Exception:
+        seg = None
+    res = seg.segment(frame) if (seg is not None and seg.ready) else None
+    _INLAND_SEG_CACHE = (frame, res)
+    return res
 
 
 def _finalize_white_stripe(stripe: np.ndarray) -> np.ndarray:
@@ -277,24 +295,18 @@ def _white_lane(hsv):
     soil |= cv2.inRange(hsv, (115, 25, 20), (179, 145, 170))
     # A bright white-mask pixel must never act as its own flanking soil.
     soil &= ~white
-    across = np.ones((1, 12), np.uint8)
-    sides = cv2.dilate(soil, across, anchor=(11, 0)) & cv2.dilate(soil, across, anchor=(0, 0))
-    ends = cv2.dilate(soil, across.T, anchor=(0, 11)) & cv2.dilate(soil, across.T, anchor=(0, 0))
+    across_h = np.ones((1, 12), np.uint8)
+    # Horizontal stripes are 4..7 px tall in 640x360; 9x1 bridges up to 16 px so sunset snow
+    # ledges (16..20 px) sitting between the road and the brown cliff edge never fuse in.
+    across_v = np.ones((9, 1), np.uint8)
+    sides = cv2.dilate(soil, across_h, anchor=(11, 0)) & cv2.dilate(soil, across_h, anchor=(0, 0))
+    ends = cv2.dilate(soil, across_v, anchor=(0, 8)) & cv2.dilate(soil, across_v, anchor=(0, 0))
     return _finalize_white_stripe(white & (sides | ends))
 
 
 def _white_lane_ai(frame: np.ndarray) -> np.ndarray | None:
     """Fallback soil-gated white-line mask via inland_seg.onnx v7 for extreme weather/lighting."""
-    if frame is None or frame.ndim != 3 or frame.shape[0] < 64 or frame.shape[1] < 64:
-        return None
-    try:
-        from maapetit.agent.inland_ai import get_inland_segmenter
-        seg = get_inland_segmenter("v7")
-    except Exception:
-        return None
-    if seg is None or not seg.ready:
-        return None
-    res = seg.segment(frame)
+    res = _segment_inland_cached(frame)
     if res is None or res.white_line_px < 120:
         return None
     wl = cv2.resize(res.white_line_mask, (640, 360), interpolation=cv2.INTER_AREA)
@@ -307,6 +319,9 @@ def _white_lane_ai(frame: np.ndarray) -> np.ndarray | None:
         ends = cv2.dilate(soil, across.T, anchor=(0, 21)) & cv2.dilate(soil, across.T, anchor=(0, 0))
         stripe = stripe & (sides | ends)
     return _finalize_white_stripe(stripe)
+
+
+_WHITE_LINE_AI_CACHE: tuple[np.ndarray, np.ndarray | None] | None = None
 
 
 def _white_lane_ai_cached(frame: np.ndarray) -> np.ndarray | None:
@@ -423,12 +438,26 @@ def _pond_water(frame):
         water |= cv2.inRange(strips, (91, 144, 26), (108, 255, 66))
     else:
         water = cv2.inRange(strips, (34, 62, 37), (82, 151, 185))
-        # In warm afternoon light the pond centres read H 45–49, S 150–161.
-        # Keep the upper saturation range out of the greener banks and ramps.
+        # Warm afternoon / sunset ponds shift to olive-green (H=32..50, S=110..215, V=28..128),
+        # staying cleanly below bright sunlit daytime grass (V>=130) and snow banks.
+        water |= cv2.inRange(strips, (32, 110, 28), (50, 215, 128))
         water |= cv2.inRange(strips, (40, 152, 68), (50, 173, 140))
+        if WHITE_LINE.get() and water[FEET-20:FEET+2].mean() < 127.5:
+            # At sunrise on unpainted spurs water stays dark teal while grass is green.
+            water |= cv2.inRange(strips, (70, 152, 38), (86, 188, 118))
     water = water.reshape(360, 2, 100)
     if (water[FEET-20:FEET+2].mean(axis=(0, 2)) > 127.5).all():
         return water
+    if WHITE_LINE.get():
+        # Extreme sunset/dusk reflections can shift pond water outside all HSV bands;
+        # fall back to inland_seg v7 water_mask so snow-covered grass spurs still measure pond_offset.
+        res = _segment_inland_cached(frame)
+        if res is not None and res.water_mask is not None and res.water_px >= 40000:
+            wm = cv2.resize(res.water_mask, (640, 360), interpolation=cv2.INTER_AREA)
+            ai_strips = np.stack((wm[:, 135:235], wm[:, 405:505]), axis=1)
+            ai_water = np.where(ai_strips >= 64, np.uint8(255), np.uint8(0))
+            if (ai_water[FEET-20:FEET+2].mean(axis=(0, 2)) > 127.5).all():
+                return ai_water
     return None
 
 
@@ -1077,19 +1106,36 @@ def _gold_rim_on_body(frame, fish):
 
 
 def pond_water_mask(frame):
-    """Segment the green/teal four-pond water surface for fish scanning and bobber ripples."""
+    """Segment the green/teal/sunset four-pond water surface for fish scanning and bobber ripples."""
     # Compute HSV mask + morphological closing at half resolution (640x360) for ~3x lower
     # latency alongside DirectML GPU fish_det (~0.992 IoU vs full-res 29x29 closing).
     h, w = frame.shape[:2]
     if w >= 960 and h >= 540:
         small = cv2.resize(frame, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
-        water = cv2.inRange(cv2.cvtColor(small, cv2.COLOR_BGR2HSV),
-                            (50, 38, 25), (110, 200, 205))
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        water = cv2.inRange(hsv, (50, 38, 25), (110, 200, 205))
+        # Night high-saturation teal water and warm afternoon/sunset olive-green water
+        # (H=28..49, V<=128 stays below sunlit daytime grass V>=130 and snow banks V>=155).
+        water |= cv2.inRange(hsv, (75, 140, 20), (115, 255, 145))
+        water |= cv2.inRange(hsv, (28, 62, 22), (49, 220, 128))
         closed = cv2.morphologyEx(water, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-        return cv2.resize(closed, (w, h), interpolation=cv2.INTER_NEAREST)
-    water = cv2.inRange(cv2.cvtColor(frame, cv2.COLOR_BGR2HSV),
-                        (50, 38, 25), (110, 200, 205))
-    return cv2.morphologyEx(water, cv2.MORPH_CLOSE, np.ones((29, 29), np.uint8))
+        out = cv2.resize(closed, (w, h), interpolation=cv2.INTER_NEAREST)
+    else:
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        water = cv2.inRange(hsv, (50, 38, 25), (110, 200, 205))
+        water |= cv2.inRange(hsv, (75, 140, 20), (115, 255, 145))
+        water |= cv2.inRange(hsv, (28, 62, 22), (49, 220, 128))
+        out = cv2.morphologyEx(water, cv2.MORPH_CLOSE, np.ones((29, 29), np.uint8))
+    # Peak crimson/purple dusk reflections can push pond water outside HSV bounds;
+    # fall back to inland_seg v7 water_mask so detect_fish_shadows never zeroes ocean_gate.
+    if int(np.count_nonzero(out)) < 100000:
+        res = _segment_inland_cached(frame)
+        if res is not None and res.water_mask is not None and res.water_px >= 20000:
+            ai_w = res.water_mask
+            if ai_w.shape[:2] != (h, w):
+                ai_w = cv2.resize(ai_w, (w, h), interpolation=cv2.INTER_NEAREST)
+            out = cv2.bitwise_or(out, ai_w)
+    return out
 
 
 class PondFrame:
