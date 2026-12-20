@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+import re
 from typing import Any
 
 import cv2
@@ -73,6 +74,7 @@ _STOP_REASON_LABELS: dict[str, str] = {
     "boundary_unchanged": "列表已到底",
     "no_new_names": "翻页无新项",
     "bar_not_full": "单页未满",
+    "tab_not_found": "未识别到页签",
     "swipe_unavailable": "无滑动能力",
     "max_pages": "达翻页上限",
     "stopped": "任务已停止",
@@ -596,29 +598,17 @@ def _safe_log(runtime: Any, text: str, *, detail: bool = False) -> None:
             log_fn(text)
 
 
-def _is_native_runtime_find_text(runtime: Any) -> bool:
-    cls = type(runtime)
-    find_text_attr = getattr(cls, "find_text", None)
-    if find_text_attr is None:
-        return False
-    return any(
-        base.__name__ == "Runtime"
-        and base.__module__.endswith("daily.runtime")
-        and base.__dict__.get("find_text") is find_text_attr
-        for base in cls.__mro__
-    )
-
-
-def _ocr_roi_texts(runtime: Any, roi: tuple[int, int, int, int], frame: Any) -> list[str]:
+def _ocr_roi_texts(runtime: Any, roi: tuple[int, int, int, int], frame: Any) -> list[str] | None:
+    """执行一次 ROI OCR 并返回非空文本列表；若无可用 `ocr` 接口或签名不兼容则返回 `None`。"""
     ocr_fn = getattr(runtime, "ocr", None)
     if not callable(ocr_fn) or frame is None:
-        return []
+        return None
     try:
         hits = ocr_fn(roi=roi, frame=frame)
     except (TaskStopped, GameWindowClosed):
         raise
     except TypeError:
-        return []
+        return None
     if not hits:
         return []
     texts: list[str] = []
@@ -683,7 +673,7 @@ def _edit_distance_le_one(a: str, b: str) -> bool:
 
 
 def _name_matches_target(raw_text: str, names: tuple[str, ...], *, category: str = "") -> bool:
-    """校验单条右侧名牌 OCR 文本是否命中目标名（防「XX的家」误匹配，容忍空格与长名 1 字 OCR 偏差）。"""
+    """校验单条右侧名牌 OCR 文本是否命中目标名（防「XX的家」与英文子串误匹配，仅对中文长名放宽 1 字偏差）。"""
     cleaned = _clean_ocr_name(raw_text)
     if not cleaned:
         return False
@@ -695,12 +685,23 @@ def _name_matches_target(raw_text: str, names: tuple[str, ...], *, category: str
         norm_name = _clean_ocr_name(name)
         if not norm_name:
             continue
+        if norm_name.isascii():
+            # 英文/ASCII 目标名走大小写不敏感词边界匹配，避免 3 字母子串误命中无关英文单词。
+            if re.search(rf"(?<![A-Za-z]){re.escape(norm_name)}(?![A-Za-z])", cleaned, flags=re.IGNORECASE):
+                return True
+            continue
         if norm_name in cleaned:
             return True
-        if len(norm_name) >= 4:
+        if (
+            len(norm_name) >= 4
+            and not norm_name.endswith("的家")
+            and not cleaned.endswith("的家")
+            and len(cleaned) >= 3
+            and abs(len(cleaned) - len(norm_name)) <= 1
+        ):
             if norm_name[:3] in cleaned or norm_name[-3:] in cleaned:
                 return True
-            if len(cleaned) >= 3 and _edit_distance_le_one(cleaned, norm_name):
+            if _edit_distance_le_one(cleaned, norm_name):
                 return True
     return False
 
@@ -722,22 +723,23 @@ def _read_selected_card(
 ) -> tuple[bool, str | None, str | None]:
     """读取右侧详情卡片名称区：返回 `(是否命中目标, 卡片名, 由名牌推断的页签类别)`。"""
     texts = _ocr_roi_texts(runtime, MAP_SELECTED_NAME_ROI, frame)
-    if texts:
+    if texts is not None:
+        if not texts:
+            return (False, None, None)
         matched = any(_name_matches_target(t, names, category=category) for t in texts)
         disp_name = _extract_display_name_from_texts(texts)
         inferred_cat = "房屋" if any(_clean_ocr_name(t).endswith("的家") for t in texts) else None
         return (matched, disp_name, inferred_cat)
 
-    if not _is_native_runtime_find_text(runtime):
-        hit = runtime.find_text(names, roi=MAP_SELECTED_NAME_ROI, frame=frame)
-        if hit is not None:
-            raw_txt = getattr(hit, "text", None)
-            if isinstance(raw_txt, str):
-                cleaned = _clean_ocr_name(raw_txt)
-                if category == "友邻" and cleaned.endswith("的家"):
-                    return (False, cleaned, "房屋")
-                return (True, cleaned or raw_txt, None)
-            return (True, None, None)
+    hit = runtime.find_text(names, roi=MAP_SELECTED_NAME_ROI, frame=frame)
+    if hit is not None:
+        raw_txt = getattr(hit, "text", None)
+        if isinstance(raw_txt, str):
+            cleaned = _clean_ocr_name(raw_txt)
+            if category == "友邻" and cleaned.endswith("的家"):
+                return (False, cleaned, "房屋")
+            return (True, cleaned or raw_txt, None)
+        return (True, None, None)
     return (False, None, None)
 
 
@@ -758,13 +760,13 @@ def detect_selected_card_category(
         )
     )
     btn_texts = _ocr_roi_texts(runtime, MAP_TRACK_BTN_ROI, frame)
-    if btn_texts:
+    if btn_texts is not None:
         norm_btns = [_clean_ocr_name(t) for t in btn_texts]
         for cat in ordered_cats:
             labels = MAP_CATEGORY_TRACK_LABELS[cat]
             if any(label in txt for txt in norm_btns for label in labels):
                 return cat
-    elif not _is_native_runtime_find_text(runtime):
+    else:
         for cat in ordered_cats:
             labels = MAP_CATEGORY_TRACK_LABELS[cat]
             if runtime.find_text(labels, roi=MAP_TRACK_BTN_ROI, frame=frame) is not None:
@@ -1041,6 +1043,13 @@ def select_map_target(
                 detected_category = category
             elif tab_res.detected_category is not None:
                 detected_category = tab_res.detected_category
+                stop_reason = "tab_mismatch"
+                _safe_log(
+                    runtime,
+                    f"切页签重试后仍确认停留在「{detected_category}」而非「{category}」，跳过错页签扫描并停止。",
+                    detail=True,
+                )
+                break
             elif tab_bar_changed:
                 detected_category = None
             frame = tab_res.frame if tab_res.frame is not None else runtime.capture()
@@ -1103,6 +1112,7 @@ def select_map_target(
             scan_frame = runtime.capture() if (tpl_clicked_on_page or frame is None) else frame
             occupied = [sx for sx in MAP_PORTRAIT_XS if portrait_chk(scan_frame, sx)]
             page_names: list[str] = []
+            last_check: Any = None
 
             for sx in occupied:
                 if getattr(runtime, "stopped", False):
@@ -1115,6 +1125,7 @@ def select_map_target(
                     stop_reason = "stopped"
                     break
                 check = runtime.capture()
+                last_check = check
                 matched, disp_name, name_cat = _read_selected_card(
                     runtime, check, names, category=category,
                 )
@@ -1158,7 +1169,11 @@ def select_map_target(
 
             has_tail_portrait = any(sx in occupied for sx in MAP_PORTRAIT_XS[-2:])
             if not has_tail_portrait:
-                stop_reason = "bar_not_full"
+                stop_reason = (
+                    "tab_not_found"
+                    if (bool(category) and not tab_clicked and not occupied)
+                    else "bar_not_full"
+                )
                 break
             if page_idx + 1 >= page_limit:
                 stop_reason = "max_pages"
@@ -1172,8 +1187,9 @@ def select_map_target(
                 f"地图「{category or '默认'}」第 {page_idx + 1} 页未找到「{target_name}」，左滑底部头像栏翻页查找。",
                 detail=True,
             )
+            swipe_baseline = last_check if last_check is not None else scan_frame
             next_frame, moved = _swipe_portrait_bar_next_page(
-                runtime, scan_frame, horizontal_scale=hs,
+                runtime, swipe_baseline, horizontal_scale=hs,
             )
             if getattr(runtime, "stopped", False):
                 stop_reason = "stopped"

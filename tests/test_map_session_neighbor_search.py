@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 import unittest
 from unittest.mock import patch
@@ -58,6 +59,7 @@ class _ScriptedMapRuntime:
         visible_tabs_schedule: list[tuple[str, ...]] | None = None,
         swallow_tab_clicks: int = 0,
         bounce_same_names_on_swipe: bool = False,
+        highlight_selected_slot: bool = False,
         allow_swipe: bool = True,
         horizontal_scale: float = 1.0,
     ) -> None:
@@ -72,10 +74,12 @@ class _ScriptedMapRuntime:
         self.page_index = 0
         self.selected_name: str | None = None
         self.selected_tab: str | None = None
+        self.selected_slot_idx: int | None = None
         self.visible_tabs_schedule = list(visible_tabs_schedule or [])
         self._tab_ocr_reads = 0
         self.swallow_tab_clicks = swallow_tab_clicks
         self.bounce_same_names_on_swipe = bounce_same_names_on_swipe
+        self.highlight_selected_slot = highlight_selected_slot
         if horizontal_scale < 0.999:
             w = int(round(1280.0 / float(horizontal_scale)))
             self.frame_viewport = GameViewport(frame_size=(w, 720), top=0, height=720)
@@ -115,12 +119,27 @@ class _ScriptedMapRuntime:
             "房屋": (190, 130, 170),
         }.get(self.current_tab, (160, 160, 160))
         seed = self.page_index + (10 if self.current_tab == "设施" else 20 if self.current_tab == "房屋" else 0)
-        return _make_map_frame(
+        frame = _make_map_frame(
             len(items),
             portrait_color=base_color,
             page_seed=seed,
             horizontal_scale=self.capture_horizontal_scale,
         )
+        if (
+            self.highlight_selected_slot
+            and self.selected_slot_idx is not None
+            and self.selected_tab == self.current_tab
+            and 0 <= self.selected_slot_idx < len(map_session.MAP_PORTRAIT_XS)
+        ):
+            # 模拟点击选中某槽位后底部头像栏高亮框带来的显著像素变化（足以超过翻页 diff 阈值）。
+            scale = min(1.0, max(0.4, float(self.capture_horizontal_scale)))
+            cx = int(round(map_session.MAP_PORTRAIT_XS[self.selected_slot_idx] * scale))
+            half_x = max(12, int(round(36 * scale)))
+            frame[
+                map_session.MAP_PORTRAIT_Y - 26 : map_session.MAP_PORTRAIT_Y + 26,
+                max(0, cx - half_x) : min(1280, cx + half_x),
+            ] = (255, 255, 255)
+        return frame
 
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(float(seconds))
@@ -214,9 +233,11 @@ class _ScriptedMapRuntime:
             if nearest_idx < len(items):
                 self.selected_name = items[nearest_idx]
                 self.selected_tab = self.current_tab
+                self.selected_slot_idx = nearest_idx
             else:
                 self.selected_name = None
                 self.selected_tab = None
+                self.selected_slot_idx = None
             return True
         if (x, y) == map_session.MAP_CLOSE_PT:
             self.map_open = False
@@ -443,6 +464,23 @@ class MapSessionNeighborSearchTests(unittest.TestCase):
         self.assertFalse(map_session._name_matches_target("云", ("云果",), category="友邻"))
         self.assertFalse(map_session._name_matches_target("云果的家", ("云果",), category="友邻"))
 
+        # 英文/ASCII 目标名走大小写不敏感词边界匹配，禁用 3 字母子串模糊匹配。
+        self.assertTrue(map_session._name_matches_target("Alice", ("Alice",), category="友邻"))
+        self.assertTrue(map_session._name_matches_target("alice", ("Alice",), category="友邻"))
+        self.assertTrue(map_session._name_matches_target("[ALICE]", ("Alice",), category="友邻"))
+        self.assertFalse(map_session._name_matches_target("Ali", ("Alice",), category="友邻"))
+        self.assertFalse(map_session._name_matches_target("lic", ("Alice",), category="友邻"))
+        self.assertFalse(map_session._name_matches_target("Alicia", ("Alice",), category="友邻"))
+        self.assertFalse(map_session._name_matches_target("Malice", ("Alice",), category="友邻"))
+
+        # 「房屋」分类下 4 字房屋名不得因共享「X的家」后缀互相误判。
+        self.assertTrue(map_session._name_matches_target("小白的家", ("小白的家",), category="房屋"))
+        self.assertFalse(map_session._name_matches_target("大白的家", ("小白的家",), category="房屋"))
+        self.assertFalse(map_session._name_matches_target("阿白的家", ("小白的家",), category="房屋"))
+
+        # 长无关句中含有目标 3 字片段时，因长度差距 > 1 不得误匹配。
+        self.assertFalse(map_session._name_matches_target("今天在海边见到艾莎莎在钓鱼", names, category="友邻"))
+
     def test_map_session_start_map_tracking_rejects_mismatched_template_and_logs_diag(self) -> None:
         # 复核 map_session.start_map_tracking：模板误点邻近居民（名牌为「莫白」但按钮有「寻找友邻」）必须拒绝！
         rt = _ScriptedMapRuntime(initial_tab="友邻", tab_pages={"友邻": [["莫白", "格连"]]})
@@ -502,6 +540,108 @@ class MapSessionNeighborSearchTests(unittest.TestCase):
             ok = beacon_nav.start_map_tracking(rt, "艾莎莎尼", category="友邻", map_already_open=True)  # type: ignore[arg-type]
         self.assertFalse(ok)
         self.assertEqual(rt.logs, [])
+
+    def test_selection_highlight_on_full_last_page_does_not_false_trigger_scroll_moved(self) -> None:
+        # 满 9 槽且列表已到底时，扫到第 9 槽会留下高亮框；翻页对比必须基于最新 last_check 而非扫描前的 scan_frame。
+        full_page = ["莫白", "格连", "墨尔斯", "云果", "幻雪", "巴彦", "绵朵莉", "伊佐奇", "萨飞里"]
+        rt = _ScriptedMapRuntime(
+            initial_tab="友邻",
+            tab_pages={"友邻": [full_page]},
+            highlight_selected_slot=True,
+        )
+        # 校验合成帧中高亮前后相对 scan_frame 的像素差确实 >= 翻页阈值（旧实现会误判 moved=True）。
+        pre_frame = rt.capture()
+        rt.click(map_session.MAP_PORTRAIT_XS[8], map_session.MAP_PORTRAIT_Y)
+        post_select_frame = rt.capture()
+        self.assertGreaterEqual(
+            map_session._roi_mean_abs_diff(pre_frame, post_select_frame, map_session.MAP_PORTRAIT_DIFF_ROI),
+            map_session.MAP_PORTRAIT_SCROLL_MIN_DIFF,
+        )
+        rt.selected_name = None
+        rt.selected_tab = None
+        rt.selected_slot_idx = None
+        rt.portrait_clicks.clear()
+
+        with patch.object(map_session, "_default_load_bgr", return_value=None):
+            found, diag = map_session.select_map_target(rt, "艾莎莎尼", category="友邻")
+        self.assertFalse(found)
+        self.assertEqual(diag.stop_reason, "boundary_unchanged")
+        self.assertEqual(diag.pages_scanned, 1)
+        self.assertEqual(diag.slots_scanned, 9)
+        self.assertEqual(len(rt.swipes), 1)
+
+    def test_confirmed_wrong_tab_skips_template_and_slot_scanning_with_zero_clicks(self) -> None:
+        # switch_map_category_tab 耗尽重试且确认停留在「设施」时，直接收敛为 tab_mismatch，零模板匹配与零槽位点击。
+        rt = _ScriptedMapRuntime(
+            initial_tab="设施",
+            swallow_tab_clicks=10,
+            tab_pages={"设施": [["星海驿站", "广场商店", "工坊"]], "友邻": [["艾莎莎尼"]]},
+        )
+        rt.selected_name = "星海驿站"
+        rt.selected_tab = "设施"
+        with (
+            patch.object(map_session, "_default_load_bgr", return_value=np.zeros((20, 20, 3), dtype=np.uint8)),
+            patch.object(map_session, "_default_match_template") as m_tpl,
+        ):
+            found, diag = map_session.select_map_target(rt, "艾莎莎尼", category="友邻")
+        self.assertFalse(found)
+        self.assertEqual(diag.stop_reason, "tab_mismatch")
+        self.assertEqual(diag.detected_category, "设施")
+        self.assertEqual(diag.pages_scanned, 0)
+        self.assertEqual(diag.slots_scanned, 0)
+        self.assertFalse(diag.template_attempted)
+        self.assertEqual(rt.portrait_clicks, [])
+        m_tpl.assert_not_called()
+
+    def test_ocr_roi_texts_none_vs_empty_distinguishes_find_text_fallback(self) -> None:
+        frame = _make_map_frame(1)
+        # 1) 无 ocr 方法的 Runtime -> _ocr_roi_texts 返回 None，回退调用 find_text。
+        ft_calls_no_ocr: list[tuple[Any, Any]] = []
+        rt_no_ocr = SimpleNamespace(
+            find_text=lambda kw, roi=None, frame=None: (
+                ft_calls_no_ocr.append((kw, roi)),
+                _FakeHit("艾莎莎尼"),
+            )[1],
+        )
+        self.assertIsNone(map_session._ocr_roi_texts(rt_no_ocr, map_session.MAP_SELECTED_NAME_ROI, frame))
+        matched, disp, _ = map_session._read_selected_card(rt_no_ocr, frame, ("艾莎莎尼",), category="友邻")
+        self.assertTrue(matched)
+        self.assertEqual(disp, "艾莎莎尼")
+        self.assertEqual(len(ft_calls_no_ocr), 1)
+
+        # 2) 有 ocr 方法但返回空列表 -> _ocr_roi_texts 返回 []，不再重复调用 find_text。
+        ft_calls_empty_ocr: list[tuple[Any, Any]] = []
+        rt_empty_ocr = SimpleNamespace(
+            ocr=lambda roi=None, frame=None: [],
+            find_text=lambda kw, roi=None, frame=None: (
+                ft_calls_empty_ocr.append((kw, roi)),
+                _FakeHit("寻找友邻"),
+            )[1],
+        )
+        self.assertEqual(map_session._ocr_roi_texts(rt_empty_ocr, map_session.MAP_SELECTED_NAME_ROI, frame), [])
+        matched2, disp2, _ = map_session._read_selected_card(rt_empty_ocr, frame, ("艾莎莎尼",), category="友邻")
+        self.assertFalse(matched2)
+        self.assertIsNone(disp2)
+        cat = map_session.detect_selected_card_category(rt_empty_ocr, frame, expected_category="友邻")
+        self.assertIsNone(cat)
+        self.assertEqual(ft_calls_empty_ocr, [])
+
+    def test_unrecognized_tab_with_empty_portrait_bar_reports_tab_not_found(self) -> None:
+        # 页签 OCR 始终未识别到「友邻」且底部无头像槽位时，停止原因归类为 tab_not_found 而非 bar_not_full。
+        rt = _ScriptedMapRuntime(
+            initial_tab="设施",
+            tab_pages={"设施": [[]], "友邻": [["艾莎莎尼"]]},
+            visible_tabs_schedule=[("设施", "房屋")],
+        )
+        with patch.object(map_session, "_default_load_bgr", return_value=None):
+            found, diag = map_session.select_map_target(rt, "艾莎莎尼", category="友邻")
+        self.assertFalse(found)
+        self.assertFalse(diag.tab_clicked)
+        self.assertEqual(diag.slots_scanned, 0)
+        self.assertEqual(diag.stop_reason, "tab_not_found")
+        summary = diag.format_summary()
+        self.assertIn("停止=未识别到页签", summary)
+        self.assertNotIn("单页未满", summary)
 
 
 if __name__ == "__main__":
