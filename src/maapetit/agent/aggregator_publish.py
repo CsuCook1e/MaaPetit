@@ -16,7 +16,7 @@ localStorage，暂不直接合并。两边尚未统一 ownerToken 存储和关�
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
@@ -40,10 +40,11 @@ API_PREFIX = "/api"
 SHOP_BATCH_PATH = "/shop/shop/items/batch"
 CATALOG_SEARCH_PATH = "/shop/item-catalog/search"
 
-# 网络超时、单批数量上限、商品名长度上限。
+# 网络超时、单批数量上限、商品名长度上限、停止检查轮询间隔。
 REQUEST_TIMEOUT_S = 20.0
 MAX_BATCH_ITEMS = 50
 MAX_ITEM_NAME_LEN = 15
+_CATALOG_STOP_POLL_S = 0.05
 
 # 本地发布状态文件：保存 clientToken 与按商店窗口划分的 ownerToken。
 DEFAULT_STATE_PATH = data_directory(app_root()) / "config" / "aggregator" / "publish_state.json"
@@ -218,17 +219,26 @@ def check_shop_item_catalog(
             unique.append(value)
     if not unique:
         return []
+    if stop_check is not None and stop_check():
+        raise TaskStopped("任务已停止")
 
     query_failed = threading.Event()
+    network_failed = threading.Event()
 
     def check(name: str) -> tuple[str, bool]:
         """查询单个名称；任何目录查询失败都向上抛出，由调用方切换兜底。"""
         if stop_check is not None and stop_check():
             raise TaskStopped("任务已停止")
         if query_failed.is_set():
+            if network_failed.is_set():
+                raise AggregatorConnectionError("聚合站目录查询失败：并发查询已取消")
             raise AggregatorPublishError("聚合站目录查询失败：并发查询已取消")
         try:
             return name, name in _catalog_names(name, request_json=request_json)
+        except AggregatorConnectionError:
+            network_failed.set()
+            query_failed.set()
+            raise
         except AggregatorPublishError:
             query_failed.set()
             raise
@@ -236,14 +246,24 @@ def check_shop_item_catalog(
     invalid: set[str] = set()
     # 目录查询是网络请求，限制并发数避免一次发布打出过多请求。
     pool = ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(unique))))
-    futures = [pool.submit(check, name) for name in unique]
+    futures: list[Future[tuple[str, bool]]] = [pool.submit(check, name) for name in unique]
+    pending: set[Future[tuple[str, bool]]] = set(futures)
+    poll_timeout = _CATALOG_STOP_POLL_S if stop_check is not None else None
     try:
-        for future in as_completed(futures):
+        while pending:
             if stop_check is not None and stop_check():
                 raise TaskStopped("任务已停止")
-            name, ok = future.result()
-            if not ok:
-                invalid.add(name)
+            done, pending = wait(
+                pending,
+                timeout=poll_timeout,
+                return_when=FIRST_COMPLETED,
+            )
+            for future in done:
+                if stop_check is not None and stop_check():
+                    raise TaskStopped("任务已停止")
+                name, ok = future.result()
+                if not ok:
+                    invalid.add(name)
     except BaseException:
         query_failed.set()
         for future in futures:
@@ -400,8 +420,8 @@ def publish_shop_items(
             continue
         valid_items.append(value)
 
-    # 可选地查询聚合站商品目录；查不到的名称跳过，目录查询失败则无法确认商品，
-    # 按兜底策略保留现有商品列表继续发布（连接失败最终会在 batch 请求中报告）。
+    # 可选地查询聚合站商品目录；查不到的名称跳过，目录业务异常时按兜底策略保留现有
+    # 商品列表继续发布；网络连接失败直接向上抛出，避免污染本地状态或重复超时等待。
     if catalog_check and valid_items:
         ensure_running()
         try:
@@ -410,6 +430,8 @@ def publish_shop_items(
                 request_json=request_json,
                 stop_check=stop_check,
             )
+        except AggregatorConnectionError:
+            raise
         except AggregatorPublishError:
             invalid = []
         if invalid:
@@ -425,12 +447,12 @@ def publish_shop_items(
         )
 
     ensure_running()
-    # 先准备当前窗口的本地状态与 clientToken，后续每个批次都复用同一身份。
+    # 先在内存中准备当前窗口的本地状态与 clientToken，待首个批次成功后再落盘，
+    # 避免网络不可达或请求失败时污染本地 publish_state.json。
     window_key = shop_window_key(now_ms)
     state = _load_state(path)
     client_token = _ensure_client_token(state)
     tokens = _shop_owner_tokens(state, window_key)
-    _save_state(path, state)
 
     result = ShopPublishResult(skipped_items=skipped_items, state_path=str(path))
     # 聚合站单批最多 50 个名称；逐批提交并立即保存返回的 ownerToken。

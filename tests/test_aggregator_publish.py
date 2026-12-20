@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -358,6 +360,151 @@ class ShopPublishTests(unittest.TestCase):
                     stop_check=lambda: True,
                 )
         self.assertEqual(calls, [])
+
+    def test_catalog_check_stops_promptly_while_network_request_hangs(self):
+        """Stopping during a hung catalog query exits promptly without waiting for socket timeout."""
+        from maapetit.agent.task_control import TaskStopped
+
+        started = threading.Event()
+        release = threading.Event()
+        stop_flag = threading.Event()
+        called: list[str] = []
+
+        def hanging_request(method, url, body=None):
+            called.append(url)
+            started.set()
+            release.wait(timeout=5.0)
+            return {"success": True, "data": {"items": []}}
+
+        def trigger_stop() -> None:
+            if started.wait(timeout=2.0):
+                stop_flag.set()
+
+        stopper = threading.Thread(target=trigger_stop, daemon=True)
+        stopper.start()
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(TaskStopped):
+                check_shop_item_catalog(
+                    ["测试商品A", "测试商品B", "测试商品C", "测试商品D"],
+                    request_json=hanging_request,
+                    concurrency=1,
+                    stop_check=stop_flag.is_set,
+                )
+            elapsed = time.monotonic() - t0
+        finally:
+            release.set()
+            stopper.join(timeout=2.0)
+
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(called), 1)
+
+    def test_publish_does_not_swallow_catalog_connection_error_or_pollute_state(self):
+        """A catalog connection failure aborts immediately without posting or touching local state."""
+        calls = []
+
+        def request_json(method, url, body=None):
+            calls.append((method, url, body))
+            raise AggregatorConnectionError("timed out")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: no prior state file -> must not create publish_state.json.
+            new_state_path = Path(tmp) / "new_state.json"
+            with self.assertRaises(AggregatorConnectionError):
+                publish_shop_items(
+                    ["测试商品A"],
+                    star_code="TEST1234",
+                    catalog_check=True,
+                    state_path=new_state_path,
+                    request_json=request_json,
+                )
+            self.assertFalse(new_state_path.exists())
+
+            # Case 2: existing state file from prior window -> must stay untouched.
+            existing_state_path = Path(tmp) / "existing_state.json"
+            original_content = json.dumps(
+                {
+                    "clientToken": "existing-client-token-1234",
+                    "owners": {
+                        "shop_items": {
+                            "windowKey": "2026-12-14",
+                            "tokens": {"old-id": "old-token"},
+                        }
+                    },
+                }
+            )
+            existing_state_path.write_text(original_content, encoding="utf-8")
+            with self.assertRaises(AggregatorConnectionError):
+                publish_shop_items(
+                    ["测试商品A"],
+                    star_code="TEST1234",
+                    catalog_check=True,
+                    state_path=existing_state_path,
+                    request_json=request_json,
+                    now_ms=_ms(2026, 12, 15, 13, 22),
+                )
+            self.assertEqual(existing_state_path.read_text(encoding="utf-8"), original_content)
+
+        self.assertFalse(any(call[1].endswith("/shop/shop/items/batch") for call in calls))
+
+    def test_publish_falls_back_on_catalog_business_error_and_leaves_state_clean_on_batch_failure(self):
+        """Catalog HTTP/business errors still fall back to posting; failed first batch writes no state."""
+        calls = []
+
+        def catalog_503_then_ok(method, url, body=None):
+            calls.append((method, url, body))
+            if "/item-catalog/search" in url:
+                raise AggregatorPublishError("上游返回 HTTP 503")
+            return {
+                "success": True,
+                "data": {"items": [{"id": "id-0", "itemName": "测试商品A", "ownerToken": "tok-0"}]},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_state_path = Path(tmp) / "ok_state.json"
+            result = publish_shop_items(
+                ["测试商品A"],
+                star_code="TEST1234",
+                catalog_check=True,
+                state_path=ok_state_path,
+                request_json=catalog_503_then_ok,
+                now_ms=_ms(2026, 12, 15, 13, 22),
+            )
+            self.assertEqual(result.published_items, ["测试商品A"])
+            self.assertTrue(ok_state_path.is_file())
+
+            # When first batch fails offline, state file must not be created.
+            fail_state_path = Path(tmp) / "fail_state.json"
+
+            def batch_offline(method, url, body=None):
+                raise AggregatorConnectionError("offline")
+
+            with self.assertRaises(AggregatorConnectionError):
+                publish_shop_items(
+                    ["测试商品A"],
+                    star_code="TEST1234",
+                    catalog_check=False,
+                    state_path=fail_state_path,
+                    request_json=batch_offline,
+                )
+            self.assertFalse(fail_state_path.exists())
+
+    def test_catalog_concurrent_connection_failure_preserves_connection_error_type(self):
+        """Queued checks aborted by a connection failure propagate AggregatorConnectionError."""
+        first_failed = threading.Event()
+
+        def request_json(method, url, body=None):
+            if not first_failed.is_set():
+                first_failed.set()
+                raise AggregatorConnectionError("network unreachable")
+            return {"success": True, "data": {"items": []}}
+
+        with self.assertRaises(AggregatorConnectionError):
+            check_shop_item_catalog(
+                ["测试商品A", "测试商品B", "测试商品C", "测试商品D"],
+                request_json=request_json,
+                concurrency=2,
+            )
 
 if __name__ == "__main__":
     unittest.main()

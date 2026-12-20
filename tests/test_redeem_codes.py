@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -119,6 +120,81 @@ class TestRedeemCatalogAndExpiry(unittest.TestCase):
             self.assertEqual(catalog.source, "cache")
             self.assertEqual(codes, ["CACHED1"])
             self.assertEqual(expired_count, 1)
+
+    def test_redeem_cache_path_respects_data_directory_and_custom_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_app_root = base / "readonly_app"
+            custom_data_dir = base / "custom_data"
+            fake_app_root.mkdir(parents=True)
+
+            payload_bytes = json.dumps(
+                {
+                    "author": "MortalCat",
+                    "codes": [
+                        {"code": "REMOTE_DATA_DIR", "reward": "测试奖励", "expires_at": ""},
+                    ],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+
+            class _FakeResponse:
+                status = 200
+
+                def __enter__(self) -> _FakeResponse:
+                    return self
+
+                def __exit__(self, *_a: object) -> bool:
+                    return False
+
+                def read(self, _n: int = -1) -> bytes:
+                    return payload_bytes
+
+            with (
+                patch.dict(os.environ, {"MAAPETIT_DATA_DIR": str(custom_data_dir)}),
+                patch.object(redeem_codes, "app_root", return_value=fake_app_root),
+                patch.object(redeem_codes.urllib.request, "urlopen", return_value=_FakeResponse()),
+            ):
+                self.assertEqual(
+                    redeem_codes.redeem_cache_path(),
+                    custom_data_dir / "config" / "redeem_codes_cache.json",
+                )
+                self.assertEqual(
+                    redeem_codes.builtin_redeem_codes_path(),
+                    fake_app_root / "resource" / "data" / "redeem_codes.json",
+                )
+                remote = redeem_codes.fetch_remote_redeem_catalog()
+                self.assertIsNotNone(remote)
+                assert remote is not None
+                self.assertEqual([e.code for e in remote.codes], ["REMOTE_DATA_DIR"])
+                self.assertTrue((custom_data_dir / "config" / "redeem_codes_cache.json").is_file())
+                self.assertFalse((fake_app_root / "config" / "redeem_codes_cache.json").exists())
+
+                cached = redeem_codes.load_cached_redeem_catalog()
+                self.assertIsNotNone(cached)
+                assert cached is not None
+                self.assertEqual(cached.source, "cache")
+                self.assertEqual([e.code for e in cached.codes], ["REMOTE_DATA_DIR"])
+
+    def test_redeem_cache_path_uses_application_support_inside_macos_app_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            explicit_root = Path(tmp) / "explicit"
+            bundle_root = Path(tmp) / "Applications" / "MaaPetit.app" / "Contents" / "Resources"
+            with (
+                patch.dict(os.environ, {"MAAPETIT_DATA_DIR": ""}, clear=False),
+                patch.object(redeem_codes, "app_root", return_value=bundle_root),
+                patch("maapetit.agent.runtime_paths.Path.home", return_value=fake_home),
+            ):
+                os.environ.pop("MAAPETIT_DATA_DIR", None)
+                self.assertEqual(
+                    redeem_codes.redeem_cache_path(),
+                    fake_home / "Library/Application Support/MXU" / "config" / "redeem_codes_cache.json",
+                )
+                self.assertEqual(
+                    redeem_codes.redeem_cache_path(explicit_root),
+                    explicit_root / "config" / "redeem_codes_cache.json",
+                )
 
 
 class TestRedeemMultiAccountIsolation(unittest.TestCase):

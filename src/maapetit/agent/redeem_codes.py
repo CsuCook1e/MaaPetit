@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Literal
@@ -17,8 +18,11 @@ from maapetit.agent.account_state import account_state_lock, load_account_state,
 from maapetit.agent.daily.clock import SERVER_TIMEZONE, server_now
 from maapetit.agent.file_io import read_json, write_json
 from maapetit.agent.fishing_stats import normalize_account_key
+from maapetit.agent.runtime_paths import data_directory
 from maapetit.agent.zh_text import normalize_zh_ocr
 from maapetit.paths import app_root
+
+_LOG = logging.getLogger(__name__)
 
 REDEEM_CODES_API_URL = "https://petiti-planet.holyfox.net/api/codes"
 REDEEM_API_TIMEOUT_S = 6.0
@@ -217,7 +221,7 @@ def parse_catalog_payload(payload: object) -> tuple[str, tuple[RedeemCodeEntry, 
 
 
 def redeem_cache_path(root: Path | None = None) -> Path:
-    base = Path(root) if root is not None else app_root()
+    base = Path(root) if root is not None else data_directory(app_root())
     return base / "config" / "redeem_codes_cache.json"
 
 
@@ -276,10 +280,11 @@ def fetch_remote_redeem_catalog(
         return None
 
     fetched_at = server_now().isoformat(timespec="seconds")
+    cache_path = redeem_cache_path(root)
     try:
-        write_json(redeem_cache_path(root), _serialize_cache(author, entries, fetched_at))
-    except Exception:
-        pass
+        write_json(cache_path, _serialize_cache(author, entries, fetched_at))
+    except Exception as exc:
+        _LOG.debug("Failed to write redeem code cache to %s: %s", cache_path, exc)
     return RedeemCatalog(author=author, codes=entries, source="remote", fetched_at=fetched_at)
 
 

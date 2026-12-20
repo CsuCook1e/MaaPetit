@@ -81,6 +81,24 @@ class TestDmlGating(unittest.TestCase):
             os.environ.pop("MAAPETIT_DML_DEVICE", None)
             self.assertEqual(ort_ctypes._dml_device_candidates(), [0])
 
+    def test_append_dml_dxgi_fatal_sets_dml_fatal(self):
+        fake_rt = Mock()
+        fake_rt._lib = SimpleNamespace(
+            _name="",
+            OrtSessionOptionsAppendExecutionProvider_DML=Mock(return_value=123),
+        )
+        fake_rt.check_status.side_effect = ort_ctypes.OrtCtypesError("DXGI_ERROR_DEVICE_REMOVED")
+        with (
+            patch.object(ort_ctypes, "_DML_FATAL", {"reason": None}),
+            patch.object(ort_ctypes.os, "name", "nt"),
+        ):
+            ok = ort_ctypes._append_dml(fake_rt, ctypes.c_void_p(1), 0)
+            self.assertFalse(ok)
+            self.assertTrue(ort_ctypes._DML_FATAL["reason"])
+            # Subsequent call must short-circuit without invoking the C symbol again.
+            self.assertFalse(ort_ctypes._append_dml(fake_rt, ctypes.c_void_p(1), 1))
+            fake_rt._lib.OrtSessionOptionsAppendExecutionProvider_DML.assert_called_once()
+
 
 class TestDmlRuntimeFallback(unittest.TestCase):
     def setUp(self):
@@ -100,6 +118,7 @@ class TestDmlRuntimeFallback(unittest.TestCase):
         self.rt.SessionGetOutputCount.side_effect = count
         self.enterContext(patch.object(ort_ctypes, "_BACKEND_LOGGED", set()))
         self.enterContext(patch.object(ort_ctypes, "_ACTIVE_BACKENDS", WeakKeyDictionary()))
+        self.enterContext(patch.object(ort_ctypes, "_DML_FATAL", {"reason": None}))
         self.enterContext(patch.object(ort_ctypes, "_dml_enabled", return_value=True))
         self.enterContext(patch.object(ort_ctypes, "_dml_device_candidates", return_value=[0]))
         self.append_dml = self.enterContext(patch.object(ort_ctypes, "_append_dml", return_value=True))
@@ -373,6 +392,81 @@ class TestDmlRuntimeFallback(unittest.TestCase):
             self.assertEqual(list(pool.map(run, [1, 2])), [1, 2])
         self.assertEqual(self.handles, [1, 2])
         self.rt.ReleaseSession.assert_called_once()
+
+    def test_runtime_dxgi_fatal_sets_dml_fatal_and_skips_gpu_for_new_sessions(self):
+        session = self.session()
+        session._run_impl = Mock(side_effect=[self.hung, 42])
+        self.assertEqual(session.run([1], record=False), 42)
+        self.assertTrue(ort_ctypes._DML_FATAL["reason"])
+        self.assertEqual(session.backend_device, "cpu")
+        self.append_dml.assert_called_once()
+
+        # Subsequent sessions created with DirectML enabled must go straight to CPU.
+        with patch.object(ort_ctypes, "_dml_device_candidates", side_effect=AssertionError("should not probe DXGI")):
+            subsequent = self.session()
+        self.assertEqual(subsequent.backend_device, "cpu")
+        self.assertEqual(subsequent.execution_provider, "CPUExecutionProvider")
+        self.append_dml.assert_called_once()
+        self.assertEqual(ort_ctypes.current_ort_provider(), "dml_fallback_cpu")
+        with ort_ctypes.ort_provider_scope():
+            self.assertEqual(ort_ctypes.current_ort_provider(), "dml_fallback_cpu")
+
+    def test_create_session_dxgi_fatal_short_circuits_remaining_dml_devices(self):
+        attempts = []
+
+        def create(_env, _buf, _size, _opts, out):
+            attempts.append(len(attempts))
+            if len(attempts) == 1:
+                raise ort_ctypes.OrtCtypesError("ORT status 6: DXGI_ERROR_DEVICE_REMOVED (0x887A0005)")
+            self.handles.append(len(self.handles) + 1)
+            out._obj.value = self.handles[-1]
+
+        self.rt.CreateSessionFromArray.side_effect = create
+        with patch.object(ort_ctypes, "_dml_device_candidates", return_value=[0, 1]):
+            session = self.session()
+        self.assertEqual(session.backend_device, "cpu")
+        self.assertTrue(ort_ctypes._DML_FATAL["reason"])
+        # Device 0 tripped _DML_FATAL so device 1 was skipped before calling _append_dml again.
+        self.append_dml.assert_called_once()
+
+    def test_warmup_dxgi_fatal_sets_dml_fatal_for_subsequent_sessions(self):
+        reset_err = ort_ctypes.OrtCtypesError("ORT status 6: DXGI_ERROR_DEVICE_RESET (0x887A0007)")
+        with patch.object(ort_ctypes.OrtCtypesSession, "_run_impl", side_effect=reset_err):
+            session = self.session(warmup_shape=(1, 3, 4, 4))
+        self.assertEqual(session.backend_device, "cpu")
+        self.assertTrue(ort_ctypes._DML_FATAL["reason"])
+        self.append_dml.assert_called_once()
+
+        subsequent = self.session()
+        self.assertEqual(subsequent.backend_device, "cpu")
+        self.append_dml.assert_called_once()
+
+    def test_non_fatal_dml_op_error_falls_back_locally_without_setting_dml_fatal(self):
+        op_err = ort_ctypes.OrtCtypesError("ORT status 6: DmlFusedNode_0_0 unsupported attribute")
+        session = self.session()
+        session._run_impl = Mock(side_effect=[op_err, 7])
+        self.assertEqual(session.run([1], record=False), 7)
+        self.assertEqual(session.backend_device, "cpu")
+        self.assertIsNone(ort_ctypes._DML_FATAL["reason"])
+
+        second = self.session()
+        self.assertEqual(second.backend_device, "dml:0")
+        self.assertEqual(self.append_dml.call_count, 2)
+
+    def test_current_ort_provider_reports_coreml_in_and_out_of_scope(self):
+        self.rt.AppendExecutionProvider_CoreML = Mock(return_value=0)
+        with patch.object(ort_ctypes, "_dml_enabled", return_value=False):
+            session = self.session(use_coreml=True)
+            session._run_impl = Mock(return_value=1)
+            self.assertEqual(session.backend_device, "coreml")
+            self.assertEqual(session.execution_provider, "CoreMLExecutionProvider")
+            self.assertEqual(ort_ctypes.current_ort_provider(), "coreml")
+            with ort_ctypes.ort_provider_scope():
+                self.assertEqual(ort_ctypes.current_ort_provider(), "cpu_default")
+                self.assertEqual(session.run([1], record=False), 1)
+                self.assertEqual(ort_ctypes.current_ort_provider(), "coreml")
+            session.close()
+            self.assertEqual(ort_ctypes.current_ort_provider(), "cpu_default")
 
 
 if __name__ == "__main__":

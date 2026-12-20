@@ -377,13 +377,35 @@ class _OrtRuntime:
         raise OrtCtypesError(f"ORT status {code}: {msg}")
 
 
+_DML_DEVICE_FATAL_MARKERS = (
+    "dxgi_error_device_",
+    "dxgi_error_driver_internal_error",
+    "887a0005",  # DXGI_ERROR_DEVICE_REMOVED
+    "887a0006",  # DXGI_ERROR_DEVICE_HUNG
+    "887a0007",  # DXGI_ERROR_DEVICE_RESET
+    "887a0020",  # DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    "device removed",
+    "device hung",
+    "device reset",
+)
+_DML_FAILURE_MARKERS = (
+    "dmlfusednode",
+    "dmlexecutionprovider",
+    "directml",
+    *_DML_DEVICE_FATAL_MARKERS,
+)
+
+
+def _is_dml_fatal_error(exc: BaseException) -> bool:
+    """Return True for process-wide GPU/driver faults (DXGI device removed/hung/reset)."""
+    message = str(exc).lower()
+    return any(marker in message for marker in _DML_DEVICE_FATAL_MARKERS)
+
+
 def _is_dml_failure(exc: OrtCtypesError) -> bool:
     """Exclude unrelated ORT errors such as invalid inputs and output shapes."""
     message = str(exc).lower()
-    return any(marker in message for marker in (
-        "dmlfusednode", "dmlexecutionprovider", "directml", "dxgi_error_device_",
-        "887a0005", "887a0006", "887a0007",  # DXGI device removed, hung, reset
-    ))
+    return any(marker in message for marker in _DML_FAILURE_MARKERS)
 
 
 class OrtCtypesSession:
@@ -418,7 +440,7 @@ class OrtCtypesSession:
         # 候选顺序：macOS CoreML（如启用）→ Windows DirectML（按设备号逐个探测）→ CPU（最后兜底）
         coreml_requested = bool(use_coreml and runtime.AppendExecutionProvider_CoreML is not None)
         dml_requested = _dml_enabled()
-        dml_devices = _dml_device_candidates() if dml_requested else []
+        dml_devices = _dml_device_candidates() if (dml_requested and not _dml_is_fatal()) else []
         self._create_session(model_bytes, dml_devices, use_coreml=coreml_requested)
         with _DML_LOCK:
             log_key = (dml_requested, self.backend_device)
@@ -428,6 +450,8 @@ class OrtCtypesSession:
         if _first_log:
             if self.backend_device.startswith("dml"):
                 _LOG.warning("DirectML 推理已启用（%s，ORT %s）", self.backend_device, self._rt.version)
+            elif self.backend_device == "coreml":
+                _LOG.info("CoreML 推理已启用（ORT %s）", self._rt.version)
             elif dml_requested:
                 # 仅当用户显式开启 DirectML 却失败时才告警，默认 CPU 配置保持安静
                 _LOG.warning(
@@ -465,7 +489,7 @@ class OrtCtypesSession:
                     self._run_once(np.zeros(shape, dtype=np.float32), record=False)
                 except Exception as exc:
                     _LOG.warning("DirectML 首次推理失败，释放会话并回退 CPU: %s", exc)
-                    self._fallback_to_cpu()
+                    self._fallback_to_cpu(exc)
 
     def _create_session(self, model_bytes: bytes, dml_devices: list[int], *, use_coreml: bool = False) -> None:
         runtime = self._rt
@@ -496,7 +520,7 @@ class OrtCtypesSession:
                         last_error = exc
                         continue
                 elif isinstance(dev, int):
-                    if not _append_dml(runtime, opts, int(dev)):
+                    if _dml_is_fatal() or not _append_dml(runtime, opts, int(dev)):
                         continue
                     # ORT 官方要求：启用 DirectML EP 时必须禁用内存复用，否则部分显卡会显存异常/D3D12 崩溃
                     try:
@@ -514,6 +538,8 @@ class OrtCtypesSession:
                         )
                     )
                 except Exception as exc:
+                    if isinstance(dev, int) and _is_dml_fatal_error(exc):
+                        _mark_dml_fatal(exc)
                     last_error = exc
                     continue
                 if not sess_ptr.value:
@@ -536,7 +562,9 @@ class OrtCtypesSession:
         detail = f"; last error: {last_error}" if last_error else ""
         raise OrtCtypesError(f"ONNX session creation failed (DML devices: {dml_devices}, CPU unavailable){detail}")
 
-    def _fallback_to_cpu(self) -> None:
+    def _fallback_to_cpu(self, exc: Exception | None = None) -> None:
+        if exc is not None and _is_dml_fatal_error(exc):
+            _mark_dml_fatal(exc)
         # I/O names are owned Python bytes and remain valid for the same model.
         model_bytes = self._fallback_model
         assert model_bytes is not None
@@ -579,7 +607,7 @@ class OrtCtypesSession:
                     "DirectML 推理失败（%s，%s），切换到 CPU 重试当前帧: %s",
                     self.model_id, self.backend_device, exc,
                 )
-                self._fallback_to_cpu()
+                self._fallback_to_cpu(exc)
                 return self._run_once(blob, record=record)
 
     def _run_once(self, blob: Frame, *, record: bool) -> F32Array:
@@ -816,6 +844,20 @@ def _dml_enabled() -> bool:
     return session is not None and session.directml_enabled
 
 
+def _dml_is_fatal() -> bool:
+    with _DML_LOCK:
+        return bool(_DML_FATAL["reason"])
+
+
+def _mark_dml_fatal(exc: BaseException, *, reason: str = "device_error") -> None:
+    """Disable DirectML for subsequent sessions in this process after a GPU/driver fault."""
+    with _DML_LOCK:
+        if _DML_FATAL["reason"]:
+            return
+        _DML_FATAL["reason"] = reason
+    _LOG.warning("检测到 DirectML 驱动/设备致命异常，后续新建会话将直接使用 CPU: %s", exc)
+
+
 def current_ort_provider() -> str:
     """Return a compact, PII-free summary of the active ORT execution provider without loading DLLs."""
     used = _ACTION_SESSIONS.get()
@@ -825,13 +867,18 @@ def current_ort_provider() -> str:
             active = [entry for entry in _ACTIVE_BACKENDS.values() if entry[0] == requested]
         else:
             active = [_ACTIVE_BACKENDS[session] for session in used if session in _ACTIVE_BACKENDS]
+        dml_fatal = bool(_DML_FATAL["reason"])
     if any(dev.startswith("dml") for _, dev in active):
         return "dml"
+    if any(dev == "coreml" for _, dev in active):
+        return "coreml"
     if (True, "cpu") in active:
         return "dml_fallback_cpu"
     if (False, "cpu") in active:
         return "cpu"
-    return "dml_requested" if requested else "cpu_default"
+    if requested:
+        return "dml_fallback_cpu" if dml_fatal else "dml_requested"
+    return "cpu_default"
 
 
 def _dxgi_hardware_adapters() -> list[int]:
@@ -958,5 +1005,7 @@ def _append_dml(runtime, opts, device_id: int) -> bool:
             runtime.check_status(status)
         return True
     except Exception as exc:
+        if _is_dml_fatal_error(exc):
+            _mark_dml_fatal(exc)
         _LOG.info("DirectML 设备 %d 不可用: %s", int(device_id), exc)
         return False
