@@ -115,7 +115,7 @@ Both the client task picker and `src/maapetit/mcp.py` exclude tasks marked `deve
 HIDDEN_GROUPS = {"developer", "developer_zhaoxi", "developer_xinghai"}
 ```
 
-Hidden/developer tasks exist for developer testing and manual UI snapshot calibration (such as `coastal_patrol_test`, `inspect_daily_ui`, and in-development `tasks/Daily.json` entries) and are excluded from `get_setup_status`, `list_tasks`, `get_task_options`, `add_task`, `set_task_enabled`, and `set_task_option`.
+Hidden/developer tasks exist for developer testing and manual UI snapshot calibration (such as `coastal_patrol_test`, `inspect_daily_ui`, and in-development `tasks/Daily.json` entries) and are excluded from `get_setup_status`, `list_tasks`, `list_presets`, `get_task_options`, `add_task`, `remove_task`, `reorder_tasks`, `apply_preset`, `set_task_enabled`, and `set_task_option`.
 
 ## Fragment Merge Order
 

@@ -43,12 +43,12 @@ Use maapetit to help me set up MaaPetit for Petit Planet dailies and enable Resi
 
 ## Permission Modes & Safety Guards
 
-`ai/mcp_server.py` speaks MCP JSON-RPC 2.0 (`2025-06-18`) over stdio using only the Python standard library and exposes **8 tools** (no `resources/*` endpoints and zero network calls).
+`src/maapetit/mcp.py` (`python -m maapetit.mcp`) speaks MCP JSON-RPC 2.0 (`2025-06-18`) over stdio using only the Python standard library and exposes **12 tools** (no `resources/*` endpoints and zero network calls).
 
 | Mode | Launch Flag | Allowed Operations |
 | --- | --- | --- |
-| **Read-Only** (default) | None | Inspect version, running status, preset tabs, task definitions, option schemas, current saved values, and manual sections |
-| **Write-Enabled** | `--allow-write` | All read-only tools plus enabling/disabling tasks, appending tasks to a tab, editing task options, and updating global game keybinds |
+| **Read-Only** (default) | None | Inspect version, running status, configuration tabs, task & preset definitions, option schemas, current saved values, and manual sections |
+| **Write-Enabled** | `--allow-write` | All read-only tools plus enabling/disabling tasks, adding/removing/reordering tasks, applying task presets, editing task options, and updating global game keybinds |
 
 Neither mode can start or stop tasks, send mouse/keyboard input to *Petit Planet*, read game account credentials, or bypass the first-run notice.
 
@@ -58,17 +58,21 @@ When `--allow-write` is enabled, three local safeguards protect `config/mxu-MaaP
 - **Automatic Rolling Backups**: Every write copies the existing config to `config/ai-backups/mxu-MaaPetit-YYYYMMDD-HHMMSS-*.json` (retaining the latest **20** backups) and replaces `config/mxu-MaaPetit.json` atomically. To roll back, close MaaPetit and copy a backup file back over `config/mxu-MaaPetit.json`.
 - **Schema Validation**: Every task name, option key, case identifier, and input pattern is validated against `interface.json` before touching disk.
 
-## Available MCP Tools (8 Total)
+## Available MCP Tools (12 Total)
 
 | Tool | Mode | Purpose |
 | --- | --- | --- |
 | `get_setup_status` | Read-only | Call first; returns app version, whether `MaaPetit.exe` is running, write availability, existing tabs/tasks, and pre-flight user checks |
 | `list_tasks` | Read-only | Lists all user-facing tasks (excluding hidden developer tasks) with descriptions, groups, default states, and option keys |
+| `list_presets` | Read-only | Lists all user-facing task presets with localized titles, descriptions, and task summaries (secret fields automatically redacted) |
 | `get_task_options` | Read-only | Returns option types, allowed cases, and defaults for a task, plus current saved values when `page` is supplied |
 | `read_manual` | Read-only | Lists manual pages and headings when called without `section`, or returns a specific manual page or H2 section by slug or heading prefix |
 | `set_task_enabled` | Write | Enables or disables an existing task row on a named configuration tab |
 | `add_task` | Write | Appends a user-facing task to the end of a named configuration tab |
+| `remove_task` | Write | Safely removes a task row by `task` name, unique `task_id`, or 0-based `index` (rejecting ambiguous duplicate names) |
+| `reorder_tasks` | Write | Reorders a tab's task queue via a full `order` permutation (indices, task IDs, or unique names) or a single-task `from_index`/`to_index` move |
+| `apply_preset` | Write | Applies a task preset to a named tab (`replace` or `append` mode) using desktop-compatible defaults while preserving encrypted secrets on matching tasks |
 | `set_task_option` | Write | Updates a task option (`boolean` for `switch`, case string for `select`, case list for `checkbox`, field dict for `input`/`hotkey`) |
-| `set_game_keys` | Write | Updates global `GameKey_*` bindings (`GameKey_Skip`, `GameKey_Phone`, `GameKey_Map`, `GameKey_Backpack`, `GameKey_Interact`) |
+| `set_game_keys` | Write | Updates global `GameKey_*` bindings (currently `GameKey_Skip`) |
 
 For complete JSON-RPC request/response payloads and argument schemas, see [MCP Tool Protocol](../protocol/mcp-protocol.md).

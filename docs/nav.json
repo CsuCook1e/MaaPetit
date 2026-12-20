@@ -206,8 +206,8 @@
           "file": "protocol/mcp-protocol.md",
           "title": { "zh-cn": "MCP 工具协议", "en-us": "MCP Tool Protocol" },
           "description": {
-            "zh-cn": "ai/mcp_server.py 的 JSON-RPC 2.0 通信、8 个工具参数与写入保护约束。",
-            "en-us": "JSON-RPC 2.0 stdio transport, all 8 tool schemas, and write-safety rules for ai/mcp_server.py."
+            "zh-cn": "src/maapetit/mcp.py 的 JSON-RPC 2.0 通信、12 个工具参数与写入保护约束。",
+            "en-us": "JSON-RPC 2.0 stdio transport, all 12 tool schemas, and write-safety rules for src/maapetit/mcp.py."
           }
         }
       ]

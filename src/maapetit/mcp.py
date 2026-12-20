@@ -368,8 +368,10 @@ def _preserve_task_secrets(option_values, existing_tasks, all_options):
             for name in secret_fields:
                 if name in existing_enc and name not in target_enc:
                     target_enc[name] = existing_enc[name]
+                    target_vals[name] = ""
                 if (
-                    isinstance(existing_vals.get(name), str)
+                    name not in target_enc
+                    and isinstance(existing_vals.get(name), str)
                     and not str(target_vals.get(name) or "").strip()
                 ):
                     target_vals[name] = existing_vals[name]

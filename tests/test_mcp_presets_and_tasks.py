@@ -476,6 +476,101 @@ class McpApplyPresetTests(unittest.TestCase):
                 {"type": "switch", "value": False},
             )
 
+    def test_apply_preset_replace_prefers_encrypted_values_over_legacy_plaintext_across_duplicate_tasks(self):
+        real_interface = mcp_server.load_interface()
+        synthetic = copy.deepcopy(real_interface)
+        synthetic["presets"] = [
+            {
+                "name": "ShopScanOnly",
+                "label": "商店扫描",
+                "description": "多条同名任务密文与旧明文混合回归测试",
+                "task": [
+                    {
+                        "name": "shop_item_scan",
+                        "enabled": True,
+                        "option": {
+                            "ShopItemScan_PublishIdentity": {
+                                "author_name": "PresetAuthor",
+                                "author_uid": "555666777",
+                            },
+                        },
+                    },
+                ],
+            }
+        ]
+
+        enc_task = {
+            "id": "shop1",
+            "taskName": "shop_item_scan",
+            "enabled": True,
+            "optionValues": {
+                "ShopItemScan_PublishIdentity": {
+                    "type": "input",
+                    "values": {"author_name": "Old1", "star_code": "", "author_uid": "111"},
+                    "encryptedValues": {"star_code": "enc:v2:sealed_secret"},
+                },
+            },
+            "expanded": False,
+        }
+        legacy_plain_task = {
+            "id": "shop2",
+            "taskName": "shop_item_scan",
+            "enabled": True,
+            "optionValues": {
+                "ShopItemScan_PublishIdentity": {
+                    "type": "input",
+                    "values": {"author_name": "Old2", "star_code": "LEGACY_PLAIN_CODE", "author_uid": "222"},
+                },
+            },
+            "expanded": False,
+        }
+
+        for order_name, pair in (
+            ("encrypted_first", [enc_task, legacy_plain_task]),
+            ("plaintext_first", [legacy_plain_task, enc_task]),
+        ):
+            with self.subTest(order=order_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg_path = root / "config" / "mxu-MaaPetit.json"
+                backups = root / "config" / "ai-backups"
+                cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                cfg_path.write_text(json.dumps(_base_config(pair), ensure_ascii=False), encoding="utf-8")
+
+                with mock.patch.multiple(
+                    mcp_server,
+                    DATA_DIR=root,
+                    CONFIG=cfg_path,
+                    BACKUPS=backups,
+                    ALLOW_WRITE=True,
+                    running=mock.Mock(return_value=False),
+                    load_interface=mock.Mock(return_value=synthetic),
+                ):
+                    reply = mcp_server.apply_preset({
+                        "page": "默认配置",
+                        "preset": "ShopScanOnly",
+                        "mode": "replace",
+                    })
+
+                self.assertNotIn("LEGACY_PLAIN_CODE", json.dumps(reply, ensure_ascii=False))
+                self.assertNotIn("enc:v2:", json.dumps(reply, ensure_ascii=False))
+                saved_identity = mcp_server.read_json(cfg_path)["instances"][0]["tasks"][0]["optionValues"][
+                    "ShopItemScan_PublishIdentity"
+                ]
+                self.assertEqual(
+                    saved_identity,
+                    {
+                        "type": "input",
+                        "values": {
+                            "author_name": "PresetAuthor",
+                            "star_code": "",
+                            "author_uid": "555666777",
+                        },
+                        "encryptedValues": {
+                            "star_code": "enc:v2:sealed_secret",
+                        },
+                    },
+                )
+
     def test_apply_preset_rejects_unknown_preset_page_and_mode_without_modifying_disk(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
