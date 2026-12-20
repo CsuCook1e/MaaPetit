@@ -779,3 +779,212 @@ class LongStraightLegTests(unittest.TestCase):
         self.assertEqual(result.grid_steps, 25)
         self.assertEqual(route.trees, 0)
         self.assertEqual(route.no_tile_px, 0.0)
+
+
+class ReconnectStateResetTests(unittest.TestCase):
+    """Network recovery replaces `track` and must clear turn-verification state so stale turns never roll back."""
+
+    def test_network_recovered_clears_pending_turn_and_never_rolls_back_camera_or_track(self) -> None:
+        route = object.__new__(side._SideRoute)
+        logs: list[str] = []
+        quarter_turns: list[int] = []
+        aligned: list[int] = []
+        frame = np.zeros((1, 1, 3), dtype=np.uint8)
+
+        old_track = sv.LegTrack(+1)
+        old_track.s = 300.0
+        old_track.walked = 300.0
+        corner = sv.EndRec(300.0, "up", seen=2)
+
+        route.runtime = SimpleNamespace(stopped=False, log=lambda text, detail=False: logs.append(text))  # type: ignore[assignment]
+        route.adapter = SimpleNamespace()  # type: ignore[assignment]
+        route.vision = SimpleNamespace(tool_tab_ready=False)  # type: ignore[assignment]
+        route.opt = side.SideRouteOptions(tree_side="left")
+        route.ahead = +1
+        route.net_guard = SimpleNamespace(  # type: ignore[assignment]
+            check_and_recover=lambda *a, **k: side.NetworkRecovered(frame=frame, retries_in_window=1)
+        )
+        route.mover = SimpleNamespace(  # type: ignore[assignment]
+            quarter_turn=quarter_turns.append,
+            settle=lambda s=0.0: None,
+            lat_speed=300.0,
+            facing="right",
+        )
+        route.align_yaw = lambda max_iters=5: aligned.append(max_iters) or None  # type: ignore[method-assign]
+        route.walk = lambda px: None  # type: ignore[method-assign]
+        route.break_vo = lambda: None  # type: ignore[method-assign]
+        route.log = lambda text, show=False: logs.append(text)  # type: ignore[method-assign]
+
+        route.track = sv.LegTrack(+1)
+        route.walk_mark = (old_track, old_track.walked)
+        route.pending_turn = (old_track, corner, -1)
+        route.turn_bad = side.TURN_VERIFY_FRAMES - 1
+        route.turn_d = 10.0
+        route.corners = 1
+        route.trees = 0
+        route.no_road = side.LOST_STOP - 1
+        route.last_skew = 3.5
+        route.yaw_flips = 2
+        route.last_rail = 30.0
+        route.stuck = 2
+        route.align_tries = 3
+        route.corner_tries = 2
+        route.end_waits = 2
+        route.end_wait_kept = False
+
+        with patch.object(side.lr, "pitch_to_top_down") as pitch_mock:
+            refreshed = route.guards(frame)
+
+        self.assertIsNone(refreshed)
+        pitch_mock.assert_called_once()
+        self.assertEqual(aligned, [6])
+        self.assertIsNone(route.pending_turn)
+        self.assertEqual(route.turn_bad, 0)
+        self.assertEqual(route.turn_d, 0.0)
+        self.assertIsNot(route.track, old_track)
+        self.assertEqual(route.walk_mark, (route.track, 0.0))
+        self.assertEqual(route.no_road, 0)
+        self.assertIsNone(route.last_skew)
+        self.assertEqual(route.yaw_flips, 0)
+        self.assertEqual(route.last_rail, 0.0)
+        self.assertEqual(route.stuck, 0)
+        self.assertEqual(route.align_tries, 0)
+        self.assertEqual(route.corner_tries, 0)
+        self.assertEqual(route.end_waits, 0)
+
+        recovered_track = route.track
+        # Even if the road is absent or short on the very next frame after reconnect, no stale turn rollback occurs.
+        route.sight = sv.SideSight(None, [], 10.0)
+        decision_missing = route.decide()
+        self.assertIn("没认出路", decision_missing)
+        self.assertEqual(quarter_turns, [])
+        self.assertEqual(route.corners, 1)
+        self.assertIs(route.track, recovered_track)
+
+        route.sight = _sight(right=("stop", sv.OX + 40.0, None, None))
+        decision_short = route.decide()
+        self.assertNotIn("转回来", decision_short)
+        self.assertEqual(quarter_turns, [])
+        self.assertEqual(route.corners, 1)
+        self.assertIs(route.track, recovered_track)
+
+
+def _angular_error_deg(actual: float, expected: float) -> float:
+    return ((float(actual) - float(expected) + 180.0) % 360.0) - 180.0
+
+
+@contextlib.contextmanager
+def _side_sim_with_ppd(world: _VirtualTileWorld, ppd: float):
+    """Side-walk simulator with configurable camera mouse sensitivity (`px_per_deg`) and no template disk I/O."""
+
+    def _rot_cam(_ctrl, dx: int, dy: int) -> bool:
+        del dy
+        if dx != 0:
+            world.camera_yaw_deg += float(dx) / float(ppd)
+        return True
+
+    def _capture(*_args, **_kwargs):
+        return _VirtualTileWorld.capture(world)
+
+    def _hold_watch(adapter, key, seconds, poll):
+        left = float(seconds)
+        with adapter.pressed(key):
+            while left > 1e-9:
+                d = min(side.WATCH_INTERVAL_S, left)
+                adapter.wait(d, restore=False)
+                left -= d
+                if left > side.WATCH_MIN_LEFT_S:
+                    poll()
+        return float(seconds), False
+
+    with (
+        patch("maapetit.agent.navigation.controller.relative_camera", side_effect=_rot_cam),
+        patch.object(world, "capture", side_effect=_capture),
+        patch.object(side, "_hold_watch", side_effect=_hold_watch),
+        patch.object(side, "ensure_axe_equipped", return_value=True),
+    ):
+        yield
+
+
+class SideYawSensitivityTests(unittest.TestCase):
+    """Side-walk corner turns and yaw alignment adapt to low and high mouse sensitivities via `YawSensitivity`."""
+
+    def test_mover_quarter_turn_converges_across_low_and_high_sensitivities(self) -> None:
+        cells = {**{(0, y): "path" for y in range(0, -7, -1)}, **{(x, -6): "path" for x in range(1, 8)}}
+        spurs = {(-1, -2): (-2, -2), (-1, -4): (-2, -4), (3, -7): (3, -8), (5, -7): (5, -8)}
+        cells.update({sp: "chop" for sp in spurs})
+
+        for label, ppd in (("0.5x_low", 34.4), ("1.0x_default", 17.2), ("1.8x_high", 9.55), ("2.5x_high", 6.88)):
+            for k in (-1, +1):
+                with self.subTest(sens=label, ppd=ppd, k=k):
+                    world = _line_world(cells, spurs, start_xy=(0.0, -6.0), camera_yaw_deg=-90.0)
+                    mover = side._Mover(world, world, +1)  # type: ignore[arg-type]
+                    with _side_sim_with_ppd(world, ppd):
+                        mover.quarter_turn(k)
+                    target = -90.0 + k * 90.0
+                    self.assertLessEqual(
+                        abs(_angular_error_deg(world.camera_yaw_deg, target)),
+                        side.lr.YAW_ALIGN_TOL_DEG,
+                        f"{label} k={k}: yaw={world.camera_yaw_deg:.2f} vs {target:.1f}",
+                    )
+                    self.assertIsNotNone(mover.yaw_cal.px_per_deg)
+                    self.assertAlmostEqual(
+                        mover.yaw_cal.px_per_deg or 0.0,
+                        ppd,
+                        delta=max(1.2, ppd * 0.15),
+                    )
+
+    def test_align_yaw_learns_sensitivity_and_converges_without_overshoot(self) -> None:
+        cells = {(x, 0): "path" for x in range(-8, 9)}
+        spurs = {(x, -1): (x, -2) for x in (-4, -2, 2, 4)}
+        cells.update({sp: "chop" for sp in spurs})
+        fake_vision = SimpleNamespace(tool_tab_ready=False, axe_action_ready=False)
+
+        for label, ppd in (("0.5x_low", 34.4), ("1.8x_high", 9.55), ("2.5x_high", 6.88)):
+            with self.subTest(sens=label, ppd=ppd):
+                world = _line_world(cells, spurs, start_xy=(0.0, 0.0), camera_yaw_deg=10.0)
+                route = side._SideRoute(
+                    world,  # type: ignore[arg-type]
+                    world,  # type: ignore[arg-type]
+                    fake_vision,  # type: ignore[arg-type]
+                    side.SideRouteOptions(tree_side="left"),
+                )
+                with _side_sim_with_ppd(world, ppd):
+                    sight = route.align_yaw(6)
+                self.assertIsNotNone(sight)
+                self.assertLessEqual(abs(_angular_error_deg(world.camera_yaw_deg, 0.0)), side.YAW_ALIGN_DEG + 0.5)
+                self.assertIsNotNone(route.mover.yaw_cal.px_per_deg)
+                self.assertAlmostEqual(
+                    route.mover.yaw_cal.px_per_deg or 0.0,
+                    ppd,
+                    delta=max(1.5, ppd * 0.18),
+                )
+
+    def test_side_route_right_angle_corner_chops_all_trees_at_low_and_high_sensitivity(self) -> None:
+        cells = {**{(0, y): "path" for y in range(0, -7, -1)}, **{(x, -6): "path" for x in range(1, 8)}}
+        spurs = {(-1, -2): (-2, -2), (-1, -4): (-2, -4), (3, -7): (3, -8), (5, -7): (5, -8), (7, -7): (7, -8)}
+        cells.update({sp: "chop" for sp in spurs})
+        fake_vision = SimpleNamespace(tool_tab_ready=False, axe_action_ready=False)
+
+        for label, ppd, start_yaw in (
+            ("0.5x_low", 34.4, 0.0),
+            ("1.8x_high", 9.55, 0.0),
+            ("2.5x_high_skewed_start", 6.88, 22.0),
+        ):
+            with self.subTest(sens=label, ppd=ppd, start_yaw=start_yaw):
+                world = _line_world(cells, spurs, start_xy=(0.0, 0.0), camera_yaw_deg=start_yaw)
+                records = _install_swing_recorder(world)
+                with _side_sim_with_ppd(world, ppd):
+                    res = side.run_side_route(
+                        world,  # type: ignore[arg-type]
+                        world,  # type: ignore[arg-type]
+                        fake_vision,  # type: ignore[arg-type]
+                        tree_side="left",
+                        chop_hits=3,
+                        max_steps_without_tree=200,
+                    )
+                self.assertTrue(res.succeeded, (label, world.logs[-8:]))
+                self.assertEqual(res.stop_reason, "route_end")
+                self.assertEqual(res.trees_chopped, 5)
+                _assert_each_spot_chopped_once_facing_up(self, records, spurs)
+                self.assertTrue(any("第 1 个拐角" in m for m in world.logs), world.logs[-8:])

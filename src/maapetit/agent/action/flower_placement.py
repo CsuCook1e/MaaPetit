@@ -569,6 +569,12 @@ class FlowerPlacement:
         for stack in self.vision.stacks(frame):
             if (stack.name, stack.bud, stack.count) == (source.name, source.bud, source.count):
                 return stack
+        if self.vision.card_boxes(frame, highlighted=True):
+            frame = self._wait_for_unhighlighted_cards(frame, recheck_immediately=False)
+            self.check_camera(frame)
+            for stack in self.vision.stacks(frame):
+                if (stack.name, stack.bud, stack.count) == (source.name, source.bud, source.count):
+                    return stack
         raise PlacementError("未确认预览花卉已收回，请核对仓库和地图。")
 
     def find_site(self, rows, cols, obstacles, *, preferred_names=()) -> list[Point | None]:
@@ -622,10 +628,10 @@ class FlowerPlacement:
         aligned = align_to_corners(site, rows, cols, measured)
         return [None if i in blocked else p for i, p in enumerate(aligned)]
 
-    def _wait_for_unhighlighted_cards(self, frame):
+    def _wait_for_unhighlighted_cards(self, frame, *, recheck_immediately: bool = True):
         # A hovered card has a brighter background and disappears from normal
         # card detection even when the row and the thumb have already stopped.
-        for attempt in range(4):
+        for attempt in range(0 if recheck_immediately else 1, 4):
             if attempt:
                 self.rt.sleep(.15)
                 frame = self.capture()
@@ -844,6 +850,14 @@ class FlowerPlacement:
             self.check_camera(after)
             current = next((s for s in self.vision.stacks(after)
                             if (s.name, s.bud) == (source.name, source.bud)), None)
+            if current is None and self.vision.card_boxes(after, highlighted=True):
+                # A card that is still highlighted after the drag disappears from
+                # stacks(); wait for the highlight to fade so we neither abort on
+                # count > 1 nor mistake a hidden last stack for count == 0.
+                after = self._wait_for_unhighlighted_cards(after, recheck_immediately=False)
+                self.check_camera(after)
+                current = next((s for s in self.vision.stacks(after)
+                                if (s.name, s.bud) == (source.name, source.bud)), None)
             count = current.count if current else (0 if source.count == 1 else None)
             # When the HUD returns it can completely cover the target. In that
             # case the live green outline and a one-unit decrease must agree.

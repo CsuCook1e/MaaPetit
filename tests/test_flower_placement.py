@@ -1147,6 +1147,7 @@ def test_stop_if_stock_changes_after_the_initial_check():
     run.pages = Mock(return_value=["page"])
     run.vision = Mock()
     run.vision.page_progress.return_value = None
+    run.vision.card_boxes.return_value = []
     run.vision.stacks.side_effect = [[stack(1)], [], []]
     run.stack_positions = {("白百合", True): 200., ("白百合", False): 950.}
     run.place_next({Target("白百合", 0, 0): (500, 140)})
@@ -2564,3 +2565,127 @@ def test_full_cell_pan_cancels_despite_matching_green_box():
     stationary[270:400, 500:630] = shifted[270:400, 500:630]
     stationary[500:] = 0
     assert not camera_moved(ground, stationary)
+
+
+def test_normal_drop_skips_highlight_scan_when_stack_is_visible():
+    run = drop_fixture()
+    run.park = Mock(side_effect=drop_frames())
+    run.check_bar = Mock()
+    run.find_stack = Mock(return_value=stack(5))
+    run.vision = Mock()
+    run.vision.stacks.return_value = [stack(4)]
+    assert run.place_next({Target("白百合", 1, 0): (500, 140)})
+    assert run.placed == 1
+    run.vision.card_boxes.assert_not_called()
+
+
+def test_drop_waits_for_highlighted_card_to_fade_before_confirming_multi_stack():
+    run = drop_fixture()
+    before, after = drop_frames()
+    fading = after.copy()
+    run.park = Mock(side_effect=[before, fading])
+    run.rt.capture.side_effect = [after, fading, after]
+    run.check_bar = Mock()
+    run.find_stack = Mock(return_value=stack(5))
+    run.vision = Mock()
+    run.vision.stacks.side_effect = [[], [stack(4)]]
+    run.vision.card_boxes.side_effect = [
+        [(29, 610, 80, 80)],
+        [(29, 610, 80, 80)],
+        [],
+    ]
+    assert run.place_next({Target("白百合", 1, 0): (500, 140)})
+    assert run.placed == 1
+    assert run.vision.stacks.call_count == 2
+    assert all(call.kwargs == {"highlighted": True} for call in run.vision.card_boxes.call_args_list)
+    run.rt.drag_with_preview.assert_called_once()
+
+
+@pytest.mark.parametrize(("fades_to_unchanged", "error_pattern"), [
+    (True, "已确认绿色可放框，花苞库存 1 → 1。未重试"),
+    (False, "花卡仍在高亮"),
+])
+def test_covered_last_flower_never_falsely_confirms_while_card_is_highlighted(
+    fades_to_unchanged, error_pattern
+):
+    run = preview_fixture()
+    run.preview_grid = CENTER_GRID
+    pos = layout_points(CENTER_GRID, 13, 13)[-1]  # Covered by HUD once inventory returns.
+    assert not action.clear_of_controls(pos, CENTER_GRID.pitch)
+    base, after = drop_frames()
+    highlighted_frame = after.copy()
+    run.park = Mock(side_effect=[base, highlighted_frame])
+    run.find_stack = Mock(return_value=stack(1))
+    run.stack_positions = {("白百合", True): 200.0}
+    run.rt.capture.side_effect = [preview_frame(pos), highlighted_frame, after, after, after, after]
+    if fades_to_unchanged:
+        # Card is highlighted on the first frame after drop, then fades revealing count is STILL 1.
+        run.vision.stacks.side_effect = [[], [stack(1)], [stack(1)]]
+        run.vision.card_boxes.side_effect = [[(29, 610, 80, 80)], []]
+    else:
+        # Card stays highlighted through every recheck: never treat hidden card as count == 0.
+        run.vision.stacks.return_value = []
+        run.vision.card_boxes.return_value = [(29, 610, 80, 80)]
+    with pytest.raises(PlacementError, match=error_pattern):
+        run.place_next({Target("白百合", 12, 12): pos})
+    assert run.placed == 0
+    assert ("白百合", True) in run.stack_positions
+    run.rt.drag_with_preview.assert_called_once()
+
+
+def test_covered_last_flower_confirms_after_transient_highlight_fades_and_stack_disappears():
+    run = preview_fixture()
+    run.preview_grid = CENTER_GRID
+    pos = layout_points(CENTER_GRID, 13, 13)[-1]
+    assert not action.clear_of_controls(pos, CENTER_GRID.pitch)
+    base, after = drop_frames()
+    highlighted_frame = after.copy()
+    run.park = Mock(side_effect=[base, highlighted_frame])
+    run.find_stack = Mock(return_value=stack(1))
+    run.stack_positions = {("白百合", True): 200.0}
+    run.rt.capture.side_effect = [preview_frame(pos), highlighted_frame, after]
+    run.vision.stacks.side_effect = [[], []]
+    run.vision.card_boxes.side_effect = [[(116, 610, 80, 80)], []]
+    assert run.place_next({Target("白百合", 12, 12): pos})
+    assert run.placed == 1
+    assert ("白百合", True) not in run.stack_positions
+
+
+def test_check_recall_waits_for_highlighted_card_to_fade():
+    run = preview_fixture()
+    base, clean = drop_frames()
+    highlighted = base.copy()
+    run.park = Mock(return_value=highlighted)
+    run.rt.capture.side_effect = [clean]
+    run.vision.stacks.side_effect = [[], [stack(7)]]
+    run.vision.card_boxes.side_effect = [[(29, 610, 80, 80)], []]
+    assert run.check_recall(stack(7)) == stack(7)
+    assert run.vision.stacks.call_count == 2
+
+
+def test_real_flower_vision_waits_for_highlighted_card_instead_of_faking_zero():
+    run = drop_fixture()
+    run.vision = FlowerVision()
+    run.check_bar = Mock()
+    run.check_camera = Mock()
+    before = inventory_page(35, icons=[0])
+    hover_after = inventory_page(35, icons=[0], hover=0)
+    clean_after = inventory_page(35, icons=[0])
+    # Draw count=1 on card 0 in both after frames so the drop actually failed (stock still 1).
+    digit_one = run.vision.ui["digits"][np.where(run.vision.ui["labels"] == 1)[0][0]]
+    for page in (hover_after, clean_after):
+        tile = page[610:690, 29:109]
+        tile[56:75, 49:73] = tile[0, 0]
+        tile[58:70, 59:67] = np.stack([digit_one-8, digit_one, digit_one+7], axis=2)
+    name = run.vision.names[0]
+    assert run.vision.stacks(hover_after) == []
+    assert run.vision.card_boxes(hover_after, highlighted=True) == [(29, 610, 80, 80)]
+    assert [(s.name, s.bud, s.count) for s in run.vision.stacks(clean_after)] == [(name, True, 1)]
+    pos = layout_points(CENTER_GRID, 13, 13)[-1]  # HUD-covered cell.
+    run.preview_grid = CENTER_GRID
+    run.park = Mock(side_effect=[before, hover_after])
+    run.find_stack = Mock(return_value=Stack(name, True, 1, (69, 650)))
+    run.rt.capture.side_effect = [hover_after, clean_after, clean_after]
+    with pytest.raises(PlacementError, match="已确认绿色可放框，花苞库存 1 → 1。未重试"):
+        run.place_next({Target(name, 12, 12): pos})
+    assert run.placed == 0
