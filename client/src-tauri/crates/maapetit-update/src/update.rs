@@ -86,6 +86,32 @@ fn is_disallowed_zip_unix_mode(unix_mode: Option<u32>) -> bool {
     file_type != 0 && file_type != 0o100000 && file_type != 0o040000
 }
 
+/// 解析已存在的顶层目录规范真实路径（允许顶层根目录本身为 Scoop `current/` 或跨盘 NTFS junction 等合法链接），
+/// 并将符号链接/目录联接的严格拦截施加在根目录内部所有子路径上。
+fn resolve_existing_root_dir(dir: &Path, label: &str) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(dir)
+        .map_err(|e| format!("无法解析{label} [{}]: {}", dir.display(), e))?;
+    let meta = std::fs::symlink_metadata(&canonical)
+        .map_err(|e| format!("无法检查{label} [{}]: {}", canonical.display(), e))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!("{label}不是目录 [{}]", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+/// 解析或创建顶层目录的规范真实路径：
+/// - 顶层目录不存在时自动创建；
+/// - 顶层目录本身若为合法符号链接/目录联接则解析为真实根目录，悬空链接或指向文件则报错。
+fn resolve_or_create_root_dir(dir: &Path, label: &str) -> Result<PathBuf, String> {
+    if let Err(err) = std::fs::symlink_metadata(dir) {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("无法创建{label} [{}]: {}", dir.display(), e))?;
+        }
+    }
+    resolve_existing_root_dir(dir, label)
+}
+
 /// 确保目标根目录存在且为真实目录（非符号链接/目录联接）。
 fn ensure_safe_real_dir(dir: &Path, label: &str) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
@@ -677,13 +703,14 @@ fn apply_incremental_update_with_old_dir(
     info!("deleted_files: {:?}", deleted_files);
 
     ensure_mutable_installation(target_path)?;
-    ensure_safe_real_dir(extract_path, "更新解压目录")?;
-    ensure_safe_real_dir(target_path, "更新目标目录")?;
+    let extract_root = resolve_existing_root_dir(extract_path, "更新解压目录")?;
+    let target_root = resolve_or_create_root_dir(target_path, "更新目标目录")?;
+    ensure_mutable_installation(&target_root)?;
 
     // Validate all declared paths before mutating the installation, including
     // directories supplied by MirrorChyan's incremental manifest.
     let changes =
-        read_changes_json(extract_path)?.ok_or_else(|| "增量包缺少 changes.json".to_string())?;
+        read_changes_json(&extract_root)?.ok_or_else(|| "增量包缺少 changes.json".to_string())?;
     for name in changes
         .added
         .iter()
@@ -692,15 +719,15 @@ fn apply_incremental_update_with_old_dir(
         .chain(&changes.added_dir)
         .chain(&changes.deleted_dir)
     {
-        checked_join(target_path, name)?;
+        checked_join(&target_root, name)?;
     }
     let removed: Vec<_> = deleted_files
         .into_iter()
         .chain(deleted_dirs.unwrap_or_default())
-        .map(|name| checked_join(target_path, &name))
+        .map(|name| checked_join(&target_root, &name))
         .collect::<Result<_, _>>()?;
     let mut move_errors: Vec<String> = Vec::new();
-    let mut backup = BackupSession::new(old_root.to_path_buf(), Some(target_path.to_path_buf()));
+    let mut backup = BackupSession::new(old_root.to_path_buf(), Some(target_root.clone()));
 
     // 1. 尝试将 deleted 中列出的文件移动到本次更新隔离批次目录（失败时兜底直接删除）
     for file_path in removed {
@@ -731,15 +758,15 @@ fn apply_incremental_update_with_old_dir(
 
     // Empty added directories may exist only in the manifest.
     for name in &changes.added_dir {
-        let path = checked_join(target_path, name)?;
+        let path = checked_join(&target_root, name)?;
         std::fs::create_dir_all(&path)
             .map_err(|error| format!("无法创建更新目录 {}：{error}", path.display()))?;
     }
 
     // 2. 复制新包内容到目标目录（覆盖）- 这一步必须执行
     copy_dir_contents_with_backup(
-        extract_path,
-        target_path,
+        &extract_root,
+        &target_root,
         Some(&["changes.json"]),
         Some(&mut backup),
     )?;
@@ -777,15 +804,16 @@ fn apply_full_update_with_old_dir(
     );
 
     ensure_mutable_installation(target_path)?;
-    ensure_safe_real_dir(extract_path, "更新解压目录")?;
-    ensure_safe_real_dir(target_path, "更新目标目录")?;
+    let extract_root = resolve_existing_root_dir(extract_path, "更新解压目录")?;
+    let target_root = resolve_or_create_root_dir(target_path, "更新目标目录")?;
+    ensure_mutable_installation(&target_root)?;
     let mut move_errors: Vec<String> = Vec::new();
-    let mut backup = BackupSession::new(old_root.to_path_buf(), Some(target_path.to_path_buf()));
+    let mut backup = BackupSession::new(old_root.to_path_buf(), Some(target_root.clone()));
 
     // 1. 获取解压目录中的根级条目
     let mut entries = Vec::new();
     for entry in
-        std::fs::read_dir(extract_path).map_err(|e| format!("无法读取解压目录: {}", e))?
+        std::fs::read_dir(&extract_root).map_err(|e| format!("无法读取解压目录: {}", e))?
     {
         let entry = entry.map_err(|e| format!("无法读取解压目录条目: {}", e))?;
         let file_type = entry
@@ -803,7 +831,7 @@ fn apply_full_update_with_old_dir(
     // 2. 尝试将目标目录中与新包同名的文件/文件夹移动到本次更新隔离批次目录（失败不阻断）
     for entry in &entries {
         let name = entry.file_name();
-        let target_item = target_path.join(&name);
+        let target_item = target_root.join(&name);
 
         // 跳过 changes.json
         if name == "changes.json" {
@@ -836,8 +864,8 @@ fn apply_full_update_with_old_dir(
 
     // 3. 复制新包内容到目标目录 - 这一步必须执行
     copy_dir_contents_with_backup(
-        extract_path,
-        target_path,
+        &extract_root,
+        &target_root,
         Some(&["changes.json"]),
         Some(&mut backup),
     )?;
@@ -850,9 +878,9 @@ fn apply_full_update_with_old_dir(
     } else {
         info!("apply_full_update success");
     }
-    if let Ok(content) = std::fs::read_to_string(target_path.join("interface.json")) {
+    if let Ok(content) = std::fs::read_to_string(target_root.join("interface.json")) {
         if let Some(version) = installed_interface_version(&content) {
-            if let Err(error) = super::installer::sync_version(target_path, &version) {
+            if let Err(error) = super::installer::sync_version(&target_root, &version) {
                 warn!("Unable to synchronize installer version: {error}");
             }
         }
@@ -1114,6 +1142,9 @@ pub fn fallback_update(
 
     let target_path = Path::new(&target_dir);
     ensure_mutable_installation(target_path)?;
+    let extract_root = resolve_existing_root_dir(Path::new(&extract_dir), "更新解压目录")?;
+    let target_root = resolve_or_create_root_dir(target_path, "更新目标目录")?;
+    ensure_mutable_installation(&target_root)?;
 
     // 创建 v版本号 文件夹（如 v1.2.3）
     let version_folder_name = format!("v{}", new_version.trim_start_matches('v'));
@@ -1134,14 +1165,14 @@ pub fn fallback_update(
 
     // 复制解压的新文件到兜底目录
     copy_dir_contents_with_backup(
-        Path::new(&extract_dir),
+        &extract_root,
         &final_fallback_dir,
         Some(&["changes.json"]),
         None,
     )?;
 
     // 复制 config 文件夹（如果存在且为真实目录，不跟随符号链接）
-    let config_src = target_path.join("config");
+    let config_src = target_root.join("config");
     if std::fs::symlink_metadata(&config_src).is_ok_and(|meta| {
         meta.file_type().is_dir() && !is_symlink_or_junction(&config_src, &meta.file_type())
     }) {
@@ -1160,28 +1191,29 @@ pub fn fallback_update(
 }
 
 #[cfg(test)]
+pub(super) fn create_dir_link(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
-
-    fn create_dir_link(target: &Path, link: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, link).is_ok()
-        }
-        #[cfg(windows)]
-        {
-            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
-                return true;
-            }
-            std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .status()
-                .is_ok_and(|status| status.success())
-        }
-    }
 
     #[test]
     fn installed_version_accepts_utf8_bom_and_plain_json() {
@@ -1594,5 +1626,99 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("update-"))
             .collect();
         assert_eq!(retained_batches.len(), MAX_RETAINED_UPDATE_BATCHES + 1);
+    }
+
+    #[test]
+    fn updates_allow_symlinked_top_level_root_but_block_inner_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_target = temp.path().join("real_install");
+        let top_link = temp.path().join("scoop_current");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(real_target.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(real_target.join("a.bin"), b"old-a").unwrap();
+        std::fs::write(real_target.join("del.txt"), b"old-del").unwrap();
+        std::fs::write(real_target.join("sub").join("data.txt"), b"old-data").unwrap();
+        let outside_secret = outside.join("keep.txt");
+        std::fs::write(&outside_secret, b"safe").unwrap();
+
+        if !create_dir_link(&real_target, &top_link) {
+            return;
+        }
+
+        // 1. 顶层安装目录为符号链接/NTFS junction 时，全量更新可正常解析并完成替换与备份
+        let full_extract = temp.path().join("full_extract");
+        let full_old = temp.path().join("full_old");
+        std::fs::create_dir_all(&full_extract).unwrap();
+        std::fs::write(full_extract.join("a.bin"), b"full-new-a").unwrap();
+        apply_full_update_with_old_dir(&full_extract, &top_link, &full_old)
+            .expect("full update through top-level junction/symlink should succeed");
+        assert_eq!(
+            std::fs::read_to_string(real_target.join("a.bin")).unwrap(),
+            "full-new-a"
+        );
+
+        // 2. 顶层安装目录为符号链接/NTFS junction 时，增量更新同样可正常运行
+        let inc_extract = temp.path().join("inc_extract");
+        let inc_old = temp.path().join("inc_old");
+        std::fs::create_dir_all(inc_extract.join("sub")).unwrap();
+        std::fs::write(inc_extract.join("sub").join("data.txt"), b"inc-new-data").unwrap();
+        std::fs::write(
+            inc_extract.join("changes.json"),
+            r#"{"added":[],"deleted":["del.txt"],"modified":["sub/data.txt"]}"#,
+        )
+        .unwrap();
+        apply_incremental_update_with_old_dir(
+            &inc_extract,
+            &top_link,
+            &inc_old,
+            vec!["del.txt".to_string()],
+            None,
+        )
+        .expect("incremental update through top-level junction/symlink should succeed");
+        assert!(!real_target.join("del.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(real_target.join("sub").join("data.txt")).unwrap(),
+            "inc-new-data"
+        );
+
+        // 3. 即使经由合法顶层链接进入，目标根目录内部的子目录符号链接/junction 仍必须严格拦截
+        let inner_link = real_target.join("escape");
+        if create_dir_link(&outside, &inner_link) {
+            let full_escape_extract = temp.path().join("full_escape_extract");
+            std::fs::create_dir_all(full_escape_extract.join("escape")).unwrap();
+            std::fs::write(
+                full_escape_extract.join("escape").join("keep.txt"),
+                b"tampered",
+            )
+            .unwrap();
+            assert!(
+                apply_full_update_with_old_dir(&full_escape_extract, &top_link, &full_old)
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&outside_secret).unwrap(), "safe");
+
+            let inc_escape_extract = temp.path().join("inc_escape_extract");
+            std::fs::create_dir_all(inc_escape_extract.join("escape")).unwrap();
+            std::fs::write(
+                inc_escape_extract.join("escape").join("keep.txt"),
+                b"tampered",
+            )
+            .unwrap();
+            std::fs::write(
+                inc_escape_extract.join("changes.json"),
+                r#"{"added":[],"deleted":[],"modified":["escape/keep.txt"]}"#,
+            )
+            .unwrap();
+            assert!(apply_incremental_update_with_old_dir(
+                &inc_escape_extract,
+                &top_link,
+                &inc_old,
+                Vec::new(),
+                None,
+            )
+            .is_err());
+            assert_eq!(std::fs::read_to_string(&outside_secret).unwrap(), "safe");
+        }
     }
 }

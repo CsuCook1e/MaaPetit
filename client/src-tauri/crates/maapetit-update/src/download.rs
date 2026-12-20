@@ -745,8 +745,8 @@ async fn fetch_release_from_sha256sums(
                 Vec::new(),
                 Vec::new(),
                 false,
+                std::time::Duration::from_millis(2500),
                 std::time::Duration::from_secs(4),
-                std::time::Duration::from_secs(6),
             ),
             Sha256SumsScope::AllSources {
                 custom_mirrors,
@@ -881,6 +881,19 @@ fn resolve_expected_integrity(
         (None, Some(supplied)) => Ok(Some(supplied.clone())),
         (None, None) => Ok(None),
     }
+}
+
+/// 并发测速需要已知文件体积以校验 `Content-Range` / `Content-Length`；
+/// 优先取已校验摘要中的非零体积，缺失时（例如仅由 `SHA256SUMS.txt` 取得摘要）回退到调用方传入的 `total_size`。
+/// 最终下载完整性仍由官方 SHA-256 强制保障。
+fn effective_probe_size(
+    expected: Option<&AssetIntegrity>,
+    total_size: Option<u64>,
+) -> Option<u64> {
+    expected
+        .map(|asset| asset.size)
+        .filter(|size| *size > 0)
+        .or_else(|| total_size.filter(|size| *size > 0))
 }
 
 /// 根据版本号获取 GitHub Release 的核心实现（不依赖 Tauri）。
@@ -1078,19 +1091,30 @@ pub async fn download_file(
             )?;
         }
         // 若当前仅持有来自第三方 HTTPS 镜像的摘要且未限定“仅用自定义镜像”，
-        // 尝试短超时直连 GitHub 拉取官方 SHA256SUMS.txt 升级校验等级；
-        // 国内无法直连 GitHub 时静默保留 HTTPS 镜像摘要，避免破坏正常更新。
+        // 发出首条状态提示并尝试短超时直连 GitHub 拉取官方 SHA256SUMS.txt 升级校验等级；
+        // 外层限定 5 秒总耗时上限，国内无法直连 GitHub 时快速回退 HTTPS 镜像摘要，不阻断正常更新。
         if !custom_mirrors_only.unwrap_or(false)
             && expected
                 .as_ref()
                 .is_some_and(|asset| asset.source == IntegritySource::Mirror)
         {
-            let official_lookup = fetch_release_from_sha256sums(
-                owner,
-                repo,
-                tag,
-                proxy_url.as_deref(),
-                Sha256SumsScope::DirectOnly,
+            progress_sink(DownloadProgressEvent {
+                session_id,
+                source_name: "正在校验官方发布摘要".into(),
+                downloaded_size: 0,
+                total_size: effective_probe_size(expected.as_ref(), total_size).unwrap_or(0),
+                speed: 0,
+                progress: 0.0,
+            });
+            let official_lookup = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                fetch_release_from_sha256sums(
+                    owner,
+                    repo,
+                    tag,
+                    proxy_url.as_deref(),
+                    Sha256SumsScope::DirectOnly,
+                ),
             );
             tokio::select! {
                 _ = download_cancelled(session_id) => return Err("下载已取消".into()),
@@ -1194,28 +1218,26 @@ pub async fn download_file(
         all
     };
     let probe_count = candidates.len().saturating_sub(usize::from(has_sf_backup));
-    if !use_custom_only
-        && official_asset.is_some()
-        && expected
-            .as_ref()
-            .is_some_and(|asset| asset.size > 1024 * 1024)
-        && probe_count > 1
+    if let Some(probe_size) =
+        effective_probe_size(expected.as_ref(), total_size).filter(|size| *size > 1024 * 1024)
     {
-        progress_sink(DownloadProgressEvent {
-            session_id,
-            source_name: "正在选择下载线路".into(),
-            downloaded_size: 0,
-            total_size: expected.as_ref().map_or(0, |asset| asset.size),
-            speed: 0,
-            progress: 0.0,
-        });
-        tokio::select! {
-            _ = download_cancelled(session_id) => return Err("下载已取消".into()),
-            _ = rank_download_sources(
-                &mut candidates,
-                expected.as_ref().unwrap().size,
-                probe_count,
-            ) => {}
+        if !use_custom_only && official_asset.is_some() && expected.is_some() && probe_count > 1 {
+            progress_sink(DownloadProgressEvent {
+                session_id,
+                source_name: "正在选择下载线路".into(),
+                downloaded_size: 0,
+                total_size: probe_size,
+                speed: 0,
+                progress: 0.0,
+            });
+            tokio::select! {
+                _ = download_cancelled(session_id) => return Err("下载已取消".into()),
+                _ = rank_download_sources(
+                    &mut candidates,
+                    probe_size,
+                    probe_count,
+                ) => {}
+            }
         }
     }
     let mut errors = Vec::new();
@@ -2018,6 +2040,35 @@ mod tests {
         assert_eq!(
             resolve_expected_integrity(Some(mirror.clone()), None).unwrap(),
             Some(mirror)
+        );
+    }
+
+    #[test]
+    fn effective_probe_size_prefers_expected_and_falls_back_to_total_size() {
+        let with_size = AssetIntegrity {
+            size: 4 * 1024 * 1024,
+            sha256: "a".repeat(64),
+            source: IntegritySource::Official,
+        };
+        let without_size = AssetIntegrity {
+            size: 0,
+            sha256: "a".repeat(64),
+            source: IntegritySource::Official,
+        };
+
+        assert_eq!(
+            effective_probe_size(Some(&with_size), Some(2 * 1024 * 1024)),
+            Some(4 * 1024 * 1024)
+        );
+        assert_eq!(
+            effective_probe_size(Some(&without_size), Some(2 * 1024 * 1024)),
+            Some(2 * 1024 * 1024)
+        );
+        assert_eq!(effective_probe_size(Some(&without_size), Some(0)), None);
+        assert_eq!(effective_probe_size(Some(&without_size), None), None);
+        assert_eq!(
+            effective_probe_size(None, Some(3 * 1024 * 1024)),
+            Some(3 * 1024 * 1024)
         );
     }
 }

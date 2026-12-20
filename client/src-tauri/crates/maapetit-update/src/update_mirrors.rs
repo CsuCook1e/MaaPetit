@@ -95,16 +95,21 @@ fn remember_in_cache(
                                 );
                             }
                         }
-                        // 官方直连摘要始终覆盖历史镜像摘要（同时重置 size，避免沿用镜像伪造的体积）。
+                        // 官方直连摘要始终覆盖历史镜像摘要：
+                        // - 摘要一致且官方来源未携带体积（如 SHA256SUMS.txt 中 asset.size == 0）时，
+                        //   保留原镜像元数据中的非零体积，避免后续并发测速被跳过；
+                        // - 摘要不一致或官方来源自带非零体积时，以官方体积覆写（不一致时清零避免沿用伪造体积）。
                         (IntegritySource::Mirror, IntegritySource::Official) => {
                             if existing.sha256 != sha256 {
                                 warn!(
                                     "[完整性校验] 官方直连摘要与历史镜像摘要不一致，已切换为官方摘要: {}",
                                     asset.name
                                 );
+                                existing.size = asset.size;
+                                existing.sha256 = sha256;
+                            } else if asset.size > 0 {
+                                existing.size = asset.size;
                             }
-                            existing.size = asset.size;
-                            existing.sha256 = sha256;
                             existing.source = IntegritySource::Official;
                         }
                         // 同等级来源更新：保留已知非零大小，或随新摘要刷新。
@@ -533,5 +538,90 @@ badhash  MaaPetit-v0.1.16-bad.zip
         let filtered = filter_official_mirror_releases(mixed);
         assert_eq!(filtered[0].assets.len(), 1);
         assert_eq!(filtered[0].assets[0].browser_download_url, official_url_b);
+    }
+
+    #[test]
+    fn official_sha256sums_upgrade_preserves_size_on_match_and_clears_on_mismatch() {
+        let matching_url = format!(
+            "https://github.com/{}/releases/download/v2.0.0/MaaPetit-v2.0.0-win-x86_64.zip",
+            CONFIG.repository
+        );
+        let mismatch_url = format!(
+            "https://github.com/{}/releases/download/v2.0.1/MaaPetit-v2.0.1-win-x86_64.zip",
+            CONFIG.repository
+        );
+        let real_hash = "d".repeat(64);
+        let fake_hash = "e".repeat(64);
+
+        let make_release = |url: &str, size: u64, hash: &str| GitHubRelease {
+            tag_name: "v2.0.0".to_string(),
+            name: "v2.0.0".to_string(),
+            body: None,
+            prerelease: false,
+            draft: false,
+            assets: vec![GitHubAsset {
+                name: "MaaPetit-v2.0.0-win-x86_64.zip".to_string(),
+                browser_download_url: url.to_string(),
+                size,
+                digest: Some(format!("sha256:{hash}")),
+            }],
+        };
+
+        let mut cache = HashMap::new();
+
+        // 1. 镜像元数据携带完整体积，随后官方 SHA256SUMS.txt（size=0）摘要一致 -> 升级为 Official 且保留体积
+        remember_in_cache(
+            &mut cache,
+            &[make_release(&matching_url, 52_428_800, &real_hash)],
+            IntegritySource::Mirror,
+        );
+        remember_in_cache(
+            &mut cache,
+            &[make_release(&matching_url, 0, &real_hash)],
+            IntegritySource::Official,
+        );
+        assert_eq!(
+            cache.get(&matching_url),
+            Some(&AssetIntegrity {
+                size: 52_428_800,
+                sha256: real_hash.clone(),
+                source: IntegritySource::Official,
+            })
+        );
+
+        // 2. 官方 API 返回非零体积时仍刷新为官方体积
+        remember_in_cache(
+            &mut cache,
+            &[make_release(&matching_url, 60_000_000, &real_hash)],
+            IntegritySource::Official,
+        );
+        assert_eq!(
+            cache.get(&matching_url),
+            Some(&AssetIntegrity {
+                size: 60_000_000,
+                sha256: real_hash.clone(),
+                source: IntegritySource::Official,
+            })
+        );
+
+        // 3. 镜像摘要与官方 SHA256SUMS.txt（size=0）不一致 -> 切换为官方摘要并清零可疑镜像体积
+        remember_in_cache(
+            &mut cache,
+            &[make_release(&mismatch_url, 12_345_678, &fake_hash)],
+            IntegritySource::Mirror,
+        );
+        remember_in_cache(
+            &mut cache,
+            &[make_release(&mismatch_url, 0, &real_hash)],
+            IntegritySource::Official,
+        );
+        assert_eq!(
+            cache.get(&mismatch_url),
+            Some(&AssetIntegrity {
+                size: 0,
+                sha256: real_hash,
+                source: IntegritySource::Official,
+            })
+        );
     }
 }
