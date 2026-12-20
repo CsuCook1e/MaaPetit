@@ -458,8 +458,16 @@ const collectOptionOverrides = (
       const placeholder = `{${inputName}}`;
 
       if (pipelineType === 'int') {
-        const trimmed = String(inputVal ?? '').trim();
-        const intVal = /^-?\d+$/.test(trimmed) ? parseInt(trimmed, 10) : 0;
+        const rawTrimmed = String(inputVal ?? '').trim();
+        // 与后端 options.rs 保持一致：未配置 min_filled 的 int 输入被清空时回退到 inputDef.default；
+        // 配置了 min_filled（如自定义停机上限组合）时，空项仍代表 0（不限制）。
+        const hasMinFilled =
+          optionDef.type === 'input' &&
+          typeof optionDef.min_filled === 'number' &&
+          optionDef.min_filled > 0;
+        const effective =
+          rawTrimmed === '' && !hasMinFilled ? String(inputDef.default ?? '').trim() : rawTrimmed;
+        const intVal = /^-?\d+$/.test(effective) ? parseInt(effective, 10) : 0;
         replacements.set(placeholder, { exact: intVal, embedded: String(intVal) });
       } else if (pipelineType === 'bool') {
         const boolVal = ['true', '1', 'yes', 'y'].includes((inputVal || '').toLowerCase());

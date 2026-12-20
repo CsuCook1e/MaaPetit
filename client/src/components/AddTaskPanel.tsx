@@ -45,6 +45,7 @@ import {
   isTaskBackgroundAllowed,
 } from '@/stores/helpers';
 import { isTauri, getProcessNameFromPath } from '@/utils/paths';
+import { toast } from 'sonner';
 import clsx from 'clsx';
 
 const log = loggers.task;
@@ -420,6 +421,12 @@ export function AddTaskPanel({ desktopMode = false, onDone }: AddTaskPanelProps 
 
     // 先添加任务到列表
     addTaskToInstance(instance.id, task);
+
+    // 如果实例正在运行，启动游戏任务不支持运行中追加，轻提示用户将在下次启动时生效
+    if (instance.isRunning && instance.activeRunId && isStartGameTaskName(task.name)) {
+      toast.info(t('taskRuntime.startGameAddedNextRun'));
+      return;
+    }
 
     // 如果实例正在运行，立即调用 PostTask 追加到执行队列（开发者任务与需重连控制器的启动游戏任务不支持运行中追加）
     if (

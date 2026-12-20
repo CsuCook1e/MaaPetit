@@ -524,13 +524,18 @@ impl Runner {
                     }
 
                     let next_request = template.next_start(next_seg.tasks, continuations.len());
-                    let stop = permit.signal().clone();
-                    match maa::TaskGroup::submit(permit, self.events.clone(), next_request).await {
+                    match maa::TaskGroup::submit_continuation(
+                        permit,
+                        self.events.clone(),
+                        next_request,
+                    )
+                    .await
+                    {
                         Ok(next_group) => {
                             group = next_group;
                         }
-                        Err(err) => {
-                            let stopped = stop.requested()
+                        Err((permit, err)) => {
+                            let stopped = permit.signal().requested()
                                 || self.maa.runs.is_closed()
                                 || err == "MXU_PRE_ACTION_CANCELLED";
                             if stopped {
@@ -540,6 +545,7 @@ impl Runner {
                                 evidence.failed = true;
                             }
                             evidence.expected += remaining_tasks;
+                            active_reservation = Some(permit);
                             break;
                         }
                     }

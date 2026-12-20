@@ -510,7 +510,7 @@ impl Reservation {
             if stopped {
                 maapetit_telemetry::on_run_cancelled(&self.instance);
             } else {
-                maapetit_telemetry::on_run_finished(&self.instance);
+                maapetit_telemetry::on_run_failed(&self.instance);
             }
             crate::emit_state_changed(events, &self.instance, "task-progress");
             crate::emit_state_changed(events, &self.instance, "tasks-completed");
@@ -610,40 +610,62 @@ impl TaskGroup {
     pub async fn submit(
         reservation: Reservation,
         events: std::sync::Arc<crate::EventBus>,
-        mut request: crate::TaskStart,
+        request: crate::TaskStart,
     ) -> Result<Self, String> {
-        let is_continuation = !request.reset_state;
+        Self::submit_inner(reservation, events, request, false)
+            .await
+            .map_err(|(_, err)| err)
+    }
+
+    /// Submit a continuation segment while returning the `Reservation` on error so
+    /// the caller keeps admission closed until run evidence and cleanup complete.
+    pub async fn submit_continuation(
+        reservation: Reservation,
+        events: std::sync::Arc<crate::EventBus>,
+        mut request: crate::TaskStart,
+    ) -> Result<Self, (Reservation, String)> {
+        request.reset_state = false;
+        Self::submit_inner(reservation, events, request, true).await
+    }
+
+    async fn submit_inner(
+        reservation: Reservation,
+        events: std::sync::Arc<crate::EventBus>,
+        mut request: crate::TaskStart,
+        is_continuation: bool,
+    ) -> Result<Self, (Reservation, String)> {
         if request.instance_id != reservation.instance {
             if is_continuation {
                 reservation.finalize_incomplete(None, false, &events);
             }
-            return Err("实例与预约不一致".into());
+            return Err((reservation, "实例与预约不一致".into()));
         }
         if let Err(err) = reservation.check() {
             if is_continuation {
                 reservation.finalize_incomplete(None, true, &events);
             }
-            return Err(err);
+            return Err((reservation, err));
         }
-        {
-            let mut instances = reservation
-                .state
-                .instances
-                .lock()
-                .map_err(|e| e.to_string())?;
-            let runtime = instances
-                .get_mut(&reservation.instance)
-                .ok_or("Instance not found")?;
-            if let Err(err) = runtime.check_setup(Some(&reservation.id)) {
-                drop(instances);
-                if is_continuation {
-                    let stopped = reservation.check().is_err();
-                    reservation.finalize_incomplete(None, stopped, &events);
-                }
-                return Err(err);
+        let setup_err = match reservation.state.instances.lock() {
+            Err(err) => Some((err.to_string(), false)),
+            Ok(mut instances) => match instances.get_mut(&reservation.instance) {
+                None => Some(("Instance not found".into(), false)),
+                Some(runtime) => match runtime.check_setup(Some(&reservation.id)) {
+                    Err(err) => Some((err, true)),
+                    Ok(()) => {
+                        runtime.preparing = false;
+                        runtime.connection = None;
+                        None
+                    }
+                },
+            },
+        };
+        if let Some((err, check_stopped)) = setup_err {
+            if is_continuation {
+                let stopped = check_stopped && reservation.check().is_err();
+                reservation.finalize_incomplete(None, stopped, &events);
             }
-            runtime.preparing = false;
-            runtime.connection = None;
+            return Err((reservation, err));
         }
         request.pi_envs.get_or_insert_with(Default::default).insert(
             "PI_MAAPETIT_RUN_PLAN".into(),
@@ -677,8 +699,8 @@ impl TaskGroup {
                 if is_continuation {
                     reservation.finalize_incomplete(None, cancelled.is_err(), &events);
                 }
-                cancelled?;
-                return Err(error);
+                let final_err = cancelled.err().unwrap_or(error);
+                return Err((reservation, final_err));
             }
         };
         Ok(Self { jobs, reservation })
@@ -1162,5 +1184,208 @@ mod update_activity_tests {
         drop(acquire("b").unwrap());
         state.runs.close();
         assert!(matches!(acquire("a"), Err(AdmissionError::Closing)));
+    }
+
+    #[test]
+    fn begin_next_segment_resets_preparation_and_bumps_generation() {
+        let state = Arc::new(MaaState::default());
+        let events = crate::EventBus::new(8);
+        let run = crate::ActiveRun {
+            id: "run-1".into(),
+            trigger: crate::RunTrigger::Manual,
+            started_at: 1,
+            policy: None,
+        };
+        let permit = Reservation::acquire(&state, "i", run, &events).unwrap();
+        let initial_gen = {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("i").unwrap();
+            rt.preparing = false;
+            rt.segment_task_ids.push(101);
+            rt.start_generation
+        };
+        permit.begin_next_segment().unwrap();
+        {
+            let instances = state.instances.lock().unwrap();
+            let rt = instances.get("i").unwrap();
+            assert!(rt.preparing);
+            assert!(rt.connection.is_none());
+            assert!(rt.segment_task_ids.is_empty());
+            assert_eq!(rt.start_generation, initial_gen.wrapping_add(1));
+        }
+        crate::stop_task(&state, "i", "run-1").unwrap();
+        assert_eq!(
+            permit.begin_next_segment().unwrap_err(),
+            "MXU_PRE_ACTION_CANCELLED"
+        );
+    }
+
+    #[test]
+    fn finalize_incomplete_transitions_statuses_and_emits_completion_events() {
+        for stopped in [false, true] {
+            let state = Arc::new(MaaState::default());
+            let events = crate::EventBus::new(16);
+            let mut rx = events.subscribe();
+            let run = crate::ActiveRun {
+                id: "run-fin".into(),
+                trigger: crate::RunTrigger::Manual,
+                started_at: 1,
+                policy: None,
+            };
+            let permit = Reservation::acquire(&state, "i", run, &events).unwrap();
+            {
+                let mut instances = state.instances.lock().unwrap();
+                let rt = instances.get_mut("i").unwrap();
+                rt.remaining_segments = 2;
+                rt.task_run_state
+                    .statuses
+                    .insert("t-done".into(), "succeeded".into());
+                rt.task_run_state
+                    .statuses
+                    .insert("t-running".into(), "running".into());
+                rt.task_run_state
+                    .statuses
+                    .insert("t-pending".into(), "pending".into());
+                rt.task_run_state
+                    .statuses
+                    .insert("t-explicit".into(), "pending".into());
+            }
+            // Drain the initial "preparing" event.
+            while rx.try_recv().is_ok() {}
+
+            permit.finalize_incomplete(
+                (!stopped).then_some("t-explicit"),
+                stopped,
+                &events,
+            );
+
+            {
+                let instances = state.instances.lock().unwrap();
+                let rt = instances.get("i").unwrap();
+                assert_eq!(rt.remaining_segments, 0);
+                assert!(!rt.preparing);
+                assert_eq!(rt.task_run_state.overall_status.as_deref(), Some("Failed"));
+                assert_eq!(
+                    rt.task_run_state.statuses.get("t-done").map(String::as_str),
+                    Some("succeeded")
+                );
+                assert_eq!(
+                    rt.task_run_state
+                        .statuses
+                        .get("t-running")
+                        .map(String::as_str),
+                    Some("failed")
+                );
+                assert_eq!(
+                    rt.task_run_state
+                        .statuses
+                        .get("t-pending")
+                        .map(String::as_str),
+                    Some(if stopped { "failed" } else { "idle" })
+                );
+                assert_eq!(
+                    rt.task_run_state
+                        .statuses
+                        .get("t-explicit")
+                        .map(String::as_str),
+                    Some("failed")
+                );
+            }
+            let mut kinds = Vec::new();
+            while let Ok(evt) = rx.try_recv() {
+                if let crate::CoreEvent::StateChanged { kind, .. } = evt {
+                    kinds.push(kind);
+                }
+            }
+            assert!(kinds.contains(&"task-progress".to_string()));
+            assert!(kinds.contains(&"tasks-completed".to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_continuation_failure_returns_reservation_and_keeps_admission_closed() {
+        let state = Arc::new(MaaState::default());
+        let events = Arc::new(crate::EventBus::new(16));
+        let run = crate::ActiveRun {
+            id: "run-cont".into(),
+            trigger: crate::RunTrigger::Manual,
+            started_at: 1,
+            policy: None,
+        };
+        let permit = Reservation::acquire(&state, "i", run, &events).unwrap();
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("i").unwrap();
+            rt.remaining_segments = 1;
+            rt.task_run_state
+                .statuses
+                .insert("t-sg".into(), "running".into());
+            rt.task_run_state
+                .statuses
+                .insert("t-after".into(), "pending".into());
+        }
+        // Resource/controller are missing, so start_tasks will fail inside submit_continuation.
+        let request = crate::TaskStart {
+            instance_id: "i".into(),
+            tasks: vec![],
+            agent_configs: None,
+            cwd: String::new(),
+            tcp_compat_mode: false,
+            pi_envs: None,
+            reset_state: false,
+            controller_info: None,
+            remaining_segments: 0,
+            extra_pending_selected_ids: vec![],
+            all_task_names: None,
+        };
+        let Err((returned_permit, err)) =
+            TaskGroup::submit_continuation(permit, Arc::clone(&events), request).await
+        else {
+            panic!("expected continuation submission to fail without loaded resource");
+        };
+        assert!(!err.is_empty());
+
+        // Admission must remain closed while the caller holds the returned Reservation.
+        let rival = Reservation::acquire(
+            &state,
+            "other",
+            crate::ActiveRun {
+                id: "rival".into(),
+                trigger: crate::RunTrigger::Schedule,
+                started_at: 2,
+                policy: None,
+            },
+            &events,
+        );
+        assert!(matches!(rival, Err(AdmissionError::Busy)));
+        {
+            let instances = state.instances.lock().unwrap();
+            let rt = instances.get("i").unwrap();
+            assert_eq!(rt.remaining_segments, 0);
+            assert_eq!(rt.task_run_state.overall_status.as_deref(), Some("Failed"));
+            assert_eq!(
+                rt.task_run_state.statuses.get("t-sg").map(String::as_str),
+                Some("failed")
+            );
+            assert_eq!(
+                rt.task_run_state.statuses.get("t-after").map(String::as_str),
+                Some("idle")
+            );
+        }
+
+        // Dropping the returned Reservation reopens admission.
+        drop(returned_permit);
+        let next = Reservation::acquire(
+            &state,
+            "other",
+            crate::ActiveRun {
+                id: "next".into(),
+                trigger: crate::RunTrigger::Manual,
+                started_at: 3,
+                policy: None,
+            },
+            &events,
+        );
+        assert!(next.is_ok());
     }
 }

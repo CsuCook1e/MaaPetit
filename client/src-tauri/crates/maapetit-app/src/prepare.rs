@@ -113,25 +113,43 @@ fn find_saved_start_game_path(instance: &Value, task_id: Option<&str>) -> String
         .to_owned()
 }
 
-fn parse_timeout_from_override(override_json: &str) -> Option<u16> {
-    let parsed: Value = serde_json::from_str(override_json).ok()?;
-    let extract = |obj: &Value| {
+fn parse_timeout_from_override(override_json: &str) -> Result<Option<i64>, String> {
+    if override_json.trim().is_empty() {
+        return Ok(None);
+    }
+    let parsed: Value = serde_json::from_str(override_json).map_err(|e| e.to_string())?;
+    let extract = |obj: &Value| -> Option<Result<Option<i64>, String>> {
         let raw = obj
             .get(START_GAME_ENTRY)?
             .get("custom_action_param")?
             .get("timeout")?;
-        if let Some(n) = raw.as_u64() {
-            u16::try_from(n).ok()
-        } else if let Some(s) = raw.as_str() {
-            s.trim().parse::<u16>().ok()
-        } else {
-            None
+        if raw.is_null() {
+            return Some(Ok(None));
         }
+        if let Some(n) = raw.as_i64() {
+            return Some(Ok(Some(n)));
+        }
+        if raw.as_u64().is_some() {
+            return Some(Err("启动等待时间超出范围".into()));
+        }
+        if let Some(s) = raw.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Some(Ok(None));
+            }
+            return Some(
+                trimmed
+                    .parse::<i64>()
+                    .map(Some)
+                    .map_err(|_| "无效启动等待时间".into()),
+            );
+        }
+        Some(Err("无效启动等待时间".into()))
     };
     match &parsed {
-        Value::Object(_) => extract(&parsed),
-        Value::Array(list) => list.iter().rev().find_map(extract),
-        _ => None,
+        Value::Object(_) => extract(&parsed).unwrap_or(Ok(None)),
+        Value::Array(list) => list.iter().rev().find_map(extract).unwrap_or(Ok(None)),
+        _ => Ok(None),
     }
 }
 
@@ -144,18 +162,20 @@ fn resolve_interactive_launch_spec(
         .and_then(|t| t["optionValues"]["StartGameProgram"]["values"]["path"].as_str())
         .unwrap_or_default()
         .to_owned();
-    let timeout = parse_timeout_from_override(&task.pipeline_override)
-        .or_else(|| {
-            saved_task
-                .and_then(|t| t["optionValues"]["StartGameTimeout"]["values"]["seconds"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<u16>().ok())
-        })
-        .unwrap_or(900);
+    let raw_timeout = match parse_timeout_from_override(&task.pipeline_override)? {
+        Some(n) => Some(n),
+        None => saved_task
+            .and_then(|t| t["optionValues"]["StartGameTimeout"]["values"]["seconds"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<i64>().map_err(|_| "无效启动等待时间".to_owned()))
+            .transpose()?,
+    };
+    let timeout = raw_timeout.unwrap_or(900);
     if !(30..=900).contains(&timeout) {
         return Err("启动等待时间超出范围".into());
     }
+    let timeout = u16::try_from(timeout).map_err(|_| "启动等待时间超出范围".to_owned())?;
     Ok(LaunchSpec {
         path,
         timeout,
@@ -230,6 +250,12 @@ fn named<'a>(candidates: &'a [Value], name: &Value) -> Result<&'a Value, String>
     selected.ok_or_else(|| format!("未找到项目定义 {name}"))
 }
 
+struct SplitQueue {
+    first_tasks: Vec<maa::TaskConfig>,
+    continuations: Vec<Continuation>,
+    reconnect: Option<ReconnectContext>,
+}
+
 /// All effects of one preparation use the same immutable selection and action arguments.
 pub(super) struct Saved<'a> {
     store: &'a AppConfigState,
@@ -293,6 +319,62 @@ impl<'a> Saved<'a> {
         )
     }
 
+    fn split_queue_segments(&self, queue: super::options::Queue) -> Result<SplitQueue, String> {
+        let mut segments = queue.segments.into_iter();
+        let Some(first_seg) = segments.next() else {
+            return Err("实例和任务不能为空".into());
+        };
+        let mut continuations = Vec::new();
+        for seg in segments {
+            let launch = seg.launch.ok_or("分段缺少启动配置")?;
+            continuations.push(Continuation {
+                launch,
+                tasks: seg.tasks,
+            });
+        }
+        let reconnect = (!continuations.is_empty())
+            .then(|| self.reconnect_context())
+            .transpose()?;
+        Ok(SplitQueue {
+            first_tasks: first_seg.tasks,
+            continuations,
+            reconnect,
+        })
+    }
+
+    fn build_interactive_plan(
+        &self,
+        mut request: maa::TaskStart,
+        pi_envs: std::collections::HashMap<String, String>,
+    ) -> Result<super::RunPlan, String> {
+        request.pi_envs = Some(pi_envs);
+        // Saved runs use the same project defaults as schedules. Explicit requests
+        // still go through the allowlist in RunPlan::parse.
+        if request.agent_configs.is_none() {
+            request.agent_configs = Some(self.agents()?);
+        }
+        let ids = request
+            .tasks
+            .iter()
+            .map(|task| task.selected_task_id.clone().ok_or("缺少任务标识"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut queue = self.queue(Some(&ids))?;
+        if request.tasks.len() != queue.total_tasks() {
+            return Err("所选任务顺序或入口已变化".into());
+        }
+        for (target, compiled) in request.tasks.iter_mut().zip(queue.all_tasks_mut()) {
+            if target.selected_task_id != compiled.selected_task_id
+                || target.entry != compiled.entry
+            {
+                return Err("所选任务顺序或入口已变化".into());
+            }
+            compiled.options = target.options.take();
+        }
+        let split = self.split_queue_segments(queue)?;
+        request.tasks = split.first_tasks;
+        super::RunPlan::parse_segments(self.store, request, split.continuations, split.reconnect)
+    }
+
     pub(super) fn scheduled_start(
         &self,
         maa: &MaaState,
@@ -309,24 +391,10 @@ impl<'a> Saved<'a> {
         }
         let queue = self.queue(None)?;
         let first_launch = queue.first_launch().cloned();
-        let mut segments = queue.segments.into_iter();
-        let Some(first_seg) = segments.next() else {
-            return Err("实例和任务不能为空".into());
-        };
-        let mut continuations = Vec::new();
-        for seg in segments {
-            let launch = seg.launch.ok_or("分段缺少启动配置")?;
-            continuations.push(Continuation {
-                launch,
-                tasks: seg.tasks,
-            });
-        }
-        let reconnect = (!continuations.is_empty())
-            .then(|| self.reconnect_context())
-            .transpose()?;
+        let split = self.split_queue_segments(queue)?;
         let request = maa::TaskStart {
             instance_id: self.id.to_owned(),
-            tasks: first_seg.tasks,
+            tasks: split.first_tasks,
             agent_configs: Some(self.agents()?),
             cwd: String::new(),
             tcp_compat_mode: config["settings"]["tcpCompatMode"] == true,
@@ -337,7 +405,12 @@ impl<'a> Saved<'a> {
             extra_pending_selected_ids: Vec::new(),
             all_task_names: None,
         };
-        let plan = super::RunPlan::parse_segments(self.store, request, continuations, reconnect)?;
+        let plan = super::RunPlan::parse_segments(
+            self.store,
+            request,
+            split.continuations,
+            split.reconnect,
+        )?;
         Ok((plan, first_launch))
     }
 
@@ -597,48 +670,12 @@ impl super::RunPlan {
             if expected != snapshot.revision {
                 return Err("提交前配置已变化".into());
             }
-            let saved = Saved::resolve(store, &snapshot, &request.instance_id)?;
-            request.pi_envs = Some(saved.environment(maa)?);
-            // Saved runs use the same project defaults as schedules. Explicit requests
-            // still go through the allowlist in RunPlan::parse.
-            if request.agent_configs.is_none() {
-                request.agent_configs = Some(saved.agents()?);
-            }
-            let ids = request
-                .tasks
-                .iter()
-                .map(|task| task.selected_task_id.clone().ok_or("缺少任务标识"))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut queue = saved.queue(Some(&ids))?;
-            if request.tasks.len() != queue.total_tasks() {
-                return Err("所选任务顺序或入口已变化".into());
-            }
-            for (target, compiled) in request.tasks.iter_mut().zip(queue.all_tasks_mut()) {
-                if target.selected_task_id != compiled.selected_task_id
-                    || target.entry != compiled.entry
-                {
-                    return Err("所选任务顺序或入口已变化".into());
-                }
-                compiled.options = target.options.take();
-            }
+            let instance_id = request.instance_id.clone();
+            let saved = Saved::resolve(store, &snapshot, &instance_id)?;
+            let pi_envs = saved.environment(maa)?;
+            let plan = saved.build_interactive_plan(request, pi_envs)?;
             saved.check_current()?;
-            let mut segments = queue.segments.into_iter();
-            let Some(first_seg) = segments.next() else {
-                return Err("实例和任务不能为空".into());
-            };
-            request.tasks = first_seg.tasks;
-            let mut continuations = Vec::new();
-            for seg in segments {
-                let launch = seg.launch.ok_or("分段缺少启动配置")?;
-                continuations.push(Continuation {
-                    launch,
-                    tasks: seg.tasks,
-                });
-            }
-            let reconnect = (!continuations.is_empty())
-                .then(|| saved.reconnect_context())
-                .transpose()?;
-            return Self::parse_segments(store, request, continuations, reconnect);
+            return Ok(plan);
         }
 
         // Non-saved interactive runs (e.g. macOS or queues with MXU special tasks):
@@ -685,13 +722,205 @@ mod tests {
     fn parse_timeout_reads_object_and_array_overrides() {
         assert_eq!(
             parse_timeout_from_override(r#"{"MaaPetit_StartGame":{"custom_action_param":{"timeout":240}}}"#),
-            Some(240)
+            Ok(Some(240))
         );
         assert_eq!(
             parse_timeout_from_override(r#"[{"Other":{}},{"MaaPetit_StartGame":{"custom_action_param":{"timeout":"180"}}}]"#),
-            Some(180)
+            Ok(Some(180))
         );
-        assert_eq!(parse_timeout_from_override(r#"[]"#), None);
+        assert_eq!(parse_timeout_from_override(r#"[]"#), Ok(None));
+        assert_eq!(
+            parse_timeout_from_override(r#"{"MaaPetit_StartGame":{"custom_action_param":{"timeout":""}}}"#),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_timeout_from_override(r#"{"MaaPetit_StartGame":{"custom_action_param":{"timeout":null}}}"#),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_timeout_from_override(r#"{"MaaPetit_StartGame":{"custom_action_param":{"timeout":-5}}}"#),
+            Ok(Some(-5))
+        );
+        assert_eq!(
+            parse_timeout_from_override(r#"{"MaaPetit_StartGame":{"custom_action_param":{"timeout":70000}}}"#),
+            Ok(Some(70000))
+        );
+        assert!(parse_timeout_from_override(r#"{"MaaPetit_StartGame":{"custom_action_param":{"timeout":"abc"}}}"#).is_err());
+    }
+
+    #[test]
+    fn resolve_interactive_launch_spec_distinguishes_empty_default_from_invalid_values() {
+        let instance = json!({
+            "tasks": [{
+                "id": "sg",
+                "taskName": "start_game",
+                "optionValues": {
+                    "StartGameProgram": {"values": {"path": "C:/HYP/launcher.exe"}},
+                    "StartGameTimeout": {"values": {"seconds": ""}}
+                }
+            }]
+        });
+        let make_task = |override_json: &str| TaskConfig {
+            entry: START_GAME_ENTRY.into(),
+            pipeline_override: override_json.into(),
+            selected_task_id: Some("sg".into()),
+            task_name: Some(START_GAME_TASK_NAME.into()),
+            options: None,
+        };
+
+        // Absent or empty timeout falls back to default 900.
+        assert_eq!(
+            resolve_interactive_launch_spec(&instance, &make_task("[]"))
+                .unwrap()
+                .timeout,
+            900
+        );
+        assert_eq!(
+            resolve_interactive_launch_spec(
+                &instance,
+                &make_task(r#"[{"MaaPetit_StartGame":{"custom_action_param":{"timeout":900}}}]"#),
+            )
+            .unwrap()
+            .timeout,
+            900
+        );
+        assert_eq!(
+            resolve_interactive_launch_spec(
+                &instance,
+                &make_task(r#"[{"MaaPetit_StartGame":{"custom_action_param":{"timeout":""}}}]"#),
+            )
+            .unwrap()
+            .timeout,
+            900
+        );
+
+        // Out-of-range, negative, >u16::MAX, and non-numeric values fail explicitly.
+        for bad in [
+            r#"[{"MaaPetit_StartGame":{"custom_action_param":{"timeout":0}}}]"#,
+            r#"[{"MaaPetit_StartGame":{"custom_action_param":{"timeout":-10}}}]"#,
+            r#"[{"MaaPetit_StartGame":{"custom_action_param":{"timeout":70000}}}]"#,
+            r#"[{"MaaPetit_StartGame":{"custom_action_param":{"timeout":"abc"}}}]"#,
+        ] {
+            assert!(
+                resolve_interactive_launch_spec(&instance, &make_task(bad)).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_saved_revision_splits_segments_and_rejects_stale_revision() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let data = std::env::temp_dir().join(format!("maapetit-prepare-saved-{}", uuid::Uuid::new_v4()));
+        let store = AppConfigState::open(&root, &data);
+        let saved_config = json!({
+            "version": "1.0",
+            "settings": {},
+            "instances": [{
+                "id": "inst-saved",
+                "controllerName": "petit_windows",
+                "resourceName": "default",
+                "tasks": [
+                    {"id": "t1", "taskName": "close_game", "enabled": true, "optionValues": {}},
+                    {
+                        "id": "t2",
+                        "taskName": "start_game",
+                        "enabled": true,
+                        "optionValues": {
+                            "StartGameProgram": {"type": "input", "values": {"path": "C:/HYP/launcher.exe"}},
+                            "StartGameTimeout": {"type": "input", "values": {"seconds": ""}}
+                        }
+                    },
+                    {"id": "t3", "taskName": "claim_mail", "enabled": true, "optionValues": {}}
+                ]
+            }]
+        });
+        let rev = store.commit(0, saved_config).unwrap();
+        let maa = MaaState::default();
+
+        let make_request = || maa::TaskStart {
+            instance_id: "inst-saved".into(),
+            tasks: vec![
+                TaskConfig {
+                    entry: "MaaPetit_CloseGame".into(),
+                    pipeline_override: "[]".into(),
+                    selected_task_id: Some("t1".into()),
+                    task_name: Some("close_game".into()),
+                    options: Some(std::collections::BTreeMap::from([(
+                        "CloseGame_Mode".into(),
+                        "graceful_then_force".into(),
+                    )])),
+                },
+                TaskConfig {
+                    entry: "MaaPetit_StartGame".into(),
+                    pipeline_override: "[]".into(),
+                    selected_task_id: Some("t2".into()),
+                    task_name: Some("start_game".into()),
+                    options: None,
+                },
+                TaskConfig {
+                    entry: "MaaPetit_ClaimMail".into(),
+                    pipeline_override: "[]".into(),
+                    selected_task_id: Some("t3".into()),
+                    task_name: Some("claim_mail".into()),
+                    options: None,
+                },
+            ],
+            agent_configs: None,
+            cwd: String::new(),
+            tcp_compat_mode: false,
+            pi_envs: None,
+            // Caller mistakenly passes reset_state=false; first segment must force true.
+            reset_state: false,
+            controller_info: None,
+            remaining_segments: 0,
+            extra_pending_selected_ids: Vec::new(),
+            all_task_names: None,
+        };
+
+        // Stale revision is rejected immediately before native library lookup.
+        let stale = crate::RunPlan::interactive(&maa, &store, make_request(), Some(rev + 1));
+        assert!(stale.is_err());
+
+        // Saved interactive builder compiles options, splits at start_game, defaults empty timeout to 900,
+        // preserves telemetry options, and forces first.reset_state = true.
+        let snapshot = store.snapshot();
+        let saved = Saved::resolve(&store, &snapshot, "inst-saved").unwrap();
+        let plan = saved
+            .build_interactive_plan(make_request(), std::collections::HashMap::new())
+            .unwrap();
+        assert!(plan.first.reset_state);
+        assert_eq!(plan.first.tasks.len(), 1);
+        assert_eq!(plan.first.tasks[0].entry, "MaaPetit_CloseGame");
+        assert_eq!(
+            plan.first.tasks[0]
+                .options
+                .as_ref()
+                .and_then(|m| m.get("CloseGame_Mode"))
+                .map(String::as_str),
+            Some("graceful_then_force")
+        );
+        assert_eq!(plan.first.remaining_segments, 1);
+        assert_eq!(plan.first.extra_pending_selected_ids, vec!["t2", "t3"]);
+        assert_eq!(
+            plan.first.all_task_names.as_deref(),
+            Some(
+                [
+                    "close_game".to_string(),
+                    "start_game".to_string(),
+                    "claim_mail".to_string(),
+                ]
+                .as_slice()
+            )
+        );
+        let cont = plan.continuation.expect("expected saved continuation plan");
+        assert_eq!(cont.continuations.len(), 1);
+        assert_eq!(cont.continuations[0].launch.path, "C:/HYP/launcher.exe");
+        assert_eq!(cont.continuations[0].launch.timeout, 900);
+        assert_eq!(cont.continuations[0].launch.selected_task_id.as_deref(), Some("t2"));
+        assert_eq!(cont.continuations[0].tasks.len(), 2);
+
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]

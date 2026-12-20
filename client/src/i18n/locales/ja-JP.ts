@@ -2739,6 +2739,7 @@ export default {
     foregroundOnlyShortHint: 'バックグラウンドモードでは純粋な UI 受取系タスクのみ動作します。「自動一時停止」または「ゲームに復帰」に戻すと利用できます',
     foregroundOnlyDetailHint: '現在「バックグラウンド実行」モードです。このタスクにはフォアグラウンドでのマウス・キーボード／視点操作が必要です。設定の「ゲームが非アクティブになった時」を「自動一時停止」または「ゲームに復帰」に切り替えてください。',
     foregroundSkippedLog: '「{{taskName}}」はフォアグラウンド専用のため、バックグラウンドモードではスキップされました',
+    startGameAddedNextRun: 'キューに追加しました。次回の実行開始時に反映されます',
     wardrobeBusy: 'クローゼットを読み取り中です。先に読み取りを停止してください。',
     untitledWindow: '(タイトルなし)',
     helpTipLabel: '詳細',

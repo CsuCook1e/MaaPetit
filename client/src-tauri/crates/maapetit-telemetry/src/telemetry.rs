@@ -876,6 +876,13 @@ impl PostingGuard {
             run.metas.insert(maa_task_id, meta);
         }
     }
+
+    /// 标记本轮已有任务在 `post_task` 阶段即提交失败，避免后续全部入队任务成功时整轮误报 `"success"`。
+    pub fn mark_failed(&mut self) {
+        if let Some(run) = self.runs.get_mut(&self.instance_id) {
+            run.has_failed = true;
+        }
+    }
 }
 
 /// 开始提交任务：让 post_task 与元数据登记处于同一临界区。
@@ -1874,6 +1881,12 @@ pub fn on_run_finished(instance_id: &str) {
 
 /// 首批任务均未成功入队，不会有任务回调负责结束本轮事务。
 pub fn on_run_start_failed(instance_id: &str) {
+    finish_run(instance_id, Some(SpanStatus::InternalError));
+}
+
+/// 多分段运行中途失败（或异常中断）：以 InternalError 强制结束 Transaction，
+/// 避免第 0 段全成功时错报 `"success"`，或在 `aborted_early` 残留未完成 `metas` 时泄漏 `RUNS` 事务。
+pub fn on_run_failed(instance_id: &str) {
     finish_run(instance_id, Some(SpanStatus::InternalError));
 }
 

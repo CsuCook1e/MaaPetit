@@ -86,7 +86,7 @@
 
 ### 2. `list_tasks`（只读）
 
-列出所有面向普通用户的可见任务与预任务（自动过滤 `HIDDEN_GROUPS`、`"developer_only": true` 及 `MaaPetit_RouteTest` 开发者任务）。
+列出所有面向普通用户的可见任务（自动过滤 `HIDDEN_GROUPS`、`"developer_only": true` 及 `MaaPetit_RouteTest` 开发者任务）。
 
 - **请求参数**：`{}`（无参数）
 - **返回结构**：对象数组，每项包含：

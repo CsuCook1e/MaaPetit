@@ -1,6 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { ProjectInterface } from '@/types/interface';
 import { isTaskBackgroundAllowed } from '@/stores/helpers';
+import { canEditTaskOptions } from '@/components/TaskItem';
+import { generateTaskPipelineOverride } from '@/utils/pipelineOverride';
 import { migrateSpotFlow } from '@/utils/spotFishingMigration';
 import {
   buildStartGameLaunchCommand,
@@ -8,6 +10,11 @@ import {
   isStartGameTaskName,
   normalizeLegacyTaskName,
 } from '@/utils/startGameTask';
+import {
+  buildTabConfigExportText,
+  importTabConfigFromText,
+  materializeImportedTabTasks,
+} from '@/utils/tabExportImport';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async () => undefined),
@@ -136,7 +143,7 @@ describe('startGameTask helpers & legacy migration', () => {
     const { useAppStore } = await import('@/stores/appStore');
     useAppStore.getState().importConfig({
       version: '1.0',
-      knownTaskNames: ['claim_mail', 'close_game'],
+      interfaceTaskSnapshot: ['claim_mail', 'close_game'],
       settings: {
         theme: 'light',
         accentColor: 'quece',
@@ -196,7 +203,230 @@ describe('startGameTask helpers & legacy migration', () => {
       values: { seconds: '300' },
     });
     expect(state.recentlyClosed[0].tasks[0].taskName).toBe('start_game');
-    expect(state.newTaskNames).not.toContain('start_game');
+    expect(state.newTaskNames).toEqual([]);
+  });
+
+  it('migrates legacy start_game pretasks across tab share decode and new-flow import materialization', async () => {
+    const exported = await buildTabConfigExportText(
+      {
+        id: 'legacy-tab',
+        name: '旧版重启流',
+        controllerName: 'petit_windows',
+        resourceName: 'default',
+        selectedTasks: [
+          {
+            id: 't1',
+            taskName: 'close_game',
+            enabled: true,
+            expanded: false,
+            optionValues: {},
+          },
+          {
+            id: 't2',
+            taskName: '__MXU_PRETASK__start_game',
+            enabled: true,
+            expanded: false,
+            optionValues: {
+              StartGameProgram: { type: 'input', values: { path: 'D:/HYP/launcher.exe' } },
+              StartGameTimeout: { type: 'input', values: { seconds: '360' } },
+            },
+          },
+          {
+            id: 't3',
+            taskName: '__MXU_PRETASK__start_game_macos',
+            enabled: false,
+            expanded: false,
+            optionValues: {
+              StartGameTimeout: { type: 'input', values: { seconds: '240' } },
+            },
+          },
+        ],
+        isRunning: false,
+        connected: false,
+        resourceLoaded: false,
+      },
+      'MaaPetit',
+      undefined,
+      undefined,
+      testInterface.option,
+    );
+
+    const decoded = await importTabConfigFromText('MaaPetit', exported);
+    expect(decoded.tabName).toBe('旧版重启流');
+    expect(decoded.payload.selectedTasks.map((t) => t.taskName)).toEqual([
+      'close_game',
+      'start_game',
+      'start_game',
+    ]);
+
+    // Also verify materializeImportedTabTasks (shared by TaskList and DesktopMainWorkspace handleImportNewFlow)
+    // directly normalizes raw legacy task names and preserves option values.
+    const { tasks } = materializeImportedTabTasks(
+      [
+        {
+          id: 'raw-1',
+          taskName: 'close_game',
+          enabled: true,
+          optionValues: {},
+        },
+        {
+          id: 'raw-2',
+          taskName: '__MXU_PRETASK__start_game',
+          enabled: true,
+          optionValues: {
+            StartGameProgram: { type: 'input', values: { path: 'D:/HYP/launcher.exe' } },
+            StartGameTimeout: { type: 'input', values: { seconds: '360' } },
+          },
+        },
+        {
+          id: 'raw-3',
+          taskName: '__MXU_PRETASK__start_game_macos',
+          enabled: true,
+          optionValues: {
+            StartGameTimeout: { type: 'input', values: { seconds: '240' } },
+          },
+        },
+      ],
+      testInterface,
+      'MaaPetit',
+    );
+    expect(tasks.map((t) => t.taskName)).toEqual(['close_game', 'start_game', 'start_game']);
+    expect(tasks[1].optionValues.StartGameProgram).toEqual({
+      type: 'input',
+      values: { path: 'D:/HYP/launcher.exe' },
+    });
+    expect(tasks[1].optionValues.StartGameTimeout).toEqual({
+      type: 'input',
+      values: { seconds: '360' },
+    });
+    expect(tasks[2].optionValues.StartGameTimeout).toEqual({
+      type: 'input',
+      values: { seconds: '240' },
+    });
+  });
+
+  it('falls back cleared StartGameTimeout int input to default 900 while keeping min_filled empty ints as 0', () => {
+    const emptyTimeoutOverride = JSON.parse(
+      generateTaskPipelineOverride(
+        {
+          id: 'sg-empty',
+          taskName: 'start_game',
+          enabled: true,
+          expanded: false,
+          optionValues: {
+            StartGameTimeout: { type: 'input', values: { seconds: '' } },
+          },
+        },
+        testInterface,
+        'petit_windows',
+        'default',
+      ),
+    ) as Array<{ MaaPetit_StartGame?: { custom_action_param?: { timeout?: unknown } } }>;
+    expect(emptyTimeoutOverride[0]?.MaaPetit_StartGame?.custom_action_param?.timeout).toBe(900);
+
+    const minFilledInterface: ProjectInterface = {
+      ...testInterface,
+      task: [
+        ...testInterface.task,
+        { name: 'bounded', entry: 'BoundedEntry', option: ['BoundedLimits'] },
+      ],
+      option: {
+        ...testInterface.option,
+        BoundedLimits: {
+          type: 'input',
+          min_filled: 1,
+          inputs: [
+            { name: 'catches', default: '20', pipeline_type: 'int' },
+            { name: 'minutes', default: '', pipeline_type: 'int' },
+          ],
+          pipeline_override: {
+            BoundedEntry: {
+              custom_action_param: {
+                catches: '{catches}',
+                minutes: '{minutes}',
+              },
+            },
+          },
+        },
+      },
+    };
+    const minFilledOverride = JSON.parse(
+      generateTaskPipelineOverride(
+        {
+          id: 'b1',
+          taskName: 'bounded',
+          enabled: true,
+          expanded: false,
+          optionValues: {
+            BoundedLimits: { type: 'input', values: { catches: '', minutes: '45' } },
+          },
+        },
+        minFilledInterface,
+        'petit_windows',
+        'default',
+      ),
+    ) as Array<{ BoundedEntry?: { custom_action_param?: { catches?: unknown; minutes?: unknown } } }>;
+    expect(minFilledOverride[0]?.BoundedEntry?.custom_action_param).toEqual({
+      catches: 0,
+      minutes: 45,
+    });
+  });
+
+  it('restricts live option editing for unsubmitted continuation tasks and start_game', () => {
+    // Idle instance: everything editable.
+    expect(
+      canEditTaskOptions({
+        isInstanceRunning: false,
+        taskRunStatus: 'pending',
+        taskName: 'start_game',
+        hasNativeTaskId: false,
+      }),
+    ).toBe(true);
+    // Running instance, idle (unchecked) task: editable.
+    expect(
+      canEditTaskOptions({
+        isInstanceRunning: true,
+        taskRunStatus: 'idle',
+        taskName: 'start_game',
+        hasNativeTaskId: false,
+      }),
+    ).toBe(true);
+    // Running instance, segment 0 pending normal task (has native maaTaskId): editable.
+    expect(
+      canEditTaskOptions({
+        isInstanceRunning: true,
+        taskRunStatus: 'pending',
+        taskName: 'claim_mail',
+        hasNativeTaskId: true,
+      }),
+    ).toBe(true);
+    // Running instance, segment 1+ pending task (not yet submitted to MAA): readonly.
+    expect(
+      canEditTaskOptions({
+        isInstanceRunning: true,
+        taskRunStatus: 'pending',
+        taskName: 'claim_mail',
+        hasNativeTaskId: false,
+      }),
+    ).toBe(false);
+    // Running instance, pending start_game (even with native maaTaskId): readonly.
+    expect(
+      canEditTaskOptions({
+        isInstanceRunning: true,
+        taskRunStatus: 'pending',
+        taskName: 'start_game',
+        hasNativeTaskId: true,
+      }),
+    ).toBe(false);
+    // Running or completed tasks: readonly.
+    expect(
+      canEditTaskOptions({
+        isInstanceRunning: true,
+        taskRunStatus: 'running',
+        taskName: 'claim_mail',
+        hasNativeTaskId: true,
+      }),
+    ).toBe(false);
   });
 
   it('treats start_game as a helper during spot fishing migration', () => {

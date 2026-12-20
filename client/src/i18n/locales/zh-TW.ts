@@ -2697,6 +2697,7 @@ export default {
     foregroundOnlyShortHint: '背景執行模式僅支援純介面領獎類任務，切回「自動暫停」或「回到遊戲」後可用',
     foregroundOnlyDetailHint: '目前處於「背景執行」模式，該任務需要前景鍵鼠／視角控制；請在設定中將「遊戲離開前景時」切回「自動暫停」或「回到遊戲」後使用。',
     foregroundSkippedLog: '「{{taskName}}」僅支援前景模式，已在背景模式下跳過',
+    startGameAddedNextRun: '已新增至任務佇列，將在下次啟動時生效',
     wardrobeBusy: '衣櫃正在讀取，請先停止衣櫃讀取。',
     untitledWindow: '(無標題)',
     helpTipLabel: '說明',

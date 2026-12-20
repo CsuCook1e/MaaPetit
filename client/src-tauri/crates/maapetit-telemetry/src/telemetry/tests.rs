@@ -16,6 +16,8 @@ impl sentry::Transport for InMemoryTransport {
     }
 }
 
+static SENTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 struct IntegrityTagGuard;
 
 impl Drop for IntegrityTagGuard {
@@ -33,6 +35,7 @@ impl Drop for IntegrityTagGuard {
 
 #[test]
 fn integrity_tags_attach_to_sentry_events_logs_and_worker_transactions_offline() {
+    let _serial = SENTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = IntegrityTagGuard;
     let envelopes = Arc::new(Mutex::new(Vec::new()));
     let transport: Arc<dyn sentry::Transport> = Arc::new(InMemoryTransport {
@@ -162,4 +165,153 @@ fn integrity_tags_attach_to_sentry_events_logs_and_worker_transactions_offline()
         updated.tags.get("integrity.reason").map(String::as_str),
         Some("ok")
     );
+}
+
+struct RunTelemetryTestGuard;
+
+impl Drop for RunTelemetryTestGuard {
+    fn drop(&mut self) {
+        if let Ok(mut runs) = RUNS.lock() {
+            runs.clear();
+        }
+        sentry::Hub::run(sentry::Hub::main(), || {
+            let guard = TELEMETRY_GUARD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            drop(guard);
+            sentry::Hub::main().bind_client(None);
+        });
+        DIAGNOSTICS_ENABLED.store(true, Ordering::SeqCst);
+        ROUTE_TELEMETRY_ENABLED.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn on_run_failed_forces_failure_status_and_clears_pending_metas() {
+    let _serial = SENTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _cleanup = RunTelemetryTestGuard;
+    DIAGNOSTICS_ENABLED.store(true, Ordering::SeqCst);
+    ROUTE_TELEMETRY_ENABLED.store(false, Ordering::SeqCst);
+
+    let envelopes = Arc::new(Mutex::new(Vec::new()));
+    let transport: Arc<dyn sentry::Transport> = Arc::new(InMemoryTransport {
+        envelopes: Arc::clone(&envelopes),
+    });
+
+    let mut options = sentry::ClientOptions::new()
+        .dsn("https://public@example.invalid/1")
+        .traces_sample_rate(1.0);
+    options.transport = Some(Arc::new(move |_: &sentry::ClientOptions| {
+        Arc::clone(&transport)
+    }));
+
+    sentry::Hub::run(sentry::Hub::main(), || {
+        let guard = sentry::init(options);
+        *TELEMETRY_GUARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
+
+        // Case 1: Segment 0 succeeded completely (has_failed == false, metas empty),
+        // then a later segment failed before submission. Must still report failure, not success.
+        on_run_start("inst-seg0-ok", &["close_game".into(), "start_game".into()], None);
+        if let Some(mut posting) = begin_posting("inst-seg0-ok") {
+            posting.register(
+                101,
+                TaskMeta {
+                    name: "close_game".into(),
+                    options: BTreeMap::new(),
+                },
+            );
+        }
+        on_task_start("inst-seg0-ok", 101);
+        on_task_finished("inst-seg0-ok", 101, true);
+        on_run_failed("inst-seg0-ok");
+        assert!(
+            !RUNS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("inst-seg0-ok"),
+            "RUNS must not retain finished transaction"
+        );
+
+        // Case 2: Segment 0 aborted early leaving uncompleted tasks in run.metas.
+        // on_run_failed must force-close and release the RUNS entry instead of returning early.
+        on_run_start("inst-aborted", &["claim_mail".into(), "close_game".into()], None);
+        if let Some(mut posting) = begin_posting("inst-aborted") {
+            posting.register(
+                201,
+                TaskMeta {
+                    name: "claim_mail".into(),
+                    options: BTreeMap::new(),
+                },
+            );
+            posting.register(
+                202,
+                TaskMeta {
+                    name: "close_game".into(),
+                    options: BTreeMap::new(),
+                },
+            );
+        }
+        on_task_start("inst-aborted", 201);
+        on_run_failed("inst-aborted");
+        assert!(
+            !RUNS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("inst-aborted"),
+            "RUNS must not leak transaction when metas is still non-empty"
+        );
+
+        // Case 3: Partial post_task failure marks the run failed so even when every
+        // successfully queued task succeeds, natural completion still reports failure.
+        on_run_start(
+            "inst-partial-post",
+            &["start_game".into(), "claim_mail".into()],
+            None,
+        );
+        if let Some(mut posting) = begin_posting("inst-partial-post") {
+            posting.mark_failed();
+            posting.register(
+                301,
+                TaskMeta {
+                    name: "claim_mail".into(),
+                    options: BTreeMap::new(),
+                },
+            );
+        }
+        on_task_start("inst-partial-post", 301);
+        on_task_finished("inst-partial-post", 301, true);
+        on_run_finished("inst-partial-post");
+        assert!(
+            !RUNS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("inst-partial-post"),
+            "RUNS must not retain transaction after natural finish"
+        );
+
+        let guard = TELEMETRY_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(guard);
+    });
+
+    let expected_status = serde_json::to_value(SpanStatus::InternalError).unwrap();
+    let captured = envelopes.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tx_count = 0usize;
+    for envelope in captured.iter() {
+        for item in envelope.items() {
+            if let EnvelopeItem::Transaction(tx) = item {
+                let value = serde_json::to_value(tx).expect("serialize transaction");
+                assert_eq!(value["contexts"]["trace"]["status"], expected_status);
+                let result = value["contexts"]["trace"]["data"]["result"]
+                    .as_str()
+                    .or_else(|| value["extra"]["result"].as_str());
+                assert_eq!(result, Some("failure"));
+                tx_count += 1;
+            }
+        }
+    }
+    assert_eq!(tx_count, 3, "expected three failed transactions");
 }

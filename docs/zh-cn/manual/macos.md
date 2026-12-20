@@ -14,10 +14,10 @@ MaaPetit 的 macOS 运行包使用原生 ARM64 客户端、Python Agent 和 MaaF
    - **游戏 ID**：留空时自动识别 `~/Library/Application Support/MacGacha/Games/*/record.json` 中唯一的《星布谷地》记录（例如 `petit-planet-cn`）；存在多个区服记录时手动填写对应游戏 ID。
    - **MacGacha 数据目录**：留空默认使用 `~/Library/Application Support/MacGacha`。
 5. 选择「macOS 原生窗口」控制器，连接标题为「星布谷地」或「Petit Planet」的游戏窗口。多个同名窗口需要先关闭多余窗口。
-6. 在「启动游戏」前任务中，MacGacha 模式下可将启动路径留空（默认通过 `macgacha://play/<游戏ID>` 直接唤起游戏），也可填写该协议链接或 MacGacha 生成的游戏快捷方式 `.app`。
+6. 在「启动游戏」任务中，MacGacha 模式下可将启动路径留空（默认通过 `macgacha://play/<游戏ID>` 直接唤起游戏），也可填写该协议链接或 MacGacha 生成的游戏快捷方式 `.app`。
 7. 根据游戏画面选择 16:9 窗口或 16:10 全屏配置，先执行画面自检。窗口大小、Retina 缩放或画面比例不匹配时，任务会停止并给出提示。
 
-启动前任务会等待游戏窗口出现并自动进入游戏；游戏热更新重建窗口后重新创建 Maa 会话。关闭游戏前先通过 `lsof` 校验目标窗口所属进程位于 MacGacha 游戏安装目录或数据目录内（排除 `MacGacha` 主程序与 `wineserver`），再优先点击窗口关闭按钮（`AXCloseButton`）或发送 `SIGTERM`，超时后按配置决定是否强退；无法确认归属时拒绝关闭。
+「启动游戏」任务会等待游戏窗口出现并自动进入游戏；游戏热更新重建窗口后重新创建 Maa 会话。关闭游戏前先通过 `lsof` 校验目标窗口所属进程位于 MacGacha 游戏安装目录或数据目录内（排除 `MacGacha` 主程序与 `wineserver`），再优先点击窗口关闭按钮（`AXCloseButton`）或发送 `SIGTERM`，超时后按配置决定是否强退；无法确认归属时拒绝关闭。
 
 ## 扩展其他托管方案
 
@@ -33,7 +33,7 @@ MaaPetit 的 macOS 运行包使用原生 ARM64 客户端、Python Agent 和 MaaF
 
 游戏键位仍按统一语义键或 Windows VK 配置，由原生输入边界转换成 macOS 键码。场景鼠标按下不会跳转光标；UI 点击和拖动按截图像素映射到窗口点坐标，拖动保持时序和最终释放。直接 Pipeline 输入使用 macOS 资源覆盖，走同一焦点保护。
 
-资源、模型和运行时位于 `MaaPetit.app/Contents/Resources/runtime`。配置、账号状态、钓鱼统计和日志位于 `~/Library/Application Support/MXU`，沿用旧原生客户端的数据目录。客户端启动 Agent 和前任务时通过 `MAAPETIT_DATA_DIR` 传递该目录。可独立运行的开发副本默认继续使用仓库内数据目录。
+资源、模型和运行时位于 `MaaPetit.app/Contents/Resources/runtime`。配置、账号状态、钓鱼统计和日志位于 `~/Library/Application Support/MXU`，沿用旧原生客户端的数据目录。客户端启动 Agent 和「启动游戏」等独立子进程时通过 `MAAPETIT_DATA_DIR` 传递该目录。可独立运行的开发副本默认继续使用仓库内数据目录。
 
 在设置中检查更新，发现新版后停止任务，点击「一键更新」。客户端会从 GitHub 下载官方 ARM64 DMG，核对 SHA-256、应用签名完整性和版本，退出后替换整个应用并重启。下载时可以取消，开始安装后请等待自动重启。请从可写的应用程序目录运行。若无法替换，请检查「隐私与安全性」中的「应用管理」权限。更新后可能需要重新授权屏幕录制和辅助功能。若无法更新，可手动下载 DMG 替换应用。配置保留在 `~/Library/Application Support/MXU`。
 

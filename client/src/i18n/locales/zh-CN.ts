@@ -2706,6 +2706,7 @@ export default {
     foregroundOnlyDetailHint:
       '当前处于「后台运行」模式，该任务需要前台键鼠/视角控制；请在设置中将「游戏离开前台时」切回「自动暂停」或「回到游戏」后使用。',
     foregroundSkippedLog: '「{{taskName}}」仅支持前台模式，已在后台模式下跳过',
+    startGameAddedNextRun: '已添加到任务队列，将在下次启动时生效',
     wardrobeBusy: '衣柜正在读取，请先停止衣柜读取。',
     untitledWindow: '(无标题)',
     helpTipLabel: '说明',

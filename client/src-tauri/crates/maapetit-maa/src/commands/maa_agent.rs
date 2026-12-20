@@ -1322,7 +1322,15 @@ pub(super) async fn start_tasks(
                 task.pipeline_override.len()
             );
             match tasker.post_task(&task.entry, &task.pipeline_override) {
-                Ok(job) if job.id == 0 => warn!("Invalid task ID for {}", task.entry),
+                Ok(job) if job.id == 0 => {
+                    warn!("Invalid task ID for {}", task.entry);
+                    instance
+                        .task_run_state
+                        .mark_submission_failed(task.selected_task_id.as_deref());
+                    if let Some(posting) = telemetry_posting.as_mut() {
+                        posting.mark_failed();
+                    }
+                }
                 Ok(job) => {
                     info!("[start_tasks] post_task returned task_id: {}", job.id);
                     #[cfg(windows)]
@@ -1351,6 +1359,12 @@ pub(super) async fn start_tasks(
                 }
                 Err(_e) => {
                     warn!("[start_tasks] Failed to post task: {}", task.entry);
+                    instance
+                        .task_run_state
+                        .mark_submission_failed(task.selected_task_id.as_deref());
+                    if let Some(posting) = telemetry_posting.as_mut() {
+                        posting.mark_failed();
+                    }
                 }
             }
         }

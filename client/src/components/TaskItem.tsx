@@ -75,6 +75,7 @@ import type { MenuItem } from './ContextMenu';
 import type { SelectedTask, CaseItem } from '@/types/interface';
 import { isMxuSpecialTask, getMxuSpecialTask, findMxuOptionByKey } from '@/types/specialTasks';
 import { isPretaskName, getPretaskItem, buildPretaskDef } from '@/types/pretasks';
+import { isStartGameTaskName } from '@/utils/startGameTask';
 import { getInterfaceLangKey } from '@/i18n';
 import { stripInlineRichText } from '@/utils/richText';
 import { getTaskDocsPath, openDocsPage } from '@/utils/docsLinks';
@@ -82,6 +83,24 @@ import clsx from 'clsx';
 import { loggers } from '@/utils/logger';
 import { isPasswordInput } from '@/utils/passwordOptionValues';
 import { isSealedSecretValue } from '@/utils/lockedSecrets';
+
+/**
+ * 运行中只有「未参与本轮（idle）」或「已入当前分段原生队列（存在 maaTaskId）且非 start_game」的 pending 任务可热编辑。
+ * 后续分段尚未提交到 MAA（ContinuationPlan 已在宿主冻结）以及 start_game 在运行中均应只读。
+ */
+export function canEditTaskOptions(params: {
+  isInstanceRunning: boolean;
+  taskRunStatus: TaskRunStatus;
+  taskName: string;
+  hasNativeTaskId: boolean;
+}): boolean {
+  const { isInstanceRunning, taskRunStatus, taskName, hasNativeTaskId } = params;
+  if (!isInstanceRunning || taskRunStatus === 'idle') return true;
+  if (taskRunStatus === 'pending') {
+    return hasNativeTaskId && !isStartGameTaskName(taskName);
+  }
+  return false;
+}
 
 /** Artideck circular medallion / system icon badge for desktop queue rows, add-task catalog, and detail header */
 export function TaskMedallion({
@@ -683,6 +702,7 @@ export function TaskItem({
     instanceTaskRunStatus,
     instances,
     findMaaTaskIdBySelectedTaskId,
+    hasNativeTaskId,
     basePath,
     interfaceTranslations,
     animatingTaskIds,
@@ -709,6 +729,7 @@ export function TaskItem({
       instanceTaskRunStatus: state.instanceTaskRunStatus,
       instances: state.instances,
       findMaaTaskIdBySelectedTaskId: state.findMaaTaskIdBySelectedTaskId,
+      hasNativeTaskId: Object.values(state.maaTaskIdMapping[instanceId] ?? {}).includes(task.id),
       basePath: state.basePath,
       interfaceTranslations: state.interfaceTranslations,
       animatingTaskIds: state.animatingTaskIds,
@@ -812,9 +833,13 @@ export function TaskItem({
   // 紧凑模式：实例运行时，未参与运行的任务显示为紧凑样式
   const isCompact = isInstanceRunning && !task.enabled && !task.runOnce && taskRunStatus === 'idle';
 
-  // 判断是否可以编辑选项：实例未运行时始终可以编辑，运行中只有 pending 或 idle 状态的任务可以编辑
-  const canEditOptions =
-    !isInstanceRunning || taskRunStatus === 'idle' || taskRunStatus === 'pending';
+  // 判断是否可以编辑选项：运行中仅 idle 或已提交到当前原生分段且非 start_game 的 pending 任务可编辑
+  const canEditOptions = canEditTaskOptions({
+    isInstanceRunning,
+    taskRunStatus,
+    taskName: task.taskName,
+    hasNativeTaskId,
+  });
 
   // 判断是否可以调整顺序/删除（实例运行时禁用）
   const canReorder = !isInstanceRunning;
@@ -845,8 +870,8 @@ export function TaskItem({
     // 更新 ref
     prevOptionValuesRef.current = currentOptionValues;
 
-    // 只有 pending 状态的任务才需要调用 overridePipeline
-    if (taskRunStatus !== 'pending') {
+    // 只有 pending 且非 start_game 的任务才需要调用 overridePipeline
+    if (taskRunStatus !== 'pending' || isStartGameTaskName(task.taskName)) {
       return;
     }
 
@@ -2091,6 +2116,7 @@ export function TaskDetailPanel({
     language,
     instanceTaskRunStatus,
     instances,
+    hasNativeTaskId,
     basePath,
     interfaceTranslations,
     globalOptionValues,
@@ -2104,6 +2130,9 @@ export function TaskDetailPanel({
       language: state.language,
       instanceTaskRunStatus: state.instanceTaskRunStatus,
       instances: state.instances,
+      hasNativeTaskId: task
+        ? Object.values(state.maaTaskIdMapping[instanceId] ?? {}).includes(task.id)
+        : false,
       basePath: state.basePath,
       interfaceTranslations: state.interfaceTranslations,
       globalOptionValues: state.globalOptionValues,
@@ -2193,8 +2222,12 @@ export function TaskDetailPanel({
   const disclosureLabel = descOpen ? t('taskItem.collapseDescription') : t('taskItem.expandDescription');
   const hasOptions = Boolean(taskDef?.option && taskDef.option.length > 0);
   const hasDescription = Boolean(rawDescription);
-  const canEditOptions =
-    !isInstanceRunning || taskRunStatus === 'idle' || taskRunStatus === 'pending';
+  const canEditOptions = canEditTaskOptions({
+    isInstanceRunning,
+    taskRunStatus,
+    taskName: task.taskName,
+    hasNativeTaskId,
+  });
   const elapsedLabel = `${String(Math.floor(runElapsedSec / 60)).padStart(2, '0')}:${String(runElapsedSec % 60).padStart(2, '0')}`;
   const isDetailRunBlocked =
     isInstanceRunning ||

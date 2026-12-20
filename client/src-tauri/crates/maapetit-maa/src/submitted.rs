@@ -311,4 +311,26 @@ mod tests {
             assert_eq!(first.lookup(id), Some((1, None)));
         }
     }
+
+    #[test]
+    fn extend_shifted_preserves_multi_segment_positions_and_invalidates_collisions() {
+        let mut all = SubmittedJobs::default();
+        let mut seg0 = SubmittedJobs::default();
+        seg0.accepted(11, 1, "MaaPetit_CloseGame", Some("close_game"));
+        all.extend_shifted(0, &seg0);
+
+        let mut seg1 = SubmittedJobs::default();
+        seg1.accepted(21, 1, "MaaPetit_StartGame", Some("start_game"));
+        seg1.accepted(22, 2, "MaaPetit_ClaimMail", Some("claim_mail"));
+        all.extend_shifted(2, &seg1);
+
+        assert_eq!(all.lookup(11), Some((1, BuiltinTask::named("close_game"))));
+        assert_eq!(all.lookup(21), Some((3, BuiltinTask::named("start_game"))));
+        assert_eq!(all.lookup(22), Some((4, BuiltinTask::named("claim_mail"))));
+
+        let mut colliding = SubmittedJobs::default();
+        colliding.accepted(21, 1, "MaaPetit_ClaimMail", Some("claim_mail"));
+        all.extend_shifted(4, &colliding);
+        assert!(all.lookup(21).is_none());
+    }
 }

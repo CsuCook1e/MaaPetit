@@ -2761,6 +2761,7 @@ export default {
     foregroundOnlyDetailHint:
       'Currently in Background Mode, but this task requires foreground input/camera control. Switch "When Game Loses Focus" back to Auto-Pause or Refocus Game in Settings.',
     foregroundSkippedLog: '"{{taskName}}" requires foreground mode and was skipped in Background Mode',
+    startGameAddedNextRun: 'Added to queue; takes effect on the next run',
     wardrobeBusy: 'Wardrobe scan is currently running. Please stop it first.',
     untitledWindow: '(Untitled)',
     helpTipLabel: 'Details',

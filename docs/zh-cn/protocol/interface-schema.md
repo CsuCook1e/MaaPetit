@@ -112,11 +112,11 @@ MaaPetit 在 `interface.json` 中声明 1 个 Windows 控制器与 2 个 Linux �
 - `failure_upload_endpoint`：失败现场诊断包上传地址。
 - `coastal_sample_endpoint`：海岸巡逻困难帧（已预先遮黑右下角 UID）上传地址。
 
-## 任务与预任务全表
+## 任务全表
 
 ### 正式任务与开发任务（`task`）
 
-`start_game` 已调整为普通任务（保留对历史配置 `__MXU_PRETASK__start_game` / `__MXU_PRETASK__start_game_macos` 的自动兼容迁移），可排在队列任意位置；宿主在执行到 `start_game` 分段时自动调用 `./python/python.exe -m maapetit.agent.start_game` 完成启动器拉起与窗口重连。
+`start_game` 已调整为普通任务（保留对历史配置 `__MXU_PRETASK__start_game` / `__MXU_PRETASK__start_game_macos` 的自动兼容迁移），可排在队列任意位置；宿主在执行到 `start_game` 分段时自动通过已配置的 Python 解释器运行 `maapetit.agent.start_game` 完成启动器拉起与窗口重连。
 
 | 任务 `name` | 中文标签 | 定义文件 | 分组 | 默认勾选 | 开发者专属 | 入口节点 `entry` | 关联选项 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -143,7 +143,7 @@ MaaPetit 在 `interface.json` 中声明 1 个 Windows 控制器与 2 个 Linux �
 
 ## 内置预设全表
 
-`tasks/Presets.json` 定义了新建配置页时的 6 套预设模板（前置 `start_game` 会由客户端按默认规则自动挂载）：
+`tasks/Presets.json` 定义了新建配置页时的 6 套预设模板（客户端会按默认规则在队列首位自动附带 `start_game`）：
 
 | 预设 `name` | 中文标签 | 图标 | 默认启用的任务（`enabled: true`） | 默认附带但未勾选的任务（`enabled: false`） |
 | --- | --- | --- | --- | --- |

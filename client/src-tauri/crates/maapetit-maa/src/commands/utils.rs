@@ -195,4 +195,42 @@ mod tests {
         }
         assert!(final_emitted.contains(&"tasks-completed".to_string()));
     }
+
+    #[test]
+    fn partial_post_task_failure_marks_failed_and_prevents_succeeded_overall_status() {
+        let state = Arc::new(MaaState::default());
+        let events = EventBus::new(16);
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.entry("inst".into()).or_default();
+            // Continuation segment: mid-queue start_game was running, follow-up task was pending.
+            rt.remaining_segments = 0;
+            rt.task_run_state
+                .statuses
+                .insert("t-sg".into(), "running".into());
+            rt.task_run_state
+                .statuses
+                .insert("t-after".into(), "pending".into());
+            // Suppose start_game failed post_task (Err or job.id == 0), while t-after posted.
+            rt.task_run_state.mark_submission_failed(Some("t-sg"));
+            rt.task_run_state.register(202, Some("t-after"));
+        }
+
+        handle_task_callback(
+            &state,
+            &events,
+            "inst",
+            "Tasker.Task.Succeeded",
+            r#"{"task_id":202}"#,
+        );
+
+        let snap = state.instances.lock().unwrap();
+        let trs = &snap.get("inst").unwrap().task_run_state;
+        assert_eq!(trs.statuses.get("t-sg").map(String::as_str), Some("failed"));
+        assert_eq!(
+            trs.statuses.get("t-after").map(String::as_str),
+            Some("succeeded")
+        );
+        assert_eq!(trs.overall_status.as_deref(), Some("Failed"));
+    }
 }

@@ -2730,6 +2730,7 @@ export default {
     foregroundOnlyDetailHint:
       'Hiện đang ở Chế độ nền, nhưng tác vụ này cần nhập liệu/điều khiển camera ở tiền cảnh. Hãy chuyển "Khi game mất tiêu điểm" về Tự động tạm dừng hoặc Lấy lại tiêu điểm game trong Cài đặt.',
     foregroundSkippedLog: '"{{taskName}}" cần chế độ tiền cảnh nên đã bị bỏ qua ở Chế độ nền',
+    startGameAddedNextRun: 'Đã thêm vào hàng đợi; sẽ áp dụng ở lần chạy tiếp theo',
     wardrobeBusy: 'Đang quét tủ đồ. Vui lòng dừng trước.',
     untitledWindow: '(Không tiêu đề)',
     helpTipLabel: 'Chi tiết',

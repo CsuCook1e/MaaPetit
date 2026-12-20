@@ -198,6 +198,7 @@ impl RunPlan {
             return Err("任务工作目录必须为项目目录".into());
         }
         first.cwd = project.base().to_string_lossy().into_owned();
+        first.reset_state = true;
         first.agent_configs = resolve_agents(
             first.agent_configs,
             project.project().and_then(|p| p.agents),
@@ -424,6 +425,35 @@ mod tests {
             ),
             (false, false)
         );
+    }
+
+    #[test]
+    fn parse_segments_always_forces_first_segment_reset_state_true() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let data = std::env::temp_dir().join(format!("maapetit-plan-{}", uuid::Uuid::new_v4()));
+        let store = AppConfigState::open(&root, &data);
+        let request = TaskStart {
+            instance_id: "inst-1".into(),
+            tasks: vec![maapetit_maa::TaskConfig {
+                entry: "MaaPetit_ClaimMail".into(),
+                pipeline_override: "[]".into(),
+                selected_task_id: Some("t1".into()),
+                task_name: Some("claim_mail".into()),
+                options: None,
+            }],
+            agent_configs: None,
+            cwd: String::new(),
+            tcp_compat_mode: false,
+            pi_envs: None,
+            reset_state: false,
+            controller_info: None,
+            remaining_segments: 0,
+            extra_pending_selected_ids: Vec::new(),
+            all_task_names: None,
+        };
+        let plan = RunPlan::parse(&store, request).unwrap();
+        assert!(plan.first.reset_state);
+        let _ = std::fs::remove_dir_all(data);
     }
 }
 

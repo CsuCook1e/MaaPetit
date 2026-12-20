@@ -2727,6 +2727,7 @@ export default {
     foregroundOnlyShortHint: '백그라운드 모드에서는 UI 보상 수령 작업만 지원됩니다. \'자동 일시 정지\' 또는 \'게임으로 전환\'으로 변경하면 사용할 수 있습니다',
     foregroundOnlyDetailHint: '현재 \'백그라운드 실행\' 모드입니다. 이 작업은 포그라운드 키보드·마우스 및 시점 제어가 필요합니다. 설정에서 \'게임이 비활성화될 때\'를 \'자동 일시 정지\' 또는 \'게임으로 전환\'으로 변경하세요.',
     foregroundSkippedLog: '"{{taskName}}"은(는) 포그라운드 전용 작업이므로 백그라운드 모드에서 건너뛰었습니다',
+    startGameAddedNextRun: '대기열에 추가되었습니다. 다음 실행 시작 시 적용됩니다',
     wardrobeBusy: '옷장 스캔이 실행 중입니다. 먼저 옷장 스캔을 중지하세요.',
     untitledWindow: '(제목 없음)',
     helpTipLabel: '상세 설명',

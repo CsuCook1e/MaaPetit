@@ -218,4 +218,48 @@ mod tests {
         assert_ne!(read[0].run.id, read[1].run.id);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn finish_evidence_classifies_completed_failed_stopped_and_missing_tasks() {
+        let completed = Run::new("i", Trigger::Manual).finish_evidence(Ok(&RunEvidence {
+            expected: 2,
+            tasks: vec![(1, TaskStatus::Succeeded), (2, TaskStatus::Succeeded)],
+            ..Default::default()
+        }));
+        assert_eq!(completed.outcome, Outcome::Completed);
+        assert_eq!(completed.expected, 2);
+        assert_eq!(completed.tasks.len(), 2);
+
+        // Segment 0 succeeded, but mid-run continuation failed before submitting segment 1.
+        let mid_failed = Run::new("i", Trigger::Manual).finish_evidence(Ok(&RunEvidence {
+            expected: 2,
+            tasks: vec![(1, TaskStatus::Succeeded), (2, TaskStatus::Succeeded)],
+            failed: true,
+            ..Default::default()
+        }));
+        assert_eq!(mid_failed.outcome, Outcome::Failed);
+
+        // Missing submitted tasks never count as Completed.
+        let missing = Run::new("i", Trigger::Manual).finish_evidence(Ok(&RunEvidence {
+            expected: 3,
+            tasks: vec![(1, TaskStatus::Succeeded), (2, TaskStatus::Succeeded)],
+            ..Default::default()
+        }));
+        assert_eq!(missing.outcome, Outcome::Failed);
+
+        // Stopped takes precedence over partial or failed evidence.
+        let stopped = Run::new("i", Trigger::Schedule).finish_evidence(Ok(&RunEvidence {
+            expected: 3,
+            tasks: vec![(1, TaskStatus::Succeeded)],
+            stopped: true,
+            failed: true,
+            ..Default::default()
+        }));
+        assert_eq!(stopped.outcome, Outcome::Stopped);
+
+        let rejected = Run::new("i", Trigger::Manual).finish_evidence(Err(Outcome::Rejected));
+        assert_eq!(rejected.outcome, Outcome::Rejected);
+        assert_eq!(rejected.expected, 0);
+        assert!(rejected.tasks.is_empty());
+    }
 }

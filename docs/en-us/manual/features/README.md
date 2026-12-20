@@ -51,7 +51,7 @@ The task replays the configured movement and wait keys in order without screen r
 
 ## Adding Tasks & Special Actions
 
-Click **Add Task** on the bottom bar to append tasks from four feature groups (**Daily Claims**, **Game Control**, **Fishing, Cooking & Chopping**, and **Experimental Tasks**), **Pre-tasks**, or **Special Tasks**:
+Click **Add Task** on the bottom bar to append tasks from four feature groups (**Daily Claims**, **Game Control**, **Fishing, Cooking & Chopping**, and **Experimental Tasks**) or **Special Tasks**:
 
 ![Add Task panel](../../../images/add-task-en.png)
 

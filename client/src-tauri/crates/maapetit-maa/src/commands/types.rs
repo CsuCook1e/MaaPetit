@@ -175,6 +175,12 @@ impl TaskRunState {
         }
         self.overall_status = Some("Running".into());
     }
+
+    pub(super) fn mark_submission_failed(&mut self, selected: Option<&str>) {
+        if let Some(key) = selected {
+            self.statuses.insert(key.into(), "failed".into());
+        }
+    }
 }
 
 /// Host dispatch source, persisted with the same spelling as the live state.

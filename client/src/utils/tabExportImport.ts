@@ -1,7 +1,21 @@
 import type { SavedTask } from '@/types/config';
-import type { ActionConfig, Instance, OptionDefinition, OptionValue } from '@/types/interface';
-import { findMxuOptionByKey } from '@/types/specialTasks';
+import type {
+  ActionConfig,
+  Instance,
+  OptionDefinition,
+  OptionValue,
+  ProjectInterface,
+} from '@/types/interface';
+import {
+  findMxuOptionByKey,
+  getAllMxuSpecialTasks,
+  getAllMxuSpecialTasksOptions,
+} from '@/types/specialTasks';
+import { generateId, initializeAllOptionValues, sanitizeOptionValues } from '@/stores/helpers';
+import { loggers } from '@/utils/logger';
 import { isTauri } from '@/utils/paths';
+import { decryptPasswordOptionValues } from '@/utils/passwordOptionValues';
+import { normalizeLegacyTaskName } from '@/utils/startGameTask';
 import { cacheTaskEnabledForController } from '@/utils/taskControllerCache';
 import { toast } from 'sonner';
 
@@ -141,7 +155,7 @@ function decodeOptionValue(w: WireOptionValue): OptionValue {
 function decodeTask(w: WireTask): SavedTask {
   return {
     id: w.i,
-    taskName: w.tn,
+    taskName: normalizeLegacyTaskName(w.tn),
     customName: w.cn,
     enabled: w.e,
     enabledByController: w.ec,
@@ -424,6 +438,59 @@ export async function importTabConfigFromText(
   }
 
   return { tabName, payload };
+}
+
+/**
+ * 统一将导入的配置任务列表归一化为当前 ProjectInterface 下的可执行任务（含旧版 start_game 迁移、
+ * 选项清洗、密码字段解密与嵌套默认选项补齐），供「当前页导入」与「导入配置新建自动流」共用。
+ */
+export function materializeImportedTabTasks(
+  tasks: SavedTask[],
+  projectInterface: ProjectInterface,
+  projectName: string,
+): {
+  tasks: Array<SavedTask & { expanded: boolean }>;
+  mergedOptions: Record<string, OptionDefinition>;
+} {
+  const specialTaskDefs = getAllMxuSpecialTasks().map((item) => item.taskDef);
+  const specialTaskOptions = getAllMxuSpecialTasksOptions();
+  const mergedDefs = [...projectInterface.task, ...specialTaskDefs];
+  const mergedOptions: Record<string, OptionDefinition> = {
+    ...projectInterface.option,
+    ...specialTaskOptions,
+  };
+
+  const materialized = tasks
+    .map((task) => {
+      const normalizedTaskName = normalizeLegacyTaskName(task.taskName);
+      const taskDef = mergedDefs.find((def) => def.name === normalizedTaskName);
+      if (!taskDef) {
+        loggers.config.warn(
+          `导入标签页配置时，任务 "${task.taskName}" 在当前 Project Interface 中不存在，已跳过`,
+        );
+        return null;
+      }
+
+      const cleanedValues = decryptPasswordOptionValues(
+        sanitizeOptionValues(task.optionValues, mergedOptions),
+        mergedOptions,
+        projectName,
+      );
+      const mergedValues = taskDef.option
+        ? initializeAllOptionValues(taskDef.option, mergedOptions, { ...cleanedValues })
+        : cleanedValues;
+
+      return {
+        ...task,
+        taskName: normalizedTaskName,
+        id: generateId(),
+        optionValues: mergedValues,
+        expanded: true,
+      };
+    })
+    .filter((task): task is SavedTask & { expanded: boolean } => task !== null);
+
+  return { tasks: materialized, mergedOptions };
 }
 
 export async function importTabConfigFromClipboard(projectName: string): Promise<TabImportResult> {

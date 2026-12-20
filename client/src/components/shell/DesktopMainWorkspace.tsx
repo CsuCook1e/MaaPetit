@@ -34,12 +34,9 @@ import { useShallow } from 'zustand/react/shallow';
 import { GAME_ICONS } from '@/assets/gameIcons';
 import { useAppStore } from '@/stores/appStore';
 import {
-  generateId,
-  initializeAllOptionValues,
   isBackgroundModeEnabled,
   isTaskBackgroundAllowed,
   isTaskCompatible,
-  sanitizeOptionValues,
 } from '@/stores/helpers';
 import { TaskList, AddTaskPanel, LogsPanel } from '@/components';
 import { EmptyInstanceGuide } from '@/components/TaskList';
@@ -56,7 +53,6 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { getInterfaceLangKey } from '@/i18n';
 import { resolveI18nText } from '@/services/contentResolver';
 import { isTaskAvailable } from '@/utils/developerTasks';
-import { decryptPasswordOptionValues } from '@/utils/passwordOptionValues';
 import { stripPlaintextSecretsForDegradedImport } from '@/utils/lockedSecrets';
 import {
   exportFileWithToast,
@@ -64,9 +60,8 @@ import {
   getImportErrorType,
   importTabConfigFromClipboard,
   importTabConfigFromFile,
+  materializeImportedTabTasks,
 } from '@/utils/tabExportImport';
-import { getAllMxuSpecialTasks, getAllMxuSpecialTasksOptions } from '@/types/specialTasks';
-import type { SavedTask } from '@/types/config';
 import type { PresetItem } from '@/types/interface';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useShell } from './ShellContext';
@@ -620,33 +615,11 @@ export function DesktopMainWorkspace() {
       const { tabName } = result;
       const migration = migrateSharedTab(result.payload, useAppStore.getState());
       const { payload } = migration;
-      const specialTaskDefs = getAllMxuSpecialTasks().map((item) => item.taskDef);
-      const specialTaskOptions = getAllMxuSpecialTasksOptions();
-      const mergedDefs = [...projectInterface.task, ...specialTaskDefs];
-      const mergedOptions = { ...projectInterface.option, ...specialTaskOptions };
-      const importedTasks = payload.selectedTasks
-        .map((task) => {
-          const taskDef = mergedDefs.find((d) => d.name === task.taskName);
-          if (!taskDef) return null;
-          const defaultValues =
-            taskDef.option && mergedOptions
-              ? initializeAllOptionValues(taskDef.option, mergedOptions)
-              : {};
-          const cleanedValues = mergedOptions
-            ? decryptPasswordOptionValues(
-                sanitizeOptionValues(task.optionValues, mergedOptions),
-                mergedOptions,
-                projectName,
-              )
-            : {};
-          return {
-            ...task,
-            id: generateId(),
-            optionValues: { ...defaultValues, ...cleanedValues },
-            expanded: true,
-          };
-        })
-        .filter((task): task is SavedTask & { expanded: boolean } => task !== null);
+      const { tasks: importedTasks, mergedOptions } = materializeImportedTabTasks(
+        payload.selectedTasks,
+        projectInterface,
+        projectName,
+      );
 
       const degradedImport =
         useAppStore.getState().lockedSecrets.length > 0
