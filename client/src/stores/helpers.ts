@@ -386,6 +386,7 @@ const BACKGROUND_SUPPORTED_TASKS = new Set<string>([
   'claim_footprints',
   'claim_encyclopedia',
   'redeem_codes',
+  'open_meteors',
   'close_game',
 ]);
 

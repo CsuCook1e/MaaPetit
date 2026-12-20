@@ -105,6 +105,7 @@ describe('startGameTask helpers & legacy migration', () => {
 
   it('allows start_game in background mode just like legacy pretask', () => {
     expect(isTaskBackgroundAllowed('start_game', true)).toBe(true);
+    expect(isTaskBackgroundAllowed('open_meteors', true)).toBe(true);
     expect(isTaskBackgroundAllowed('close_game', true)).toBe(true);
     expect(isTaskBackgroundAllowed('fishing_coastal', true)).toBe(false);
   });

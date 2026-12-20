@@ -70,6 +70,7 @@ export function getTaskDocsPath(taskName?: string | null): DocsPagePath {
     name === 'npc_chat' ||
     name === 'star_visit' ||
     name === 'redeem_codes' ||
+    name === 'open_meteors' ||
     name === 'auto_navigate'
   ) {
     return 'manual/features/daily/';

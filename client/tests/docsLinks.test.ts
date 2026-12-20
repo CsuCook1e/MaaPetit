@@ -55,6 +55,7 @@ describe('docsLinks URL builder and contextual mapping', () => {
       'npc_chat',
       'star_visit',
       'redeem_codes',
+      'open_meteors',
       'auto_navigate',
     ]) {
       expect(getTaskDocsPath(dailyTask), dailyTask).toBe('manual/features/daily/');

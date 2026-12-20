@@ -247,6 +247,16 @@
     },
     "timeout": 180000
   },
+  "MaaPetit_OpenMeteors": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.open_meteors",
+    "custom_action_param": {
+      "meteor_types": "all",
+      "max_open": 0
+    },
+    "timeout": 600000
+  },
   "MaaPetit_CoastalFishing": {
     "recognition": "DirectHit",
     "action": "Custom",

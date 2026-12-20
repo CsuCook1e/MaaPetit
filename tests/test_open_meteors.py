@@ -1,0 +1,574 @@
+"""Unit tests for automatic Flying/Drifting Meteor opening (`maapetit.open_meteors`)."""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+from unittest import mock
+
+import cv2
+import numpy as np
+import pytest
+
+from maapetit.agent.action import open_meteors
+from maapetit.agent.action.open_meteors import (
+    BAG_CLOSE_X_PT,
+    BAG_CONSUMABLES_TAB_PT,
+    BAG_FOOTER_ROI,
+    BAG_GRID_ROI,
+    BAG_HEADER_ROI,
+    BLOCKING_CONFIRM_ROI,
+    BLOCKING_PROMPT_ROI,
+    DETAIL_OPEN_BTN_ROI,
+    DETAIL_TITLE_ROI,
+    DRIFTING_TEMPLATE_PATH,
+    FLYING_TEMPLATE_PATH,
+    MAIN_HUD_ROI,
+    POSTCARD_CLAIM_BTN_ROI,
+    MeteorKind,
+    OpenMeteorsAction,
+    detect_meteors,
+    run_open_meteors,
+)
+from maapetit.agent.claim_assist import load_resource_bgr
+from maapetit.agent.game_view import GameViewport, REFERENCE_VIEWPORT, hud_x
+from maapetit.agent.vision import anisotropic_scale
+from maapetit.agent.zh_text import zh_text_matches
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class _Hit:
+    text: str
+    box: tuple[int, int, int, int]
+
+
+@dataclass
+class _Slot:
+    cx: int
+    cy: int
+    visual_kind: MeteorKind | None
+    ocr_title: str
+
+
+def _paste_icon(
+    canvas: np.ndarray,
+    tpl: np.ndarray,
+    cx: int,
+    cy: int,
+    *,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+) -> None:
+    scaled = anisotropic_scale(tpl, scale_x=scale_x, scale_y=scale_y)
+    sh, sw = scaled.shape[:2]
+    x0 = cx - sw // 2
+    y0 = cy - sh // 2
+    canvas[y0 : y0 + sh, x0 : x0 + sw] = scaled
+
+
+def _build_grid_frame(
+    slots: Sequence[_Slot],
+    fly_tpl: np.ndarray,
+    dri_tpl: np.ndarray,
+    *,
+    viewport: GameViewport = REFERENCE_VIEWPORT,
+    bg_seed: int = 0,
+) -> np.ndarray:
+    canvas = np.full((720, 1280, 3), (216, 234, 239), dtype=np.uint8)
+    # Paint a subtle per-page pattern in the bottom grid area so empty pages still differ across scrolls.
+    if bg_seed:
+        cv2.rectangle(canvas, (900, 560), (960, 610), (140 + (bg_seed * 23) % 80, 180, 210), -1)
+    for slot in slots:
+        if slot.visual_kind is None:
+            cv2.circle(canvas, (slot.cx, slot.cy), 22, (200, 212, 215), -1)
+            continue
+        tpl = fly_tpl if slot.visual_kind == "flying" else dri_tpl
+        _paste_icon(
+            canvas,
+            tpl,
+            slot.cx,
+            slot.cy,
+            scale_x=viewport.horizontal_scale,
+            scale_y=viewport.vertical_scale,
+        )
+    return canvas
+
+
+def _roi_overlaps(a: Sequence[int], b: Sequence[int]) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
+
+
+@dataclass
+class _MeteorBagSimRuntime:
+    """Protocol-compatible state-machine simulator driving real meteor templates."""
+
+    pages: list[list[_Slot]]
+    fly_tpl: np.ndarray
+    dri_tpl: np.ndarray
+    screen: str = "main_hud"
+    page_idx: int = 0
+    frame_viewport: GameViewport = REFERENCE_VIEWPORT
+    background: bool = False
+    zh_tw: bool = False
+    postcard_fade_polls: int = 1
+    drop_first_open_click: bool = False
+    backpack_full_after: int | None = None
+    scroll_works: bool = True
+
+    stopped: bool = False
+    now_s: float = 0.0
+    selected_slot: _Slot | None = None
+    _fade_remaining: int = 0
+    _open_clicks_on_slot: int = 0
+    opened_titles: list[str] = field(default_factory=list)
+    open_button_clicks: int = 0
+    clicks: list[tuple[int, int]] = field(default_factory=list)
+    keys: list[str | int] = field(default_factory=list)
+    logs: list[str] = field(default_factory=list)
+
+    def _use_background_input(self) -> bool:
+        return self.background
+
+    def capture(self) -> np.ndarray:
+        if self.screen == "bag_consumables":
+            return _build_grid_frame(
+                self.pages[self.page_idx],
+                self.fly_tpl,
+                self.dri_tpl,
+                viewport=self.frame_viewport,
+                bg_seed=self.page_idx + 1,
+            )
+        if self.screen == "postcard_fading":
+            if self._fade_remaining > 0:
+                self._fade_remaining -= 1
+            else:
+                self.screen = "postcard_ready"
+        return np.full((720, 1280, 3), (60, 75, 95), dtype=np.uint8)
+
+    def _screen_hits(self) -> list[_Hit]:
+        if self.screen == "main_hud":
+            return [_Hit("背包", (1200, 32, 48, 24)), _Hit("星灣" if self.zh_tw else "星湾", (1000, 32, 48, 24))]
+        if self.screen == "bag_other_tab":
+            return [
+                _Hit("材料", (900, 20, 70, 28)),
+                _Hit("默認順序" if self.zh_tw else "默认顺序", (1010, 670, 90, 24)),
+                _Hit("便攜餐食包" if self.zh_tw else "便携餐食包", (90, 650, 110, 26)),
+            ]
+        if self.screen == "bag_consumables":
+            hits = [
+                _Hit("消耗品", (900, 20, 80, 28)),
+                _Hit("默認順序" if self.zh_tw else "默认顺序", (1010, 670, 90, 24)),
+                _Hit("便攜餐食包" if self.zh_tw else "便携餐食包", (90, 650, 110, 26)),
+            ]
+            if self.selected_slot is not None:
+                hits.append(_Hit(self.selected_slot.ocr_title, (705, 226, 95, 28)))
+                hits.append(_Hit("打開" if self.zh_tw else "打开", (710, 446, 90, 34)))
+            return hits
+        if self.screen == "postcard_fading":
+            return [_Hit("Loomix Co.", (580, 460, 120, 30))]
+        if self.screen == "postcard_ready":
+            return [_Hit("領取" if self.zh_tw else "领取", (590, 560, 100, 36))]
+        if self.screen == "backpack_full_modal":
+            return [
+                _Hit("背包已滿，請先清理背包" if self.zh_tw else "背包已满，请先清理背包", (480, 250, 300, 32)),
+                _Hit("確認" if self.zh_tw else "确认", (595, 430, 90, 34)),
+            ]
+        return []
+
+    def ocr(
+        self,
+        *,
+        roi: Sequence[int] = (0, 0, 1280, 720),
+        frame: np.ndarray | None = None,
+        anchor: str = "auto",
+    ) -> list[_Hit]:
+        del frame, anchor
+        return [h for h in self._screen_hits() if _roi_overlaps(h.box, roi)]
+
+    def find_text(
+        self,
+        patterns: str | Sequence[str],
+        *,
+        roi: Sequence[int] = (0, 0, 1280, 720),
+        frame: np.ndarray | None = None,
+        exact: bool = False,
+        anchor: str = "auto",
+    ) -> _Hit | None:
+        del frame, anchor
+        pats = (patterns,) if isinstance(patterns, str) else tuple(patterns)
+        for hit in self.ocr(roi=roi):
+            for pat in pats:
+                if zh_text_matches(hit.text, pat, exact=exact):
+                    return hit
+        return None
+
+    def click(self, x: int, y: int, *, post_delay: float = 0.0) -> bool:
+        self.clicks.append((x, y))
+        self.sleep(post_delay)
+        vp = self.frame_viewport
+        tab_x = hud_x(BAG_CONSUMABLES_TAB_PT[0], vp.horizontal_scale)
+        tab_y = round(360 + (BAG_CONSUMABLES_TAB_PT[1] - 360) * vp.vertical_scale)
+        close_x = hud_x(BAG_CLOSE_X_PT[0], vp.horizontal_scale)
+        close_y = round(BAG_CLOSE_X_PT[1] * vp.vertical_scale)
+
+        if self.screen == "bag_other_tab" and abs(x - tab_x) <= 22 and abs(y - tab_y) <= 22:
+            self.screen = "bag_consumables"
+            return True
+
+        if self.screen in ("bag_consumables", "bag_other_tab") and abs(x - close_x) <= 22 and abs(y - close_y) <= 22:
+            self.screen = "main_hud"
+            self.selected_slot = None
+            return True
+
+        if self.screen == "backpack_full_modal" and _roi_overlaps((x - 1, y - 1, 2, 2), BLOCKING_CONFIRM_ROI):
+            self.screen = "bag_consumables"
+            self.selected_slot = None
+            return True
+
+        if self.screen == "postcard_ready" and _roi_overlaps((x - 1, y - 1, 2, 2), POSTCARD_CLAIM_BTN_ROI):
+            if self.selected_slot is not None:
+                self.opened_titles.append(self.selected_slot.ocr_title)
+                self.selected_slot.visual_kind = None
+                self.selected_slot.ocr_title = ""
+                self.selected_slot = None
+            self.screen = "bag_consumables"
+            return True
+
+        if self.screen == "bag_consumables":
+            if self.selected_slot is not None and _roi_overlaps((x - 1, y - 1, 2, 2), DETAIL_OPEN_BTN_ROI):
+                self.open_button_clicks += 1
+                self._open_clicks_on_slot += 1
+                if self.backpack_full_after is not None and len(self.opened_titles) >= self.backpack_full_after:
+                    self.screen = "backpack_full_modal"
+                    return True
+                if self.drop_first_open_click and self._open_clicks_on_slot == 1:
+                    return True
+                self._fade_remaining = self.postcard_fade_polls
+                self.screen = "postcard_fading" if self.postcard_fade_polls > 0 else "postcard_ready"
+                return True
+
+            for slot in self.pages[self.page_idx]:
+                if abs(x - slot.cx) <= 24 and abs(y - slot.cy) <= 24:
+                    self.selected_slot = slot
+                    self._open_clicks_on_slot = 0
+                    return True
+        return True
+
+    def click_box(self, box: tuple[int, int, int, int], *, post_delay: float = 0.0) -> bool:
+        return self.click(box[0] + box[2] // 2, box[1] + box[3] // 2, post_delay=post_delay)
+
+    def click_text(
+        self,
+        patterns: str | Sequence[str],
+        *,
+        roi: Sequence[int] = (0, 0, 1280, 720),
+        post_delay: float = 0.0,
+        exact: bool = False,
+        anchor: str = "auto",
+    ) -> _Hit | None:
+        hit = self.find_text(patterns, roi=roi, exact=exact, anchor=anchor)
+        if hit is not None:
+            self.click_box(hit.box, post_delay=post_delay)
+        return hit
+
+    def press_key(
+        self,
+        target: str | int,
+        *,
+        post_delay: float = 0.0,
+        allow_brief_focus: bool = False,
+    ) -> bool:
+        del allow_brief_focus
+        self.keys.append(target)
+        self.sleep(post_delay)
+        if target == "backpack" and self.screen == "main_hud":
+            self.screen = "bag_other_tab"
+        elif target == "menu":
+            if self.screen in ("bag_consumables", "bag_other_tab", "backpack_full_modal"):
+                self.screen = "main_hud"
+                self.selected_slot = None
+        return True
+
+    def scroll(
+        self,
+        x: int,
+        y: int,
+        *,
+        dy: int = -120,
+        steps: int = 1,
+        post_delay: float = 0.0,
+    ) -> bool:
+        del x, y, steps
+        self.sleep(post_delay)
+        if not self.scroll_works:
+            return False
+        if dy < 0 and self.page_idx + 1 < len(self.pages):
+            self.page_idx += 1
+            self.selected_slot = None
+        elif dy > 0 and self.page_idx > 0:
+            self.page_idx -= 1
+            self.selected_slot = None
+        return True
+
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        duration_ms: int = 160,
+        end_hold_ms: int = 300,
+        post_delay: float = 0.0,
+    ) -> bool:
+        del x1, x2, duration_ms, end_hold_ms
+        self.sleep(post_delay)
+        if y2 < y1 and self.page_idx + 1 < len(self.pages):
+            self.page_idx += 1
+            self.selected_slot = None
+        elif y2 > y1 and self.page_idx > 0:
+            self.page_idx -= 1
+            self.selected_slot = None
+        return True
+
+    def sleep(self, seconds: float) -> None:
+        self.now_s += max(0.0, float(seconds))
+
+    def log(self, message: str, *, detail: bool = False) -> None:
+        del detail
+        self.logs.append(message)
+
+
+@pytest.mark.parametrize(
+    ("name", "viewport"),
+    [
+        ("16x9", REFERENCE_VIEWPORT),
+        ("16x10", GameViewport((2560, 1600), 0, 1600)),
+        ("21x9", GameViewport((3440, 1440), 0, 1440)),
+    ],
+)
+def test_detect_meteors_anisotropic_scales_wta_and_nms(name: str, viewport: GameViewport) -> None:
+    fly_tpl = load_resource_bgr(FLYING_TEMPLATE_PATH)
+    dri_tpl = load_resource_bgr(DRIFTING_TEMPLATE_PATH)
+    assert fly_tpl is not None and fly_tpl.shape == (40, 40, 3), name
+    assert dri_tpl is not None and dri_tpl.shape == (40, 40, 3), name
+
+    col_xs = [hud_x(930, viewport.horizontal_scale), hud_x(1070, viewport.horizontal_scale)]
+    slots = [
+        _Slot(col_xs[0], 150, "flying", "飞流星"),
+        _Slot(col_xs[1], 150, "drifting", "漂流星"),
+        _Slot(col_xs[0], 290, "drifting", "漂流星"),
+        _Slot(col_xs[1], 290, None, ""),
+    ]
+    frame = _build_grid_frame(slots, fly_tpl, dri_tpl, viewport=viewport)
+
+    all_hits = detect_meteors(
+        frame,
+        flying_template=fly_tpl,
+        drifting_template=dri_tpl,
+        meteor_types="all",
+        horizontal_scale=viewport.horizontal_scale,
+        vertical_scale=viewport.vertical_scale,
+    )
+    assert [(h.kind, h.center) for h in all_hits] == [
+        ("flying", (col_xs[0], 150)),
+        ("drifting", (col_xs[1], 150)),
+        ("drifting", (col_xs[0], 290)),
+    ]
+
+    only_flying = detect_meteors(
+        frame,
+        flying_template=fly_tpl,
+        drifting_template=dri_tpl,
+        meteor_types="flying",
+        horizontal_scale=viewport.horizontal_scale,
+        vertical_scale=viewport.vertical_scale,
+    )
+    assert [h.kind for h in only_flying] == ["flying"]
+
+    only_drifting = detect_meteors(
+        frame,
+        flying_template=fly_tpl,
+        drifting_template=dri_tpl,
+        meteor_types="drifting",
+        horizontal_scale=viewport.horizontal_scale,
+        vertical_scale=viewport.vertical_scale,
+    )
+    assert [h.kind for h in only_drifting] == ["drifting", "drifting"]
+
+
+def test_full_end_to_end_flow_multi_page_and_close_bag() -> None:
+    fly_tpl = load_resource_bgr(FLYING_TEMPLATE_PATH)
+    dri_tpl = load_resource_bgr(DRIFTING_TEMPLATE_PATH)
+    assert fly_tpl is not None and dri_tpl is not None
+
+    rt = _MeteorBagSimRuntime(
+        pages=[
+            [
+                _Slot(930, 150, "flying", "飞流星"),
+                _Slot(1070, 150, "drifting", "漂流星"),
+            ],
+            [
+                _Slot(930, 150, "flying", "飞流星"),
+            ],
+        ],
+        fly_tpl=fly_tpl,
+        dri_tpl=dri_tpl,
+        screen="main_hud",
+        postcard_fade_polls=2,
+    )
+
+    with mock.patch.object(open_meteors.task_time, "monotonic", side_effect=lambda: rt.now_s):
+        result = run_open_meteors(rt, meteor_types="all", max_open=0)
+
+    assert result.succeeded is True
+    assert result.opened_flying == 2
+    assert result.opened_drifting == 1
+    assert result.stop_reason == "completed"
+    assert rt.opened_titles == ["飞流星", "漂流星", "飞流星"]
+    assert rt.screen == "main_hud"
+    assert "backpack" in rt.keys
+
+
+def test_ocr_safety_guard_never_opens_unconfirmed_item() -> None:
+    fly_tpl = load_resource_bgr(FLYING_TEMPLATE_PATH)
+    dri_tpl = load_resource_bgr(DRIFTING_TEMPLATE_PATH)
+    assert fly_tpl is not None and dri_tpl is not None
+
+    # First slot looks visually identical to a flying meteor, but OCR reports a non-meteor consumable.
+    rt = _MeteorBagSimRuntime(
+        pages=[
+            [
+                _Slot(930, 150, "flying", "星辰瓶"),
+                _Slot(1070, 150, "drifting", "漂流星"),
+            ]
+        ],
+        fly_tpl=fly_tpl,
+        dri_tpl=dri_tpl,
+        screen="bag_consumables",
+    )
+
+    with mock.patch.object(open_meteors.task_time, "monotonic", side_effect=lambda: rt.now_s):
+        result = run_open_meteors(rt, meteor_types="all", max_open=0)
+
+    assert result.succeeded is True
+    assert result.opened_flying == 0
+    assert result.opened_drifting == 1
+    assert rt.opened_titles == ["漂流星"]
+    assert rt.open_button_clicks == 1
+
+
+@pytest.mark.parametrize(
+    ("meteor_types", "max_open", "expected_flying", "expected_drifting", "expected_reason"),
+    [
+        ("flying", 0, 2, 0, "completed"),
+        ("drifting", 0, 0, 2, "completed"),
+        ("all", 2, 2, 0, "max_open_reached"),
+    ],
+)
+def test_type_filter_and_max_open_limit(
+    meteor_types: str,
+    max_open: int,
+    expected_flying: int,
+    expected_drifting: int,
+    expected_reason: str,
+) -> None:
+    fly_tpl = load_resource_bgr(FLYING_TEMPLATE_PATH)
+    dri_tpl = load_resource_bgr(DRIFTING_TEMPLATE_PATH)
+    assert fly_tpl is not None and dri_tpl is not None
+
+    rt = _MeteorBagSimRuntime(
+        pages=[
+            [
+                _Slot(930, 150, "flying", "飞流星"),
+                _Slot(1070, 150, "flying", "飞流星"),
+                _Slot(930, 290, "drifting", "漂流星"),
+                _Slot(1070, 290, "drifting", "漂流星"),
+            ]
+        ],
+        fly_tpl=fly_tpl,
+        dri_tpl=dri_tpl,
+        screen="bag_consumables",
+    )
+
+    with mock.patch.object(open_meteors.task_time, "monotonic", side_effect=lambda: rt.now_s):
+        result = run_open_meteors(rt, meteor_types=meteor_types, max_open=max_open)  # type: ignore[arg-type]
+
+    assert result.succeeded is True
+    assert result.opened_flying == expected_flying
+    assert result.opened_drifting == expected_drifting
+    assert result.stop_reason == expected_reason
+    assert rt.screen == "main_hud"
+
+
+def test_zh_tw_ocr_open_retry_and_backpack_full_graceful_stop() -> None:
+    fly_tpl = load_resource_bgr(FLYING_TEMPLATE_PATH)
+    dri_tpl = load_resource_bgr(DRIFTING_TEMPLATE_PATH)
+    assert fly_tpl is not None and dri_tpl is not None
+
+    # 1. Traditional Chinese OCR + dropped first 「打開」 click retries once and succeeds.
+    rt_retry = _MeteorBagSimRuntime(
+        pages=[[_Slot(930, 150, "flying", "飛流星"), _Slot(1070, 150, "drifting", "漂流星")]],
+        fly_tpl=fly_tpl,
+        dri_tpl=dri_tpl,
+        screen="bag_consumables",
+        zh_tw=True,
+        drop_first_open_click=True,
+        postcard_fade_polls=1,
+    )
+    with mock.patch.object(open_meteors.task_time, "monotonic", side_effect=lambda: rt_retry.now_s):
+        res_retry = run_open_meteors(rt_retry)
+    assert res_retry.succeeded is True
+    assert res_retry.opened_flying == 1
+    assert res_retry.opened_drifting == 1
+    assert rt_retry.open_button_clicks == 4  # 2 slots * (1 dropped + 1 retry)
+    assert rt_retry.screen == "main_hud"
+
+    # 2. Backpack full modal stops cleanly without looping and closes bag.
+    rt_full = _MeteorBagSimRuntime(
+        pages=[[_Slot(930, 150, "flying", "飛流星"), _Slot(1070, 150, "drifting", "漂流星")]],
+        fly_tpl=fly_tpl,
+        dri_tpl=dri_tpl,
+        screen="bag_consumables",
+        zh_tw=True,
+        backpack_full_after=1,
+    )
+    with mock.patch.object(open_meteors.task_time, "monotonic", side_effect=lambda: rt_full.now_s):
+        res_full = run_open_meteors(rt_full)
+    assert res_full.succeeded is True
+    assert res_full.opened_flying == 1
+    assert res_full.opened_drifting == 0
+    assert res_full.stop_reason == "backpack_full"
+    assert rt_full.screen == "main_hud"
+
+
+def test_routine_pipeline_and_agent_registration_consistency() -> None:
+    routine = json.loads((ROOT / "tasks" / "Routine.json").read_text(encoding="utf-8"))
+    common = json.loads((ROOT / "resource" / "pipeline" / "common.json").read_text(encoding="utf-8"))
+    main_src = (ROOT / "src" / "maapetit" / "agent" / "main.py").read_text(encoding="utf-8")
+
+    task = next(item for item in routine["task"] if item["name"] == "open_meteors")
+    assert task["entry"] == "MaaPetit_OpenMeteors"
+    assert task["group"] == ["routine"]
+    assert task["default_check"] is False
+    assert task["option"] == ["Meteor_Types", "Meteor_MaxOpen"]
+
+    node = common["MaaPetit_OpenMeteors"]
+    assert node["action"] == "Custom"
+    assert node["custom_action"] == "maapetit.open_meteors"
+    assert node["custom_action_param"] == {"meteor_types": "all", "max_open": 0}
+    assert node["timeout"] >= 300000
+
+    for opt_name in ("Meteor_Types", "Meteor_MaxOpen"):
+        cases = routine["option"][opt_name]["cases"]
+        assert cases
+        for case in cases:
+            assert "MaaPetit_OpenMeteors" in case["pipeline_override"]
+
+    assert "import maapetit.agent.action.open_meteors" in main_src
+    assert isinstance(OpenMeteorsAction(), OpenMeteorsAction)

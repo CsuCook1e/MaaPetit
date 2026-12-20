@@ -500,6 +500,110 @@
           }
         }
       ]
+    },
+    "Meteor_Types": {
+      "type": "select",
+      "label": "$option.Meteor_Types.label",
+      "description": "$option.Meteor_Types.description",
+      "default_case": "all",
+      "cases": [
+        {
+          "name": "all",
+          "label": "$option.Meteor_Types.case.all",
+          "pipeline_override": {
+            "MaaPetit_OpenMeteors": {
+              "custom_action_param": {
+                "meteor_types": "all"
+              }
+            }
+          }
+        },
+        {
+          "name": "flying",
+          "label": "$option.Meteor_Types.case.flying",
+          "pipeline_override": {
+            "MaaPetit_OpenMeteors": {
+              "custom_action_param": {
+                "meteor_types": "flying"
+              }
+            }
+          }
+        },
+        {
+          "name": "drifting",
+          "label": "$option.Meteor_Types.case.drifting",
+          "pipeline_override": {
+            "MaaPetit_OpenMeteors": {
+              "custom_action_param": {
+                "meteor_types": "drifting"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Meteor_MaxOpen": {
+      "type": "select",
+      "label": "$option.Meteor_MaxOpen.label",
+      "description": "$option.Meteor_MaxOpen.description",
+      "default_case": "0",
+      "cases": [
+        {
+          "name": "0",
+          "label": "$option.Meteor_MaxOpen.case.0",
+          "pipeline_override": {
+            "MaaPetit_OpenMeteors": {
+              "custom_action_param": {
+                "max_open": 0
+              }
+            }
+          }
+        },
+        {
+          "name": "10",
+          "label": "$option.Meteor_MaxOpen.case.10",
+          "pipeline_override": {
+            "MaaPetit_OpenMeteors": {
+              "custom_action_param": {
+                "max_open": 10
+              }
+            }
+          }
+        },
+        {
+          "name": "20",
+          "label": "$option.Meteor_MaxOpen.case.20",
+          "pipeline_override": {
+            "MaaPetit_OpenMeteors": {
+              "custom_action_param": {
+                "max_open": 20
+              }
+            }
+          }
+        },
+        {
+          "name": "50",
+          "label": "$option.Meteor_MaxOpen.case.50",
+          "pipeline_override": {
+            "MaaPetit_OpenMeteors": {
+              "custom_action_param": {
+                "max_open": 50
+              }
+            }
+          }
+        },
+        {
+          "name": "100",
+          "label": "$option.Meteor_MaxOpen.case.100",
+          "pipeline_override": {
+            "MaaPetit_OpenMeteors": {
+              "custom_action_param": {
+                "max_open": 100
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "task": [
@@ -654,6 +758,26 @@
       "option": [
         "Redeem_UseBuiltin",
         "Redeem_Codes"
+      ]
+    },
+    {
+      "name": "open_meteors",
+      "label": "$task.open_meteors.label",
+      "description": "$task.open_meteors.description",
+      "group": [
+        "routine"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_OpenMeteors",
+      "controller": [
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal",
+        "petit_macos"
+      ],
+      "option": [
+        "Meteor_Types",
+        "Meteor_MaxOpen"
       ]
     }
   ]
