@@ -226,12 +226,19 @@ def preview_center(frame, expected: Point, grid: Grid, *, blocked=False) -> Poin
         # shaded grass around a small preview can merge into the square.
         center = _preview_span(green & (g >= 104), width, height, left, top)
     if center is None and not blocked:
-        # Pale ground shows through the translucent outline, raising its blue
-        # component. Only accept a full green outline against a neutral background.
-        pale = (b >= 96) & (abs(g-b) <= 24) & (abs(r-b) <= 24)
-        if pale.mean() >= .35:
-            outline = (g >= 128) & (20*b <= 9*g) & (g-r >= 35) & (5*r >= 2*g)
-            center = _preview_span(outline, width, height, left, top, require_outline=True)
+        # Pale paving and cool/emerald ground bleed blue through the translucent
+        # green preview, raising B/G above 0.30. Require a hollow green outline
+        # over blue-tinted ground, trying the brighter border threshold first so
+        # a fainter translucent green fill does not turn the square solid.
+        blue_ground = (b >= (36 if at_bottom else 48)) & (5*b >= 2*g)
+        if blue_ground.mean() >= .35:
+            ratio_ok = (10*b <= 7*g) & (5*r >= 2*g)
+            levels = ((185, 55, 35), (128, 55, 35), (104, 38, 26)) if at_bottom else ((185, 55, 35), (128, 55, 35))
+            for min_g, min_gb, min_gr in levels:
+                outline = ratio_ok & (g >= min_g) & (g-b >= min_gb) & (g-r >= min_gr)
+                center = _preview_span(outline, width, height, left, top, require_outline=True)
+                if center is not None:
+                    break
     # A yellow patch above the top row can pull the measured outline up
     # even when its overall span looks plausible. Recheck on the local grid.
     if center and not (y < 100 and abs(center[1]-y) > .20*height):
@@ -386,16 +393,70 @@ class FlowerVision:
                     return shift
         return None
 
+    def _split_card_blob(self, mask, x: int, y: int, w: int, h: int) -> list[tuple[int, int, int, int]]:
+        """Recover full cards from a blob merged with ground above the bottom dock."""
+        min_w, max_w = 75*self.sx, 83*self.sx
+        min_h, max_h = 76*self.sy, 84*self.sy
+        expected_h = round(80*self.sy)
+        strip = round(28*self.sy)
+        dock_card_bot = round(720 - 30*self.sy) - 594
+        top_band = max(1, round(6*self.sy))
+        lower_top = y + h - strip
+        recovered: list[tuple[int, int, int, int]] = []
+        for cx, cy, cw, ch in _rects(mask[lower_top:y+h, x:x+w]):
+            if not (min_w <= cw <= max_w and ch >= round(20*self.sy)):
+                continue
+            card_x = x + cx
+            card_bot = lower_top + cy + ch
+            col = mask[y:card_bot, card_x:card_x+cw] > 0
+            ys = np.flatnonzero(col.any(axis=1))
+            if not len(ys):
+                continue
+            card_top = y + int(ys[0])
+            card_h = card_bot - card_top
+            if card_h > max_h:
+                # Trim sparse ground pixels leaking above the card top edge.
+                dense = np.flatnonzero(col.sum(axis=1) >= .45*cw)
+                if len(dense):
+                    card_top = y + int(dense[0])
+                    card_h = card_bot - card_top
+            if card_h > max_h and w > max_w and abs(card_bot - dock_card_bot) <= 10*self.sy:
+                # Uniform ground matching card color fills above the dock;
+                # anchor the card height from its clean dock-backed bottom edge.
+                card_top = card_bot - expected_h
+                card_h = expected_h
+            if not (min_h <= card_h <= max_h) or card_top < 0:
+                continue
+            tile_mask = mask[card_top:card_bot, card_x:card_x+cw] > 0
+            if tile_mask.mean() >= .35 and tile_mask[:top_band].sum(axis=1).max() >= .45*cw:
+                recovered.append((card_x, card_top + 594, cw, card_h))
+        return recovered
+
     def card_boxes(self, frame, *, highlighted=False) -> list[tuple[int, int, int, int]]:
         """Full cards only, including flowers whose name or count is unreadable."""
+        area = frame[594:]
         bounds = ((84, 95, 99), (105, 118, 129)) if highlighted else ((64, 73, 80), (86, 94, 102))
-        mask = _mask(frame[594:], *bounds)
-        # A thin horizontal toolbar edge can join adjacent cards after resizing.
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 1), np.uint8))
-        boxes: list[tuple[int, int, int, int]] = [
-            (x, y+594, w, h) for x, y, w, h in _rects(mask)
-            if 75*self.sx <= w <= 83*self.sx and 76*self.sy <= h <= 84*self.sy
-        ]
+        mask = _mask(area, *bounds)
+        # Card plates have a warm taupe tint (R > G > B); reject neutral/cool
+        # sand or stone ground that falls inside the raw BGR box.
+        b, g, r = area.astype(np.int16).transpose(2, 0, 1)
+        mask[(r-g < 3) | (g-b < 3)] = 0
+        # A thin horizontal toolbar edge can join adjacent cards after resizing,
+        # or slice a single-pixel neutral seam across a card face.
+        vertical = np.ones((3, 1), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, vertical)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, vertical)
+        min_w, max_w = 75*self.sx, 83*self.sx
+        min_h, max_h = 76*self.sy, 84*self.sy
+        boxes: list[tuple[int, int, int, int]] = []
+        for x, y, w, h in _rects(mask):
+            if w < min_w or h < min_h:
+                continue
+            if w <= max_w and h <= max_h:
+                boxes.append((x, y+594, w, h))
+            else:
+                boxes.extend(self._split_card_blob(mask, x, y, w, h))
+        boxes.sort()
         if boxes:
             video_annotations.publish_frame_boxes(
                 frame, boxes, label=video_annotations.Label.MARKED if highlighted else video_annotations.Label.FLOWER,
