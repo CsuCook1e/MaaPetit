@@ -40,6 +40,11 @@ from maapetit.agent.ui_overlays import (
 from maapetit.agent.stamina import FoodVision, StaminaService
 from maapetit.agent.game_view import display_profile
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
+from maapetit.agent.navigation.line_route import (
+    YawSensitivity,
+    align_camera_to_line as _align_yaw_closed_loop,
+    turn_quarter as _turn_quarter_closed_loop,
+)
 from maapetit.agent.navigation.models import NavigationError
 from maapetit.agent.network_recovery import (
     NetworkFatal,
@@ -297,38 +302,17 @@ def _align_camera_grid_yaw(
     max_iters: int = 7,
     tol_deg: float = YAW_ALIGN_TOL_DEG,
     calibration: TileLabCalibration | None = None,
+    yaw_calibration: YawSensitivity | None = None,
 ) -> float | None:
-    """Damped closed-loop horizontal camera alignment using 4-fold polygon-edge tile datum."""
-    prev_skew: float | None = None
-
-    for _ in range(max(1, int(max_iters))):
-        if runtime.stopped:
-            return prev_skew
-        frame = runtime.capture()
-        if frame is None:
-            return prev_skew
-        skew = estimate_grid_skew_deg(frame, preset=preset, calibration=calibration)
-        if skew is None:
-            return prev_skew
-        prev_skew = skew
-        if abs(skew) <= tol_deg:
-            return skew
-
-        raw_dx = int(round(skew * YAW_DAMPED_PX_PER_DEG))
-        dx = max(-220, min(220, raw_dx))
-        if abs(dx) < 16:
-            dx = 16 if skew >= 0.0 else -16
-        adapter.check()
-        relative_camera(runtime.controller, dx, 0)
-        runtime.sleep(YAW_CAMERA_SETTLE_S)
-
-    _pitch_to_top_down(runtime, adapter, steps=2, dy_step=160)
-    runtime.sleep(0.08)
-    final_frame = runtime.capture()
-    return (
-        estimate_grid_skew_deg(final_frame, preset=preset, calibration=calibration)
-        if final_frame is not None
-        else prev_skew
+    """Adaptive closed-loop horizontal camera alignment using 4-fold polygon-edge tile datum."""
+    return _align_yaw_closed_loop(
+        runtime,
+        adapter,
+        max_iters=max_iters,
+        tol_deg=tol_deg,
+        camera_move_fn=lambda *args, **kwargs: relative_camera(*args, **kwargs),
+        yaw_calibration=yaw_calibration,
+        skew_fn=lambda frame: estimate_grid_skew_deg(frame, preset=preset, calibration=calibration),
     )
 
 
@@ -339,25 +323,17 @@ def _rotate_camera_quarter_turn(
     quarter_turns: int,
     *,
     calibration: TileLabCalibration | None = None,
+    yaw_calibration: YawSensitivity | None = None,
 ) -> float | None:
     """Rotate horizontal camera by `k * 90 deg` (`+1` CCW ground, `-1` CW ground, `2` = 180 deg) and snap datum."""
-    k = int(quarter_turns)
-    if k == 0:
-        return _align_camera_grid_yaw(runtime, adapter, preset, max_iters=4, calibration=calibration)
-    turns = 2 if abs(k) >= 2 else 1
-    sign = 1 if k > 0 else -1
-    rem_dx = int(round(sign * turns * 90.0 * YAW_PX_PER_DEG))
-    adapter.check()
-    while rem_dx != 0 and not runtime.stopped:
-        chunk = max(-260, min(260, rem_dx))
-        relative_camera(runtime.controller, chunk, 0)
-        rem_dx -= chunk
-        runtime.sleep(0.055)
-    if runtime.stopped:
-        return None
-    runtime.sleep(YAW_CAMERA_SETTLE_S)
-    _pitch_to_top_down(runtime, adapter, steps=2, dy_step=160)
-    return _align_camera_grid_yaw(runtime, adapter, preset, max_iters=6, calibration=calibration)
+    return _turn_quarter_closed_loop(
+        runtime,
+        adapter,
+        quarter_turns,
+        camera_move_fn=lambda *args, **kwargs: relative_camera(*args, **kwargs),
+        yaw_calibration=yaw_calibration,
+        skew_fn=lambda frame: estimate_grid_skew_deg(frame, preset=preset, calibration=calibration),
+    )
 
 
 def _ensure_unoccluded_cardinal_view(
@@ -1640,6 +1616,7 @@ def _run_tree_chopping_route(
     trees_chopped = 0
     grid_steps = 0
     food_eaten = 0
+    yaw_cal = YawSensitivity()
 
     try:
         # 1. Auto-equip axe via Tab radial wheel if needed.
@@ -1667,7 +1644,9 @@ def _run_tree_chopping_route(
                 init_vis.foreground_canopy_ratio >= 0.16 or init_vis.center_canopy_ratio >= 0.20
             ):
                 q_try = preferred_quarter_turn_for_open_foreground(init_vis)
-                _rotate_camera_quarter_turn(runtime, adapter, preset, q_try, calibration=calibration)
+                _rotate_camera_quarter_turn(
+                    runtime, adapter, preset, q_try, calibration=calibration, yaw_calibration=yaw_cal
+                )
                 retry_f = runtime.capture()
                 if retry_f is not None:
                     pre_align_frame = retry_f
@@ -1682,7 +1661,9 @@ def _run_tree_chopping_route(
 
         # 4. Snap camera yaw to the tile grid and orient so the main road runs UP the screen (`W` = forward).
         if align_camera:
-            skew = _align_camera_grid_yaw(runtime, adapter, preset, max_iters=7, calibration=calibration)
+            skew = _align_camera_grid_yaw(
+                runtime, adapter, preset, max_iters=7, calibration=calibration, yaw_calibration=yaw_cal
+            )
             aligned_f = runtime.capture()
             if aligned_f is not None:
                 calibration = _refresh_calibration(aligned_f, preset, calibration, road_column=False)
@@ -1697,6 +1678,7 @@ def _run_tree_chopping_route(
                         preset,
                         q_orient,
                         calibration=calibration,
+                        yaw_calibration=yaw_cal,
                     )
                     re_f = runtime.capture()
                     if re_f is not None:
@@ -1779,7 +1761,9 @@ def _run_tree_chopping_route(
                 case NetworkRecovered():
                     if align_camera:
                         _pitch_to_top_down(runtime, adapter, steps=4, dy_step=180)
-                        _align_camera_grid_yaw(runtime, adapter, preset, max_iters=4, calibration=calibration)
+                        _align_camera_grid_yaw(
+                            runtime, adapter, preset, max_iters=4, calibration=calibration, yaw_calibration=yaw_cal
+                        )
                     prev_walk_frame = None
                     prev_rail_x = None
                     continue
@@ -1847,7 +1831,9 @@ def _run_tree_chopping_route(
                 drift = estimate_grid_skew_deg(frame, preset=preset, calibration=calibration)
                 if drift is not None and abs(drift) > YAW_DRIFT_RETRIM_DEG:
                     runtime.log(f"镜头偏转 {drift:+.1f}°，先按主路地砖回正镜头。", detail=True)
-                    _align_camera_grid_yaw(runtime, adapter, preset, max_iters=3, calibration=calibration)
+                    _align_camera_grid_yaw(
+                        runtime, adapter, preset, max_iters=3, calibration=calibration, yaw_calibration=yaw_cal
+                    )
                     prev_rail_x = None
                     refreshed = runtime.capture()
                     if refreshed is not None:
@@ -2209,7 +2195,9 @@ def _run_tree_chopping_route(
                         c_view = observe_forward_view(c_frame, preset=preset, calibration=calibration)
 
                 q_corner = 1 if turn_dir == "east" else -1
-                _rotate_camera_quarter_turn(runtime, adapter, preset, q_corner, calibration=calibration)
+                _rotate_camera_quarter_turn(
+                    runtime, adapter, preset, q_corner, calibration=calibration, yaw_calibration=yaw_cal
+                )
                 _rotate_chop_memories(memories, q_corner)
                 ahead_target_dy = None
                 back_dir = rotate_cardinal_dir("south", q_corner) or "south"
@@ -2282,7 +2270,9 @@ def _run_tree_chopping_route(
                 found: tuple[str, int, Frame] | None = None
                 for side in peek_sides:
                     q_peek = 1 if side == "east" else -1
-                    _rotate_camera_quarter_turn(runtime, adapter, preset, q_peek, calibration=calibration)
+                    _rotate_camera_quarter_turn(
+                        runtime, adapter, preset, q_peek, calibration=calibration, yaw_calibration=yaw_cal
+                    )
                     peek_frame = runtime.capture()
                     if peek_frame is not None:
                         p_view = observe_forward_view(peek_frame, preset=preset, calibration=calibration)
@@ -2299,7 +2289,9 @@ def _run_tree_chopping_route(
                         ):
                             found = (side, q_peek, peek_frame)
                             break
-                    _rotate_camera_quarter_turn(runtime, adapter, preset, -q_peek, calibration=calibration)
+                    _rotate_camera_quarter_turn(
+                        runtime, adapter, preset, -q_peek, calibration=calibration, yaw_calibration=yaw_cal
+                    )
                 if found is not None:
                     side, q_peek, peek_frame = found
                     _rotate_chop_memories(memories, q_peek)

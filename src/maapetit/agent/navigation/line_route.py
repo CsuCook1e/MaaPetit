@@ -56,6 +56,21 @@ YAW_ALIGN_TOL_DEG: float = 2.5
 YAW_PX_PER_DEG: float = 17.2
 YAW_DAMPED_PX_PER_DEG: float = 12.2
 YAW_CAMERA_SETTLE_S: float = 0.18
+YAW_MIN_PX_PER_DEG: float = 1.0
+YAW_MAX_PX_PER_DEG: float = 80.0
+YAW_PROBE_DX: int = 80
+YAW_LOW_SENS_PROBE_MAX_DX: int = 260
+YAW_UNSCALED_ALIGN_PX_PER_DEG: float = 8.0
+YAW_SAMPLE_MIN_DX: int = 32
+YAW_SAMPLE_MIN_DEG: float = 3.5
+YAW_LOCAL_SAMPLE_MIN_DEG: float = 1.5
+YAW_TURN_STEP_MAX_DEG: float = 35.0
+YAW_TURN_APPROACH_DEG: float = 15.0
+YAW_TURN_WRAP_NEG_TOL_DEG: float = 15.0
+YAW_TURN_MAX_STEPS: int = 18
+YAW_ALIGN_DAMPING: float = 0.80
+YAW_SENSITIVITY_WINDOW: int = 8
+YAW_SENSITIVITY_RESET_RATIO: float = 1.45
 
 WALK_SPEED_INIT_PX_S: float = 260.0
 WALK_SPEED_MIN_PX_S: float = 110.0
@@ -234,12 +249,83 @@ def drag_yaw(
         runtime.sleep(0.055)
 
 
+class YawSensitivity:
+    """Session-scoped adaptive estimator for horizontal camera sensitivity (`px / deg`).
+
+    Learns the actual mouse-pixel-to-degree scale from live visual 4-fold grid-skew changes so
+    alignment and 90°/180° corner turns stay accurate across arbitrary in-game mouse sensitivities,
+    DPI scaling, and mid-run mouse DPI toggles.
+    """
+
+    def __init__(self, initial_px_per_deg: float | None = None) -> None:
+        self._samples: list[float] = []
+        if initial_px_per_deg is not None and YAW_MIN_PX_PER_DEG <= float(initial_px_per_deg) <= YAW_MAX_PX_PER_DEG:
+            self._samples.append(float(initial_px_per_deg))
+
+    @property
+    def px_per_deg(self) -> float | None:
+        if not self._samples:
+            return None
+        return float(np.median(self._samples))
+
+    def reset(self) -> None:
+        self._samples.clear()
+
+    def record(self, dx: int, step_deg: float) -> float | None:
+        """Record one measured `(dx, step_deg)` camera response; returns accepted `px/deg` or `None`."""
+        adx = abs(int(dx))
+        adeg = abs(float(step_deg))
+        if adx < YAW_SAMPLE_MIN_DX or adeg < YAW_SAMPLE_MIN_DEG or float(dx) * float(step_deg) <= 0.0:
+            return None
+        sample = float(adx) / adeg
+        if not (YAW_MIN_PX_PER_DEG <= sample <= YAW_MAX_PX_PER_DEG):
+            return None
+        cur = self.px_per_deg
+        if cur is not None and adeg >= 10.0 and (
+            sample > cur * YAW_SENSITIVITY_RESET_RATIO or sample < cur / YAW_SENSITIVITY_RESET_RATIO
+        ):
+            self._samples.clear()
+        self._samples.append(sample)
+        if len(self._samples) > YAW_SENSITIVITY_WINDOW:
+            del self._samples[:-YAW_SENSITIVITY_WINDOW]
+        return sample
+
+
+def _unwrap_yaw_step_deg(skew_before: float, skew_after: float, dx: int) -> float:
+    """Signed camera yaw delta (deg) caused by `dx`, unwrapped from 4-fold grid skew `(-45, 45]`."""
+    if dx == 0:
+        return 0.0
+    move_sign = 1.0 if dx > 0 else -1.0
+    # Positive `dx` turns camera CW (`+Δyaw`), which shifts grid skew by `-Δyaw` (mod 90 deg).
+    raw_fwd = move_sign * (float(skew_before) - float(skew_after))
+    fwd = ((raw_fwd + YAW_TURN_WRAP_NEG_TOL_DEG) % 90.0) - YAW_TURN_WRAP_NEG_TOL_DEG
+    return move_sign * fwd
+
+
+def _min_yaw_dx(ppd: float | None) -> int:
+    if ppd is None:
+        return 12
+    return max(6, min(16, int(round(1.0 * ppd))))
+
+
 def line_skew(frame: Frame) -> float | None:
     """Camera yaw off the route grid from the fitted leg slope or the any-angle estimator."""
     view = observe_line_route(frame)
     if view.skew_deg is not None and view.leg_rows >= LINE_SKEW_MIN_ROWS:
         return float(view.skew_deg)
     return estimate_route_yaw_deg(frame)
+
+
+def _turn_grid_skew(frame: Frame) -> float | None:
+    """Continuous 4-fold grid skew `(-45, 45]` deg for closed-loop turns.
+
+    Prefers the whole-road any-angle gradient estimator over `_fit_leg` so short corner legs or
+    tight U-turn connectors never introduce sudden chord-slope jumps mid-turn.
+    """
+    est = estimate_route_yaw_deg(frame)
+    if est is not None:
+        return float(est)
+    return line_skew(frame)
 
 
 def align_camera_to_line(
@@ -249,31 +335,69 @@ def align_camera_to_line(
     max_iters: int = 7,
     tol_deg: float = YAW_ALIGN_TOL_DEG,
     camera_move_fn: Callable[..., object] | None = None,
+    yaw_calibration: YawSensitivity | None = None,
+    skew_fn: Callable[[Frame], float | None] | None = None,
 ) -> float | None:
-    """Closed-loop camera yaw onto the route grid (the leg's slope, or the any-angle estimate)."""
+    """Closed-loop camera yaw onto the route grid with online sensitivity adaptation."""
+    measure = line_skew if skew_fn is None else skew_fn
+    cal = YawSensitivity() if yaw_calibration is None else yaw_calibration
     prev: float | None = None
+    last_dx: int | None = None
+    local_ppd: float | None = None
+
     for _ in range(max(1, int(max_iters))):
         if runtime.stopped:
             return prev
         frame = runtime.capture()
         if frame is None:
             return prev
-        skew = line_skew(frame)
+        skew = measure(frame)
         if skew is None:
             return prev
+        skew = float(skew)
+        if prev is not None and last_dx is not None:
+            step_deg = _unwrap_yaw_step_deg(prev, skew, last_dx)
+            cal.record(last_dx, step_deg)
+            if (
+                cal.px_per_deg is None
+                and float(last_dx) * step_deg > 0.0
+                and abs(step_deg) >= YAW_LOCAL_SAMPLE_MIN_DEG
+            ):
+                est = abs(float(last_dx)) / abs(step_deg)
+                if YAW_MIN_PX_PER_DEG <= est <= YAW_MAX_PX_PER_DEG:
+                    local_ppd = est
         prev = skew
         if abs(skew) <= tol_deg:
             return skew
-        cap = 220 if abs(skew) <= YAW_BIG_TURN_DEG else YAW_BIG_TURN_MAX_PX
-        dx = max(-cap, min(cap, int(round(skew * YAW_DAMPED_PX_PER_DEG))))
-        if abs(dx) < 16:
-            dx = 16 if skew >= 0.0 else -16
+
+        eff_ppd = cal.px_per_deg if cal.px_per_deg is not None else local_ppd
+        if eff_ppd is not None:
+            step_deg_cmd = max(-YAW_TURN_STEP_MAX_DEG, min(YAW_TURN_STEP_MAX_DEG, skew * YAW_ALIGN_DAMPING))
+            dx = int(round(step_deg_cmd * eff_ppd))
+            cap = max(220, int(round(YAW_TURN_STEP_MAX_DEG * eff_ppd)))
+            dx = max(-cap, min(cap, dx))
+        else:
+            # Before sensitivity is measured, cap the first step to a safe probe so high-sensitivity
+            # setups cannot overshoot past 45 deg or diverge into oscillation.
+            dx = int(round(skew * YAW_UNSCALED_ALIGN_PX_PER_DEG))
+            dx = max(-YAW_PROBE_DX, min(YAW_PROBE_DX, dx))
+
+        min_dx = _min_yaw_dx(eff_ppd)
+        if abs(dx) < min_dx:
+            dx = min_dx if skew >= 0.0 else -min_dx
         drag_yaw(runtime, adapter, dx, camera_move_fn=camera_move_fn)
+        last_dx = dx
         runtime.sleep(YAW_CAMERA_SETTLE_S)
+
     pitch_to_top_down(runtime, adapter, steps=2, dy_step=160, camera_move_fn=camera_move_fn)
     runtime.sleep(0.08)
     final = runtime.capture()
-    return line_skew(final) if final is not None else prev
+    if final is None:
+        return prev
+    final_skew = measure(final)
+    if final_skew is not None and prev is not None and last_dx is not None:
+        cal.record(last_dx, _unwrap_yaw_step_deg(prev, float(final_skew), last_dx))
+    return float(final_skew) if final_skew is not None else prev
 
 
 def turn_quarter(
@@ -282,24 +406,187 @@ def turn_quarter(
     quarter_turns: int,
     *,
     camera_move_fn: Callable[..., object] | None = None,
+    yaw_calibration: YawSensitivity | None = None,
+    skew_fn: Callable[[Frame], float | None] | None = None,
 ) -> float | None:
-    """Turn the camera `k * 90 deg` (`+1`: east comes up, `-1`: west comes up, `2`: 180 deg)."""
+    """Turn the camera `k * 90 deg` (`+1`: east comes up, `-1`: west comes up, `2`: 180 deg).
+
+    Uses closed-loop incremental rotation with 4-fold grid-skew unwrapping and live `px/deg`
+    sensitivity estimation so high-sensitivity setups never overshoot into a 180 deg U-turn
+    and low-sensitivity setups never stall short of the corner.
+    """
     k = int(quarter_turns)
+    cal = YawSensitivity() if yaw_calibration is None else yaw_calibration
     if k == 0:
-        return align_camera_to_line(runtime, adapter, max_iters=4, camera_move_fn=camera_move_fn)
+        return align_camera_to_line(
+            runtime,
+            adapter,
+            max_iters=4,
+            camera_move_fn=camera_move_fn,
+            yaw_calibration=cal,
+            skew_fn=skew_fn,
+        )
+
     turns = 2 if abs(k) >= 2 else 1
     sign = 1 if k > 0 else -1
-    drag_yaw(
-        runtime,
-        adapter,
-        int(round(sign * turns * 90.0 * YAW_PX_PER_DEG)),
-        camera_move_fn=camera_move_fn,
-    )
+    target_yaw = float(sign * turns * 90.0)
+    measure = _turn_grid_skew if skew_fn is None else skew_fn
+
+    f0 = runtime.capture()
+    s0 = measure(f0) if f0 is not None else None
+    if s0 is None:
+        ppd = cal.px_per_deg if cal.px_per_deg is not None else YAW_PX_PER_DEG
+        drag_yaw(
+            runtime,
+            adapter,
+            int(round(target_yaw * ppd)),
+            camera_move_fn=camera_move_fn,
+        )
+        if runtime.stopped:
+            return None
+        runtime.sleep(YAW_CAMERA_SETTLE_S)
+        pitch_to_top_down(runtime, adapter, steps=2, dy_step=160, camera_move_fn=camera_move_fn)
+        return align_camera_to_line(
+            runtime,
+            adapter,
+            max_iters=6,
+            camera_move_fn=camera_move_fn,
+            yaw_calibration=cal,
+            skew_fn=measure,
+        )
+
+    yaw = -float(s0)
+    start_yaw = yaw
+    prev_skew = float(s0)
+    probe_dx = YAW_PROBE_DX
+    probe_dx_acc = 0
+    probe_deg_acc = 0.0
+    total_dx = 0
+    unmeasured_dx = 0
+    missing_streak = 0
+    stall_streak = 0
+
+    for _ in range(YAW_TURN_MAX_STEPS):
+        if runtime.stopped:
+            return None
+        rem_deg = target_yaw - yaw
+        if abs(rem_deg) <= YAW_ALIGN_TOL_DEG and unmeasured_dx == 0:
+            if abs(yaw - start_yaw) >= 45.0:
+                cal.record(total_dx, yaw - start_yaw)
+            break
+
+        move_sign = 1 if rem_deg >= 0.0 else -1
+        ppd = cal.px_per_deg
+        if unmeasured_dx != 0:
+            step_mag = (
+                YAW_PROBE_DX
+                if ppd is None
+                else max(16, min(YAW_LOW_SENS_PROBE_MAX_DX, int(round(12.0 * ppd))))
+            )
+            dx = move_sign * step_mag
+        elif ppd is None:
+            dx = move_sign * probe_dx
+        else:
+            if abs(rem_deg) > YAW_TURN_STEP_MAX_DEG:
+                step_deg_cmd = move_sign * YAW_TURN_STEP_MAX_DEG
+            elif abs(rem_deg) <= YAW_TURN_APPROACH_DEG:
+                step_deg_cmd = rem_deg * 0.85
+            else:
+                step_deg_cmd = rem_deg * 0.92
+            dx = int(round(step_deg_cmd * ppd))
+            min_dx = _min_yaw_dx(ppd)
+            if abs(dx) < min_dx:
+                dx = move_sign * min_dx
+
+        drag_yaw(runtime, adapter, dx, camera_move_fn=camera_move_fn)
+        if runtime.stopped:
+            return None
+        total_dx += dx
+        runtime.sleep(YAW_CAMERA_SETTLE_S)
+
+        frame = runtime.capture()
+        if frame is None:
+            break
+        curr_skew = measure(frame)
+        if curr_skew is None:
+            missing_streak += 1
+            unmeasured_dx += dx
+            if missing_streak >= 3:
+                est_ppd = cal.px_per_deg if cal.px_per_deg is not None else YAW_PX_PER_DEG
+                yaw += float(unmeasured_dx) / est_ppd
+                unmeasured_dx = 0
+                leftover_deg = target_yaw - yaw
+                if abs(leftover_deg) > YAW_ALIGN_TOL_DEG:
+                    drag_yaw(
+                        runtime,
+                        adapter,
+                        int(round(leftover_deg * est_ppd)),
+                        camera_move_fn=camera_move_fn,
+                    )
+                    if runtime.stopped:
+                        return None
+                    runtime.sleep(YAW_CAMERA_SETTLE_S)
+                break
+            continue
+
+        missing_streak = 0
+        eff_dx = unmeasured_dx + dx
+        unmeasured_dx = 0
+        est_ppd_for_unwrap = cal.px_per_deg
+        if (
+            eff_dx != dx
+            and est_ppd_for_unwrap is not None
+            and abs(float(eff_dx)) / est_ppd_for_unwrap >= 60.0
+        ):
+            step_deg = float(eff_dx) / est_ppd_for_unwrap
+            yaw += step_deg
+            yaw += ((-float(curr_skew) - yaw + 45.0) % 90.0) - 45.0
+        else:
+            step_deg = _unwrap_yaw_step_deg(prev_skew, float(curr_skew), eff_dx)
+            cal.record(eff_dx, step_deg)
+            if cal.px_per_deg is None and float(eff_dx) * step_deg > 0.0:
+                probe_dx_acc += abs(eff_dx)
+                probe_deg_acc += abs(step_deg)
+                if probe_deg_acc >= YAW_SAMPLE_MIN_DEG:
+                    cal.record(probe_dx_acc, probe_deg_acc)
+                elif abs(step_deg) < 4.5:
+                    probe_dx = min(YAW_LOW_SENS_PROBE_MAX_DX, int(round(probe_dx * 2.2)))
+            yaw += step_deg
+
+        prev_skew = float(curr_skew)
+
+        if abs(step_deg) < 0.8:
+            stall_streak += 1
+            if stall_streak >= 3:
+                break
+        else:
+            stall_streak = 0
+
     if runtime.stopped:
         return None
-    runtime.sleep(YAW_CAMERA_SETTLE_S)
     pitch_to_top_down(runtime, adapter, steps=2, dy_step=160, camera_move_fn=camera_move_fn)
-    return align_camera_to_line(runtime, adapter, max_iters=6, camera_move_fn=camera_move_fn)
+    return align_camera_to_line(
+        runtime,
+        adapter,
+        max_iters=6,
+        camera_move_fn=camera_move_fn,
+        yaw_calibration=cal,
+        skew_fn=measure,
+    )
+
+
+def _looks_like_corner_180_overshoot(after: LineRouteView, quarter_turn: int) -> bool:
+    """True when an L-corner `±90°` turn overshot into a `180°` U-turn back onto the incoming leg."""
+    if quarter_turn == 0 or abs(quarter_turn) >= 2:
+        return False
+    expected_back = "east" if quarter_turn > 0 else "west"
+    opposite_side = "west" if quarter_turn > 0 else "east"
+    return (
+        after.ahead_px >= LEG_GOES_ON_PX
+        and after.behind_px < LEG_GOES_ON_PX
+        and after.branch(opposite_side, max_abs_dy=CORNER_AT_FEET_DY_PX) is not None
+        and after.branch(expected_back, max_abs_dy=CORNER_AT_FEET_DY_PX) is None
+    )
 
 
 def capture_settled_view(
@@ -625,6 +912,7 @@ class LineRouteNavigator:
         self.back_steps: int = 0
         self.hidden_on_leg: bool = False
         self.consecutive_turnarounds: int = 0
+        self.yaw_calibration: YawSensitivity = YawSensitivity()
 
     def close(self) -> None:
         """Restore default server-clock line light thresholds."""
@@ -658,7 +946,13 @@ class LineRouteNavigator:
             if restore_pitch:
                 pitch_to_top_down(runtime, adapter, steps=4, dy_step=180, camera_move_fn=self.camera_move_fn)
             if retrim_yaw and not runtime.stopped:
-                align_camera_to_line(runtime, adapter, max_iters=4, camera_move_fn=self.camera_move_fn)
+                align_camera_to_line(
+                    runtime,
+                    adapter,
+                    max_iters=4,
+                    camera_move_fn=self.camera_move_fn,
+                    yaw_calibration=self.yaw_calibration,
+                )
         self.prev_rail_x = None
         self.speed_probe = None
         self.walk_chain = 0
@@ -693,7 +987,12 @@ class LineRouteNavigator:
             on_start_frame(frame)
 
         if align_camera:
-            align_camera_to_line(runtime, adapter, camera_move_fn=self.camera_move_fn)
+            align_camera_to_line(
+                runtime,
+                adapter,
+                camera_move_fn=self.camera_move_fn,
+                yaw_calibration=self.yaw_calibration,
+            )
             frame = _capture_or(runtime, frame)
         view = self.observe(frame)
         k_start = start_quarter_turns(view)
@@ -706,7 +1005,13 @@ class LineRouteNavigator:
                 if no_camera_msg:
                     runtime.log(no_camera_msg)
                 return LineStartupResult(False, frame, view, light, k_start, reason="no_start_line")
-            turn_quarter(runtime, adapter, k_start, camera_move_fn=self.camera_move_fn)
+            turn_quarter(
+                runtime,
+                adapter,
+                k_start,
+                camera_move_fn=self.camera_move_fn,
+                yaw_calibration=self.yaw_calibration,
+            )
             frame = _capture_or(runtime, frame)
             view = self.observe(frame)
             runtime.log(f"已将镜头转{quarter_turn_zh(k_start)}，让白线朝屏幕上方延伸（W 沿路前进）。", detail=True)
@@ -742,7 +1047,13 @@ class LineRouteNavigator:
             and abs(view.skew_deg) > LINE_YAW_RETRIM_DEG
         ):
             runtime.log(f"镜头偏转 {view.skew_deg:+.1f}°，按白线回正镜头。", detail=True)
-            align_camera_to_line(runtime, adapter, max_iters=3, camera_move_fn=self.camera_move_fn)
+            align_camera_to_line(
+                runtime,
+                adapter,
+                max_iters=3,
+                camera_move_fn=self.camera_move_fn,
+                yaw_calibration=self.yaw_calibration,
+            )
             self.prev_rail_x = None
             probe = None
             refreshed = runtime.capture()
@@ -977,7 +1288,33 @@ class LineRouteNavigator:
             "镜头转 90° 让下一段朝前。",
             detail=True,
         )
-        turn_quarter(runtime, adapter, k, camera_move_fn=self.camera_move_fn)
+        turn_quarter(
+            runtime,
+            adapter,
+            k,
+            camera_move_fn=self.camera_move_fn,
+            yaw_calibration=self.yaw_calibration,
+        )
+        if (
+            not runtime.stopped
+            and view.ahead_px < LEG_GOES_ON_PX
+            and not view.hidden_ahead
+            and branch_at_feet(view, br_here.side) is None
+        ):
+            post_frame = runtime.capture()
+            if post_frame is not None and _looks_like_corner_180_overshoot(self.observe(post_frame), k):
+                runtime.log(
+                    "检测到拐角转向过冲为 180° 调头，自动回转 90° 对齐新路段。",
+                    detail=True,
+                )
+                self.yaw_calibration.reset()
+                turn_quarter(
+                    runtime,
+                    adapter,
+                    -k,
+                    camera_move_fn=self.camera_move_fn,
+                    yaw_calibration=self.yaw_calibration,
+                )
         self.reset_leg()
         self.came_from, self.since_turn_px = ("east" if k > 0 else "west"), 0.0
         self.grid_steps += 1
@@ -1103,7 +1440,13 @@ class LineRouteNavigator:
         if align_camera and self.hidden_on_leg and not self.end_seen_on_leg:
             found = 0
             for k in (-1, 1):
-                turn_quarter(runtime, adapter, k, camera_move_fn=self.camera_move_fn)
+                turn_quarter(
+                    runtime,
+                    adapter,
+                    k,
+                    camera_move_fn=self.camera_move_fn,
+                    yaw_calibration=self.yaw_calibration,
+                )
                 peek_frame = runtime.capture()
                 peek = self.observe(peek_frame) if peek_frame is not None else None
                 if (
@@ -1114,7 +1457,13 @@ class LineRouteNavigator:
                 ):
                     found = k
                     break
-                turn_quarter(runtime, adapter, -k, camera_move_fn=self.camera_move_fn)
+                turn_quarter(
+                    runtime,
+                    adapter,
+                    -k,
+                    camera_move_fn=self.camera_move_fn,
+                    yaw_calibration=self.yaw_calibration,
+                )
             self.grid_steps += 1
             self.hidden_on_leg = False
             if found:
@@ -1132,7 +1481,13 @@ class LineRouteNavigator:
             if self.consecutive_turnarounds < MAX_CONSECUTIVE_TURNAROUNDS:
                 self.consecutive_turnarounds += 1
                 runtime.log("已到达白线终点，旋转 180° 掉头沿白线往返巡逻。", detail=True)
-                turn_quarter(runtime, adapter, 2, camera_move_fn=self.camera_move_fn)
+                turn_quarter(
+                    runtime,
+                    adapter,
+                    2,
+                    camera_move_fn=self.camera_move_fn,
+                    yaw_calibration=self.yaw_calibration,
+                )
                 self.reset_leg()
                 self.came_from, self.since_turn_px = None, 0.0
                 self.grid_steps += 1
