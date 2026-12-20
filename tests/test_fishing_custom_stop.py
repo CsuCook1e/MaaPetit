@@ -967,6 +967,62 @@ class CoastalFishingCustomStopTests(unittest.TestCase):
         # Patrol idle scheduled trigger restores top-down pitch (startup + patrol trigger).
         self.assertGreaterEqual(len(pitch_calls), 2)
 
+    def test_periodic_footprints_mode_wired_into_coastal_startup_and_patrol_idle(self):
+        import sys
+        from maapetit.agent.action import coastal_fishing as cf_mod
+        from maapetit.agent.claim_assist import HudFootprintsClaimResult
+
+        clock = _FakeClock()
+        seen_calls: list[tuple[str, int, str | None]] = []
+        due_checks = 0
+
+        def _fake_due(state, **_kw):
+            nonlocal due_checks
+            due_checks += 1
+            return due_checks == 1
+
+        def _fake_claim(runtime, frame, vision, state, **kwargs):
+            seen_calls.append(
+                (state.mode, state.normalized_periodic_interval_minutes, kwargs.get("account_key"))
+            )
+            if len(seen_calls) == 2:
+                return HudFootprintsClaimResult(
+                    triggered=True, claimed_perm=1, claimed_daily=0, returned_to_hud=True, reason="claimed"
+                )
+            return HudFootprintsClaimResult(triggered=False, reason="not_due")
+
+        orig_make_stats = _FakeStatsTracker
+
+        class _AcctStatsTracker(orig_make_stats):
+            account_key = "CN:777777"
+
+        pitch_calls: list[dict] = []
+        with (
+            patch.object(cf_mod, "CollectionAssistVision", return_value=SimpleNamespace(ready=True, badge_template=None)),
+            patch.object(cf_mod, "is_scheduled_footprints_claim_due", side_effect=_fake_due),
+            patch.object(cf_mod, "maybe_claim_hud_footprints", side_effect=_fake_claim),
+            patch.object(sys.modules[__name__], "_FakeStatsTracker", _AcctStatsTracker),
+        ):
+            result, runtime, _adapter, stats = self._run_coastal(
+                {
+                    "max_catches": 1,
+                    "record_harvest": False,
+                    "auto_claim_footprints": True,
+                    "auto_claim_footprints_mode": "periodic",
+                    "auto_claim_footprints_interval_minutes": 30,
+                },
+                clock=clock,
+                outcomes=["caught"],
+                pitch_calls=pitch_calls,
+            )
+        self.assertTrue(result)
+        self.assertEqual(stats.finished_kwargs["catches"], 1)
+        self.assertGreaterEqual(len(seen_calls), 2)
+        self.assertEqual(seen_calls[0], ("periodic", 30, "CN:777777"))
+        self.assertEqual(seen_calls[1], ("periodic", 30, "CN:777777"))
+        self.assertTrue(any("每半小时周期领足迹" in msg for msg in runtime.logs))
+        self.assertGreaterEqual(len(pitch_calls), 2)
+
 
 class FishingCustomStopSchemaAndMcpTests(unittest.TestCase):
     def test_no_catch_alert_is_opt_in_for_each_fishing_task(self):

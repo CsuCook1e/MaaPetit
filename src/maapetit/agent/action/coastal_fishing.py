@@ -362,11 +362,12 @@ class CoastalFishingAction(CustomAction):
             )
             eat_note = " + 零饥饿自动吃食物" if (auto_eat and food_vision.ready) else ""
             if footprints_vision is not None and footprints_vision.ready:
-                fp_note = (
-                    f" + 每日 {footprints_state.normalized_scheduled_time} 定时领足迹"
-                    if footprints_state.is_scheduled_mode
-                    else " + 自动领足迹"
-                )
+                if footprints_state.is_scheduled_mode:
+                    fp_note = f" + 每日 {footprints_state.normalized_scheduled_time} 定时领足迹"
+                elif footprints_state.is_periodic_mode:
+                    fp_note = f" + {footprints_state.periodic_interval_label_zh}周期领足迹"
+                else:
+                    fp_note = " + 自动领足迹"
             else:
                 fp_note = ""
             sprint_note = " + 全程 Shift 加速" if always_sprint else ""

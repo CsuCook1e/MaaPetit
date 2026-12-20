@@ -333,8 +333,9 @@ MaaPetit 在 `interface.json` 中声明 1 个 Windows 控制器与 2 个 Linux �
 | `CoastalFishing_RadiantScreenshotDir` | 截图保存文件夹 | input | — | `directory` |
 | `CoastalFishing_RadiantScreenshotMaskUid` | 遮挡截图中的 UID | switch | Yes | `Yes`, `No` |
 | `CoastalFishing_AutoClaimFootprints` | 自动领取络米足迹 | switch | No | `Yes`, `No` |
-| `CoastalFishing_AutoClaimFootprintsMode` | 络米足迹领取策略 | select | realtime | `realtime`, `scheduled` |
+| `CoastalFishing_AutoClaimFootprintsMode` | 络米足迹领取策略 | select | realtime | `realtime`, `scheduled`, `periodic` |
 | `CoastalFishing_AutoClaimFootprintsTime` | 每日领取时间（UTC+8） | input | — | `time` |
+| `CoastalFishing_AutoClaimFootprintsInterval` | 领取周期（UTC+8） | select | hourly | `hourly`, `half_hourly` |
 | `CoastalFishing_MotionLead` | 鱼影运动预判 | switch | No | `Yes`, `No` |
 | `CoastalFishing_CastStrategy` | 抛竿策略 | select | flick_cast | `flick_cast`, `center_recheck`, `adaptive_flick`, `independent_reticle` |
 | `CoastalFishing_PierBypassMode` | 绕码头方案 | select | contour_2d | `contour_2d`, `3dof` |
@@ -363,8 +364,9 @@ MaaPetit 在 `interface.json` 中声明 1 个 Windows 控制器与 2 个 Linux �
 | `InlandLakeFishing_KnockSound` | 碰钩声音检测（超时未碰钩则重抛） | switch | No | `Yes`, `No` |
 | `InlandLakeFishing_KnockSoundWait` | 碰钩声等待时间（秒） | input | — | `seconds` |
 | `InlandLakeFishing_AutoClaimFootprints` | 自动领取络米足迹 | switch | No | `Yes`, `No` |
-| `InlandLakeFishing_AutoClaimFootprintsMode` | 络米足迹领取策略 | select | realtime | `realtime`, `scheduled` |
+| `InlandLakeFishing_AutoClaimFootprintsMode` | 络米足迹领取策略 | select | realtime | `realtime`, `scheduled`, `periodic` |
 | `InlandLakeFishing_AutoClaimFootprintsTime` | 每日领取时间（UTC+8） | input | — | `time` |
+| `InlandLakeFishing_AutoClaimFootprintsInterval` | 领取周期（UTC+8） | select | hourly | `hourly`, `half_hourly` |
 | `CoastalPatrolTest_Profile` | 巡逻与绕行规则 | select | contour_2d | `contour_2d`, `contour_2d_walk`, `current`, `no_sprint`, `v0118`, `v0117` |
 | `PierBypassTest_Mode` | 绕码头方案 | select | contour_2d | `contour_2d`, `3dof` |
 | `PierBypassTest_PostPassDistance` | 过码头后续行时长 | select | normal | `short`, `normal`, `long` |

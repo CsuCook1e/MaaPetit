@@ -360,8 +360,9 @@ These 10 options belong to the `[daily]` placeholder tasks (`daily_routine`, `cr
 | `CoastalFishing_RadiantScreenshotDir` | Screenshot Folder | input | — | `directory` |
 | `CoastalFishing_RadiantScreenshotMaskUid` | Hide UID in Screenshots | switch | Yes | `Yes`, `No` |
 | `CoastalFishing_AutoClaimFootprints` | Auto-Claim Loomi Footprints | switch | No | `Yes`, `No` |
-| `CoastalFishing_AutoClaimFootprintsMode` | Footprints Claim Strategy | select | realtime | `realtime`, `scheduled` |
+| `CoastalFishing_AutoClaimFootprintsMode` | Footprints Claim Strategy | select | realtime | `realtime`, `scheduled`, `periodic` |
 | `CoastalFishing_AutoClaimFootprintsTime` | Daily Claim Time (UTC+8) | input | — | `time` |
+| `CoastalFishing_AutoClaimFootprintsInterval` | Claim Interval (UTC+8) | select | hourly | `hourly`, `half_hourly` |
 | `CoastalFishing_MotionLead` | Fish Motion Prediction | switch | No | `Yes`, `No` |
 | `CoastalFishing_CastStrategy` | Cast Strategy | select | flick_cast | `flick_cast`, `center_recheck`, `adaptive_flick`, `independent_reticle` |
 | `CoastalFishing_PierBypassMode` | Pier Bypass Mode | select | contour_2d | `contour_2d`, `3dof` |
@@ -390,8 +391,9 @@ These 10 options belong to the `[daily]` placeholder tasks (`daily_routine`, `cr
 | `InlandLakeFishing_KnockSound` | Hook-Knock Sound Detection (Re-cast When No Knock Before Timeout) | switch | No | `Yes`, `No` |
 | `InlandLakeFishing_KnockSoundWait` | Knock-Sound Wait Time (Seconds) | input | — | `seconds` |
 | `InlandLakeFishing_AutoClaimFootprints` | Auto-Claim Loomi Footprints | switch | No | `Yes`, `No` |
-| `InlandLakeFishing_AutoClaimFootprintsMode` | Footprints Claim Strategy | select | realtime | `realtime`, `scheduled` |
+| `InlandLakeFishing_AutoClaimFootprintsMode` | Footprints Claim Strategy | select | realtime | `realtime`, `scheduled`, `periodic` |
 | `InlandLakeFishing_AutoClaimFootprintsTime` | Daily Claim Time (UTC+8) | input | — | `time` |
+| `InlandLakeFishing_AutoClaimFootprintsInterval` | Claim Interval (UTC+8) | select | hourly | `hourly`, `half_hourly` |
 | `CoastalPatrolTest_Profile` | Patrol & Bypass Rule Set | select | contour_2d | `contour_2d`, `contour_2d_walk`, `current`, `no_sprint`, `v0118`, `v0117` |
 | `PierBypassTest_Mode` | Pier Bypass Mode | select | contour_2d | `contour_2d`, `3dof` |
 | `PierBypassTest_PostPassDistance` | Post-Pier Run-Out Duration | select | normal | `short`, `normal`, `long` |

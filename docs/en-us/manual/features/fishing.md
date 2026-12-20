@@ -40,7 +40,7 @@ Coastal Patrol is built for long AFK sessions across starter and expanded Level 
 | **Log Caught Fish Names** | All 3 modes | `Enabled` (default), `Disabled` | Recognizes caught species names and writes session totals to logs and the Fishing Report |
 | **Custom Stop Condition** | Coastal Patrol & Pond Auto-Fishing | `Disabled` (default), `Enabled` (Target Catches / Max Duration in minutes) | Enter one or both positive integers; whichever is reached first ends the task safely (focus-loss pause and queue wait are excluded from duration; empty casts and line snaps are excluded from catches) |
 | **Stop When No Fish Are Caught** | Coastal Patrol | Minutes (default: 5; 0 disables) | The timer starts with the task and resets on each catch, excluding queue time and focus-loss pauses. By default a timeout stops patrol. If recovery is enabled and available, a timeout starts a recovery or uses one already in progress. The timer restarts at the coast. Reaching the session duration or catch target ends the task successfully. |
-| **Auto-Claim Loomi Footprints** | Coastal Patrol & Pond Auto-Fishing | `Disabled` (default), `Enabled` | Checks the top-right Loomi Footprints gift badge on startup and between catches, claims ready permanent/daily rewards, and restores the camera to keep fishing |
+| **Auto-Claim Loomi Footprints** | Coastal Patrol & Pond Auto-Fishing | `Disabled` (default), `Enabled` (`Real-time`, `Daily scheduled`, `Periodic`) | Supports real-time badge claiming, daily scheduled batch claiming (default `05:50` UTC+8), or periodic batch claiming on natural hourly / half-hourly boundaries (checks the gift badge first and includes a `05:50` pre-reset catch-up), then restores the camera to keep fishing |
 
 ## Shared Protections
 

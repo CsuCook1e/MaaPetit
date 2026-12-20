@@ -262,7 +262,8 @@
       "target_quality": "all",
       "cast_strategy": "flick_cast",
       "record_harvest": true,
-      "coast_offset_px": 45
+      "coast_offset_px": 45,
+      "auto_claim_footprints_interval_minutes": 60
     },
     "timeout": 7200000
   },
@@ -328,7 +329,8 @@
       "record_harvest": true,
       "align_camera": true,
       "knock_sound_gate": false,
-      "knock_silence_seconds": 8.0
+      "knock_silence_seconds": 8.0,
+      "auto_claim_footprints_interval_minutes": 60
     },
     "timeout": 7200000
   },

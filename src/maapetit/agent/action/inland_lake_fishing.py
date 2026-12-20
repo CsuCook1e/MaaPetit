@@ -855,11 +855,12 @@ def _format_inland_startup_log(
     }.get(target_quality, target_quality)
     sprint_zh = "直道自动奔跑" if enable_sprint else "全程步行"
     if footprints_vision is not None and footprints_vision.ready:
-        fp_zh = (
-            f"，每日 {footprints_state.normalized_scheduled_time} 定时领足迹"
-            if footprints_state.is_scheduled_mode
-            else "，自动领足迹"
-        )
+        if footprints_state.is_scheduled_mode:
+            fp_zh = f"，每日 {footprints_state.normalized_scheduled_time} 定时领足迹"
+        elif footprints_state.is_periodic_mode:
+            fp_zh = f"，{footprints_state.periodic_interval_label_zh}周期领足迹"
+        else:
+            fp_zh = "，自动领足迹"
     else:
         fp_zh = ""
     if inner_bank is not None:

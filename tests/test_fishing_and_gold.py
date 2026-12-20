@@ -533,7 +533,11 @@ class TestCoastalCastStrategyOption(unittest.TestCase):
 
         root = Path(__file__).resolve().parents[1]
         cfg = json.loads((root / "tasks" / "Fishing.json").read_text(encoding="utf-8"))
-        alias = {"CoastalFishing_SprintMode": "always_sprint"}
+        alias = {
+            "CoastalFishing_SprintMode": "always_sprint",
+            "CoastalFishing_AutoClaimFootprintsInterval": "auto_claim_footprints_interval_minutes",
+            "InlandLakeFishing_AutoClaimFootprintsInterval": "auto_claim_footprints_interval_minutes",
+        }
         cast_strategy_owners = {"CoastalFishing_CastStrategy", "InlandLakeFishing_CastStrategy"}
         checked = 0
         for option_name, option in cfg["option"].items():

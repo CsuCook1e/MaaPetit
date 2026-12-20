@@ -495,6 +495,20 @@
               }
             }
           }
+        },
+        {
+          "name": "periodic",
+          "label": "$option.Fishing_AutoClaimFootprintsMode.case.periodic",
+          "option": [
+            "CoastalFishing_AutoClaimFootprintsInterval"
+          ],
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "auto_claim_footprints_mode": "periodic"
+              }
+            }
+          }
         }
       ]
     },
@@ -521,6 +535,36 @@
           }
         }
       }
+    },
+    "CoastalFishing_AutoClaimFootprintsInterval": {
+      "type": "select",
+      "label": "$option.Fishing_AutoClaimFootprintsInterval.label",
+      "description": "$option.Fishing_AutoClaimFootprintsInterval.description",
+      "default_case": "hourly",
+      "cases": [
+        {
+          "name": "hourly",
+          "label": "$option.Fishing_AutoClaimFootprintsInterval.case.hourly",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "auto_claim_footprints_interval_minutes": 60
+              }
+            }
+          }
+        },
+        {
+          "name": "half_hourly",
+          "label": "$option.Fishing_AutoClaimFootprintsInterval.case.half_hourly",
+          "pipeline_override": {
+            "MaaPetit_CoastalFishing": {
+              "custom_action_param": {
+                "auto_claim_footprints_interval_minutes": 30
+              }
+            }
+          }
+        }
+      ]
     },
     "CoastalFishing_TargetQuality": {
       "type": "select",
@@ -1692,6 +1736,20 @@
               }
             }
           }
+        },
+        {
+          "name": "periodic",
+          "label": "$option.Fishing_AutoClaimFootprintsMode.case.periodic",
+          "option": [
+            "InlandLakeFishing_AutoClaimFootprintsInterval"
+          ],
+          "pipeline_override": {
+            "MaaPetit_InlandLakeFishing": {
+              "custom_action_param": {
+                "auto_claim_footprints_mode": "periodic"
+              }
+            }
+          }
         }
       ]
     },
@@ -1718,6 +1776,36 @@
           }
         }
       }
+    },
+    "InlandLakeFishing_AutoClaimFootprintsInterval": {
+      "type": "select",
+      "label": "$option.Fishing_AutoClaimFootprintsInterval.label",
+      "description": "$option.Fishing_AutoClaimFootprintsInterval.description",
+      "default_case": "hourly",
+      "cases": [
+        {
+          "name": "hourly",
+          "label": "$option.Fishing_AutoClaimFootprintsInterval.case.hourly",
+          "pipeline_override": {
+            "MaaPetit_InlandLakeFishing": {
+              "custom_action_param": {
+                "auto_claim_footprints_interval_minutes": 60
+              }
+            }
+          }
+        },
+        {
+          "name": "half_hourly",
+          "label": "$option.Fishing_AutoClaimFootprintsInterval.case.half_hourly",
+          "pipeline_override": {
+            "MaaPetit_InlandLakeFishing": {
+              "custom_action_param": {
+                "auto_claim_footprints_interval_minutes": 30
+              }
+            }
+          }
+        }
+      ]
     },
     "CoastalPatrolTest_Profile": {
       "type": "select",
