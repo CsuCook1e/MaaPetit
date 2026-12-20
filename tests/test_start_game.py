@@ -1,8 +1,11 @@
 """Windows launcher discovery without reading the machine's registry."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import ntpath
+import subprocess
 import sys
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -238,3 +241,457 @@ def test_legacy_search_stops_after_two_parents(registry, tmp_path):
         start_game.resolve_program("")
     registry[r"Software\PetitPlanet Launcher", ""] = str(nested.parent)
     assert start_game.resolve_program("") == exe
+
+
+def _stub_job(succeeded=True, value=None):
+    return SimpleNamespace(wait=lambda: SimpleNamespace(succeeded=succeeded, get=lambda: value))
+
+
+def _patch_prepare_game_env(monkeypatch, *, clock, setup_cost, game_windows, actions, window_alive=None):
+    import maa.controller as maa_controller
+    import maa.library as maa_library
+    import maa.resource as maa_resource
+    import maa.tasker as maa_tasker
+    import maapetit.agent.client_config as client_config
+    import maapetit.agent.registration as registration
+
+    posted_tasks = []
+    action_iter = iter(actions)
+
+    class FakeResource:
+        def use_cpu(self):
+            pass
+
+        def post_bundle(self, _path):
+            return _stub_job(True)
+
+    class FakeController:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+
+        def set_screenshot_target_short_side(self, _size):
+            pass
+
+        def post_connection(self):
+            clock["t"] += setup_cost
+            return _stub_job(True)
+
+    class FakeTasker:
+        @staticmethod
+        def set_log_dir(_path):
+            pass
+
+        @staticmethod
+        def set_save_on_error(_flag):
+            pass
+
+        def bind(self, _resource, _controller):
+            return True
+
+        def post_task(self, entry, override):
+            posted_tasks.append((entry, override))
+            current = current_action["value"]
+            return _stub_job(True, SimpleNamespace(status=SimpleNamespace(succeeded=current.succeeded)))
+
+        def post_stop(self):
+            return _stub_job(True)
+
+    current_action = {"value": None}
+
+    @contextmanager
+    def fake_local_registration(_resource):
+        act = next(action_iter)
+        current_action["value"] = act
+        yield {"maapetit.start_game": act}
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(start_game, "_configure_maafw_dir", lambda: None)
+    monkeypatch.setattr(start_game, "save_record", lambda _record: None)
+    monkeypatch.setattr(start_game, "startup_step", lambda _record, _stage: nullcontext())
+    monkeypatch.setattr(start_game, "focus_window", lambda _hwnd: True)
+    monkeypatch.setattr(start_game, "game_window", game_windows)
+    monkeypatch.setattr(start_game.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(start_game.time, "sleep", lambda dt: clock.__setitem__("t", clock["t"] + dt))
+    monkeypatch.setattr(maa_library.Library, "open", staticmethod(lambda _dir: None))
+    monkeypatch.setattr(maa_resource, "Resource", FakeResource)
+    monkeypatch.setattr(maa_controller, "Win32Controller", FakeController)
+    monkeypatch.setattr(maa_tasker, "Tasker", FakeTasker)
+    monkeypatch.setattr(client_config, "mxu_config", lambda _root: {})
+    monkeypatch.setattr(registration, "local_registration", fake_local_registration)
+    if window_alive is not None:
+        fake_user32 = SimpleNamespace(IsWindow=window_alive)
+        monkeypatch.setattr(start_game.ctypes, "WinDLL", lambda *_a, **_kw: fake_user32)
+    return posted_tasks
+
+
+def _fake_action(*, succeeded=True, elapsed_seconds=1.0, restart_requested=False):
+    finished = Event()
+    finished.set()
+    return SimpleNamespace(
+        succeeded=succeeded,
+        elapsed_seconds=elapsed_seconds,
+        restart_requested=restart_requested,
+        callback_finished=finished,
+    )
+
+
+def test_prepare_game_allows_minimum_timeout_30_after_setup_overhead(monkeypatch):
+    clock = {"t": 100.0}
+    posted = _patch_prepare_game_env(
+        monkeypatch,
+        clock=clock,
+        setup_cost=1.5,
+        game_windows=lambda: (101, "UnityWndClass"),
+        actions=[_fake_action(succeeded=True, elapsed_seconds=2.0)],
+    )
+    record = {}
+    start_game.prepare_game(30, record)
+    assert len(posted) == 1
+    entry, override = posted[0]
+    assert entry == "MaaPetit_StartGame"
+    param = override["MaaPetit_StartGame"]["custom_action_param"]
+    assert param == {"timeout": 28, "bootstrap": True, "allow_restart": True}
+    assert record["success"] is True
+    assert record["stage"] == "ready"
+
+
+@pytest.mark.parametrize(
+    ("remaining_seconds", "setup_cost", "expected_timeout"),
+    [
+        (10.0, 0.5, 9),
+        (10.0, 0.0, 10),
+        (0.8, 0.2, 1),
+    ],
+)
+def test_prepare_game_uses_sub_30s_remaining_budget_instead_of_aborting(
+    monkeypatch, remaining_seconds, setup_cost, expected_timeout
+):
+    clock = {"t": 50.0}
+    posted = _patch_prepare_game_env(
+        monkeypatch,
+        clock=clock,
+        setup_cost=setup_cost,
+        game_windows=lambda: (202, "UnityWndClass"),
+        actions=[_fake_action(succeeded=True, elapsed_seconds=0.5)],
+    )
+    record = {"remaining_seconds": remaining_seconds}
+    start_game.prepare_game(900, record)
+    assert len(posted) == 1
+    param = posted[0][1]["MaaPetit_StartGame"]["custom_action_param"]
+    assert param["timeout"] == expected_timeout
+    assert param["bootstrap"] is True
+    assert record["success"] is True
+    assert record["stage"] == "ready"
+
+
+@pytest.mark.parametrize(
+    ("remaining_seconds", "setup_cost"),
+    [
+        (0.0, 0.0),
+        (1.0, 1.5),
+    ],
+)
+def test_prepare_game_aborts_when_remaining_budget_is_exhausted(
+    monkeypatch, remaining_seconds, setup_cost
+):
+    clock = {"t": 10.0}
+    posted = _patch_prepare_game_env(
+        monkeypatch,
+        clock=clock,
+        setup_cost=setup_cost,
+        game_windows=lambda: (303, "UnityWndClass"),
+        actions=[_fake_action(succeeded=True)],
+    )
+    record = {"remaining_seconds": remaining_seconds}
+    with pytest.raises(RuntimeError, match="启动等待时间已用完"):
+        start_game.prepare_game(30, record)
+    assert posted == []
+
+
+def test_prepare_game_reconnects_after_hot_update_restart_with_under_30s_left(monkeypatch):
+    clock = {"t": 0.0}
+    windows = iter([
+        (1001, "UnityWndClass"),
+        None,
+        None,
+        (2002, "UnityWndClass"),
+    ])
+    posted = _patch_prepare_game_env(
+        monkeypatch,
+        clock=clock,
+        setup_cost=1.0,
+        game_windows=lambda: next(windows, (2002, "UnityWndClass")),
+        actions=[
+            _fake_action(succeeded=False, elapsed_seconds=18.0, restart_requested=True),
+            _fake_action(succeeded=True, elapsed_seconds=2.0, restart_requested=False),
+        ],
+        window_alive=lambda hwnd: hwnd != 1001,
+    )
+    record = {}
+    start_game.prepare_game(30, record)
+    assert len(posted) == 2
+    assert posted[0][1]["MaaPetit_StartGame"]["custom_action_param"]["timeout"] == 29
+    # 30 - 1 (setup1) - 18 (action1) - 0.5 (2 sleeps waiting restart) - 1 (setup2) = 9.5 -> 9
+    assert posted[1][1]["MaaPetit_StartGame"]["custom_action_param"]["timeout"] == 9
+    assert record["success"] is True
+    assert record["restarts"] == 1
+    assert record["game_hwnd"] == 2002
+
+
+@pytest.mark.parametrize(
+    ("param_json", "expected_timeout"),
+    [
+        ('{"timeout": 10, "bootstrap": true}', 10),
+        ('{"timeout": 1, "bootstrap": true}', 1),
+        ('{"timeout": 10}', 30),
+    ],
+)
+def test_start_game_action_bootstrap_allows_sub_30s_timeout_while_standalone_clamps_30(
+    monkeypatch, param_json, expected_timeout
+):
+    from maapetit.agent.action import start_game as sg_action
+    from maapetit.agent.network_recovery import NetworkOk
+
+    clock = {"t": 100.0}
+    logs = []
+    fake_frame = object()
+    fake_rt = SimpleNamespace(
+        stopped=False,
+        capture=Mock(return_value=fake_frame),
+        find_text=Mock(return_value=None),
+        click_box=Mock(),
+        log=Mock(side_effect=logs.append),
+    )
+    fake_tasker = SimpleNamespace(stopping=False, post_stop=Mock())
+    fake_ctx = SimpleNamespace(tasker=fake_tasker, get_node_data=lambda _n: None)
+    fake_guard = SimpleNamespace(
+        check_and_recover_or_handback=lambda *_a, **_kw: NetworkOk(frame=fake_frame)
+    )
+    monkeypatch.setattr(sg_action, "Runtime", lambda *_a, **_kw: fake_rt)
+    monkeypatch.setattr(sg_action.NetworkReconnectGuard, "from_context", lambda *_a, **_kw: fake_guard)
+    monkeypatch.setattr(sg_action.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(sg_action.time, "sleep", lambda dt: clock.__setitem__("t", clock["t"] + dt))
+    monkeypatch.setattr(sg_action.wall_time, "monotonic", lambda: clock["t"])
+
+    action = sg_action.StartGameAction()
+    argv = SimpleNamespace(node_name="MaaPetit_StartGame", custom_action_param=param_json)
+    ok = action.run(fake_ctx, argv)
+
+    assert ok is False
+    assert any(f"超时上限 {expected_timeout} 秒" in msg for msg in logs)
+    assert clock["t"] == pytest.approx(100.0 + expected_timeout)
+
+
+def _patch_launch_game_env(monkeypatch, *, clock):
+    import maa.library as maa_library
+    import maa.tasker as maa_tasker
+
+    monkeypatch.setattr(start_game, "_configure_maafw_dir", lambda: None)
+    monkeypatch.setattr(start_game, "save_record", lambda _record: None)
+    monkeypatch.setattr(start_game, "startup_step", lambda _record, _stage: nullcontext())
+    monkeypatch.setattr(start_game.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(start_game.time, "sleep", lambda dt: clock.__setitem__("t", clock["t"] + dt))
+    monkeypatch.setattr(maa_library.Library, "open", staticmethod(lambda _dir: None))
+    monkeypatch.setattr(maa_tasker.Tasker, "set_log_dir", staticmethod(lambda _dir: None))
+    monkeypatch.setattr(maa_tasker.Tasker, "set_save_on_error", staticmethod(lambda _flag: None))
+
+
+@pytest.mark.parametrize(
+    ("exe_name", "wait_times_out"),
+    [
+        ("launcher.exe", False),
+        ("hyp.exe", False),
+        ("launcher.exe", True),
+    ],
+)
+def test_launch_game_switches_existing_hyp_launcher_to_hyg_cn(
+    monkeypatch, tmp_path, exe_name, wait_times_out
+):
+    clock = {"t": 0.0}
+    _patch_launch_game_env(monkeypatch, clock=clock)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    exe = tmp_path / "miHoYo Launcher" / exe_name
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+
+    events = []
+    popen_calls = []
+
+    class FakeProc:
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            clock["t"] += 0.3
+            if wait_times_out:
+                raise subprocess.TimeoutExpired(cmd=str(exe), timeout=timeout or 0)
+            return 0
+
+    def fake_popen(cmd, cwd=None):
+        popen_calls.append((cmd, cwd))
+        events.append(("popen", cmd))
+        return FakeProc()
+
+    class FakeWindows:
+        def __init__(self, folder):
+            self.folder = folder
+
+        def find(self):
+            return 4242
+
+        def foreground(self, hwnd):
+            return hwnd == 4242
+
+        def focus(self, hwnd):
+            events.append(("focus", hwnd))
+
+    game_checks = iter([None, None, (9001, "UnityWndClass")])
+
+    class FakeRuntime:
+        def __init__(self, windows, hwnd):
+            self.windows = windows
+            self.hwnd = hwnd
+            self.image = None
+            events.append(("runtime_init", hwnd))
+
+        def button(self):
+            events.append(("button", self.hwnd))
+            return ("start", (800, 600, 120, 40))
+
+        def action(self, state, box):
+            events.append(("action", state))
+            return True
+
+    monkeypatch.setattr(start_game.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(start_game, "LauncherWindows", FakeWindows)
+    monkeypatch.setattr(start_game, "LauncherRuntime", FakeRuntime)
+    monkeypatch.setattr(start_game, "game_window", lambda: next(game_checks, (9001, "UnityWndClass")))
+
+    record = {}
+    start_game.launch_game(exe, 30, record)
+
+    assert popen_calls == [([str(exe), "--game=hyg_cn"], str(exe.parent))]
+    assert record["launcher_switched"] is True
+    assert record["success"] is True
+    assert record["game_hwnd"] == 9001
+    # Must invoke --game=hyg_cn switch and wait before focusing and clicking the button.
+    order = [name for name, _ in events]
+    assert order.index("popen") < order.index("wait") < order.index("focus") < order.index("button") < order.index("action")
+
+
+def test_launch_game_existing_hyp_switch_error_aborts_without_clicking_wrong_game(monkeypatch, tmp_path):
+    clock = {"t": 0.0}
+    _patch_launch_game_env(monkeypatch, clock=clock)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    exe = launcher(tmp_path / "miHoYo Launcher")
+    runtime_constructed = []
+
+    class FakeWindows:
+        def __init__(self, _folder):
+            pass
+
+        def find(self):
+            return 4242
+
+    def denied(*_args, **_kwargs):
+        raise PermissionError("elevation required")
+
+    monkeypatch.setattr(start_game.subprocess, "Popen", denied)
+    monkeypatch.setattr(start_game, "LauncherWindows", FakeWindows)
+    monkeypatch.setattr(start_game, "LauncherRuntime", lambda *a, **kw: runtime_constructed.append((a, kw)))
+    monkeypatch.setattr(start_game, "game_window", lambda: None)
+
+    with pytest.raises(RuntimeError, match="切换官方启动器至星布谷地页面失败"):
+        start_game.launch_game(exe, 30, {})
+    assert runtime_constructed == []
+
+
+@pytest.mark.parametrize("scenario", ["game_already_open", "window_already_open", "cold_start"])
+def test_launch_game_direct_petitplanet_exe_never_relaunches_when_running(monkeypatch, tmp_path, scenario):
+    clock = {"t": 0.0}
+    _patch_launch_game_env(monkeypatch, clock=clock)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    game_exe = tmp_path / "games" / "PetitPlanet Game" / "PetitPlanet.exe"
+    game_exe.parent.mkdir(parents=True)
+    game_exe.touch()
+
+    popen_calls = []
+
+    def fake_popen(cmd, cwd=None):
+        popen_calls.append((cmd, cwd))
+        return SimpleNamespace(wait=lambda **_kw: 0)
+
+    class FakeWindows:
+        def __init__(self, _folder):
+            pass
+
+        def find(self):
+            return 5555 if scenario == "window_already_open" else None
+
+        def foreground(self, _hwnd):
+            return False
+
+        def focus(self, _hwnd):
+            pass
+
+    if scenario == "game_already_open":
+        game_checks = iter([(7777, "UnityWndClass")])
+    else:
+        game_checks = iter([None, (7777, "UnityWndClass")])
+
+    monkeypatch.setattr(start_game.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(start_game, "LauncherWindows", FakeWindows)
+    monkeypatch.setattr(start_game, "LauncherRuntime", lambda _w, _h: SimpleNamespace(hwnd=_h, image=None))
+    monkeypatch.setattr(start_game, "game_window", lambda: next(game_checks, (7777, "UnityWndClass")))
+
+    record = {}
+    start_game.launch_game(game_exe, 30, record)
+
+    assert record["success"] is True
+    assert record["game_hwnd"] == 7777
+    if scenario in {"game_already_open", "window_already_open"}:
+        assert popen_calls == []
+    else:
+        assert popen_calls == [([str(game_exe)], str(game_exe.parent))]
+
+
+def test_launch_game_macos_existing_launcher_window_does_not_reinvoke_host(monkeypatch):
+    from maapetit.agent.mac import host as mac_host
+
+    clock = {"t": 0.0}
+    _patch_launch_game_env(monkeypatch, clock=clock)
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    launch_calls = []
+    popen_calls = []
+
+    class FakeMacWindows:
+        def find(self):
+            return 88
+
+        def foreground(self, hwnd):
+            return hwnd == 88
+
+        def focus(self, _hwnd):
+            pass
+
+    fake_host = SimpleNamespace(
+        supports_launcher_ui=True,
+        launcher_windows=lambda: FakeMacWindows(),
+        launch_game=lambda program: launch_calls.append(program),
+    )
+    game_checks = iter([None, (99, "MacOS")])
+
+    monkeypatch.setattr(mac_host, "active", lambda: fake_host)
+    monkeypatch.setattr(start_game.subprocess, "Popen", lambda *a, **kw: popen_calls.append((a, kw)))
+    monkeypatch.setattr(start_game, "LauncherRuntime", lambda _w, _h: SimpleNamespace(hwnd=_h, image=None, button=lambda: None))
+    monkeypatch.setattr(start_game, "game_window", lambda: next(game_checks, (99, "MacOS")))
+
+    record = {}
+    start_game.launch_game("fake-app", 30, record)
+
+    assert record["success"] is True
+    assert record["game_hwnd"] == 99
+    assert launch_calls == []
+    assert popen_calls == []

@@ -488,6 +488,41 @@ def _configure_maafw_dir() -> Path | None:
     return None
 
 
+def _is_launcher_executable(program) -> bool:
+    if not program:
+        return False
+    return Path(program).name.lower() in LAUNCHER_EXECUTABLES
+
+
+def _launch_windows_program(program: Path | str, *, existing_launcher: bool, timeout: float) -> None:
+    program_path = Path(program)
+    is_launcher = _is_launcher_executable(program_path)
+    if existing_launcher and not is_launcher:
+        return
+    command = [str(program_path), f"--game={HYP_GAME_BIZ}"] if is_launcher else [str(program_path)]
+    try:
+        proc = subprocess.Popen(command, cwd=str(program_path.parent))
+    except OSError as error:
+        if existing_launcher:
+            raise RuntimeError(f"切换官方启动器至星布谷地页面失败：{error}") from error
+        raise
+    if existing_launcher:
+        # HoYoPlay is single-instance: re-invoking with --game=hyg_cn forwards the
+        # game selection to the running launcher and exits once the handoff completes.
+        switch_started = time.monotonic()
+        wait_limit = min(3.0, max(0.5, float(timeout)))
+        wait = getattr(proc, "wait", None)
+        if callable(wait):
+            try:
+                wait(timeout=wait_limit)
+            except subprocess.TimeoutExpired:
+                pass
+        remaining_after_wait = float(timeout) - (time.monotonic() - switch_started)
+        settle = min(1.0, max(0.0, remaining_after_wait))
+        if settle > 0:
+            time.sleep(settle)
+
+
 def launch_game(program, timeout, record):
     if sys.platform == "darwin":
         from maapetit.agent.mac.host import active
@@ -506,19 +541,37 @@ def launch_game(program, timeout, record):
         from maapetit.agent.mac.host import active
         windows = active().launcher_windows()
     else:
-        windows = LauncherWindows(program.parent)
+        windows = LauncherWindows(Path(program).parent)
+    clicks = {"start": 0, "update": 0}
+    found_game = game_window()
+    if found_game:
+        game_hwnd, game_class = found_game
+        record.update(success=True, stage="game_window", clicks=clicks,
+                      game_hwnd=game_hwnd, game_class=game_class,
+                      remaining_seconds=max(0, float(timeout)))
+        save_record(record)
+        return
     hwnd = windows.find()
-    if not hwnd:
-        if sys.platform == "darwin":
+    remaining = float(timeout)
+    last_tick = time.monotonic()
+    if sys.platform == "darwin":
+        if not hwnd:
             active().launch_game(program)
-        else:
-            subprocess.Popen([str(program), f"--game={HYP_GAME_BIZ}"], cwd=str(program.parent))
+    elif not hwnd or _is_launcher_executable(program):
+        switched = bool(hwnd)
+        if switched:
+            record["stage"] = "switch_launcher"
+            record["launcher_switched"] = True
+            save_record(record)
+        _launch_windows_program(program, existing_launcher=switched, timeout=remaining)
+        if switched:
+            now = time.monotonic()
+            remaining = max(0.0, remaining - (now - last_tick))
+            last_tick = now
     record["stage"] = "wait_launcher"
     save_record(record)
-    runtime, remaining = None, float(timeout)
-    last_tick = time.monotonic()
+    runtime = None
     last_click = {"start": -float("inf"), "update": -float("inf")}
-    clicks = {"start": 0, "update": 0}
     paused = False
     while remaining > 0:
         found_game = game_window()
@@ -596,7 +649,7 @@ def prepare_game(timeout, record):
     save_record(record)
     found_game = game_window()
     hwnd, game_class = found_game if found_game else (None, None)
-    while hwnd and remaining >= 30:
+    while hwnd and remaining > 0:
         preparing_at = time.monotonic()
         with startup_step(record, "focus_game"):
             if not focus_window(hwnd):
@@ -642,7 +695,7 @@ def prepare_game(timeout, record):
             if not tasker.bind(resource, controller):
                 raise RuntimeError("无法建立进入游戏的启动会话。")
         remaining -= time.monotonic()-preparing_at
-        if remaining < 30:
+        if remaining <= 0:
             break
         action = handlers["maapetit.start_game"]
         record["stage"] = "enter_game"
@@ -652,7 +705,7 @@ def prepare_game(timeout, record):
                 DISPLAY_PROFILE_NODE: {"custom_action_param": {"profile": profile}},
                 NETWORK_RECONNECT_NODE: {"custom_action_param": reconnect_param},
                 "MaaPetit_StartGame": {"custom_action_param": {
-                    "timeout": min(900, int(remaining)), "bootstrap": True,
+                    "timeout": max(1, min(900, int(remaining))), "bootstrap": True,
                     "allow_restart": restarts < 3,
                 }},
             }).wait().get()
@@ -671,6 +724,9 @@ def prepare_game(timeout, record):
                               game_hwnd=hwnd, game_class=game_class)
                 return
             raise RuntimeError("尚未完成进入游戏，请检查 logs/startup 中的记录和截图。")
+
+        if remaining <= 0:
+            break
 
         restarts += 1
         record.update(stage="wait_restart", restarts=restarts, previous_game_hwnd=hwnd)

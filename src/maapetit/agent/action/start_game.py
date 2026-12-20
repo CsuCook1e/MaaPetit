@@ -129,7 +129,9 @@ class StartGameAction(CustomAction):
             return max(0.0, wall_time.monotonic() - started_wall - paused)
 
         options = parse_custom_param(argv.custom_action_param)
-        timeout = max(30, min(int(options.get("timeout", 900)), 900))
+        bootstrap = bool(options.get("bootstrap", False))
+        min_timeout = 1 if bootstrap else 30
+        timeout = max(min_timeout, min(int(options.get("timeout", 900)), 900))
         allow_restart = bool(options.get("allow_restart", False))
         # Keep foreground during title-screen clicks; startup pauses cleanly when unfocused.
         runtime = Runtime(context, allow_background=False)
