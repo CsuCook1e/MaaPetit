@@ -24,6 +24,7 @@ vi.mock('@/services/maaService', () => ({
 }));
 
 import {
+  beginTaskStart,
   bindRuntimeStateResync,
   isPreActionActiveInSnapshot,
   onRuntimeSnapshotSynced,
@@ -126,7 +127,6 @@ describe('Web panel idle/alreadyRunning reconciliation (Issue #875)', () => {
     );
 
     const decision = await reconcileBusyBeforeStart({
-      targetInstanceId: 'auto-cook',
       preAction: null,
       starVisitBusy: false,
     });
@@ -151,7 +151,6 @@ describe('Web panel idle/alreadyRunning reconciliation (Issue #875)', () => {
     );
 
     const decision = await reconcileBusyBeforeStart({
-      targetInstanceId: 'auto-cook',
       preAction: null,
       starVisitBusy: false,
     });
@@ -172,7 +171,6 @@ describe('Web panel idle/alreadyRunning reconciliation (Issue #875)', () => {
     const clearStalePreAction = vi.fn();
 
     const decision = await reconcileBusyBeforeStart({
-      targetInstanceId: 'auto-cook',
       preAction: { instanceId: 'auto-cook', runId: 'run-expired-prep' },
       starVisitBusy: false,
       onClearStalePreAction: clearStalePreAction,
@@ -201,7 +199,6 @@ describe('Web panel idle/alreadyRunning reconciliation (Issue #875)', () => {
     const clearStalePreAction = vi.fn();
 
     const decision = await reconcileBusyBeforeStart({
-      targetInstanceId: 'auto-cook',
       preAction: { instanceId: 'auto-cook', runId: 'stale-run' },
       starVisitBusy: false,
       onClearStalePreAction: clearStalePreAction,
@@ -227,7 +224,6 @@ describe('Web panel idle/alreadyRunning reconciliation (Issue #875)', () => {
     const clearStalePreAction = vi.fn();
 
     const decision = await reconcileBusyBeforeStart({
-      targetInstanceId: 'auto-cook',
       preAction: { instanceId: 'auto-cook', runId: 'run-prep' },
       starVisitBusy: false,
       onClearStalePreAction: clearStalePreAction,
@@ -249,7 +245,6 @@ describe('Web panel idle/alreadyRunning reconciliation (Issue #875)', () => {
     const clearStalePreAction = vi.fn();
 
     const promise = reconcileBusyBeforeStart({
-      targetInstanceId: 'auto-cook',
       preAction: { instanceId: 'auto-cook', runId: 'run-1' },
       starVisitBusy: false,
       onClearStalePreAction: clearStalePreAction,
@@ -271,7 +266,6 @@ describe('Web panel idle/alreadyRunning reconciliation (Issue #875)', () => {
 
   it('fast-paths without backend call when local state is idle and starVisit is idle', async () => {
     const decision = await reconcileBusyBeforeStart({
-      targetInstanceId: 'auto-cook',
       preAction: null,
       starVisitBusy: false,
     });
@@ -286,7 +280,6 @@ describe('Web panel idle/alreadyRunning reconciliation (Issue #875)', () => {
 
   it('blocks immediately when starVisitBusy is true', async () => {
     const decision = await reconcileBusyBeforeStart({
-      targetInstanceId: 'auto-cook',
       preAction: null,
       starVisitBusy: true,
     });
@@ -340,6 +333,163 @@ describe('Web panel idle/alreadyRunning reconciliation (Issue #875)', () => {
     } finally {
       unsub();
     }
+  });
+
+  it('protects a freshly started run after beginManual from an in-flight stale idle snapshot', async () => {
+    // 复现评审阻塞项 #1：
+    // 1. 切回窗口触发 focus/visibilitychange，旧空闲快照（seq=1）在途；
+    // 2. 用户紧接着点击开始，beginManual 返回新 runId 后立刻 beginTaskStart + 写入 isRunning/preAction；
+    // 3. 在途旧空闲快照返回：不能把刚启动的 auto-cook 覆写回 idle，也不能触发 clearStalePreActionControl 误杀；
+    //    同时未受保护的其他实例（daily）陈旧运行态仍能正常被同步为空闲。
+    let resolveInFlightIdle!: (snap: RuntimeStatesSnapshot) => void;
+    mocks.state.instances = [
+      { id: 'auto-cook', isRunning: false },
+      { id: 'daily', isRunning: true, activeRunId: 'stale-daily' },
+    ];
+    mocks.getAllStates.mockReturnValueOnce(
+      new Promise<RuntimeStatesSnapshot>((resolve) => {
+        resolveInFlightIdle = resolve;
+      }),
+    );
+
+    const clearStalePreAction = vi.fn();
+    let controlledPreAction: { instanceId: string; runId: string } | null = null;
+    const unsub = onRuntimeSnapshotSynced((snapshot, excluded) => {
+      if (!controlledPreAction || excluded?.has(controlledPreAction.instanceId)) return;
+      if (!isPreActionActiveInSnapshot(controlledPreAction, snapshot)) {
+        clearStalePreAction(controlledPreAction.instanceId, controlledPreAction.runId);
+        controlledPreAction = null;
+      }
+    });
+
+    try {
+      const foregroundRefresh = refreshBackendStates(true);
+
+      // beginManual 返回 runId 后，立即 beginTaskStart 再写入 isRunning 与 preAction（与 Toolbar 时序一致）
+      beginTaskStart('auto-cook');
+      mocks.state.instances[0].isRunning = true;
+      mocks.state.instances[0].activeRunId = 'run-fresh';
+      controlledPreAction = { instanceId: 'auto-cook', runId: 'run-fresh' };
+
+      // 在途旧空闲快照返回
+      resolveInFlightIdle(
+        makeSnapshot({
+          'auto-cook': { isRunning: false },
+          daily: { isRunning: false },
+        }),
+      );
+      await expect(foregroundRefresh).resolves.toBe(true);
+
+      // 刚启动的 auto-cook 必须保持运行态且前置控制未被误杀；daily 的陈旧状态正常清为空闲
+      expect(mocks.state.instances[0].isRunning).toBe(true);
+      expect(mocks.state.instances[0].activeRunId).toBe('run-fresh');
+      expect(controlledPreAction).toEqual({ instanceId: 'auto-cook', runId: 'run-fresh' });
+      expect(clearStalePreAction).not.toHaveBeenCalled();
+      expect(mocks.state.instances[1].isRunning).toBe(false);
+    } finally {
+      unsub();
+    }
+  });
+
+  it('waits for superseding in-flight refreshes (including chained) instead of returning snapshot_unavailable', async () => {
+    // 复现评审阻塞项 #2：
+    // reconcileBusyBeforeStart 发起 seq=1；几毫秒后 focus 发起 seq=2，紧接着 ws open 又发起 seq=3；
+    // seq=1 最先返回，但 seq=2/seq=3 仍在途，此时不应误判 snapshot_unavailable，而应等待最终落盘结果并放行空闲启动。
+    let resolve1!: (snap: RuntimeStatesSnapshot) => void;
+    let resolve2!: (snap: RuntimeStatesSnapshot) => void;
+    let resolve3!: (snap: RuntimeStatesSnapshot) => void;
+    mocks.state.instances = [{ id: 'auto-cook', isRunning: true, activeRunId: 'stale' }];
+    mocks.getAllStates
+      .mockReturnValueOnce(new Promise<RuntimeStatesSnapshot>((r) => { resolve1 = r; }))
+      .mockReturnValueOnce(new Promise<RuntimeStatesSnapshot>((r) => { resolve2 = r; }))
+      .mockReturnValueOnce(new Promise<RuntimeStatesSnapshot>((r) => { resolve3 = r; }));
+
+    const reconcilePromise = reconcileBusyBeforeStart({
+      preAction: null,
+      starVisitBusy: false,
+    });
+    const refresh2 = refreshBackendStates(true);
+    const refresh3 = refreshBackendStates(true);
+
+    // seq=1 最先返回，此时 seq=2/3 尚未完成
+    resolve1(makeSnapshot({ 'auto-cook': { isRunning: false } }));
+    await Promise.resolve();
+    resolve2(makeSnapshot({ 'auto-cook': { isRunning: false } }));
+    await Promise.resolve();
+    resolve3(makeSnapshot({ 'auto-cook': { isRunning: false } }));
+
+    await expect(refresh2).resolves.toBe(false);
+    await expect(refresh3).resolves.toBe(true);
+    await expect(reconcilePromise).resolves.toEqual({
+      blocked: false,
+      reconciled: true,
+      clearedStaleState: true,
+    });
+    expect(mocks.state.instances[0].isRunning).toBe(false);
+  });
+
+  it('waits for a superseding in-flight refresh and blocks when backend confirms another instance is running', async () => {
+    let resolve1!: (snap: RuntimeStatesSnapshot) => void;
+    let resolve2!: (snap: RuntimeStatesSnapshot) => void;
+    mocks.state.instances = [
+      { id: 'auto-cook', isRunning: true, activeRunId: 'stale' },
+      { id: 'daily', isRunning: false },
+    ];
+    mocks.getAllStates
+      .mockReturnValueOnce(new Promise<RuntimeStatesSnapshot>((r) => { resolve1 = r; }))
+      .mockReturnValueOnce(new Promise<RuntimeStatesSnapshot>((r) => { resolve2 = r; }));
+
+    const reconcilePromise = reconcileBusyBeforeStart({
+      preAction: null,
+      starVisitBusy: false,
+    });
+    const refresh2 = refreshBackendStates(true);
+
+    resolve1(makeSnapshot({ 'auto-cook': { isRunning: false } }));
+    await Promise.resolve();
+    resolve2(
+      makeSnapshot({
+        'auto-cook': { isRunning: false },
+        daily: { isRunning: true, activeRunId: 'live-daily' },
+      }),
+    );
+
+    await expect(refresh2).resolves.toBe(true);
+    await expect(reconcilePromise).resolves.toEqual({
+      blocked: true,
+      reconciled: true,
+      reason: 'backend_running',
+      runningInstanceIds: ['daily'],
+    });
+    expect(mocks.state.instances[0].isRunning).toBe(false);
+    expect(mocks.state.instances[1].isRunning).toBe(true);
+  });
+
+  it('keeps backoff recovery when a syncRunning=true refresh is superseded by a failing syncRunning=false refresh', async () => {
+    vi.useFakeTimers();
+    let resolve1!: (snap: RuntimeStatesSnapshot | null) => void;
+    mocks.state.instances = [{ id: 'auto-cook', isRunning: true }];
+    mocks.getAllStates
+      // seq=1 (syncRunning=true) 在途
+      .mockReturnValueOnce(new Promise<RuntimeStatesSnapshot | null>((r) => { resolve1 = r; }))
+      // seq=2 (syncRunning=false) 取代 seq=1，首查与 300ms 内联重试均失败
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      // 1000ms 退避重试成功拿到最新空闲快照
+      .mockResolvedValueOnce(makeSnapshot({ 'auto-cook': { isRunning: false } }));
+
+    const first = refreshBackendStates(true);
+    const second = refreshBackendStates(false);
+
+    await vi.advanceTimersByTimeAsync(350);
+    await expect(second).resolves.toBe(false);
+    resolve1(makeSnapshot({ 'auto-cook': { isRunning: true } }));
+    await expect(first).resolves.toBe(false);
+    expect(mocks.state.instances[0].isRunning).toBe(true);
+
+    // 必须仍触发 1000ms 退避重试，将陈旧运行态恢复为空闲
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mocks.state.instances[0].isRunning).toBe(false);
   });
 });
 

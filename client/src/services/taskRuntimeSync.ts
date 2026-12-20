@@ -11,7 +11,6 @@ export interface LocalPreActionControl {
 }
 
 export interface PreStartBusyReconcileOptions {
-  targetInstanceId: string;
   /** 本客户端当前记录的前置动作控制态（如有） */
   preAction: LocalPreActionControl | null;
   /** 当前是否正在运行星友串门等独立自动流 */
@@ -56,6 +55,13 @@ type RuntimeSnapshotSyncListener = (
   excludedInstanceIds?: ReadonlySet<string>,
 ) => void;
 
+type RefreshAttemptResult = {
+  seq: number;
+  applied: boolean;
+  snapshot: RuntimeStatesSnapshot | null;
+  supersededSnapshot: RuntimeStatesSnapshot | null;
+};
+
 // 事件刷新、配置同步和启动失败后的恢复共用序号，避免旧快照覆盖新队列。
 let sequence = 0;
 // 有运行状态刷新在途时，只保护在该请求之后启动的实例，其他实例仍可接收完成状态。
@@ -66,6 +72,7 @@ let retryTimer: ReturnType<typeof setTimeout> | undefined;
 let retryDelay = 1000;
 let lastAppliedRunningSeq = 0;
 let lastAppliedRunningSnapshot: RuntimeStatesSnapshot | null = null;
+let inFlightRefresh: { seq: number; promise: Promise<RefreshAttemptResult> } | null = null;
 const snapshotSyncListeners = new Set<RuntimeSnapshotSyncListener>();
 
 function clearRetry() {
@@ -119,7 +126,7 @@ export function beginTaskStart(instanceId: string) {
   else sequence++;
   pendingRecovery.delete(instanceId);
   pendingRunningRefreshRetry = false;
-  if (!pendingRecovery.size && !pendingRunningRefreshRetry) clearRetry();
+  if (!pendingRecovery.size) clearRetry();
 }
 
 function scheduleRecovery() {
@@ -131,65 +138,76 @@ function scheduleRecovery() {
   retryDelay = Math.min(15000, retryDelay * 2);
 }
 
-async function fetchAndApplyBackendStates(syncRunning: boolean): Promise<{
-  applied: boolean;
-  snapshot: RuntimeStatesSnapshot | null;
-  supersededSnapshot: RuntimeStatesSnapshot | null;
-}> {
+function fetchAndApplyBackendStates(syncRunning: boolean): Promise<RefreshAttemptResult> {
   if (syncRunning) runningSyncExclusions = new Set();
   const seq = ++sequence;
-  let snapshot = await maaService.getAllStates().catch(() => null);
-  // 启动时界面会先标记为运行中。短暂断线后重试一次，但不能抢占更新的刷新。
-  if (!snapshot && syncRunning && seq === sequence) {
-    await new Promise((resolve) => setTimeout(resolve, 300));
+  const run = (async (): Promise<RefreshAttemptResult> => {
+    const needsRunningSync = syncRunning || Boolean(runningSyncExclusions);
+    let snapshot = await maaService.getAllStates().catch(() => null);
+    // 启动时界面会先标记为运行中。短暂断线后重试一次，但不能抢占更新的刷新。
+    if (!snapshot && needsRunningSync && seq === sequence) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      if (seq !== sequence) {
+        return {
+          seq,
+          applied: false,
+          snapshot: null,
+          supersededSnapshot: lastAppliedRunningSeq > seq ? lastAppliedRunningSnapshot : null,
+        };
+      }
+      snapshot = await maaService.getAllStates().catch(() => null);
+    }
     if (seq !== sequence) {
       return {
+        seq,
         applied: false,
         snapshot: null,
         supersededSnapshot: lastAppliedRunningSeq > seq ? lastAppliedRunningSnapshot : null,
       };
     }
-    snapshot = await maaService.getAllStates().catch(() => null);
-  }
-  if (seq !== sequence) {
-    return {
-      applied: false,
-      snapshot: null,
-      supersededSnapshot: lastAppliedRunningSeq > seq ? lastAppliedRunningSnapshot : null,
-    };
-  }
-  if (!snapshot) {
+    if (!snapshot) {
+      const retryRunningSync = syncRunning || Boolean(runningSyncExclusions);
+      runningSyncExclusions = undefined;
+      if (retryRunningSync) pendingRunningRefreshRetry = true;
+      scheduleRecovery();
+      return { seq, applied: false, snapshot: null, supersededSnapshot: null };
+    }
+    pendingRunningRefreshRetry = false;
+    clearRetry();
+    const state = useAppStore.getState();
+    const exclusions = runningSyncExclusions;
     runningSyncExclusions = undefined;
-    if (syncRunning) pendingRunningRefreshRetry = true;
-    scheduleRecovery();
-    return { applied: false, snapshot: null, supersededSnapshot: null };
-  }
-  pendingRunningRefreshRetry = false;
-  clearRetry();
-  const state = useAppStore.getState();
-  const exclusions = runningSyncExclusions;
-  runningSyncExclusions = undefined;
-  const skipRunningState = !exclusions;
-  state.restoreBackendStates(snapshot, {
-    skipRunningState,
-    ...(exclusions?.size ? { skipRunningFor: exclusions } : {}),
+    const skipRunningState = !exclusions;
+    state.restoreBackendStates(snapshot, {
+      skipRunningState,
+      ...(exclusions?.size ? { skipRunningFor: exclusions } : {}),
+    });
+    if (!skipRunningState) {
+      lastAppliedRunningSeq = seq;
+      lastAppliedRunningSnapshot = snapshot;
+      notifySnapshotSynced(snapshot, exclusions?.size ? exclusions : undefined);
+    }
+    // 使用最新成功快照结算所有待恢复项，即使原请求已被事件刷新取代。
+    for (const [id, cancelled] of pendingRecovery) {
+      pendingRecovery.delete(id);
+      const backend = snapshot.instances[id];
+      if (backend?.isRunning) continue;
+      if (!backend) state.updateInstance(id, { isRunning: false });
+      state.setInstanceCurrentTaskId(id, null);
+      state.clearScheduleExecution(id);
+      if (!cancelled) state.setInstanceTaskStatus(id, 'Failed');
+    }
+    return { seq, applied: true, snapshot, supersededSnapshot: null };
+  })();
+
+  const entry = { seq, promise: run };
+  inFlightRefresh = entry;
+  void run.finally(() => {
+    if (inFlightRefresh === entry) {
+      inFlightRefresh = null;
+    }
   });
-  if (!skipRunningState) {
-    lastAppliedRunningSeq = seq;
-    lastAppliedRunningSnapshot = snapshot;
-    notifySnapshotSynced(snapshot, exclusions?.size ? exclusions : undefined);
-  }
-  // 使用最新成功快照结算所有待恢复项，即使原请求已被事件刷新取代。
-  for (const [id, cancelled] of pendingRecovery) {
-    pendingRecovery.delete(id);
-    const backend = snapshot.instances[id];
-    if (backend?.isRunning) continue;
-    if (!backend) state.updateInstance(id, { isRunning: false });
-    state.setInstanceCurrentTaskId(id, null);
-    state.clearScheduleExecution(id);
-    if (!cancelled) state.setInstanceTaskStatus(id, 'Failed');
-  }
-  return { applied: true, snapshot, supersededSnapshot: null };
+  return run;
 }
 
 export async function refreshBackendStates(syncRunning: boolean): Promise<boolean> {
@@ -229,8 +247,30 @@ export async function reconcileBusyBeforeStart(
     };
   }
 
-  const result = await fetchAndApplyBackendStates(true);
-  const snapshot = result.snapshot ?? result.supersededSnapshot;
+  const initial = await fetchAndApplyBackendStates(true);
+  let snapshot = initial.snapshot ?? initial.supersededSnapshot;
+  let minSeq = initial.seq;
+
+  // 若本次对账被更新的在途刷新（如 focus / visibilitychange / ws open / state-changed）取代且后者尚未完成，
+  // 循环等待最新在途刷新落盘后再判定，避免后端可达空闲时误报 snapshot_unavailable。
+  while (!snapshot) {
+    if (lastAppliedRunningSeq > initial.seq && lastAppliedRunningSnapshot) {
+      snapshot = lastAppliedRunningSnapshot;
+      break;
+    }
+    const pending = inFlightRefresh;
+    if (!pending || pending.seq <= minSeq) {
+      break;
+    }
+    const next = await pending.promise;
+    snapshot = next.snapshot ?? next.supersededSnapshot;
+    minSeq = Math.max(minSeq, next.seq);
+    if (!snapshot && lastAppliedRunningSeq > initial.seq && lastAppliedRunningSnapshot) {
+      snapshot = lastAppliedRunningSnapshot;
+      break;
+    }
+  }
+
   if (!snapshot) {
     return {
       blocked: true,

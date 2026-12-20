@@ -492,7 +492,6 @@ export function Toolbar({
           }
         : null;
       const busyDecision = await reconcileBusyBeforeStart({
-        targetInstanceId: targetId,
         preAction: preActionSnapshot,
         starVisitBusy: starVisitBusy(),
         onClearStalePreAction: () => {
@@ -1392,6 +1391,9 @@ export function Toolbar({
       try {
         releaseExploration = await reserveDailyWindow();
         runId = await maaService.beginManual(targetId);
+        // 在写入本地运行态与前置控制态前立即登记保护，防止切回前台时已在途的旧空闲快照
+        // 随后返回并误覆写 isRunning 或触发 onRuntimeSnapshotSynced 静默取消本次启动。
+        beginTaskStart(targetId);
         endRenewal = maaService.keepPreparationAlive(targetId, runId);
         updateInstance(targetId, {
           activeRunId: runId, activeRunStartedAt: Date.now(), isRunning: true, runFrameSize: undefined,
