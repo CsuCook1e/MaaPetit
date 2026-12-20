@@ -94,5 +94,21 @@
   [
     "path=C:\\data\\test.log;status:404",
     "path=[PATH];status:404"
+  ],
+  [
+    "starCode=AB12CD34 star_code: \"XY98ZW76\" publish_star_code=TEST1234",
+    "[REDACTED] [REDACTED] [REDACTED]"
+  ],
+  [
+    "星空码：AB12CD34 目标星空码: \"ASIA-AB12CD34\" 使用星空码 XY98ZW76 拜访",
+    "[REDACTED] [REDACTED] 使用[REDACTED] 拜访"
+  ],
+  [
+    "星空码：输入框为空，优先使用键盘逐位输入。",
+    "星空码：输入框为空，优先使用键盘逐位输入。"
+  ],
+  [
+    "author_uid=123456789 gameUid: 987654321 uuid=123456789",
+    "[UID] [UID] uuid=123456789"
   ]
 ]

@@ -1,7 +1,7 @@
 {
   "fields": {
-    "[REDACTED]": "(?:[a-z0-9_]*(?:token|secret|password|passwd|credentials?|api[_-]?key|private[_-]?key)|pwd|session(?:[._-]?(?:id|key))?|maapetit_session|github[_-]?pat(?:encrypted|last4)?|cdk(?:encrypted|last4)?|authorization|(?:set-)?cookie|webhook(?:url)?|encryptedvalues|secretref|bearer)",
-    "[UID]": "(?:(?:current[._-]?|player[._-]?|user[._-]?)?uid|account[._-]?(?:key|id)|玩家(?:编号|ID))",
+    "[REDACTED]": "(?:[a-z0-9_]*(?:token|secret|password|passwd|credentials?|api[_-]?key|private[_-]?key|star[_-]?code)|pwd|session(?:[._-]?(?:id|key))?|maapetit_session|github[_-]?pat(?:encrypted|last4)?|cdk(?:encrypted|last4)?|authorization|(?:set-)?cookie|webhook(?:url)?|encryptedvalues|secretref|bearer|(?:目标)?星[空旅]码)",
+    "[UID]": "(?:(?:current[._-]?|player[._-]?|user[._-]?|author[._-]?|publish[._-]?author[._-]?|game[._-]?)?uid|account[._-]?(?:key|id)|玩家(?:编号|ID))",
     "[MACHINE_ID]": "(?:(?:匿名)?(?:机器|设备)\\s*(?:ID|标识)|(?:machine|device)[._ -]?(?:id|uid)|sentry[. _-]*user[. _-]*id)",
     "[NETWORK]": "(?:server(?:[._-]?(?:addr|address|host|port))?|host(?:name)?|port|ip(?:[._-]?addr(?:ess)?)?|address|endpoint|bind|(?:remote|local)[._-]?addr|dns server|(?:system|http|https|socks)?proxy(?:url|scheme|server|port|enabled)?|代理(?:地址|端口)?|端口)",
     "[WINDOW]": "(?:window[._-]?(?:title|class|name)|窗口标题)"
@@ -20,8 +20,12 @@
       "[REDACTED]"
     ],
     [
-      "(^|[^a-z0-9_])(?:[a-z0-9_]*(?:token|secret|password|passwd|credentials?|api[_-]?key|private[_-]?key)|pwd|session(?:[._-]?(?:id|key))?|maapetit_session|github[_-]?pat(?:encrypted|last4)?|cdk(?:encrypted|last4)?|authorization|(?:set-)?cookie|webhook(?:url)?|encryptedvalues|secretref|bearer)[\"']?\\s*[:=：]\\s*(?:\"(?:\\\\.|[^\"\\\\])*(?:\"|$)|'[^']*(?:'|$)|[^\\s,;，；\"']+)",
+      "(^|[^a-z0-9_])(?:[a-z0-9_]*(?:token|secret|password|passwd|credentials?|api[_-]?key|private[_-]?key|star[_-]?code)|pwd|session(?:[._-]?(?:id|key))?|maapetit_session|github[_-]?pat(?:encrypted|last4)?|cdk(?:encrypted|last4)?|authorization|(?:set-)?cookie|webhook(?:url)?|encryptedvalues|secretref|bearer)[\"']?\\s*[:=：]\\s*(?:\"(?:\\\\.|[^\"\\\\])*(?:\"|$)|'[^']*(?:'|$)|[^\\s,;，；\"']+)",
       "$1[REDACTED]"
+    ],
+    [
+      "(?:目标)?星[空旅]码(?:\\s*[\"']?\\s*[:=：]\\s*(?:\"[a-z0-9_-]{4,}\"|'[a-z0-9_-]{4,}'|[a-z0-9_-]{4,})|\\s+(?:[a-z]+-)?[a-z0-9]{6,}\\b)",
+      "[REDACTED]"
     ],
     [
       "(^|[^a-z0-9_])(?:(?:匿名)?(?:机器|设备)\\s*(?:ID|标识)|(?:machine|device)[._ -]?(?:id|uid)|sentry[. _-]*user[. _-]*id)(?:\\s*\\(Sentry user\\.id\\))?[\"']?\\s*[:=：]\\s*(?:\"(?:\\\\.|[^\"\\\\])*(?:\"|$)|'[^']*(?:'|$)|[^\\s,;，；\"']+)",
@@ -32,7 +36,7 @@
       "[HASH]"
     ],
     [
-      "(^|[^a-z0-9_])(?:(?:(?:current[._-]?|player[._-]?|user[._-]?)?uid|account[._-]?(?:key|id)|玩家(?:编号|ID))[\\s\\\\:=：\"'#]*(?:[a-z]+:)?|(?:cn|global|tw|jp|kr)\\s*[:：]\\s*)[0-9]+",
+      "(^|[^a-z0-9_])(?:(?:(?:current[._-]?|player[._-]?|user[._-]?|author[._-]?|publish[._-]?author[._-]?|game[._-]?)?uid|account[._-]?(?:key|id)|玩家(?:编号|ID))[\\s\\\\:=：\"'#]*(?:[a-z]+:)?|(?:cn|global|tw|jp|kr)\\s*[:：]\\s*)[0-9]+",
       "$1[UID]"
     ],
     [

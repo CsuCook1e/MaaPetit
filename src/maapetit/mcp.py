@@ -130,6 +130,61 @@ def option_keys(option_key, options, found=None):
     return found
 
 
+def _password_field_names(definition):
+    if not isinstance(definition, dict) or definition.get("type") != "input":
+        return set()
+    return {
+        item["name"]
+        for item in definition.get("inputs", [])
+        if isinstance(item, dict) and item.get("password") is True and isinstance(item.get("name"), str)
+    }
+
+
+def _redact_option_value(definition, stored):
+    """Strip encryptedValues and mask password fields before returning option values via MCP."""
+    if not isinstance(stored, dict):
+        return stored
+    password_fields = _password_field_names(definition)
+    raw_encrypted = stored.get("encryptedValues")
+    has_encrypted_field = "encryptedValues" in stored
+    encrypted_map = raw_encrypted if isinstance(raw_encrypted, dict) else {}
+    secret_fields = password_fields | {k for k in encrypted_map if isinstance(k, str)}
+    if not secret_fields and not has_encrypted_field:
+        return stored
+
+    redacted = {k: v for k, v in stored.items() if k not in ("values", "encryptedValues")}
+    raw_values = stored.get("values")
+    values_map = raw_values if isinstance(raw_values, dict) else {}
+    safe_values = {}
+    for name, val in values_map.items():
+        if name in secret_fields:
+            is_set = bool(str(val or "").strip() or str(encrypted_map.get(name) or "").strip())
+            safe_values[name] = "[REDACTED]" if is_set else ""
+        else:
+            safe_values[name] = val
+
+    configured = {}
+    ordered_secrets = [
+        item["name"]
+        for item in (definition.get("inputs", []) if isinstance(definition, dict) else [])
+        if isinstance(item, dict) and item.get("name") in secret_fields
+    ]
+    for name in sorted(secret_fields):
+        if name not in ordered_secrets:
+            ordered_secrets.append(name)
+    for name in ordered_secrets:
+        is_set = bool(str(values_map.get(name) or "").strip() or str(encrypted_map.get(name) or "").strip())
+        configured[name] = is_set
+        if name not in safe_values and is_set:
+            safe_values[name] = "[REDACTED]"
+
+    if isinstance(raw_values, dict) or safe_values:
+        redacted["values"] = safe_values
+    if configured:
+        redacted["configuredSecrets"] = configured
+    return redacted
+
+
 def describe_option(key, definition):
     kind = definition.get("type", "select")
     result = {"key": key, "type": kind, "label": definition.get("label"),
@@ -141,8 +196,16 @@ def describe_option(key, definition):
         result["default"] = definition.get("default_case")
     elif kind in ("input", "hotkey"):
         entries = definition.get("inputs" if kind == "input" else "hotkeys", [])
-        result["fields"] = [{"name": item["name"], "label": item.get("label"), "default": item.get("default"),
-                             "format": item.get("pattern_msg")} for item in entries]
+        result["fields"] = [
+            {
+                "name": item["name"],
+                "label": item.get("label"),
+                "default": item.get("default"),
+                "format": item.get("pattern_msg"),
+                **({"password": True} if kind == "input" and item.get("password") is True else {}),
+            }
+            for item in entries
+        ]
         if definition.get("min_filled"):
             result["min_filled"] = definition["min_filled"]
         if definition.get("min_filled_msg"):
@@ -255,7 +318,7 @@ def task_of(page, task_name):
     return tasks[0]
 
 
-def checked_value(key, definition, value):
+def checked_value(key, definition, value, existing=None):
     """Convert a plain JSON value to the app's stored form, or explain what is wrong."""
     kind = definition.get("type", "select")
     if kind == "switch":
@@ -273,6 +336,7 @@ def checked_value(key, definition, value):
         return {"type": "checkbox", "caseNames": value}
     if kind in ("input", "hotkey"):
         entries = definition.get("inputs" if kind == "input" else "hotkeys", [])
+        password_fields = _password_field_names(definition) if kind == "input" else set()
         if not isinstance(value, dict) or any(not isinstance(item, str) for item in value.values()):
             raise ToolError(f"选项 {key} 需要字段名到字符串的对象：{[item['name'] for item in entries]}")
         allowed = {item["name"]: item for item in entries}
@@ -281,17 +345,53 @@ def checked_value(key, definition, value):
         for name, text in value.items():
             if name not in allowed:
                 raise ToolError(f"选项 {key} 没有字段 {name}。")
+            if name in password_fields:
+                raise ToolError(f"选项 {key}.{name} 是加密敏感字段，不能通过 MCP 修改；请在 MaaPetit 桌面客户端内手动设置。")
             cleaned = text.strip()
             pattern = allowed[name].get("verify")
             if pattern and (cleaned or min_filled <= 0) and not re.search(pattern, cleaned):
                 raise ToolError(f"{key}.{name} 的值不符合要求：{allowed[name].get('pattern_msg') or pattern}")
             normalized[name] = cleaned
-        merged = {**{item["name"]: item.get("default", "") for item in entries}, **normalized}
+        if password_fields and entries and all(item["name"] in password_fields for item in entries):
+            raise ToolError(f"选项 {key} 仅包含加密敏感字段，不能通过 MCP 修改；请在 MaaPetit 桌面客户端内手动设置。")
+
+        existing_values = {}
+        preserved_encrypted = {}
+        if isinstance(existing, dict) and existing.get("type") == kind:
+            if isinstance(existing.get("values"), dict):
+                existing_values = existing["values"]
+            if kind == "input" and isinstance(existing.get("encryptedValues"), dict):
+                preserved_encrypted = {
+                    k: v for k, v in existing["encryptedValues"].items()
+                    if isinstance(k, str) and isinstance(v, str)
+                }
+
+        merged = {}
+        for item in entries:
+            field_name = item["name"]
+            if field_name in password_fields:
+                merged[field_name] = (
+                    existing_values[field_name]
+                    if isinstance(existing_values.get(field_name), str)
+                    else item.get("default", "")
+                )
+            elif field_name in normalized:
+                merged[field_name] = normalized[field_name]
+            else:
+                merged[field_name] = item.get("default", "")
+
         if min_filled > 0:
-            filled = sum(1 for item in entries if str(merged.get(item["name"], "")).strip())
+            filled = sum(
+                1 for item in entries
+                if str(merged.get(item["name"], "")).strip()
+                or str(preserved_encrypted.get(item["name"], "")).strip()
+            )
             if filled < min_filled:
                 raise ToolError(definition.get("min_filled_msg") or f"选项 {key} 至少需要填写 {min_filled} 项。")
-        return {"type": kind, "values": merged}
+        stored = {"type": kind, "values": merged}
+        if preserved_encrypted:
+            stored["encryptedValues"] = preserved_encrypted
+        return stored
     raise ToolError(f"选项 {key} 的类型 {kind} 暂不支持修改。")
 
 
@@ -337,6 +437,20 @@ def _prepare_backup(value, parent=""):
                 _prepare_backup(child, key)
 
 
+def _display_backup_path(backup: Path) -> str:
+    """Format backup path safely even when DATA_DIR lives outside ROOT (e.g. MAAPETIT_DATA_DIR / macOS .app)."""
+    for base in (ROOT, DATA_DIR):
+        try:
+            return str(backup.relative_to(base))
+        except ValueError:
+            pass
+        try:
+            return str(backup.resolve().relative_to(base.resolve()))
+        except (OSError, ValueError):
+            continue
+    return str(backup)
+
+
 def save_config(config):
     """Back up, then replace in one step, so a failure leaves the old file intact."""
     BACKUPS.mkdir(parents=True, exist_ok=True)
@@ -356,7 +470,7 @@ def save_config(config):
     except BaseException:
         Path(temp).unlink(missing_ok=True)
         raise
-    return str(backup.relative_to(ROOT))
+    return _display_backup_path(backup)
 
 
 # ---------- Reading ----------
@@ -407,7 +521,10 @@ def get_task_options(args):
     page = args.get("page")
     if page:
         saved = task_of(page_of(load_config(), page), task_name).get("optionValues", {})
-        result["current"] = {key: saved[key] for key in keys if key in saved}
+        result["current"] = {
+            key: _redact_option_value(interface["options"][key], saved[key])
+            for key in keys if key in saved
+        }
     return result
 
 
@@ -663,9 +780,15 @@ def set_task_option(args):
     if args["option"] not in allowed:
         raise ToolError(f"任务 {task_name} 没有选项 {args['option']}。可用选项：{allowed}")
     task = task_of(page, task_name)
-    value = checked_value(args["option"], interface["options"][args["option"]], args["value"])
+    option_def = interface["options"][args["option"]]
+    existing = task.get("optionValues", {}).get(args["option"])
+    value = checked_value(args["option"], option_def, args["value"], existing=existing)
     task.setdefault("optionValues", {})[args["option"]] = value
-    return {"option": args["option"], "stored": value, "backup": save_config(config)}
+    return {
+        "option": args["option"],
+        "stored": _redact_option_value(option_def, value),
+        "backup": save_config(config),
+    }
 
 
 def set_game_keys(args):
@@ -675,9 +798,15 @@ def set_game_keys(args):
     if args["option"] not in allowed_keys:
         raise ToolError(f"按键选项只能是 {allowed_keys}。")
     raw_value = args["value"] if "value" in args else args["values"]
-    value = checked_value(args["option"], interface["options"][args["option"]], raw_value)
+    option_def = interface["options"][args["option"]]
+    existing = config.get("globalOptionValues", {}).get(args["option"])
+    value = checked_value(args["option"], option_def, raw_value, existing=existing)
     config.setdefault("globalOptionValues", {})[args["option"]] = value
-    return {"option": args["option"], "stored": value, "backup": save_config(config)}
+    return {
+        "option": args["option"],
+        "stored": _redact_option_value(option_def, value),
+        "backup": save_config(config),
+    }
 
 
 PAGE = {"type": "string", "description": "配置页名称，来自 get_setup_status"}
@@ -696,7 +825,7 @@ READ_TOOLS = {
 WRITE_TOOLS = {
     "set_task_enabled": (set_task_enabled, "勾选或取消勾选任务。需要先取得用户同意。", {"page": PAGE, "task": TASK, "enabled": {"type": "boolean"}}, ["page", "task", "enabled"]),
     "add_task": (add_task, "把任务添加到配置页末尾。需要先取得用户同意。", {"page": PAGE, "task": TASK}, ["page", "task"]),
-    "set_task_option": (set_task_option, "修改任务选项。switch 传布尔值，select 传 case 名，checkbox 传 case 名数组，input 传字段对象。需要先取得用户同意。",
+    "set_task_option": (set_task_option, "修改任务选项。switch 传布尔值，select 传 case 名，checkbox 传 case 名数组，input 传字段对象（加密敏感字段不能通过 MCP 修改，修改同组普通字段时会自动保留原有密文）。需要先取得用户同意。",
                         {"page": PAGE, "task": TASK, "option": {"type": "string"}, "value": {}}, ["page", "task", "option", "value"]),
     "set_game_keys": (set_game_keys, "修改全局游戏键位选项（如 GameKey_Skip）。select 传 case 名到 value，input/hotkey 传字段对象到 value 或 values。需要先取得用户同意。",
                       {"option": {"type": "string"}, "value": {}, "values": {"type": "object"}}, ["option"]),

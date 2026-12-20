@@ -64,8 +64,8 @@
    - `switch`：只接受布尔值 `true` / `false`，转换为 `{"type": "switch", "value": <bool>}`。
    - `select`：只接受 `cases` 中声明的 `name` 字符串，转换为 `{"type": "select", "caseName": "<name>"}`。
    - `checkbox`：只接受由合法 `case.name` 组成的字符串数组，转换为 `{"type": "checkbox", "caseNames": [...]}`。
-   - `input` / `hotkey`：只接受 `{字段名: 字符串}` 对象，逐字段校验字段名存在且满足 `verify` 正则表达式（如 `StartGameTimeout.seconds` 要求 `30` 至 `900`），未传入的同组字段自动补齐 `default` 值，转换为 `{"type": "input", "values": {...}}`。
-5. **备份轮转与原子替换**：每次写入前先将原 `config/mxu-MaaPetit.json` 原样复制到 `config/ai-backups/mxu-MaaPetit-<YYYYMMDD-HHMMSS>-<6位hex>.json`，按文件名排序清理超出 `MAX_BACKUPS = 20` 的旧备份；随后在同一目录下写入临时文件 `.mxu-ai-*.json` 并调用 `os.replace()` 原子替换目标文件，写入中途异常时自动清理临时文件，原配置不受损。
+   - `input` / `hotkey`：只接受 `{字段名: 字符串}` 对象，逐字段校验字段名存在且满足 `verify` 正则表达式（如 `StartGameTimeout.seconds` 要求 `30` 至 `900`），未传入的同组字段自动补齐 `default` 值，转换为 `{"type": "input", "values": {...}}`。声明 `"password": true` 的加密敏感字段禁止通过 MCP 写入或清空（会直接返回提示请在桌面客户端内手动设置）；修改同组其他普通字段时，会自动保留原有的 `encryptedValues` 密文与敏感字段状态，且返回值同样脱敏，不泄露密文。
+5. **备份轮转与原子替换**：每次写入前先将原 `config/mxu-MaaPetit.json` 原样复制到 `config/ai-backups/mxu-MaaPetit-<YYYYMMDD-HHMMSS>-<6位hex>.json`，按文件名排序清理超出 `MAX_BACKUPS = 20` 的旧备份；随后在同一目录下写入临时文件 `.mxu-ai-*.json` 并调用 `os.replace()` 原子替换目标文件，写入中途异常时自动清理临时文件，原配置不受损。返回字段 `backup` 优先展示相对 `ROOT` 的路径；当配置目录位于 `MAAPETIT_DATA_DIR` 或 macOS `.app` 外部数据目录时，自动回退为相对 `DATA_DIR` 或完整备份路径，不再在落盘后抛出 `ValueError`。
 
 ## 全部 8 个工具定义
 
@@ -104,8 +104,8 @@
   - `task`（`string`，必填）：来自 `list_tasks` 的任务名。
   - `page`（`string`，可选）：来自 `get_setup_status` 的配置页名称（或配置页 `id`）。
 - **返回字段**：
-  - `options`（`array`）：每项含 `key`、`type`、`label`、`description`；`select` / `checkbox` 附带 `cases: [{name, label}]` 与 `default`；`switch` 附带 `default`（`"Yes"` 或 `"No"`）；`input` / `hotkey` 附带 `fields: [{name, label, default, format}]`。
-  - `current`（`object`，仅传入 `page` 时返回）：该配置页下此任务当前已显式保存的 `optionValues` 子集。
+  - `options`（`array`）：每项含 `key`、`type`、`label`、`description`；`select` / `checkbox` 附带 `cases: [{name, label}]` 与 `default`；`switch` 附带 `default`（`"Yes"` 或 `"No"`）；`input` / `hotkey` 附带 `fields: [{name, label, default, format}]`（敏感输入字段额外标记 `"password": true`）。
+  - `current`（`object`，仅传入 `page` 时返回）：该配置页下此任务当前已显式保存的 `optionValues` 子集；返回前会剥离 `encryptedValues` 密文，已配置的敏感字段在 `values` 中以 `"[REDACTED]"` 脱敏展示，并附带 `configuredSecrets` 布尔状态映射。
 - **常见报错**：任务不存在或属于隐藏开发组、指定的 `page` 不存在、该配置页尚未包含此任务。
 
 ### 4. `read_manual`（只读）
@@ -149,8 +149,8 @@
   - `task`（`string`，必填）：任务名。
   - `option`（`string`，必填）：该任务（含嵌套子选项）关联的选项键名，如 `"CoastalFishing_TargetQuality"`。
   - `value`（`boolean | string | string[] | object`，必填）：普通 JSON 值（`switch` 传布尔值，`select` 传 `case` 名，`checkbox` 传 `case` 名数组，`input` 传 `{字段名: 字符串}` 对象）。
-- **返回字段**：`{"option": "<option>", "stored": <转换后的落盘对象>, "backup": "config/ai-backups/mxu-MaaPetit-...json"}`。
-- **常见报错**：选项不属于该任务、枚举值不在 `cases` 中、输入文本未通过 `verify` 正则校验。
+- **返回字段**：`{"option": "<option>", "stored": <脱敏后的落盘对象>, "backup": "config/ai-backups/mxu-MaaPetit-...json"}`。
+- **常见报错**：选项不属于该任务、枚举值不在 `cases` 中、输入文本未通过 `verify` 正则校验、尝试写入或修改 `"password": true` 加密敏感字段。
 
 ### 8. `set_game_keys`（写入）
 

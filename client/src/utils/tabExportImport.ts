@@ -255,6 +255,19 @@ function fromBase64Url(str: string): Uint8Array {
   return bytes;
 }
 
+const NON_SHAREABLE_INPUT_TYPES = new Set(['file', 'directory', 'folder']);
+
+// 不随配置分享链接外泄的个人身份、兑换码与本机路径/参数字段。
+const NON_SHAREABLE_INPUT_FIELDS: Record<string, ReadonlySet<string>> = {
+  __MXU_WEBHOOK_OPTION__: new Set(['url']),
+  __MXU_LAUNCH_OPTION__: new Set(['args']),
+  ShopItemScan_PublishIdentity: new Set(['author_name', 'author_uid', 'star_code']),
+  StartGameProgram: new Set(['path']),
+  Redeem_Codes: new Set(['codes']),
+  MapLocate_TargetName: new Set(['target_name']),
+  MacGacha: new Set(['app', 'data_dir']),
+};
+
 function shareableOptions(
   options: Record<string, OptionValue>,
   definitions?: Record<string, OptionDefinition>,
@@ -265,19 +278,22 @@ function shareableOptions(
       result[key] = option;
       continue;
     }
-    // 没有定义时无法判断哪些输入为密码，只分享已知的普通字段。
+    // 没有定义时无法判断哪些输入为密码、个人身份或本机路径，只分享已知的安全字段。
     const def = findMxuOptionByKey(key) ?? definitions?.[key];
     if (def?.type !== 'input') continue;
+    const blockedFields = NON_SHAREABLE_INPUT_FIELDS[key];
     const values: Record<string, string> = {};
     for (const input of def.inputs) {
       if (input.password || input.name in (option.encryptedValues ?? {})) continue;
-      if (key === '__MXU_WEBHOOK_OPTION__' && input.name === 'url') continue;
-      if (key === '__MXU_LAUNCH_OPTION__' && input.name === 'args') continue;
+      if (blockedFields?.has(input.name)) continue;
+      if (NON_SHAREABLE_INPUT_TYPES.has(String(input.input_type ?? ''))) continue;
       if (Object.prototype.hasOwnProperty.call(option.values, input.name)) {
         values[input.name] = option.values[input.name];
       }
     }
-    result[key] = { type: 'input', values };
+    if (Object.keys(values).length > 0) {
+      result[key] = { type: 'input', values };
+    }
   }
   return result;
 }

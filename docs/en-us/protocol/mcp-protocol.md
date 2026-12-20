@@ -68,8 +68,8 @@ Returns the recursive option tree (including child options nested under `cases[]
   - `task` (`string`, **required**): task name from `list_tasks`.
   - `page` (`string`, optional): config page `name` or `id` from `get_setup_status`.
 - **Returns**:
-  - `options` (`array`): each item includes `key`, `type` (`select`, `switch`, `checkbox`, `input`, or `hotkey`), `label`, `description`, plus `cases` and `default` (for `select`/`checkbox`), `default` (for `switch`), or `fields` (`name`, `label`, `default`, `format` for `input`/`hotkey`).
-  - `current` (`object`, present when `page` is passed): saved `optionValues` entries for this task on that page.
+  - `options` (`array`): each item includes `key`, `type` (`select`, `switch`, `checkbox`, `input`, or `hotkey`), `label`, `description`, plus `cases` and `default` (for `select`/`checkbox`), `default` (for `switch`), or `fields` (`name`, `label`, `default`, `format`, and `"password": true` for secret inputs).
+  - `current` (`object`, present when `page` is passed): saved `optionValues` entries for this task on that page, with `encryptedValues` stripped, configured secret fields masked as `"[REDACTED]"` in `values`, and a `configuredSecrets` boolean map attached.
 - **Errors**: unknown or hidden `task`; missing config file, missing `page`, or `task` not yet added to `page` when `page` is provided.
 
 #### 4. `read_manual`
@@ -121,7 +121,7 @@ Updates one option value on a task within a configuration page.
     - `switch`: `true` or `false` -> stored as `{"type": "switch", "value": bool}`.
     - `select`: valid `case["name"]` string -> stored as `{"type": "select", "caseName": str}`.
     - `checkbox`: array of valid `case["name"]` strings -> stored as `{"type": "checkbox", "caseNames": [...]}`.
-    - `input` / `hotkey`: `{field_name: string}` object verified against each field's `verify` regex and merged over field defaults -> stored as `{"type": "input"|"hotkey", "values": {...}}`.
+    - `input` / `hotkey`: `{field_name: string}` object verified against each field's `verify` regex and merged over field defaults -> stored as `{"type": "input"|"hotkey", "values": {...}}`. Secret fields marked `"password": true` cannot be written or cleared via MCP (the tool returns an error directing the user to set them in the desktop client); updating sibling non-secret fields automatically preserves existing `encryptedValues` on disk and returns a redacted `stored` view.
 - **Returns**: `{"option": "<option>", "stored": {...}, "backup": "config/ai-backups/mxu-MaaPetit-...json"}`
 
 #### 8. `set_game_keys`
@@ -144,3 +144,4 @@ Updates global game keybind options in `config["globalOptionValues"]`.
    - Copies the exact bytes of `config/mxu-MaaPetit.json` to `config/ai-backups/mxu-MaaPetit-YYYYMMDD-HHMMSS-<6-hex>.json`.
    - Prunes older `mxu-MaaPetit-*.json` files in `config/ai-backups/` so at most `MAX_BACKUPS = 20` snapshots are retained.
    - Writes the updated JSON (`indent=2`, `ensure_ascii=False`, UTF-8) to a temporary `.mxu-ai-*.json` file in `config/` and commits via `os.replace(temp, CONFIG)`, cleaning up the temp file on any exception.
+   - Formats the returned `backup` path relative to `ROOT` when possible, falling back to `DATA_DIR`-relative or full path when `MAAPETIT_DATA_DIR` / macOS `.app` stores data outside `ROOT`.

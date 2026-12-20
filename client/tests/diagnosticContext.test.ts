@@ -329,3 +329,29 @@ it.each(boundaryCases)('uses shared word boundaries for %s', (message, expected)
   const log = { timestamp: new Date(0), id: 'test', type: 'info' as const, message };
   expect(toWebLogExport({ logs: [log] })['instance-1'][0].message).toBe(expected);
 });
+
+it('redacts starCode, star_code, 星空码, and author/game UID fields in embedded JSON while keeping benign logs', () => {
+  const messages = [
+    'payload={"starCode":"AB12CD34","star_code":"XY98ZW76","publish_star_code":"ASIA-AB12CD34","星空码":"TEST1234","author_uid":"123456789","gameUid":"987654321","uuid":"123456789"}',
+    '星空码：输入框为空，优先使用键盘逐位输入。',
+  ];
+  const logs = messages.map((message) => ({
+    timestamp: new Date(0),
+    id: 'test',
+    type: 'info' as const,
+    message,
+  }));
+  const [jsonLine, benignLine] = toWebLogExport({ logs })['instance-1'].map((e) => e.message);
+  expect(jsonLine).not.toMatch(/AB12CD34|XY98ZW76|TEST1234|987654321/);
+  const parsed = JSON.parse(jsonLine.slice('payload='.length));
+  expect(parsed).toEqual({
+    starCode: '[REDACTED]',
+    star_code: '[REDACTED]',
+    publish_star_code: '[REDACTED]',
+    星空码: '[REDACTED]',
+    author_uid: '[UID]',
+    gameUid: '[UID]',
+    uuid: '123456789',
+  });
+  expect(benignLine).toBe('星空码：输入框为空，优先使用键盘逐位输入。');
+});
