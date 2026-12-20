@@ -491,7 +491,7 @@ badhash  MaaPetit-v0.1.16-bad.zip
                 source: IntegritySource::Mirror,
             })
         );
-        assert!(cache.get(&attacker_url).is_none());
+        assert!(!cache.contains_key(&attacker_url));
 
         // 3. 官方直连（即使来自 SHA256SUMS.txt 导致 size=0）会覆盖历史镜像摘要并重置伪造体积。
         remember_in_cache(
