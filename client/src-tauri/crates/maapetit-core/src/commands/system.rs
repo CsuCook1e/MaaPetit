@@ -412,13 +412,102 @@ fn run_delete_schtasks_elevated(install_dir: &Path) -> i32 {
     }
 }
 
-/// 统一生成自启动计划任务名：空或空白后缀回退 `"MXU"`，否则 `"MXU-<trimmed>"`。
+/// 自启动计划任务名最大字符数（含 `MXU-` 前缀），远低于 Windows 任务目录路径上限并防止滥用。
 #[cfg_attr(not(windows), allow(dead_code))]
-fn autostart_task_name(suffix: Option<&str>) -> String {
-    match suffix.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => format!("MXU-{name}"),
-        None => "MXU".to_string(),
+const MAX_AUTOSTART_TASK_NAME_CHARS: usize = 128;
+
+/// 校验自启动计划任务名是否安全：
+/// 禁止空串/空白、首尾空白、前导 `-`、超长名称、`\`、`/`、`..`、末尾 `.`、空字节/控制字符
+/// 及 Windows 任务名非法字符（`:`、`*`、`?`、`"`、`<`、`>`、`|`）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn validate_autostart_task_name(name: &str) -> Result<(), String> {
+    if name.chars().any(char::is_control) {
+        return Err("自启动任务名不能包含空字节或控制字符".to_string());
     }
+    if name.trim().is_empty() {
+        return Err("自启动任务名不能为空或纯空白".to_string());
+    }
+    if name.trim() != name {
+        return Err("自启动任务名不能包含首尾空白字符".to_string());
+    }
+    if name.starts_with('-') {
+        return Err("自启动任务名不能以 '-' 开头".to_string());
+    }
+    let char_count = name.chars().count();
+    if char_count > MAX_AUTOSTART_TASK_NAME_CHARS {
+        return Err(format!(
+            "自启动任务名长度 {char_count} 超过上限 {MAX_AUTOSTART_TASK_NAME_CHARS} 字符"
+        ));
+    }
+    if name.contains("..") || name.ends_with('.') {
+        return Err("自启动任务名不能包含 '..' 或以 '.' 结尾".to_string());
+    }
+    for ch in name.chars() {
+        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            return Err(format!("自启动任务名包含非法字符 '{ch}'"));
+        }
+    }
+    Ok(())
+}
+
+/// 统一生成并校验自启动计划任务名：空或纯空格后缀回退 `"MXU"`，否则 `"MXU-<trimmed>"`。
+///
+/// 在 trim 前先拦截空字节、控制字符与超长后缀，避免 `"\n"` / `"\0"` 等输入静默回退为 `"MXU"`。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn autostart_task_name(suffix: Option<&str>) -> Result<String, String> {
+    let candidate = match suffix {
+        None => "MXU".to_string(),
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return Err("自启动任务名后缀不能包含空字节或控制字符".to_string());
+            }
+            if raw.chars().count() > MAX_AUTOSTART_TASK_NAME_CHARS {
+                return Err(format!(
+                    "自启动任务名后缀长度超过上限 {MAX_AUTOSTART_TASK_NAME_CHARS} 字符"
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                "MXU".to_string()
+            } else {
+                format!("MXU-{trimmed}")
+            }
+        }
+    };
+    validate_autostart_task_name(&candidate)?;
+    Ok(candidate)
+}
+
+/// 构造 `schtasks /create /tr` 命令行，拒绝含空字节、控制字符或双引号的路径，
+/// 并按 Windows 参数规则安全加引号，防止命令行参数边界注入。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_schtask_tr_command(exe_path: &Path) -> Result<String, String> {
+    let exe = exe_path.to_string_lossy();
+    if exe.chars().any(|ch| ch.is_control() || ch == '"') {
+        return Err("程序路径包含非法控制字符或引号，拒绝创建自启动计划任务".to_string());
+    }
+    let trimmed = exe.trim();
+    if trimmed.is_empty() {
+        return Err("程序路径为空，拒绝创建自启动计划任务".to_string());
+    }
+    Ok(format!("{} --autostart", quote_windows_arg(trimmed)))
+}
+
+/// 解析 `%SystemRoot%\System32\schtasks.exe` 绝对路径，防止便携目录或当前工作目录中的同名程序劫持。
+#[cfg(windows)]
+fn schtasks_executable() -> PathBuf {
+    if let Some(system_root) = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+    {
+        let candidate = PathBuf::from(system_root)
+            .join("System32")
+            .join("schtasks.exe");
+        if !is_unsafe_install_dir(&candidate) && candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("schtasks.exe")
 }
 
 /// 判断注册表 Run 值名或计划任务名是否属于 MXU 命名空间（`MXU` 或 `MXU-*`，大小写不敏感）。
@@ -798,6 +887,10 @@ fn delete_owned_mxu_tasks(install_dir: &str) -> Result<usize, String> {
     let mut deleted = 0usize;
     let mut errors = Vec::new();
     for name in names {
+        if name.contains(['\\', '/']) || name.contains("..") || name.chars().any(char::is_control) {
+            errors.push(format!("{name}: refused unsafe task name"));
+            continue;
+        }
         match unsafe { root.DeleteTask(&BSTR::from(name.as_str()), 0) } {
             Ok(()) => deleted += 1,
             Err(err) => errors.push(format!("{name}: {err}")),
@@ -1163,6 +1256,7 @@ fn inspect_schtask_snapshot(
     use regex::Regex;
     use windows::core::BSTR;
 
+    validate_autostart_task_name(task_name).ok()?;
     let folder = connect_task_root_folder().ok()?;
     let task = unsafe { folder.root.GetTask(&BSTR::from(task_name)) }.ok()?;
 
@@ -1244,6 +1338,14 @@ pub fn migrate_legacy_autostart(project_name: Option<&str>) {
         return;
     };
 
+    let target_name = match autostart_task_name(project_name) {
+        Ok(name) => name,
+        Err(err) => {
+            warn!("跳过旧版自启动迁移：自启动任务名非法: {}", err);
+            return;
+        }
+    };
+
     let current_dir_str = current_dir.to_string_lossy();
     if has_owned_legacy_registry_autostart(&current_dir_str)
         && create_schtask_autostart(project_name).is_ok()
@@ -1251,7 +1353,6 @@ pub fn migrate_legacy_autostart(project_name: Option<&str>) {
         let _ = cleanup_hkcu_run_keys_for_install_dir(&current_dir_str);
     }
 
-    let target_name = autostart_task_name(project_name);
     let legacy_snapshot = inspect_schtask_snapshot("MXU", &current_exe, current_dir);
     let target_snapshot = if target_name == "MXU" {
         legacy_snapshot.clone()
@@ -1266,7 +1367,7 @@ pub fn migrate_legacy_autostart(project_name: Option<&str>) {
     ) {
         match create_schtask_autostart(project_name) {
             Ok(()) => {
-                let _ = std::process::Command::new("schtasks")
+                let _ = std::process::Command::new(schtasks_executable())
                     .args(["/delete", "/tn", "MXU", "/f"])
                     .creation_flags(CREATE_NO_WINDOW)
                     .output();
@@ -1288,16 +1389,16 @@ pub fn migrate_legacy_autostart(project_name: Option<&str>) {
 #[cfg(windows)]
 fn create_schtask_autostart(suffix: Option<&str>) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    let task_name = autostart_task_name(suffix)?;
     let exe_path = std::env::current_exe().map_err(|e| format!("获取程序路径失败: {}", e))?;
-    let exe = exe_path.to_string_lossy();
-    let task_name = autostart_task_name(suffix);
-    let output = std::process::Command::new("schtasks")
+    let tr_arg = build_schtask_tr_command(&exe_path)?;
+    let output = std::process::Command::new(schtasks_executable())
         .args([
             "/create",
             "/tn",
             &task_name,
             "/tr",
-            &format!("\"{}\" --autostart", exe),
+            &tr_arg,
             "/sc",
             "onlogon",
             // 登录后延迟 30 秒再启动，降低桌面会话尚未完全就绪时的白屏/卡死概率
@@ -1403,8 +1504,8 @@ pub fn autostart_disable(suffix: Option<String>) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let task_name = autostart_task_name(suffix.as_deref());
-        let _ = std::process::Command::new("schtasks")
+        let task_name = autostart_task_name(suffix.as_deref())?;
+        let _ = std::process::Command::new(schtasks_executable())
             .args(["/delete", "/tn", &task_name, "/f"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -1425,8 +1526,11 @@ pub fn autostart_is_enabled(suffix: Option<String>) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let task_name = autostart_task_name(suffix.as_deref());
-        let schtask = std::process::Command::new("schtasks")
+        let Ok(task_name) = autostart_task_name(suffix.as_deref()) else {
+            warn!("忽略非法的自启动任务名查询参数");
+            return false;
+        };
+        let schtask = std::process::Command::new(schtasks_executable())
             .args(["/query", "/tn", &task_name])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -1798,12 +1902,105 @@ mod tests {
     }
 
     #[test]
-    fn autostart_task_name_formatting() {
-        assert_eq!(autostart_task_name(None), "MXU");
-        assert_eq!(autostart_task_name(Some("")), "MXU");
-        assert_eq!(autostart_task_name(Some("   ")), "MXU");
-        assert_eq!(autostart_task_name(Some("MaaPetit")), "MXU-MaaPetit");
-        assert_eq!(autostart_task_name(Some(" MaaPetit ")), "MXU-MaaPetit");
+    fn autostart_task_name_formatting_and_validation() {
+        assert_eq!(autostart_task_name(None).as_deref(), Ok("MXU"));
+        assert_eq!(autostart_task_name(Some("")).as_deref(), Ok("MXU"));
+        assert_eq!(autostart_task_name(Some("   ")).as_deref(), Ok("MXU"));
+        assert_eq!(
+            autostart_task_name(Some("MaaPetit")).as_deref(),
+            Ok("MXU-MaaPetit")
+        );
+        assert_eq!(
+            autostart_task_name(Some(" MaaPetit ")).as_deref(),
+            Ok("MXU-MaaPetit")
+        );
+        // 合法的带空格、连字符、下划线、版本号点号与中文项目名均应放行
+        assert_eq!(
+            autostart_task_name(Some("MaaPetit Beta-1.0_rc1")).as_deref(),
+            Ok("MXU-MaaPetit Beta-1.0_rc1")
+        );
+        assert_eq!(
+            autostart_task_name(Some("星布谷地 助手")).as_deref(),
+            Ok("MXU-星布谷地 助手")
+        );
+
+        let exact_max_suffix = "a".repeat(MAX_AUTOSTART_TASK_NAME_CHARS - "MXU-".len());
+        assert!(autostart_task_name(Some(&exact_max_suffix)).is_ok());
+
+        // 拒绝路径分隔符、目录穿越、空字节、控制字符、非法字符与超长后缀
+        let invalid_suffixes = [
+            r"\Windows\SystemTask",
+            r"..\Microsoft\Windows\Defrag",
+            r"sub\task",
+            "sub/task",
+            "..",
+            "foo..bar",
+            ".",
+            "foo.",
+            "foo\0bar",
+            "\0",
+            "\n",
+            "\r\n",
+            "\t",
+            "foo\nbar",
+            "foo\x1bbar",
+            "foo*bar",
+            "foo?bar",
+            "foo:bar",
+            "foo\"bar",
+            "foo<bar",
+            "foo>bar",
+            "foo|bar",
+        ];
+        for bad in invalid_suffixes {
+            assert!(
+                autostart_task_name(Some(bad)).is_err(),
+                "suffix {bad:?} must be rejected"
+            );
+        }
+
+        let overlong_suffix = "a".repeat(MAX_AUTOSTART_TASK_NAME_CHARS - "MXU-".len() + 1);
+        assert!(autostart_task_name(Some(&overlong_suffix)).is_err());
+
+        let overlong_spaces = " ".repeat(MAX_AUTOSTART_TASK_NAME_CHARS + 1);
+        assert!(autostart_task_name(Some(&overlong_spaces)).is_err());
+
+        // 直接校验完整任务名：拒绝空串、纯空白、首尾空白与前导 '-'
+        assert!(validate_autostart_task_name("MXU").is_ok());
+        assert!(validate_autostart_task_name("MaaPetit").is_ok());
+        assert!(validate_autostart_task_name("MXU-MaaPetit Beta").is_ok());
+        for bad_name in [
+            "",
+            "   ",
+            " MXU",
+            "MXU ",
+            "-flag",
+            r"MXU\sub",
+            "MXU/sub",
+            "MXU..bad",
+            "MXU.",
+            "MXU\0",
+            "MXU\n",
+        ] {
+            assert!(
+                validate_autostart_task_name(bad_name).is_err(),
+                "task name {bad_name:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn build_schtask_tr_command_quotes_valid_paths_and_rejects_control_or_quote_chars() {
+        assert_eq!(
+            build_schtask_tr_command(Path::new(r"C:\Program Files\MaaPetit\MaaPetit.exe"))
+                .as_deref(),
+            Ok(r#""C:\Program Files\MaaPetit\MaaPetit.exe" --autostart"#)
+        );
+        assert!(build_schtask_tr_command(Path::new("")).is_err());
+        assert!(build_schtask_tr_command(Path::new("   ")).is_err());
+        assert!(build_schtask_tr_command(Path::new("C:\\MaaPetit\"evil.exe")).is_err());
+        assert!(build_schtask_tr_command(Path::new("C:\\MaaPetit\0.exe")).is_err());
+        assert!(build_schtask_tr_command(Path::new("C:\\MaaPetit\n.exe")).is_err());
     }
 
     #[test]

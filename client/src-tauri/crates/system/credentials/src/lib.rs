@@ -3,6 +3,8 @@
 //! 只负责“按 account 存取一段 UTF-8 secret”，不包含业务语义。
 //! 任何平台不可用时都返回明确错误，调用方禁止回退到文件/XOR/明文。
 
+mod guard;
+
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -30,17 +32,23 @@ use unsupported as platform;
 /// 凭据服务名。账户名由上层拼装（`kind:project`）。
 const SERVICE: &str = "com.maapetit.mxu";
 
-pub fn list_accounts() -> Result<Vec<String>, String> {platform::list_accounts(SERVICE)}
+pub fn list_accounts() -> Result<Vec<String>, String> {
+    guard::validate_service(SERVICE)?;
+    platform::list_accounts(SERVICE)
+}
 
 pub fn set(account: &str, secret: &str) -> Result<(), String> {
+    guard::validate_account(account)?;
     platform::set(SERVICE, account, secret)
 }
 
 pub fn get(account: &str) -> Result<Option<String>, String> {
+    guard::validate_account(account)?;
     platform::get(SERVICE, account)
 }
 
 pub fn delete(account: &str) -> Result<(), String> {
+    guard::validate_account(account)?;
     platform::delete(SERVICE, account)
 }
 
@@ -48,6 +56,15 @@ pub fn delete(account: &str) -> Result<(), String> {
 mod tests {
     use super::platform;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn public_api_rejects_invalid_account_names_before_touching_os_store() {
+        for bad in ["", "   ", "*", "a*b", "a?b", "a\0b", "a\nb"] {
+            assert!(super::set(bad, "secret").is_err(), "set({bad:?}) must fail");
+            assert!(super::get(bad).is_err(), "get({bad:?}) must fail");
+            assert!(super::delete(bad).is_err(), "delete({bad:?}) must fail");
+        }
+    }
 
     #[test]
     fn os_store_roundtrip() {
