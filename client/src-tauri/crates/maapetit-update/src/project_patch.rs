@@ -59,7 +59,7 @@ pub(super) fn checked_join(root: &Path, name: &str) -> Result<PathBuf, String> {
     for part in relative.components() {
         path.push(part);
         if let Ok(metadata) = std::fs::symlink_metadata(&path) {
-            if metadata.file_type().is_symlink() {
+            if super::update::is_symlink_or_junction(&path, &metadata.file_type()) {
                 return Err(format!("更新路径包含链接：{name}"));
             }
         }
@@ -105,7 +105,7 @@ fn collect_files(root: &Path, folder: &Path, result: &mut BTreeSet<String>) -> R
     for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_symlink() {
+        if super::update::is_symlink_or_junction(&entry.path(), &kind) {
             return Err("增量包包含链接".into());
         }
         if kind.is_dir() {

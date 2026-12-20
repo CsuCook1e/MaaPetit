@@ -238,8 +238,10 @@ export function UpdateSection() {
       try {
         const parsed = new URL(normalized);
         if (
-          (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+          parsed.protocol === 'https:' &&
           parsed.hostname &&
+          !parsed.username &&
+          !parsed.password &&
           !parsed.search &&
           !parsed.hash
         ) {

@@ -2700,7 +2700,7 @@ export default {
     proxyAndMirrorsDesc: '来自「设置 › 更新与关于」（保存时自动校验 URL 格式）',
     customMirrorsHint:
       '默认在免费线路更新时对镜像站与 GitHub 直连并发测速择优；所有配置保存在用户目录中，软件更新不会被覆盖。',
-    customMirrorsInvalid: '地址格式无效：{{url}}（需以 https:// 或 http:// 开头）',
+    customMirrorsInvalid: '地址格式无效：{{url}}（仅支持 https:// 开头的地址）',
   },
 
   // 外部通知设置

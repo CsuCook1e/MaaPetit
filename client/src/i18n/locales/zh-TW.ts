@@ -2691,7 +2691,7 @@ export default {
     proxyAndMirrorsTitle: '網路代理與自訂 GitHub 鏡像',
     proxyAndMirrorsDesc: '來自「設定 › 更新與關於」（儲存時自動驗證 URL 格式）',
     customMirrorsHint: '預設在免費線路更新時對鏡像站與 GitHub 直連併發測速擇優；所有設定儲存在使用者目錄中，軟體更新不會被覆蓋。',
-    customMirrorsInvalid: '網址格式無效：{{url}}（需以 https:// 或 http:// 開頭）',
+    customMirrorsInvalid: '網址格式無效：{{url}}（僅支援 https:// 開頭的網址）',
   },
 
   // 任務執行狀態與通知

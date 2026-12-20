@@ -2753,7 +2753,7 @@ export default {
     proxyAndMirrorsDesc: 'From Settings > Updates & About (URL formats are validated on save)',
     customMirrorsHint:
       'By default, free updates race mirrors against direct GitHub for the fastest route. Settings are stored in your user folder and preserved across updates.',
-    customMirrorsInvalid: 'Invalid URL: {{url}} (must start with https:// or http://)',
+    customMirrorsInvalid: 'Invalid URL: {{url}} (must start with https://)',
   },
 
   // Runtime Task Messages & Hints

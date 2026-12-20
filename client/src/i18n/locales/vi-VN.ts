@@ -2757,7 +2757,7 @@ export default {
     proxyAndMirrorsDesc: 'Từ Cài đặt > Cập nhật & Giới thiệu (định dạng URL được kiểm tra khi lưu)',
     customMirrorsHint:
       'Mặc định, bản cập nhật miễn phí cho các mirror chạy đua với GitHub trực tiếp để chọn tuyến nhanh nhất. Cài đặt được lưu trong thư mục người dùng và giữ nguyên qua các lần cập nhật.',
-    customMirrorsInvalid: 'URL không hợp lệ: {{url}} (phải bắt đầu bằng https:// hoặc http://)',
+    customMirrorsInvalid: 'URL không hợp lệ: {{url}} (chỉ hỗ trợ địa chỉ bắt đầu bằng https://)',
   },
 
   // Runtime Task Messages & Hints

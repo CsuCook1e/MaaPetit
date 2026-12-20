@@ -2721,7 +2721,7 @@ export default {
     proxyAndMirrorsTitle: '네트워크 프록시 및 사용자 지정 GitHub 미러',
     proxyAndMirrorsDesc: '「설정 › 업데이트 및 정보」(저장 시 URL 형식 자동 검사)',
     customMirrorsHint: '기본적으로 무료 업데이트 시 미러와 GitHub 직접 연결 속도를 동시에 측정해 가장 빠른 경로를 선택합니다. 모든 설정은 사용자 폴더에 저장되며 업데이트 시 유지됩니다.',
-    customMirrorsInvalid: '잘못된 URL 형식입니다: {{url}} (https:// 또는 http://로 시작해야 함)',
+    customMirrorsInvalid: '잘못된 URL 형식입니다: {{url}} (https://로 시작해야 함)',
   },
 
   // 작업 실행 상태 및 알림

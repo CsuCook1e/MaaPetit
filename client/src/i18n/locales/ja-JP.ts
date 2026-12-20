@@ -2733,7 +2733,7 @@ export default {
     proxyAndMirrorsTitle: 'ネットワークプロキシとカスタム GitHub ミラー',
     proxyAndMirrorsDesc: '「設定 › 更新と情報」（保存時に URL 形式を自動検証します）',
     customMirrorsHint: '既定では無料ライン更新時にミラーと GitHub 直接接続の速度を競合計測し最速経路を選びます。設定はユーザーフォルダに保存され、アプリ更新でも上書きされません。',
-    customMirrorsInvalid: 'URL の形式が無効です：{{url}}（https:// または http:// で始めてください）',
+    customMirrorsInvalid: 'URL の形式が無効です：{{url}}（https:// で始めてください）',
   },
 
   // タスク実行状態・通知

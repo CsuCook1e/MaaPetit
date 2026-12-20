@@ -94,7 +94,7 @@ pub async fn check(state: &AppConfigState) -> Result<Option<Offer>, String> {
     {
         request = request.bearer_auth(token);
     }
-    let releases = request
+    let releases: Vec<GitHubRelease> = request
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
@@ -102,6 +102,7 @@ pub async fn check(state: &AppConfigState) -> Result<Option<Offer>, String> {
         .json()
         .await
         .map_err(|_| "Invalid release response")?;
+    update_mirrors::remember(&releases, update_mirrors::IntegritySource::Official);
     Ok(select(
         releases,
         &current,

@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use maapetit_config::AppConfigState;
 use maapetit_config::CredentialKind;
 use super::types::GitHubRelease;
-use super::update_mirrors::{self, AssetIntegrity};
+use super::update_mirrors::{self, AssetIntegrity, IntegritySource};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 
 use super::types::{DownloadProgressEvent, DownloadResult};
@@ -555,16 +555,27 @@ pub(crate) async fn get_github_releases_with_pat(
         )
         .await;
         match result {
-            Ok(releases)
+            Ok(releases) => {
+                let releases = if route.is_github_direct {
+                    releases
+                } else {
+                    update_mirrors::filter_official_mirror_releases(releases)
+                };
                 if releases
                     .iter()
-                    .any(|release| !release.draft && !release.assets.is_empty()) =>
-            {
-                info!("[检查更新] 线路可用: {} ({})", route.label, route.url);
-                update_mirrors::remember(&releases);
-                return Ok(releases);
+                    .any(|release| !release.draft && !release.assets.is_empty())
+                {
+                    let source = if route.is_github_direct {
+                        IntegritySource::Official
+                    } else {
+                        IntegritySource::Mirror
+                    };
+                    info!("[检查更新] 线路可用: {} ({})", route.label, route.url);
+                    update_mirrors::remember(&releases, source);
+                    return Ok(releases);
+                }
+                errors.push(format!("{}: 未找到发布包", route.label));
             }
-            Ok(_) => errors.push(format!("{}: 未找到发布包", route.label)),
             Err(error) => {
                 warn!("[检查更新] 线路失败: {}: {}", route.label, error);
                 if route.is_github_direct {
@@ -708,23 +719,54 @@ async fn fetch_releases(
         })
 }
 
+enum Sha256SumsScope<'a> {
+    /// 仅通过 GitHub 官方直连或已配置代理拉取（用于尝试将镜像摘要升级为官方权威摘要）。
+    DirectOnly,
+    /// 允许在直连不可达时回退到 HTTPS 镜像（保障国内网络可用性）。
+    AllSources {
+        custom_mirrors: Option<&'a [String]>,
+        custom_mirrors_only: bool,
+    },
+}
+
 async fn fetch_release_from_sha256sums(
     owner: &str,
     repo: &str,
     tag: &str,
     proxy_url: Option<&str>,
-    custom_mirrors: Option<&[String]>,
-    custom_mirrors_only: bool,
+    scope: Sha256SumsScope<'_>,
 ) -> Result<Option<GitHubRelease>, String> {
     let Some(checksums_url) = update_mirrors::sha256sums_url(owner, repo, tag) else {
         return Ok(None);
     };
-    let custom_only_sources = if custom_mirrors_only {
-        update_mirrors::custom_download_mirrors(&checksums_url, custom_mirrors)
-    } else {
-        Vec::new()
-    };
-    let mirrors = update_mirrors::download_mirrors(&checksums_url, custom_mirrors);
+    let (custom_only_sources, mirrors, custom_mirrors_only, connect_timeout, total_timeout) =
+        match scope {
+            Sha256SumsScope::DirectOnly => (
+                Vec::new(),
+                Vec::new(),
+                false,
+                std::time::Duration::from_secs(4),
+                std::time::Duration::from_secs(6),
+            ),
+            Sha256SumsScope::AllSources {
+                custom_mirrors,
+                custom_mirrors_only,
+            } => {
+                let custom_only = if custom_mirrors_only {
+                    update_mirrors::custom_download_mirrors(&checksums_url, custom_mirrors)
+                } else {
+                    Vec::new()
+                };
+                let all_mirrors = update_mirrors::download_mirrors(&checksums_url, custom_mirrors);
+                (
+                    custom_only,
+                    all_mirrors,
+                    custom_mirrors_only,
+                    std::time::Duration::from_secs(8),
+                    std::time::Duration::from_secs(15),
+                )
+            }
+        };
     let routes = build_github_routes(
         &checksums_url,
         mirrors,
@@ -737,8 +779,8 @@ async fn fetch_release_from_sha256sums(
     for route in &routes {
         let client = match build_http_client(
             route.proxy.as_deref(),
-            std::time::Duration::from_secs(8),
-            std::time::Duration::from_secs(15),
+            connect_timeout,
+            total_timeout,
             None,
         ) {
             Ok(c) => c,
@@ -780,13 +822,18 @@ async fn fetch_release_from_sha256sums(
         };
         if let Some(release) = update_mirrors::parse_sha256sums_release(owner, repo, tag, &content)
         {
+            let source = if route.is_github_direct {
+                IntegritySource::Official
+            } else {
+                IntegritySource::Mirror
+            };
             info!(
                 "[检查更新] 通过 SHA256SUMS 兜底解析版本 {}: {} ({} 个文件)",
                 tag,
                 route.label,
                 release.assets.len()
             );
-            update_mirrors::remember(std::slice::from_ref(&release));
+            update_mirrors::remember(std::slice::from_ref(&release), source);
             return Ok(Some(release));
         }
         errors.push(format!("{}: 校验清单格式无效", route.label));
@@ -796,6 +843,43 @@ async fn fetch_release_from_sha256sums(
         Ok(None)
     } else {
         Err(format!("SHA256SUMS 兜底失败: {}", errors.join("; ")))
+    }
+}
+
+/// 合并全局缓存摘要与调用方显式传入的摘要：
+/// - 官方直连缓存摘要不可被不一致的显式摘要覆写，冲突时立即报错中止；
+/// - 调用方显式摘要（如 portable/macOS 更新器或 MirrorChyan API）优先于第三方镜像缓存，
+///   防止被污染的镜像缓存劫持后续下载校验；
+/// - 未显式传参时允许保留 HTTPS 镜像摘要，保障国内无法直连 GitHub 时的更新可用性。
+fn resolve_expected_integrity(
+    cached: Option<AssetIntegrity>,
+    supplied: Option<&AssetIntegrity>,
+) -> Result<Option<AssetIntegrity>, String> {
+    match (cached, supplied) {
+        (Some(cached), Some(supplied)) => {
+            if cached.source == IntegritySource::Official {
+                if cached.sha256 != supplied.sha256 {
+                    return Err("下载校验值与官方发布摘要冲突".to_string());
+                }
+                Ok(Some(AssetIntegrity {
+                    size: if cached.size > 0 {
+                        cached.size
+                    } else {
+                        supplied.size
+                    },
+                    sha256: cached.sha256,
+                    source: IntegritySource::Official,
+                }))
+            } else {
+                if cached.sha256 != supplied.sha256 {
+                    warn!("[完整性校验] 显式传入的校验摘要与镜像缓存不一致，优先采信显式摘要");
+                }
+                Ok(Some(supplied.clone()))
+            }
+        }
+        (Some(cached), None) => Ok(Some(cached)),
+        (None, Some(supplied)) => Ok(Some(supplied.clone())),
+        (None, None) => Ok(None),
     }
 }
 
@@ -881,8 +965,10 @@ pub(crate) async fn get_github_release_by_version_with_pat(
             &repo,
             &tag,
             proxy_url.as_deref(),
-            custom_mirrors.as_deref(),
-            custom_mirrors_only.unwrap_or(false),
+            Sha256SumsScope::AllSources {
+                custom_mirrors: custom_mirrors.as_deref(),
+                custom_mirrors_only: custom_mirrors_only.unwrap_or(false),
+            },
         )
         .await
         {
@@ -943,29 +1029,37 @@ pub async fn download_file(
             Ok(AssetIntegrity {
                 size: total_size.unwrap_or(0),
                 sha256: hash.to_ascii_lowercase(),
+                source: IntegritySource::Supplied,
             })
         })
         .transpose()?;
-    let mut expected = update_mirrors::integrity(&url).or(supplied_integrity);
+    let mut expected = resolve_expected_integrity(
+        update_mirrors::integrity(&url),
+        supplied_integrity.as_ref(),
+    )?;
     if let Some((tag, _)) = official_asset.as_ref() {
+        let (owner, repo) = update_mirrors::CONFIG.repository.split_once('/').unwrap();
         if expected.is_none() {
-            let (owner, repo) = update_mirrors::CONFIG.repository.split_once('/').unwrap();
             let sha_lookup = fetch_release_from_sha256sums(
                 owner,
                 repo,
                 tag,
                 proxy_url.as_deref(),
-                custom_mirrors.as_deref(),
-                custom_mirrors_only.unwrap_or(false),
+                Sha256SumsScope::AllSources {
+                    custom_mirrors: custom_mirrors.as_deref(),
+                    custom_mirrors_only: custom_mirrors_only.unwrap_or(false),
+                },
             );
             tokio::select! {
                 _ = download_cancelled(session_id) => return Err("下载已取消".into()),
                 _ = sha_lookup => {}
             }
-            expected = update_mirrors::integrity(&url);
+            expected = resolve_expected_integrity(
+                update_mirrors::integrity(&url),
+                supplied_integrity.as_ref(),
+            )?;
         }
         if expected.is_none() {
-            let (owner, repo) = update_mirrors::CONFIG.repository.split_once('/').unwrap();
             let lookup = get_github_releases_with_pat(
                 owner.into(),
                 repo.into(),
@@ -978,7 +1072,34 @@ pub async fn download_file(
                 _ = download_cancelled(session_id) => return Err("下载已取消".into()),
                 _ = lookup => {}
             }
-            expected = update_mirrors::integrity(&url);
+            expected = resolve_expected_integrity(
+                update_mirrors::integrity(&url),
+                supplied_integrity.as_ref(),
+            )?;
+        }
+        // 若当前仅持有来自第三方 HTTPS 镜像的摘要且未限定“仅用自定义镜像”，
+        // 尝试短超时直连 GitHub 拉取官方 SHA256SUMS.txt 升级校验等级；
+        // 国内无法直连 GitHub 时静默保留 HTTPS 镜像摘要，避免破坏正常更新。
+        if !custom_mirrors_only.unwrap_or(false)
+            && expected
+                .as_ref()
+                .is_some_and(|asset| asset.source == IntegritySource::Mirror)
+        {
+            let official_lookup = fetch_release_from_sha256sums(
+                owner,
+                repo,
+                tag,
+                proxy_url.as_deref(),
+                Sha256SumsScope::DirectOnly,
+            );
+            tokio::select! {
+                _ = download_cancelled(session_id) => return Err("下载已取消".into()),
+                _ = official_lookup => {}
+            }
+            expected = resolve_expected_integrity(
+                update_mirrors::integrity(&url),
+                supplied_integrity.as_ref(),
+            )?;
         }
     }
     let custom_only_sources = if expected.is_some() && custom_mirrors_only.unwrap_or(false) {
@@ -1844,5 +1965,59 @@ mod tests {
             },
         );
         assert!(matches!(slot, Some(GitHubFetchError::RateLimited { .. })));
+    }
+
+    #[test]
+    fn resolve_expected_integrity_enforces_source_precedence() {
+        let official_sha = "a".repeat(64);
+        let mirror_sha = "b".repeat(64);
+        let supplied_sha = "c".repeat(64);
+
+        let official = AssetIntegrity {
+            size: 0,
+            sha256: official_sha.clone(),
+            source: IntegritySource::Official,
+        };
+        let matching_supplied = AssetIntegrity {
+            size: 2048,
+            sha256: official_sha.clone(),
+            source: IntegritySource::Supplied,
+        };
+        let conflicting_supplied = AssetIntegrity {
+            size: 2048,
+            sha256: supplied_sha,
+            source: IntegritySource::Supplied,
+        };
+        let mirror = AssetIntegrity {
+            size: 9999,
+            sha256: mirror_sha,
+            source: IntegritySource::Mirror,
+        };
+
+        // 1. 官方权威缓存摘要与不一致的显式摘要冲突时直接拒绝。
+        assert!(resolve_expected_integrity(Some(official.clone()), Some(&conflicting_supplied)).is_err());
+
+        // 2. 官方权威缓存摘要与显式摘要一致时保留官方等级，并在缓存无体积时补全非零体积。
+        assert_eq!(
+            resolve_expected_integrity(Some(official), Some(&matching_supplied)).unwrap(),
+            Some(AssetIntegrity {
+                size: 2048,
+                sha256: official_sha,
+                source: IntegritySource::Official,
+            })
+        );
+
+        // 3. 显式传入的摘要（如 portable/macOS 更新器直连 GitHub 取得）优先于第三方镜像缓存，
+        //    不沿用镜像伪造的摘要或体积。
+        assert_eq!(
+            resolve_expected_integrity(Some(mirror.clone()), Some(&conflicting_supplied)).unwrap(),
+            Some(conflicting_supplied)
+        );
+
+        // 4. 未显式传入摘要时，HTTPS 镜像缓存仍可用于国内仅镜像场景的下载校验。
+        assert_eq!(
+            resolve_expected_integrity(Some(mirror.clone()), None).unwrap(),
+            Some(mirror)
+        );
     }
 }

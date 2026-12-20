@@ -1,7 +1,9 @@
 //! Shared update mirror configuration and release checksums.
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
+use log::warn;
 use serde::Deserialize;
 
 use super::types::{GitHubAsset, GitHubRelease};
@@ -19,42 +21,122 @@ pub static CONFIG: LazyLock<MirrorConfig> = LazyLock::new(|| {
         .expect("invalid update mirror configuration")
 });
 
-#[derive(Clone)]
+/// 缓存或传入的 SHA-256 摘要来源信任等级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegritySource {
+    /// 直接来自 GitHub 官方端点的权威摘要（直连或经由代理隧道，TLS 终点为 GitHub）。
+    Official,
+    /// 由调用方显式传入的摘要（如 portable/macOS 更新器或 MirrorChyan API），
+    /// 不写入全局镜像缓存，但优先级高于第三方镜像缓存。
+    Supplied,
+    /// 来自第三方 HTTPS 镜像或代理的摘要。
+    /// 用于国内无法直连 GitHub 时维持更新可用性，但绝不允许覆写官方权威摘要。
+    Mirror,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetIntegrity {
     pub size: u64,
     pub sha256: String,
+    pub source: IntegritySource,
 }
 
 static INTEGRITY: LazyLock<Mutex<HashMap<String, AssetIntegrity>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub fn remember(releases: &[GitHubRelease]) {
+pub fn remember(releases: &[GitHubRelease], source: IntegritySource) {
     let mut cache = INTEGRITY.lock().unwrap_or_else(|e| e.into_inner());
+    remember_in_cache(&mut cache, releases, source);
+}
+
+fn remember_in_cache(
+    cache: &mut HashMap<String, AssetIntegrity>,
+    releases: &[GitHubRelease],
+    source: IntegritySource,
+) {
+    // 全局缓存仅接受 Official 或 Mirror 来源，不缓存调用方临时传入的 Supplied 摘要。
+    if source == IntegritySource::Supplied {
+        return;
+    }
     for release in releases.iter().filter(|release| !release.draft) {
         for asset in &release.assets {
-            if let Some(hash) = asset
+            // 镜像来源仅允许缓存本仓库官方 HTTPS 资产 URL，防止恶意镜像污染无关下载源（如 MirrorChyan CDN）的校验缓存。
+            if source == IntegritySource::Mirror
+                && release_asset(&asset.browser_download_url).is_none()
+            {
+                continue;
+            }
+            if source == IntegritySource::Official
+                && !asset.browser_download_url.starts_with("https://")
+            {
+                continue;
+            }
+            let Some(hash) = asset
                 .digest
                 .as_deref()
                 .and_then(|s| s.strip_prefix("sha256:"))
-            {
-                if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    let sha256 = hash.to_ascii_lowercase();
-                    cache
-                        .entry(asset.browser_download_url.clone())
-                        .and_modify(|existing| {
+            else {
+                continue;
+            };
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let sha256 = hash.to_ascii_lowercase();
+            match cache.entry(asset.browser_download_url.clone()) {
+                Entry::Occupied(mut occupied) => {
+                    let existing = occupied.get_mut();
+                    match (existing.source, source) {
+                        // 官方权威摘要不可被第三方镜像摘要覆写或篡改文件大小。
+                        (IntegritySource::Official, IntegritySource::Mirror) => {
+                            if existing.sha256 != sha256 {
+                                warn!(
+                                    "[完整性校验] 忽略镜像返回的不一致摘要（保留官方权威摘要）: {}",
+                                    asset.name
+                                );
+                            }
+                        }
+                        // 官方直连摘要始终覆盖历史镜像摘要（同时重置 size，避免沿用镜像伪造的体积）。
+                        (IntegritySource::Mirror, IntegritySource::Official) => {
+                            if existing.sha256 != sha256 {
+                                warn!(
+                                    "[完整性校验] 官方直连摘要与历史镜像摘要不一致，已切换为官方摘要: {}",
+                                    asset.name
+                                );
+                            }
+                            existing.size = asset.size;
+                            existing.sha256 = sha256;
+                            existing.source = IntegritySource::Official;
+                        }
+                        // 同等级来源更新：保留已知非零大小，或随新摘要刷新。
+                        _ => {
                             if asset.size > 0 || existing.sha256 != sha256 {
                                 existing.size = asset.size;
-                                existing.sha256 = sha256.clone();
+                                existing.sha256 = sha256;
                             }
-                        })
-                        .or_insert(AssetIntegrity {
-                            size: asset.size,
-                            sha256,
-                        });
+                        }
+                    }
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(AssetIntegrity {
+                        size: asset.size,
+                        sha256,
+                        source,
+                    });
                 }
             }
         }
     }
+}
+
+/// 镜像返回的发布列表仅保留指向本仓库官方 HTTPS 资产的条目，
+/// 防止恶意镜像将 `browser_download_url` 劫持到任意第三方域名或明文 HTTP 地址。
+pub fn filter_official_mirror_releases(mut releases: Vec<GitHubRelease>) -> Vec<GitHubRelease> {
+    for release in &mut releases {
+        release
+            .assets
+            .retain(|asset| release_asset(&asset.browser_download_url).is_some());
+    }
+    releases
 }
 
 pub fn integrity(url: &str) -> Option<AssetIntegrity> {
@@ -73,15 +155,20 @@ fn push_valid_base(raw: &str, out: &mut Vec<String>) {
     let Ok(parsed) = reqwest::Url::parse(trimmed) else {
         return;
     };
-    if !matches!(parsed.scheme(), "https" | "http")
+    // 更新镜像严格要求无凭据的 https:// 地址，拦截明文 http:// 遭中间人篡改的风险。
+    if parsed.scheme() != "https"
         || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
+        warn!("[更新镜像] 已忽略无效或非 HTTPS 镜像地址");
         return;
     }
-    if !out.iter().any(|existing| existing == trimmed) {
-        out.push(trimmed.to_string());
+    let normalized = parsed.as_str().trim_end_matches('/');
+    if !out.iter().any(|existing| existing == normalized) {
+        out.push(normalized.to_string());
     }
 }
 
@@ -143,11 +230,8 @@ pub fn release_asset(url: &str) -> Option<(String, String)> {
     let (tag, filename) = tail.split_once('/')?;
     if !tag.starts_with('v')
         || !filename.starts_with("MaaPetit-")
-        || filename.contains('/')
-        || ![tag, filename].iter().all(|s| {
-            s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-        })
+        || !is_safe_release_segment(tag)
+        || !is_safe_release_segment(filename)
     {
         return None;
     }
@@ -291,5 +375,163 @@ badhash  MaaPetit-v0.1.16-bad.zip
             parse_sha256sums_release("architect9331", "MaaPetit", "v0.1.17-beta.1", sample)
                 .expect("should parse beta tag");
         assert!(release.prerelease);
+    }
+
+    #[test]
+    fn rejects_plaintext_http_and_invalid_mirror_bases() {
+        let custom = vec![
+            "http://mirror.example.com".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+            "http://localhost:8080".to_string(),
+            "ftp://mirror.example.com".to_string(),
+            "https://user:pass@mirror.example.com".to_string(),
+            "https://mirror.example.com?token=1".to_string(),
+            "https://mirror.example.com#frag".to_string(),
+            "https://gh-proxy.org/".to_string(),
+            "HTTPS://GH-PROXY.ORG".to_string(),
+            "https://mirror.example.com/prefix/".to_string(),
+        ];
+        let api_url = "https://api.github.com/repos/architect9331/MaaPetit/releases?per_page=20";
+        let asset_url = format!(
+            "https://github.com/{}/releases/download/v1.0.0/MaaPetit-v1.0.0-win-x86_64.zip",
+            CONFIG.repository
+        );
+
+        assert_eq!(
+            custom_metadata_mirrors(api_url, Some(&custom)),
+            vec![
+                format!("https://gh-proxy.org/{api_url}"),
+                format!("https://mirror.example.com/prefix/{api_url}"),
+            ]
+        );
+        assert_eq!(
+            custom_download_mirrors(&asset_url, Some(&custom)),
+            vec![
+                format!("https://gh-proxy.org/{asset_url}"),
+                format!("https://mirror.example.com/prefix/{asset_url}"),
+            ]
+        );
+        for configured in &CONFIG.github_proxies {
+            let parsed = reqwest::Url::parse(configured)
+                .expect("configured github_proxies entry must be a valid URL");
+            assert_eq!(
+                parsed.scheme(),
+                "https",
+                "configured mirror must use https: {configured}"
+            );
+        }
+    }
+
+    #[test]
+    fn official_integrity_cannot_be_overwritten_by_mirror_and_upgrades_mirror() {
+        let official_url_a = format!(
+            "https://github.com/{}/releases/download/v1.2.3/MaaPetit-v1.2.3-win-x86_64.zip",
+            CONFIG.repository
+        );
+        let official_url_b = format!(
+            "https://github.com/{}/releases/download/v1.2.4/MaaPetit-v1.2.4-win-x86_64.zip",
+            CONFIG.repository
+        );
+        let attacker_url = "https://attacker.example/MaaPetit-v1.2.4-win-x86_64.zip".to_string();
+        let official_hash = "a".repeat(64);
+        let mirror_hash = "b".repeat(64);
+        let upgraded_hash = "c".repeat(64);
+
+        let make_release = |url: &str, size: u64, hash: &str| GitHubRelease {
+            tag_name: "v1.2.3".to_string(),
+            name: "v1.2.3".to_string(),
+            body: None,
+            prerelease: false,
+            draft: false,
+            assets: vec![GitHubAsset {
+                name: "MaaPetit-v1.2.3-win-x86_64.zip".to_string(),
+                browser_download_url: url.to_string(),
+                size,
+                digest: Some(format!("sha256:{hash}")),
+            }],
+        };
+
+        let mut cache = HashMap::new();
+
+        // 1. 官方直连摘要入库后，第三方镜像返回的不一致摘要和体积必须被忽略。
+        remember_in_cache(
+            &mut cache,
+            &[make_release(&official_url_a, 4096, &official_hash)],
+            IntegritySource::Official,
+        );
+        remember_in_cache(
+            &mut cache,
+            &[make_release(&official_url_a, 9999, &mirror_hash)],
+            IntegritySource::Mirror,
+        );
+        assert_eq!(
+            cache.get(&official_url_a),
+            Some(&AssetIntegrity {
+                size: 4096,
+                sha256: official_hash,
+                source: IntegritySource::Official,
+            })
+        );
+
+        // 2. 尚无官方摘要时，允许记录本仓库官方资产的 HTTPS 镜像摘要以保障国内更新可用；
+        //    但绝不缓存非本仓库官方 URL。
+        remember_in_cache(
+            &mut cache,
+            &[
+                make_release(&official_url_b, 8192, &mirror_hash),
+                make_release(&attacker_url, 1234, &mirror_hash),
+            ],
+            IntegritySource::Mirror,
+        );
+        assert_eq!(
+            cache.get(&official_url_b),
+            Some(&AssetIntegrity {
+                size: 8192,
+                sha256: mirror_hash,
+                source: IntegritySource::Mirror,
+            })
+        );
+        assert!(cache.get(&attacker_url).is_none());
+
+        // 3. 官方直连（即使来自 SHA256SUMS.txt 导致 size=0）会覆盖历史镜像摘要并重置伪造体积。
+        remember_in_cache(
+            &mut cache,
+            &[make_release(&official_url_b, 0, &upgraded_hash)],
+            IntegritySource::Official,
+        );
+        assert_eq!(
+            cache.get(&official_url_b),
+            Some(&AssetIntegrity {
+                size: 0,
+                sha256: upgraded_hash,
+                source: IntegritySource::Official,
+            })
+        );
+
+        // 4. 镜像 release 列表过滤会剔除劫持到非官方域名的资产。
+        let mixed = vec![GitHubRelease {
+            tag_name: "v1.2.4".to_string(),
+            name: "v1.2.4".to_string(),
+            body: None,
+            prerelease: false,
+            draft: false,
+            assets: vec![
+                GitHubAsset {
+                    name: "MaaPetit-v1.2.4-win-x86_64.zip".to_string(),
+                    browser_download_url: official_url_b.clone(),
+                    size: 100,
+                    digest: None,
+                },
+                GitHubAsset {
+                    name: "MaaPetit-v1.2.4-evil.zip".to_string(),
+                    browser_download_url: attacker_url,
+                    size: 100,
+                    digest: None,
+                },
+            ],
+        }];
+        let filtered = filter_official_mirror_releases(mixed);
+        assert_eq!(filtered[0].assets.len(), 1);
+        assert_eq!(filtered[0].assets[0].browser_download_url, official_url_b);
     }
 }
