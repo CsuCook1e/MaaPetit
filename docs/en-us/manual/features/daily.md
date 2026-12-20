@@ -14,9 +14,10 @@ All tasks below live under the **Daily Claims** group (`Add Task -> Daily Claims
 | **Claim Encyclopedia** | Enabled | Opens the Encyclopedia via phone, scans categories, sub-tabs, bottom milestones, and collection points marked with orange gift badges, and claims them in turn | Claims completed items only |
 | **Galactic Bazaar · Daily Social** | Disabled | If starting on your home planet, runs 3D Auto-Navigation to Elsasani to travel to the Galactic Bazaar, then opens the Bazaar Guide and claims all *Daily Social* Bazaar Jelly rewards | Requires foreground focus when departing from your home planet |
 | **Redeem Gift Codes** | Disabled | Opens `Phone -> Settings -> Account -> Redeem`, pastes codes in batch, and confirms popups | **Use Built-in Launch Gift Codes**: `Enabled` (tries 11 built-in launch codes, logging and skipping claimed/expired ones) or `Custom codes only`; **Custom Gift Codes**: space- or comma-separated codes |
+| **Auto Open Meteors** | Disabled | Opens `Backpack -> Consumables`, detects stored Flying and Drifting Meteors, verifies each title via OCR before clicking Open, claims postcard rewards, scrolls to the end, and closes the backpack | **Meteor Types**: `All (Flying + Drifting)` (default), `Flying Meteors only`, or `Drifting Meteors only`; **Max Open Count**: `Open all (unlimited)` (default) or `10 / 20 / 50 / 100`; stops safely when the backpack is full |
 
 > [!TIP]
-> Pure UI tasks (**Claim Mailbox**, **Event Center Check-In & Rewards**, **Claim Loomi Footprints**, **Claim Encyclopedia**, and **Redeem Gift Codes**) work in **Background Mode** (`Settings → Runtime & Hotkeys → Task Execution Policy -> When Game Loses Focus`). Keep the game window unminimized and verify your **Phone Key** (default `ESC`) if you rebound it in-game.
+> Pure UI tasks (**Claim Mailbox**, **Event Center Check-In & Rewards**, **Claim Loomi Footprints**, **Claim Encyclopedia**, **Redeem Gift Codes**, and **Auto Open Meteors**) work in **Background Mode** (`Settings → Runtime & Hotkeys → Task Execution Policy -> When Game Loses Focus`). Keep the game window unminimized and verify your **Phone Key** (default `ESC`) and **Backpack Key** (default `E`) if you rebound them in-game.
 
 ## 3D Auto-Navigation
 

@@ -25,14 +25,16 @@ from maapetit.agent.action.open_meteors import (
     DRIFTING_TEMPLATE_PATH,
     FLYING_TEMPLATE_PATH,
     MAIN_HUD_ROI,
+    PHONE_CLOSE_X_PT,
     POSTCARD_CLAIM_BTN_ROI,
     MeteorKind,
     OpenMeteorsAction,
+    _dismiss_exit_dialog,
     detect_meteors,
     run_open_meteors,
 )
 from maapetit.agent.claim_assist import load_resource_bgr
-from maapetit.agent.game_view import GameViewport, REFERENCE_VIEWPORT, hud_x
+from maapetit.agent.game_view import GameViewport, REFERENCE_VIEWPORT, hud_x, panel_x
 from maapetit.agent.vision import anisotropic_scale
 from maapetit.agent.zh_text import zh_text_matches
 
@@ -117,8 +119,12 @@ class _MeteorBagSimRuntime:
     zh_tw: bool = False
     postcard_fade_polls: int = 1
     drop_first_open_click: bool = False
+    drop_all_open_clicks: bool = False
+    hide_open_button: bool = False
+    require_brief_focus_for_bag: bool = False
     backpack_full_after: int | None = None
     scroll_works: bool = True
+    custom_modal_hits: list[_Hit] = field(default_factory=list)
 
     stopped: bool = False
     now_s: float = 0.0
@@ -129,6 +135,7 @@ class _MeteorBagSimRuntime:
     open_button_clicks: int = 0
     clicks: list[tuple[int, int]] = field(default_factory=list)
     keys: list[str | int] = field(default_factory=list)
+    key_calls: list[tuple[str | int, bool]] = field(default_factory=list)
     logs: list[str] = field(default_factory=list)
 
     def _use_background_input(self) -> bool:
@@ -151,6 +158,10 @@ class _MeteorBagSimRuntime:
         return np.full((720, 1280, 3), (60, 75, 95), dtype=np.uint8)
 
     def _screen_hits(self) -> list[_Hit]:
+        if self.screen == "custom_modal":
+            return list(self.custom_modal_hits)
+        if self.screen == "phone":
+            return [_Hit("奇物商城", (140, 200, 90, 28))]
         if self.screen == "main_hud":
             return [_Hit("背包", (1200, 32, 48, 24)), _Hit("星灣" if self.zh_tw else "星湾", (1000, 32, 48, 24))]
         if self.screen == "bag_other_tab":
@@ -167,7 +178,8 @@ class _MeteorBagSimRuntime:
             ]
             if self.selected_slot is not None:
                 hits.append(_Hit(self.selected_slot.ocr_title, (705, 226, 95, 28)))
-                hits.append(_Hit("打開" if self.zh_tw else "打开", (710, 446, 90, 34)))
+                if not self.hide_open_button:
+                    hits.append(_Hit("打開" if self.zh_tw else "打开", (710, 446, 90, 34)))
             return hits
         if self.screen == "postcard_fading":
             return [_Hit("Loomix Co.", (580, 460, 120, 30))]
@@ -215,6 +227,12 @@ class _MeteorBagSimRuntime:
         tab_y = round(360 + (BAG_CONSUMABLES_TAB_PT[1] - 360) * vp.vertical_scale)
         close_x = hud_x(BAG_CLOSE_X_PT[0], vp.horizontal_scale)
         close_y = round(BAG_CLOSE_X_PT[1] * vp.vertical_scale)
+        phone_close_x = panel_x(PHONE_CLOSE_X_PT[0], vp.horizontal_scale)
+        phone_close_y = PHONE_CLOSE_X_PT[1]
+
+        if self.screen == "phone" and abs(x - phone_close_x) <= 8 and abs(y - phone_close_y) <= 8:
+            self.screen = "main_hud"
+            return True
 
         if self.screen == "bag_other_tab" and abs(x - tab_x) <= 22 and abs(y - tab_y) <= 22:
             self.screen = "bag_consumables"
@@ -245,6 +263,8 @@ class _MeteorBagSimRuntime:
                 self._open_clicks_on_slot += 1
                 if self.backpack_full_after is not None and len(self.opened_titles) >= self.backpack_full_after:
                     self.screen = "backpack_full_modal"
+                    return True
+                if self.drop_all_open_clicks:
                     return True
                 if self.drop_first_open_click and self._open_clicks_on_slot == 1:
                     return True
@@ -283,11 +303,12 @@ class _MeteorBagSimRuntime:
         post_delay: float = 0.0,
         allow_brief_focus: bool = False,
     ) -> bool:
-        del allow_brief_focus
         self.keys.append(target)
+        self.key_calls.append((target, allow_brief_focus))
         self.sleep(post_delay)
         if target == "backpack" and self.screen == "main_hud":
-            self.screen = "bag_other_tab"
+            if not self.require_brief_focus_for_bag or allow_brief_focus:
+                self.screen = "bag_other_tab"
         elif target == "menu":
             if self.screen in ("bag_consumables", "bag_other_tab", "backpack_full_modal"):
                 self.screen = "main_hud"
@@ -572,3 +593,152 @@ def test_routine_pipeline_and_agent_registration_consistency() -> None:
 
     assert "import maapetit.agent.action.open_meteors" in main_src
     assert isinstance(OpenMeteorsAction(), OpenMeteorsAction)
+
+
+def test_background_open_bag_escalates_to_brief_focus_when_hud_click_swallowed() -> None:
+    fly_tpl = load_resource_bgr(FLYING_TEMPLATE_PATH)
+    dri_tpl = load_resource_bgr(DRIFTING_TEMPLATE_PATH)
+    assert fly_tpl is not None and dri_tpl is not None
+
+    # Background mode on 3D HUD: attempt 0 invisible key is swallowed, attempt 1 HUD click hits
+    # OCR 「背包」 but is also swallowed by 3D mouse-lock, so attempt 2 must escalate to brief focus.
+    rt = _MeteorBagSimRuntime(
+        pages=[[_Slot(930, 150, "flying", "飞流星")]],
+        fly_tpl=fly_tpl,
+        dri_tpl=dri_tpl,
+        screen="main_hud",
+        background=True,
+        require_brief_focus_for_bag=True,
+    )
+
+    with mock.patch.object(open_meteors.task_time, "monotonic", side_effect=lambda: rt.now_s):
+        result = run_open_meteors(rt)
+
+    assert result.succeeded is True
+    assert result.opened_flying == 1
+    assert ("backpack", False) in rt.key_calls
+    assert ("backpack", True) in rt.key_calls
+    assert (1224, 44) in rt.clicks  # attempt 1 clicked HUD 「背包」 box center before escalating
+
+
+def test_background_phone_close_uses_panel_coordinates_on_ultrawide() -> None:
+    fly_tpl = load_resource_bgr(FLYING_TEMPLATE_PATH)
+    dri_tpl = load_resource_bgr(DRIFTING_TEMPLATE_PATH)
+    assert fly_tpl is not None and dri_tpl is not None
+
+    ultrawide = GameViewport((3440, 1440), 0, 1440)
+    expected_close = (panel_x(PHONE_CLOSE_X_PT[0], ultrawide.horizontal_scale), PHONE_CLOSE_X_PT[1])
+    assert expected_close != PHONE_CLOSE_X_PT
+
+    rt = _MeteorBagSimRuntime(
+        pages=[[_Slot(hud_x(930, ultrawide.horizontal_scale), 150, "flying", "飞流星")]],
+        fly_tpl=fly_tpl,
+        dri_tpl=dri_tpl,
+        screen="phone",
+        background=True,
+        frame_viewport=ultrawide,
+    )
+
+    with mock.patch.object(open_meteors.task_time, "monotonic", side_effect=lambda: rt.now_s):
+        result = run_open_meteors(rt)
+
+    assert result.succeeded is True
+    assert result.opened_flying == 1
+    assert expected_close in rt.clicks
+    assert PHONE_CLOSE_X_PT not in rt.clicks
+
+
+@pytest.mark.parametrize(
+    ("sim_kwargs", "expected_reason", "expected_log_substr"),
+    [
+        ({"drop_all_open_clicks": True}, "postcard_timeout", "等待明信片超时"),
+        ({"hide_open_button": True}, "open_button_missing", "「打开」按钮"),
+    ],
+)
+def test_failure_exit_logs_failure_reason_without_completed_wording(
+    sim_kwargs: dict[str, object],
+    expected_reason: str,
+    expected_log_substr: str,
+) -> None:
+    fly_tpl = load_resource_bgr(FLYING_TEMPLATE_PATH)
+    dri_tpl = load_resource_bgr(DRIFTING_TEMPLATE_PATH)
+    assert fly_tpl is not None and dri_tpl is not None
+
+    rt = _MeteorBagSimRuntime(
+        pages=[
+            [
+                _Slot(930, 150, "flying", "飞流星"),
+                _Slot(1070, 150, "flying", "飞流星"),
+                _Slot(930, 290, "drifting", "漂流星"),
+            ]
+        ],
+        fly_tpl=fly_tpl,
+        dri_tpl=dri_tpl,
+        screen="bag_consumables",
+        **sim_kwargs,  # type: ignore[arg-type]
+    )
+
+    with mock.patch.object(open_meteors.task_time, "monotonic", side_effect=lambda: rt.now_s):
+        result = run_open_meteors(rt)
+
+    assert result.succeeded is False
+    assert result.stop_reason == expected_reason
+    summary_log = rt.logs[-1]
+    assert "完成" not in summary_log
+    assert "失败" in summary_log
+    assert expected_log_substr in summary_log
+
+
+@pytest.mark.parametrize(
+    ("hits", "should_dismiss"),
+    [
+        (
+            [
+                _Hit("网络异常，请重新登录(2001/4)", (450, 250, 380, 36)),
+                _Hit("退出游戏", (460, 420, 110, 36)),
+                _Hit("重新连接", (700, 420, 110, 36)),
+            ],
+            False,
+        ),
+        (
+            [
+                _Hit("網路波動，請重新登入", (450, 250, 340, 36)),
+                _Hit("返回登入", (460, 420, 110, 36)),
+                _Hit("重新連線", (700, 420, 110, 36)),
+            ],
+            False,
+        ),
+        (
+            [
+                _Hit("确定退出游戏吗？", (490, 250, 260, 36)),
+                _Hit("取消", (470, 420, 90, 36)),
+                _Hit("确认", (710, 420, 90, 36)),
+            ],
+            True,
+        ),
+    ],
+)
+def test_network_disconnect_modal_is_not_dismissed_as_exit_dialog(
+    hits: list[_Hit],
+    should_dismiss: bool,
+) -> None:
+    fly_tpl = load_resource_bgr(FLYING_TEMPLATE_PATH)
+    dri_tpl = load_resource_bgr(DRIFTING_TEMPLATE_PATH)
+    assert fly_tpl is not None and dri_tpl is not None
+
+    rt = _MeteorBagSimRuntime(
+        pages=[[]],
+        fly_tpl=fly_tpl,
+        dri_tpl=dri_tpl,
+        screen="custom_modal",
+        custom_modal_hits=hits,
+    )
+    dismissed = _dismiss_exit_dialog(rt, rt.capture())
+
+    assert dismissed is should_dismiss
+    if should_dismiss:
+        assert rt.clicks == [(515, 438)]
+        assert rt.keys == []
+    else:
+        assert rt.clicks == []
+        assert rt.keys == []

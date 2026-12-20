@@ -35,6 +35,7 @@ from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.game_view import (
     GameViewport,
     REFERENCE_VIEWPORT,
+    click_panel,
     hud_roi,
     hud_x,
 )
@@ -42,7 +43,7 @@ from maapetit.agent.img_types import Frame
 from maapetit.agent.registration import agent_action
 from maapetit.agent.task_control import task_time
 from maapetit.agent.vision import anisotropic_scale
-from maapetit.agent.zh_text import normalize_zh_ocr, zh_text_matches
+from maapetit.agent.zh_text import normalize_zh_ocr
 
 MeteorKind = Literal["flying", "drifting"]
 MeteorFilter = Literal["all", "flying", "drifting"]
@@ -113,8 +114,16 @@ BLOCKING_FULL_KEYWORDS = (
     "backpackfull",
 )
 BLOCKING_CONFIRM_KEYWORDS = ("确认", "确定", "我知道了", "知道了", "关闭")
+NETWORK_MODAL_KEYWORDS = ("重新连接", "网络异常", "网络波动", "请重新登录")
 EXIT_DIALOG_KEYWORDS = ("退出游戏", "返回登录", "确定退出", "离开游戏")
 EXIT_CANCEL_KEYWORDS = ("取消", "继续游戏", "返回")
+
+_FAILURE_REASON_LABELS: dict[str, str] = {
+    "capture_failed": "画面截取失败",
+    "bag_lost": "背包界面异常中断且未能恢复",
+    "open_button_missing": "连续多次未识别到详情气泡中的「打开」按钮",
+    "postcard_timeout": "连续多次点击「打开」后等待明信片超时",
+}
 
 HARD_MAX_OPEN = 500
 MAX_SCROLL_PAGES = 30
@@ -457,68 +466,25 @@ def _grid_changed(
     return float(np.mean(diff)) > FRAME_CHANGE_THRESHOLD
 
 
-def _ocr_with_anchor(
-    runtime: OpenMeteorsRuntime,
-    *,
-    roi: tuple[int, int, int, int],
-    frame: Frame | None,
-    anchor: str = "auto",
-) -> Sequence[OCRHitLike]:
-    try:
-        return runtime.ocr(roi=roi, frame=frame, anchor=anchor)
-    except TypeError:
-        return runtime.ocr(roi=roi, frame=frame)
-
-
-def _find_text_with_anchor(
-    runtime: OpenMeteorsRuntime,
-    patterns: str | Sequence[str],
-    *,
-    roi: tuple[int, int, int, int],
-    frame: Frame | None,
-    exact: bool = False,
-    anchor: str = "auto",
-) -> OCRHitLike | None:
-    try:
-        return runtime.find_text(patterns, roi=roi, frame=frame, exact=exact, anchor=anchor)
-    except TypeError:
-        return runtime.find_text(patterns, roi=roi, frame=frame, exact=exact)
-
-
-def _click_text_with_anchor(
-    runtime: OpenMeteorsRuntime,
-    patterns: str | Sequence[str],
-    *,
-    roi: tuple[int, int, int, int],
-    post_delay: float = 0.65,
-    exact: bool = False,
-    anchor: str = "auto",
-) -> OCRHitLike | None:
-    try:
-        return runtime.click_text(patterns, roi=roi, post_delay=post_delay, exact=exact, anchor=anchor)
-    except TypeError:
-        return runtime.click_text(patterns, roi=roi, post_delay=post_delay, exact=exact)
-
-
 def _is_main_hud(runtime: OpenMeteorsRuntime, frame: Frame | None) -> bool:
     if frame is None:
         return False
-    return _find_text_with_anchor(runtime, MAIN_HUD_KEYWORDS, roi=MAIN_HUD_ROI, frame=frame, anchor="hud") is not None
+    return runtime.find_text(MAIN_HUD_KEYWORDS, roi=MAIN_HUD_ROI, frame=frame, anchor="hud") is not None
 
 
 def _is_phone_open(runtime: OpenMeteorsRuntime, frame: Frame | None) -> bool:
     if frame is None:
         return False
-    return _find_text_with_anchor(
-        runtime, PHONE_APP_KEYWORDS, roi=PHONE_APPS_ROI, frame=frame, exact=True, anchor="panel",
+    return runtime.find_text(
+        PHONE_APP_KEYWORDS, roi=PHONE_APPS_ROI, frame=frame, exact=True, anchor="panel",
     ) is not None
 
 
 def _is_consumables_tab(runtime: OpenMeteorsRuntime, frame: Frame | None) -> bool:
     if frame is None:
         return False
-    return _find_text_with_anchor(
-        runtime, BAG_CONSUMABLES_KEYWORDS, roi=BAG_HEADER_ROI, frame=frame, anchor="hud",
+    return runtime.find_text(
+        BAG_CONSUMABLES_KEYWORDS, roi=BAG_HEADER_ROI, frame=frame, anchor="hud",
     ) is not None
 
 
@@ -527,16 +493,20 @@ def _is_bag_open(runtime: OpenMeteorsRuntime, frame: Frame | None) -> bool:
         return False
     if _is_consumables_tab(runtime, frame):
         return True
-    if _find_text_with_anchor(runtime, BAG_OPEN_FOOTER_KEYWORDS, roi=BAG_FOOTER_ROI, frame=frame, anchor="hud") is not None:
+    if runtime.find_text(BAG_OPEN_FOOTER_KEYWORDS, roi=BAG_FOOTER_ROI, frame=frame, anchor="hud") is not None:
         return True
-    return _find_text_with_anchor(runtime, BAG_MEAL_PACK_KEYWORDS, roi=BAG_MEAL_PACK_ROI, frame=frame, anchor="hud") is not None
+    return runtime.find_text(BAG_MEAL_PACK_KEYWORDS, roi=BAG_MEAL_PACK_ROI, frame=frame, anchor="hud") is not None
 
 
 def _dismiss_exit_dialog(runtime: OpenMeteorsRuntime, frame: Frame | None) -> bool:
     if frame is None:
         return False
-    hits = _ocr_with_anchor(runtime, roi=BLOCKING_PROMPT_ROI, frame=frame, anchor="panel")
-    if not any(any(zh_text_matches(h.text, kw) for kw in EXIT_DIALOG_KEYWORDS) for h in hits):
+    hits = runtime.ocr(roi=BLOCKING_PROMPT_ROI, frame=frame, anchor="panel")
+    norm_texts = [normalize_zh_ocr(h.text) for h in hits]
+    joined = "".join(norm_texts)
+    if any(kw in joined for kw in NETWORK_MODAL_KEYWORDS):
+        return False
+    if not any(any(kw in text for kw in EXIT_DIALOG_KEYWORDS) for text in norm_texts):
         return False
     for kw in EXIT_CANCEL_KEYWORDS:
         hit = find_action_button(hits, kw)
@@ -550,7 +520,7 @@ def _dismiss_exit_dialog(runtime: OpenMeteorsRuntime, frame: Frame | None) -> bo
 def _dismiss_blocking_modal(runtime: OpenMeteorsRuntime, frame: Frame | None) -> None:
     if frame is None:
         return
-    hits = _ocr_with_anchor(runtime, roi=BLOCKING_CONFIRM_ROI, frame=frame, anchor="panel")
+    hits = runtime.ocr(roi=BLOCKING_CONFIRM_ROI, frame=frame, anchor="panel")
     for kw in BLOCKING_CONFIRM_KEYWORDS:
         hit = find_action_button(hits, kw)
         if hit is not None:
@@ -615,7 +585,7 @@ def _ensure_bag_consumables_open(runtime: OpenMeteorsRuntime) -> bool:
 
         if _is_phone_open(runtime, frame):
             if runtime._use_background_input():
-                runtime.click(*PHONE_CLOSE_X_PT, post_delay=0.6)
+                click_panel(runtime, *PHONE_CLOSE_X_PT, post_delay=0.6)
             else:
                 runtime.press_key("menu", post_delay=0.6)
             continue
@@ -625,9 +595,10 @@ def _ensure_bag_consumables_open(runtime: OpenMeteorsRuntime) -> bool:
                 runtime.press_key("backpack", post_delay=0.8)
             elif attempt == 0:
                 runtime.press_key("backpack", post_delay=0.5)
-            elif _click_text_with_anchor(
-                runtime, "背包", roi=BAG_HUD_ENTRY_ROI, post_delay=0.8, anchor="hud",
-            ) is None:
+            elif attempt == 1:
+                if runtime.click_text("背包", roi=BAG_HUD_ENTRY_ROI, post_delay=0.8, anchor="hud") is None:
+                    runtime.press_key("backpack", post_delay=0.8, allow_brief_focus=True)
+            else:
                 runtime.press_key("backpack", post_delay=0.8, allow_brief_focus=True)
             # Wait briefly if bag drawer is still sliding in.
             for _ in range(3):
@@ -702,7 +673,7 @@ def _verify_selected_meteor(
         frame = runtime.capture()
         if frame is None:
             return (None, None)
-        hits = _ocr_with_anchor(runtime, roi=DETAIL_TITLE_ROI, frame=frame, anchor="auto")
+        hits = runtime.ocr(roi=DETAIL_TITLE_ROI, frame=frame, anchor="auto")
         kind = classify_detail_title(hits)
         if kind is not None:
             return (kind if kind in allowed else None, frame)
@@ -726,12 +697,12 @@ def _wait_and_claim_postcard(
         if frame is None:
             return "timeout"
 
-        prompt_hits = _ocr_with_anchor(runtime, roi=BLOCKING_PROMPT_ROI, frame=frame, anchor="auto")
+        prompt_hits = runtime.ocr(roi=BLOCKING_PROMPT_ROI, frame=frame, anchor="auto")
         if has_blocking_prompt(prompt_hits):
             _dismiss_blocking_modal(runtime, frame)
             return "blocked_full"
 
-        claim_hits = _ocr_with_anchor(runtime, roi=POSTCARD_CLAIM_BTN_ROI, frame=frame, anchor="auto")
+        claim_hits = runtime.ocr(roi=POSTCARD_CLAIM_BTN_ROI, frame=frame, anchor="auto")
         claim_btn = find_action_button(claim_hits, "领取", forbid=("已领取", "无法领取"))
         if claim_btn is not None:
             runtime.click_box(claim_btn.box, post_delay=0.55)
@@ -741,9 +712,9 @@ def _wait_and_claim_postcard(
         elapsed = task_time.monotonic() - started
         if not retried_open and elapsed >= OPEN_RETRY_AFTER_S:
             # Click on 「打开」 may have been swallowed by UI transition; retry once if still confirmed.
-            title_hits = _ocr_with_anchor(runtime, roi=DETAIL_TITLE_ROI, frame=frame, anchor="auto")
+            title_hits = runtime.ocr(roi=DETAIL_TITLE_ROI, frame=frame, anchor="auto")
             if classify_detail_title(title_hits) == expected_kind:
-                open_hits = _ocr_with_anchor(runtime, roi=DETAIL_OPEN_BTN_ROI, frame=frame, anchor="auto")
+                open_hits = runtime.ocr(roi=DETAIL_OPEN_BTN_ROI, frame=frame, anchor="auto")
                 open_btn = find_action_button(open_hits, "打开")
                 if open_btn is not None:
                     runtime.click_box(open_btn.box, post_delay=0.45)
@@ -769,18 +740,18 @@ def _wait_and_claim_postcard(
         if _is_bag_open(runtime, frame):
             return "claimed"
         if not retried_claim:
-            claim_hits = _ocr_with_anchor(runtime, roi=POSTCARD_CLAIM_BTN_ROI, frame=frame, anchor="auto")
+            claim_hits = runtime.ocr(roi=POSTCARD_CLAIM_BTN_ROI, frame=frame, anchor="auto")
             claim_btn = find_action_button(claim_hits, "领取", forbid=("已领取", "无法领取"))
             if claim_btn is not None:
                 runtime.click_box(claim_btn.box, post_delay=0.55)
                 retried_claim = True
                 continue
         if (
-            _find_text_with_anchor(
-                runtime, REWARD_POPUP_PROMPT_KEYWORDS, roi=REWARD_POPUP_PROMPT_ROI, frame=frame, anchor="panel",
+            runtime.find_text(
+                REWARD_POPUP_PROMPT_KEYWORDS, roi=REWARD_POPUP_PROMPT_ROI, frame=frame, anchor="panel",
             ) is not None
-            or _find_text_with_anchor(
-                runtime, REWARD_POPUP_TITLE_KEYWORDS, roi=REWARD_POPUP_TITLE_ROI, frame=frame, anchor="panel",
+            or runtime.find_text(
+                REWARD_POPUP_TITLE_KEYWORDS, roi=REWARD_POPUP_TITLE_ROI, frame=frame, anchor="panel",
             ) is not None
         ):
             runtime.click(*SAFE_EMPTY_POINT, post_delay=0.5)
@@ -903,7 +874,7 @@ def run_open_meteors(
             continue
 
         # Stage 3: Locate and click 「打开」 in the detail bubble.
-        open_hits = _ocr_with_anchor(runtime, roi=DETAIL_OPEN_BTN_ROI, frame=detail_frame, anchor="auto")
+        open_hits = runtime.ocr(roi=DETAIL_OPEN_BTN_ROI, frame=detail_frame, anchor="auto")
         open_btn = find_action_button(open_hits, "打开")
         if open_btn is None:
             runtime.log(f"已确认「{METEOR_NAMES[confirmed_kind]}」但未识别到「打开」按钮，跳过该格子。", detail=True)
@@ -957,6 +928,8 @@ def run_open_meteors(
         stop_reason=stop_reason,
     )
 
+    succeeded = stop_reason in ("completed", "max_open_reached", "hard_limit_reached", "backpack_full", "max_scroll_pages")
+
     if stop_reason == "stopped":
         runtime.log(
             f"【自动打开流星】已停止：本次共打开 {total} 个流星（飞流星 {counts['flying']} 个，漂流星 {counts['drifting']} 个）。"
@@ -968,7 +941,12 @@ def run_open_meteors(
             stop_reason=stop_reason,
         )
 
-    if stop_reason == "backpack_full":
+    if not succeeded:
+        reason_text = _FAILURE_REASON_LABELS.get(stop_reason, stop_reason)
+        runtime.log(
+            f"【自动打开流星】执行失败（{reason_text}）：本次已打开 {total} 个流星（飞流星 {counts['flying']} 个，漂流星 {counts['drifting']} 个）。"
+        )
+    elif stop_reason == "backpack_full":
         runtime.log(
             f"【自动打开流星】检测到背包已满或无法继续打开，已安全停止：本次共打开 {total} 个流星（飞流星 {counts['flying']} 个，漂流星 {counts['drifting']} 个）。"
         )
@@ -983,7 +961,6 @@ def run_open_meteors(
             f"【自动打开流星】完成：共打开 {total} 个流星（飞流星 {counts['flying']} 个，漂流星 {counts['drifting']} 个）。"
         )
 
-    succeeded = stop_reason in ("completed", "max_open_reached", "hard_limit_reached", "backpack_full", "max_scroll_pages")
     return OpenMeteorsResult(
         succeeded=succeeded,
         opened_flying=counts["flying"],
