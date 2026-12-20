@@ -13,6 +13,7 @@ import { CreatureCard } from './handbook/CreatureCard';
 import { CreatureAlbum } from './handbook/CreatureAlbum';
 import { albumKindLabel, albumKinds, compareAlbumSlots } from '@/utils/creatureAlbum';
 import { AlbumControls } from './handbook/AlbumControls';
+import { HandbookBatchMarkButton } from './handbook/HandbookBatchMarkButton';
 import { handbookCreatureDescription, handbookName, isVietnameseLanguage } from '@/utils/handbook';
 import {
   creatureAreaFilters,
@@ -610,24 +611,11 @@ export function CreatureWorkbenchModal({
                         </span>
                       </button>
                     )}
-                    {visible.length > 0 && (
-                      <button
-                        type="button"
-                        className="mp-btn mp-btn-sm"
-                        onClick={() =>
-                          mark(
-                            visible.map((item) => item.id),
-                            visible.some((item) => !owned.has(item.id)),
-                          )
-                        }
-                      >
-                        {t(
-                          visible.every((item) => owned.has(item.id))
-                            ? 'handbook.unmarkAll'
-                            : 'handbook.markAll',
-                        )}
-                      </button>
-                    )}
+                    <HandbookBatchMarkButton
+                      ids={visible.map((item) => item.id)}
+                      owned={owned}
+                      onApply={mark}
+                    />
                     <Segmented
                       semantic="toggle"
                       size="sm"

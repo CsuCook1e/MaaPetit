@@ -28,7 +28,26 @@ it.each(Object.entries({ 'zh-CN': zhCN, 'en-US': enUS, 'zh-TW': zhTW, 'ja-JP': j
     const messages = locale as unknown as Record<string, Record<string, string>>;
     const required = {
       aggregator: ['reportRiskAction', 'reportRiskBannerTitle', 'reportRiskBannerBody', 'reportRiskDialogTitle', 'reportRiskDialogBody', 'reportRiskTarget', 'reportRiskOpenSite', 'reportRiskAcknowledge'],
-      handbook: ['advancedIslet', 'notVisited', 'fruitIndexPill', 'flowerColorPill', 'recipeCollectionPill', 'creatureCollectionPill', 'isletVisitPill'],
+      handbook: [
+        'advancedIslet',
+        'notVisited',
+        'fruitIndexPill',
+        'flowerColorPill',
+        'recipeCollectionPill',
+        'creatureCollectionPill',
+        'isletVisitPill',
+        'markAll',
+        'unmarkAll',
+        'markAllTip',
+        'unmarkAllTip',
+        'batchClearConfirmTitle',
+        'batchClearConfirmMessage',
+        'batchClearConfirmAction',
+        'batchMarkedToast',
+        'batchClearedToast',
+        'batchUndo',
+        'batchUndoneToast',
+      ],
       common: ['done'],
       settings: [
         'autoSaveHint',

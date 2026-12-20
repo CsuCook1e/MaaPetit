@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { uiLanguage } from '@/i18n';
 import { CollectionCheck } from './handbook/CollectionCheck';
+import { HandbookBatchMarkButton } from './handbook/HandbookBatchMarkButton';
 import { useHandbookProgress } from '@/hooks/useHandbookProgress';
 import { daysUntilBirthday, handbookName, hasNeighborText, neighborBondUnlock, neighborText } from '@/utils/handbook';
 import { cuisineByName } from '@/utils/handbookCooking';
@@ -502,24 +503,11 @@ export function NeighborWorkbenchModal({
               />
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {visible.length > 0 && (
-                <button
-                  type="button"
-                  className="mp-btn mp-btn-sm"
-                  onClick={() =>
-                    mark(
-                      visible.map((item) => item.id),
-                      visible.some((item) => !owned.has(item.id)),
-                    )
-                  }
-                >
-                  {t(
-                    visible.every((item) => owned.has(item.id))
-                      ? 'handbook.unmarkAll'
-                      : 'handbook.markAll',
-                  )}
-                </button>
-              )}
+              <HandbookBatchMarkButton
+                ids={visible.map((item) => item.id)}
+                owned={owned}
+                onApply={mark}
+              />
               <HandbookLayoutToggle value={layout} onChange={setLayout} />
             </div>
           </div>

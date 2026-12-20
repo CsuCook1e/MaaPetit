@@ -46,6 +46,7 @@ import { useSaveWorkbenchProgress } from '@/hooks/useSaveWorkbenchProgress';
 import { useFlowerSolver } from '@/hooks/useFlowerSolver';
 import { AlbumControls } from './handbook/AlbumControls';
 import { CollectionCheck } from './handbook/CollectionCheck';
+import { HandbookBatchMarkButton } from './handbook/HandbookBatchMarkButton';
 import clsx from 'clsx';
 import { SelectDropdown } from './ui/SelectDropdown';
 import {
@@ -1274,33 +1275,22 @@ export function FlowerWorkbenchModal({
                       label: id === 'all' ? t('handbook.progress') : t(`handbook.labels.${id}`),
                     }))}
                   />
-                  <button
-                    type="button"
-                    className="mp-btn mp-btn-sm ml-auto"
-                    disabled={!visibleColors.length}
-                    onClick={() => {
+                  <HandbookBatchMarkButton
+                    ids={visibleColors.map(({ color }) => flowerKey(selectedFamily, color))}
+                    owned={owned}
+                    onApply={(keys, checked) => {
                       setOwned((previous) => {
                         const next = new Set(previous);
-                        const keys = visibleColors.map(({ color }) =>
-                          flowerKey(selectedFamily, color),
-                        );
-                        const markAll = keys.some((key) => !previous.has(key));
                         for (const key of keys) {
-                          if (markAll) next.add(key);
+                          if (checked) next.add(key);
                           else next.delete(key);
                         }
                         return next;
                       });
                     }}
-                  >
-                    {t(
-                      visibleColors.every(({ color }) =>
-                        owned.has(flowerKey(selectedFamily, color)),
-                      )
-                        ? 'handbook.unmarkAll'
-                        : 'handbook.markAll',
-                    )}
-                  </button>
+                    className="ml-auto"
+                    showWhenEmpty
+                  />
                   <HandbookLayoutToggle value={layout} onChange={setLayout} />
                 </HandbookFilterRow>
 
