@@ -31,6 +31,14 @@ from maapetit.agent.network_recovery import (
 )
 from maapetit.agent.registration import agent_action
 from maapetit.agent.task_control import TaskStopped, active_session, task_time as time
+from maapetit.agent.ui_overlays import (
+    BLOCKING_OVERLAY_FORBID_KEYWORDS,
+    BLOCKING_OVERLAY_PROMPT_KEYWORDS,
+    REWARD_BLANK_POINT,
+    STARTUP_OVERLAY_FORBID_KEYWORDS,
+    dismiss_startup_reward_popup,
+)
+from maapetit.agent.zh_text import normalize_zh_ocr
 
 
 TITLE_BTN_ROI = (480, 545, 320, 95)
@@ -39,7 +47,8 @@ BOTTOM_LEFT_HUD_ROI = (0, 610, 220, 110)
 PHONE_APPS_ROI = (90, 140, 410, 440)
 CENTER_DIALOG_ROI = (320, 180, 640, 380)
 LOGIN_TOAST_ROI = (380, 70, 520, 140)
-POPUP_DISMISS_ROI = (380, 520, 520, 170)
+# Covers bottom claim/continue prompts down to y=720 (e.g. combined monthly/season pass prompt at y=682..719).
+POPUP_DISMISS_ROI = (300, 520, 680, 200)
 
 MAIN_HUD_KEYWORDS = ("活动中心", "星海唤舟", "星湾", "络米足迹", "背包", "街市导览")
 PHONE_APP_KEYWORDS = ("奇物商城", "星海唤舟", "络米足迹", "万象收藏", "星订单", "小栖地")
@@ -55,15 +64,30 @@ CONTINUE_KEYWORDS = (
     "点击空白处领取奖励",
     "点击屏幕领取奖励",
     "点击任意处领取",
+    "点击任意位置领取",
+    "点击任意区域领取",
     "点击空白处领取",
     "点击屏幕领取",
+    "点击领取奖励",
+    "领取今日奖励",
     "点击屏幕继续",
     "点击空白处继续",
     "点击任意位置继续",
     "点击任意处继续",
+    "点击任意区域继续",
     "点击继续",
+    "点击空白处关闭",
+    "点击任意处关闭",
+    "点击任意位置关闭",
+    "点击屏幕关闭",
     "跳过",
 )
+_FALLBACK_CONTINUE_FORBID_KEYWORDS = STARTUP_OVERLAY_FORBID_KEYWORDS + BLOCKING_OVERLAY_FORBID_KEYWORDS
+
+
+def _is_reward_blank_dismiss_text(text: str) -> bool:
+    compact = "".join(normalize_zh_ocr(text).split())
+    return any(kw in compact for kw in BLOCKING_OVERLAY_PROMPT_KEYWORDS)
 
 
 def _is_in_game_ready(runtime: Runtime, frame: Frame) -> bool:
@@ -144,6 +168,7 @@ class StartGameAction(CustomAction):
             clicked_start = False
             clicked_enter = False
             last_action_at = 0.0
+            last_named_pass_check_at = started - 2.0
             login_hint_logged = False
 
             while time.monotonic() < deadline and not runtime.stopped:
@@ -297,13 +322,44 @@ class StartGameAction(CustomAction):
                     case _ as unreachable:
                         assert_never(unreachable)
 
-                # 5. Post-entry continue/skip overlays (only after clicking 进入游戏).
-                if clicked_enter:
-                    cont = runtime.find_text(CONTINUE_KEYWORDS, roi=POPUP_DISMISS_ROI, frame=frame)
-                    if cont is not None and now - last_action_at >= 1.2:
-                        runtime.click_box(cont.box, post_delay=0.8)
+                # 5. Daily pass (monthly/season card), reward layers, and post-entry continue/skip overlays.
+                overlay_status = "none"
+                used_overlay_guard = False
+                if (
+                    now - last_action_at >= 1.2
+                    and callable(getattr(runtime, "ocr", None))
+                    and callable(getattr(runtime, "click", None))
+                    and (clicked_enter or now - last_named_pass_check_at >= 2.0)
+                ):
+                    used_overlay_guard = True
+                    if not clicked_enter:
+                        last_named_pass_check_at = now
+                    overlay_status, latest_frame = dismiss_startup_reward_popup(
+                        runtime,
+                        frame,
+                        clicked_enter=clicked_enter,
+                    )
+                    if overlay_status == "cleared":
                         last_action_at = time.monotonic()
+                        if _is_in_game_ready(runtime, latest_frame):
+                            runtime.log("已进入《星布谷地》游戏主页。")
+                            return True
                         continue
+
+                if clicked_enter and overlay_status == "none" and now - last_action_at >= 1.2:
+                    cont = runtime.find_text(CONTINUE_KEYWORDS, roi=POPUP_DISMISS_ROI, frame=frame)
+                    if cont is not None:
+                        safe_fallback = used_overlay_guard or (
+                            runtime.find_text(_FALLBACK_CONTINUE_FORBID_KEYWORDS, roi=CENTER_DIALOG_ROI, frame=frame)
+                            is None
+                        )
+                        if safe_fallback:
+                            if _is_reward_blank_dismiss_text(cont.text) and callable(getattr(runtime, "click", None)):
+                                runtime.click(*REWARD_BLANK_POINT, post_delay=0.8)
+                            else:
+                                runtime.click_box(cont.box, post_delay=0.8)
+                            last_action_at = time.monotonic()
+                            continue
 
                 # 6. Manual login modal guard (do not click blindly on password/SMS screens).
                 if (

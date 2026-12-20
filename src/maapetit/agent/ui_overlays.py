@@ -51,12 +51,72 @@ _PASS_VI_TITLE = re.compile(
     r"|qua(?: [a-z]+)? ngay the mua"
 )
 _DAILY_CARD_MAX_CLICKS = 2
-_DAILY_CARD_TITLES = (
+_MONTHLY_CARD_TITLES = (
     "种星月卡每日福利",
     "月卡每日福利",
     "每日月卡福利",
+)
+_SEASON_CARD_TITLES = (
     "季卡每日赠礼",
-    "每日福利领取",
+    "季卡每日福利",
+    "每日季卡赠礼",
+    "每日季卡福利",
+)
+_NAMED_DAILY_CARD_TITLES = _MONTHLY_CARD_TITLES + _SEASON_CARD_TITLES
+_DAILY_CARD_TITLES = _NAMED_DAILY_CARD_TITLES + ("每日福利领取",)
+_SPLIT_DAILY_CARD_TITLE_PAIRS = (
+    frozenset(("种星月卡", "每日福利")),
+    frozenset(("月卡", "每日福利")),
+    frozenset(("季卡", "每日赠礼")),
+    frozenset(("季卡", "每日福利")),
+)
+_COMBINED_DAILY_CARD_TITLES = frozenset(
+    pair
+    for monthly in _MONTHLY_CARD_TITLES
+    for season in _SEASON_CARD_TITLES
+    for pair in (monthly + season, season + monthly)
+)
+STARTUP_OVERLAY_FORBID_KEYWORDS = (
+    "验证码",
+    "密码登录",
+    "扫码登录",
+    "手机登录",
+    "账号登录",
+    "找回密码",
+    "忘记密码",
+    "用户协议",
+    "隐私政策",
+    "隐私保护",
+    "服务协议",
+    "发现新版本",
+    "资源更新",
+    "需要更新",
+    "下载更新",
+    "更新资源",
+    "重新启动",
+    "重启游戏",
+    "需要重启",
+    "请重启",
+)
+_STARTUP_OVERLAY_EXACT_FORBID = frozenset((
+    "开始游戏",
+    "进入游戏",
+    "点击进入",
+    "点击开始游戏",
+    "点击进入游戏",
+    "点击屏幕开始游戏",
+    "点击屏幕进入游戏",
+    "log in",
+    "sign in",
+    "login",
+    "start game",
+    "enter game",
+    "tap to enter",
+    "click to enter",
+))
+_STARTUP_OVERLAY_ENGLISH_FORBID_RE = re.compile(
+    r"\b(?:verification code|password|qr code login|scan to log in|privacy policy|"
+    r"terms of service|user agreement|update available|new version|restart game)\b"
 )
 _DAILY_CARD_PROMPTS = (
     "点击任意处领取奖励",
@@ -117,8 +177,8 @@ GUIDE_CONFIRM_FORBID_KEYWORDS = (
 )
 
 CENTER_TOAST_ROI = (260, 110, 760, 250)
-BLOCKING_PROMPT_ROI = (300, 540, 680, 175)
-BLOCKING_MODAL_ROI = (200, 90, 880, 480)
+BLOCKING_PROMPT_ROI = (300, 540, 680, 180)
+BLOCKING_MODAL_ROI = (120, 90, 1040, 480)
 BLOCKING_DISMISS_POINT = (640, 675)
 # Avoid item icons in the middle of the daily card and its reward grid.
 REWARD_BLANK_POINT = (160, 540)
@@ -343,7 +403,36 @@ def _matches_guide_confirm_lines(texts: Iterable[str]) -> bool:
     return any(_normalize_guide_button_line(line) in GUIDE_CONFIRM_BUTTON_KEYWORDS for line in lines)
 
 
-def _matches_blocking_overlay_texts(texts: Iterable[str]) -> str | None:
+def _is_english_daily_pass_text(english: str) -> bool:
+    return (
+        ("planet nurturing pass" in english and "daily reward" in english)
+        or ("season pass" in english and ("daily gift" in english or "daily reward" in english))
+    )
+
+
+def _has_left_phone_menu(hits: Sequence[OCRHit]) -> bool:
+    left = normalize_zh_ocr("".join(hit.text for hit in hits if hit.box[0] < 560))
+    return sum(kw in left for kw in PHONE_MENU_APP_KEYWORDS) >= 2
+
+
+def has_startup_unsafe_overlay_text(texts: Iterable[str]) -> bool:
+    """Return True if OCR contains login, agreement, update, or exact title-button text."""
+    lines = [normalize_zh_ocr(t.strip()) for t in texts if t.strip()]
+    if not lines:
+        return False
+    compact = "".join("".join(lines).split())
+    if any(kw in compact for kw in STARTUP_OVERLAY_FORBID_KEYWORDS):
+        return True
+    labels = [_overlay_label(line) for line in lines]
+    if _STARTUP_OVERLAY_ENGLISH_FORBID_RE.search(" ".join(labels)):
+        return True
+    for label in labels:
+        if label in _STARTUP_OVERLAY_EXACT_FORBID or label.replace(" ", "") in _STARTUP_OVERLAY_EXACT_FORBID:
+            return True
+    return False
+
+
+def _matches_blocking_overlay_texts(texts: Iterable[str], *, allow_phone_menu: bool = True) -> str | None:
     """Return overlay kind ('monthly_card' | 'reward_overlay' | 'friend_summary' | 'phone_menu' | 'quick_food_panel' | 'guide_confirm') if OCR matches a safe AFK blocking popup."""
     lines = [normalize_zh_ocr(t.strip()) for t in texts if t.strip()]
     if not lines:
@@ -354,7 +443,7 @@ def _matches_blocking_overlay_texts(texts: Iterable[str]) -> str | None:
         return None
     if any(kw in compact for kw in FRIEND_SUMMARY_KEYWORDS):
         return "friend_summary"
-    if sum(1 for kw in PHONE_MENU_APP_KEYWORDS if kw in joined) >= 2:
+    if allow_phone_menu and sum(1 for kw in PHONE_MENU_APP_KEYWORDS if kw in joined) >= 2:
         return "phone_menu"
     if any(kw in joined for kw in QUICK_FOOD_PANEL_KEYWORDS):
         return "quick_food_panel"
@@ -362,13 +451,15 @@ def _matches_blocking_overlay_texts(texts: Iterable[str]) -> str | None:
         return "guide_confirm"
     if any(bad in compact for bad in BLOCKING_PURCHASE_FORBID_KEYWORDS):
         return None
-    # Explicit daily-claim cues (e.g. 种星月卡每日福利 / 点击空白处领取奖励) stay claimable
+    # Explicit daily-claim cues (e.g. 种星月卡每日福利 / 季卡每日赠礼 / 点击空白处领取奖励) stay claimable
     # even when a low-days renewal reminder ("续费"/"前往") also appears on the card.
     if any(kw in compact for kw in BLOCKING_MONTHLY_CARD_CLAIM_KEYWORDS):
         return "monthly_card"
     if any(bad in compact for bad in BLOCKING_OVERLAY_FORBID_KEYWORDS):
         return None
-    if any(kw in joined for kw in ("种星月卡", "每日福利")):
+    if any(kw in joined for kw in ("种星月卡", "每日福利")) or (
+        "季卡" in compact and ("每日赠礼" in compact or "每日福利" in compact)
+    ):
         return "monthly_card"
     if any(kw in joined for kw in BLOCKING_OVERLAY_PROMPT_KEYWORDS) or any(
         kw in joined for kw in ("获得物品", "恭喜获得")
@@ -376,13 +467,27 @@ def _matches_blocking_overlay_texts(texts: Iterable[str]) -> str | None:
         return "reward_overlay"
     english_lines = [normalize_english_ocr_text(line) for line in lines]
     english = " ".join(english_lines)
-    if _ENGLISH_OVERLAY_FORBID_RE.search(english) or not _ENGLISH_OVERLAY_PROMPT_RE.search(english):
+    if _ENGLISH_OVERLAY_FORBID_RE.search(english):
         return None
-    if "planet nurturing pass" in english and "daily reward" in english:
-        return "monthly_card"
-    if any(title in english_lines for title in _ENGLISH_REWARD_TITLES):
-        return "reward_overlay"
+    if _ENGLISH_OVERLAY_PROMPT_RE.search(english):
+        if _is_english_daily_pass_text(english):
+            return "monthly_card"
+        if any(title in english_lines for title in _ENGLISH_REWARD_TITLES):
+            return "reward_overlay"
+    if english and not _PASS_VI_FORBIDDEN.search(english):
+        folded_lines = [_fold_vi(line) for line in english_lines]
+        if any(_is_vi_claim_prompt(line) for line in folded_lines) and _PASS_VI_TITLE.search(" ".join(folded_lines)):
+            return "monthly_card"
     return None
+
+
+def _classify_blocking_overlay_hits(
+    hits: Sequence[OCRHit],
+    texts: Sequence[str] | None = None,
+) -> str | None:
+    """Hit-aware classifier that distinguishes left-side phone menu from top-right gameplay HUD."""
+    src_texts = [hit.text for hit in hits] if texts is None else texts
+    return _matches_blocking_overlay_texts(src_texts, allow_phone_menu=_has_left_phone_menu(hits))
 
 
 def _has_friendship_completion_cue(frame: Frame) -> bool:
@@ -585,11 +690,8 @@ def _find_guide_confirm_click_xy(frame: Frame, hits: Sequence[OCRHitLike]) -> tu
 
 
 def _fishing_menu_kind(hits: Sequence[OCRHit]) -> str | None:
-    kind = _matches_blocking_overlay_texts(h.text for h in hits)
-    if kind == "phone_menu":
-        left = normalize_zh_ocr("".join(h.text for h in hits if h.box[0] < 560))
-        return kind if sum(kw in left for kw in PHONE_MENU_APP_KEYWORDS) >= 2 else None
-    return kind if kind == "quick_food_panel" else None
+    kind = _classify_blocking_overlay_hits(hits)
+    return kind if kind in ("phone_menu", "quick_food_panel") else None
 
 
 def _dismiss_fishing_menu(runtime: RuntimeProtocol, kind: str, frame: Frame) -> tuple[bool, Frame]:
@@ -849,7 +951,7 @@ def dismiss_blocking_popup(
                 dismissed_any = True
                 curr = runtime.capture()
                 continue
-            kind = _matches_blocking_overlay_texts(texts)
+            kind = _classify_blocking_overlay_hits(hits, texts)
             if kind == "guide_confirm":
                 if not ignore_cooldown and _popup_cooling(runtime, kind):
                     return False, curr
@@ -1008,30 +1110,47 @@ def _unknown_overlay_button_xy(
 def _card_titles(hits: Sequence[OCRHit], compact: Sequence[str]) -> set[str]:
     x, y, w, h = BLOCKING_MODAL_ROI
     return {
-        label.removeprefix("loomixco") for hit, label in zip(hits, compact)
+        re.sub(r"^loomix?co", "", label) for hit, label in zip(hits, compact)
         if hit.score >= 0.70 and x <= hit.center[0] < x + w and y <= hit.center[1] < y + h
     }
+
+
+def _has_zh_daily_card_title(titles: set[str], *, allow_generic: bool = True) -> bool:
+    allowed = _DAILY_CARD_TITLES if allow_generic else _NAMED_DAILY_CARD_TITLES
+    if titles.intersection(allowed):
+        return True
+    if any(re.sub(r"loomix?co", "", t) in _COMBINED_DAILY_CARD_TITLES for t in titles):
+        return True
+    return any(pair <= titles for pair in _SPLIT_DAILY_CARD_TITLE_PAIRS)
 
 
 def _can_claim_daily_card(hits: Sequence[OCRHit], labels: Sequence[str]) -> bool:
     compact = [label.replace(" ", "") for label in labels]
     titles = _card_titles(hits, compact)
-    titled = bool(titles.intersection(_DAILY_CARD_TITLES)) or {"种星月卡", "每日福利"} <= titles
+    titled = _has_zh_daily_card_title(titles, allow_generic=True)
     # Only a time-left notice on a verified card can be ignored, never a renewal action.
     checked = [
         label for label, key in zip(labels, compact)
-        if not (titled and re.fullmatch(r"剩余[0-9]+天可?(?:前往)?续费", key))
+        if not (titled and re.fullmatch(r"(?:有效期|当前)?剩余[0-9]+天可?(?:前往)?续费", key))
     ]
     if _unknown_overlay_unsafe(checked):
         return False
     renewal_hint = len(checked) != len(labels)
     english = " ".join(labels)
-    english_card = "planet nurturing pass" in english and "daily reward" in english
+    if _PASS_VI_FORBIDDEN.search(english):
+        return False
+    english_card = _is_english_daily_pass_text(english)
     prompts = [
         hit for hit, label, key in zip(hits, labels, compact)
         if key in _DAILY_CARD_PROMPTS or (english_card and _ENGLISH_OVERLAY_PROMPT_RE.fullmatch(label))
     ]
-    return _valid_claim_prompt(prompts) if prompts else titled and not renewal_hint
+    if prompts:
+        return _valid_claim_prompt(prompts)
+    if titled and not renewal_hint:
+        return True
+    folded = [_fold_vi(label) for label in labels]
+    vi_prompts = [hit for hit, text in zip(hits, folded) if _is_vi_claim_prompt(text)]
+    return _valid_claim_prompt(vi_prompts) and _has_vi_pass_title(hits, folded)
 
 
 def _valid_claim_prompt(prompts: Sequence[OCRHit]) -> bool:
@@ -1123,14 +1242,21 @@ def _can_claim_named_pass(hits: Sequence[OCRHit], labels: Sequence[str]) -> bool
     """Only a named pass can interrupt auto-eating. A generic claim prompt is insufficient."""
     compact = [label.replace(" ", "") for label in labels]
     titles = _card_titles(hits, compact)
-    if titles.intersection(_DAILY_CARD_TITLES) - {"每日福利领取"} or {"种星月卡", "每日福利"} <= titles:
-        traditional = any("種星月卡" in h.text or "季卡每日贈禮" in h.text for h in hits)
+    if _has_zh_daily_card_title(titles, allow_generic=False):
+        traditional = any(
+            any(token in h.text for token in ("種星月卡", "季卡每日贈禮", "每日贈禮"))
+            for h in hits
+        )
         if traditional and not any(key in _DAILY_CARD_PROMPTS for key in compact):
             return False
         return _can_claim_daily_card(hits, labels)
     if _unknown_overlay_unsafe(labels):
         return False
-    if titles & _PASS_EN_TITLES or ("planetnurturingpass" in titles and titles & {"dailyreward", "dailyrewards"}):
+    if (
+        titles & _PASS_EN_TITLES
+        or ("planetnurturingpass" in titles and titles & {"dailyreward", "dailyrewards"})
+        or ("seasonpass" in titles and titles & {"dailygift", "dailyreward", "dailyrewards"})
+    ):
         return _valid_claim_prompt([hit for hit, label in zip(hits, labels) if _PASS_EN_PROMPT.fullmatch(label)])
     folded = [_fold_vi(label) for label in labels]
     prompts = [hit for hit, text in zip(hits, folded) if _is_vi_claim_prompt(text)]
@@ -1142,6 +1268,7 @@ def _dismiss_reward_layers_inner(
     max_steps: int = 6, card_policy: Literal["strict", "relaxed", "named"] = "strict",
     is_blocked: Callable[[Frame], bool] | None = None,
     ignore_cooldown: bool = False,
+    extra_unsafe_fn: Callable[[Sequence[str]], bool] | None = None,
 ) -> _RewardDismissOutcome:
     """Recheck each click. Full-screen recovery also requires the HUD to return."""
     attempts: Counter[str] = Counter()
@@ -1160,8 +1287,8 @@ def _dismiss_reward_layers_inner(
         if card_policy == "named":
             texts = [text.translate(_PASS_TRADITIONAL) for text in texts]
         labels = [_overlay_label(text) for text in texts]
-        kind = _matches_blocking_overlay_texts(texts)
-        unsafe = _unknown_overlay_unsafe(labels)
+        kind = _classify_blocking_overlay_hits(hits, texts)
+        unsafe = _unknown_overlay_unsafe(labels) or (extra_unsafe_fn is not None and extra_unsafe_fn(texts))
         if card_policy == "named":
             if _PASS_VI_FORBIDDEN.search(" ".join(labels)):
                 return _RewardDismissOutcome(False, frame, sum(attempts.values()), step, unsafe_or_stopped=True)
@@ -1273,7 +1400,7 @@ def dismiss_line_loss_reward(runtime: RuntimeProtocol, frame: Frame) -> tuple[bo
         return False, frame
     hits = runtime.ocr(roi=FULL_ROI, frame=frame)
     labels = [_overlay_label(hit.text) for hit in hits]
-    kind = _matches_blocking_overlay_texts(hit.text for hit in hits)
+    kind = _classify_blocking_overlay_hits(hits)
     if kind == "reward_overlay":
         if not any(hit.score >= 0.70 and label in ("获得物品", "恭喜获得", *_ENGLISH_REWARD_TITLES)
                    for hit, label in zip(hits, labels)):
@@ -1296,7 +1423,7 @@ def try_dismiss_daily_reward_popup(
     runtime: RuntimeProtocol, frame: Frame, hits: Sequence[OCRHit],
 ) -> Literal["cleared", "blocked", "fallback"]:
     """Attempt blank-click daily reward dismissal without blocking legacy fallbacks on unclicked screens."""
-    if not is_reward_blocking_overlay(hit.text for hit in hits):
+    if _classify_blocking_overlay_hits(hits) not in ("monthly_card", "reward_overlay"):
         return "fallback"
     outcome = _dismiss_reward_layers_inner(runtime, frame, hits)
     if outcome.cleared:
@@ -1304,6 +1431,93 @@ def try_dismiss_daily_reward_popup(
     if outcome.clicks > 0 or outcome.unsafe_or_stopped:
         return "blocked"
     return "fallback"
+
+
+def _hit_center_in_roi(hit: OCRHit, roi: tuple[int, int, int, int]) -> bool:
+    x, y, w, h = roi
+    return x <= hit.center[0] < x + w and y <= hit.center[1] < y + h
+
+
+def dismiss_startup_reward_popup(
+    runtime: RuntimeProtocol,
+    frame: Frame,
+    *,
+    clicked_enter: bool,
+    max_steps: int = 6,
+) -> tuple[Literal["cleared", "blocked", "none"], Frame]:
+    """Safely claim/dismiss daily pass (monthly/season card) and reward layers during game startup.
+
+    Returns:
+        - `"cleared"`: a verified daily pass, stacked guide over a card, or item-reward popup was dismissed.
+        - `"blocked"`: unsafe startup/purchase/exit screen detected, or a daily pass failed/cooling; callers
+          must NOT fall through to generic continue/skip clicking.
+        - `"none"`: no daily pass / reward popup and no unsafe screen detected.
+    """
+    if runtime.stopped or _is_map_blocking(runtime, frame) or detect_friend_summary_popup(frame) is not None:
+        return "blocked", frame
+    hits = list(runtime.ocr(roi=FULL_ROI, frame=frame))
+    if not hits or runtime.stopped:
+        return "none", frame
+    texts = [hit.text for hit in hits]
+    labels = [_overlay_label(text) for text in texts]
+    if (
+        has_startup_unsafe_overlay_text(texts)
+        or _has_summary_text(texts)
+        or _PASS_VI_FORBIDDEN.search(" ".join(labels))
+    ):
+        return "blocked", frame
+    kind = _classify_blocking_overlay_hits(hits, texts)
+    # Full-frame OCR can occasionally drop the small 17px bottom claim prompt; supplement from
+    # BLOCKING_PROMPT_ROI only when a card title is already present and the prompt ROI is empty.
+    if kind == "monthly_card" and not any(_hit_center_in_roi(hit, BLOCKING_PROMPT_ROI) for hit in hits):
+        extra_prompt_hits = [
+            hit for hit in runtime.ocr(roi=BLOCKING_PROMPT_ROI, frame=frame)
+            if _hit_center_in_roi(hit, BLOCKING_PROMPT_ROI)
+        ]
+        if extra_prompt_hits:
+            hits.extend(extra_prompt_hits)
+            texts = [hit.text for hit in hits]
+            labels = [_overlay_label(text) for text in texts]
+            if has_startup_unsafe_overlay_text(texts) or _PASS_VI_FORBIDDEN.search(" ".join(labels)):
+                return "blocked", frame
+            kind = _classify_blocking_overlay_hits(hits, texts)
+
+    if clicked_enter:
+        if kind not in ("monthly_card", "reward_overlay"):
+            return ("blocked" if _unknown_overlay_unsafe(labels) else "none"), frame
+        card_policy: Literal["strict", "named"] = "strict"
+    else:
+        translated = [text.translate(_PASS_TRADITIONAL) for text in texts]
+        translated_labels = [_overlay_label(text) for text in translated]
+        if kind not in (None, "monthly_card") or not _can_claim_named_pass(hits, translated_labels):
+            return ("blocked" if _unknown_overlay_unsafe(labels) else "none"), frame
+        card_policy = "named"
+
+    outcome = _dismiss_reward_layers_inner(
+        runtime,
+        frame,
+        hits,
+        max_steps=max_steps,
+        card_policy=card_policy,
+        extra_unsafe_fn=has_startup_unsafe_overlay_text,
+    )
+    if outcome.cleared:
+        _popup_log(runtime, "启动阶段已自动处理月卡/季卡或物品奖励弹窗。", detail=False)
+        return "cleared", outcome.frame
+    if (
+        clicked_enter
+        and outcome.handoff_kind == "skip_overlay"
+        and outcome.clicks == 0
+        and not runtime.stopped
+        and (not _unknown_overlay_unsafe(labels) or _can_claim_daily_card(hits, labels))
+    ):
+        skip_xy = _unknown_overlay_button_xy(hits, labels, _OVERLAY_SKIP_BUTTONS)
+        if skip_xy is not None and runtime.click(*skip_xy, post_delay=0.6, hold_alt=False):
+            _popup_log(runtime, "启动阶段检测到月卡/季卡叠加引导，已先点击跳过。", detail=False)
+            return "cleared", runtime.capture()
+    if outcome.clicks > 0 or outcome.unsafe_or_stopped or kind == "monthly_card":
+        return "blocked", outcome.frame
+    return "none", outcome.frame
 
 
 def recover_unknown_fishing_overlay(
@@ -1325,7 +1539,7 @@ def recover_unknown_fishing_overlay(
         if not is_map_overlay_frame(frame):
             hits = runtime.ocr(roi=FULL_ROI, frame=frame)
             labels = [_overlay_label(hit.text) for hit in hits]
-            kind = _matches_blocking_overlay_texts(hit.text for hit in hits)
+            kind = _classify_blocking_overlay_hits(hits)
             unsafe = _unknown_overlay_unsafe(labels)
             if _has_summary_text(hit.text for hit in hits):
                 return False
