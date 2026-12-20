@@ -291,7 +291,7 @@ class YawSensitivity:
         return sample
 
 
-def _unwrap_yaw_step_deg(skew_before: float, skew_after: float, dx: int) -> float:
+def unwrap_yaw_step_deg(skew_before: float, skew_after: float, dx: int) -> float:
     """Signed camera yaw delta (deg) caused by `dx`, unwrapped from 4-fold grid skew `(-45, 45]`."""
     if dx == 0:
         return 0.0
@@ -300,6 +300,9 @@ def _unwrap_yaw_step_deg(skew_before: float, skew_after: float, dx: int) -> floa
     raw_fwd = move_sign * (float(skew_before) - float(skew_after))
     fwd = ((raw_fwd + YAW_TURN_WRAP_NEG_TOL_DEG) % 90.0) - YAW_TURN_WRAP_NEG_TOL_DEG
     return move_sign * fwd
+
+
+_unwrap_yaw_step_deg = unwrap_yaw_step_deg
 
 
 def _min_yaw_dx(ppd: float | None) -> int:
@@ -356,7 +359,7 @@ def align_camera_to_line(
             return prev
         skew = float(skew)
         if prev is not None and last_dx is not None:
-            step_deg = _unwrap_yaw_step_deg(prev, skew, last_dx)
+            step_deg = unwrap_yaw_step_deg(prev, skew, last_dx)
             cal.record(last_dx, step_deg)
             if (
                 cal.px_per_deg is None
@@ -396,7 +399,7 @@ def align_camera_to_line(
         return prev
     final_skew = measure(final)
     if final_skew is not None and prev is not None and last_dx is not None:
-        cal.record(last_dx, _unwrap_yaw_step_deg(prev, float(final_skew), last_dx))
+        cal.record(last_dx, unwrap_yaw_step_deg(prev, float(final_skew), last_dx))
     return float(final_skew) if final_skew is not None else prev
 
 
@@ -542,7 +545,7 @@ def turn_quarter(
             yaw += step_deg
             yaw += ((-float(curr_skew) - yaw + 45.0) % 90.0) - 45.0
         else:
-            step_deg = _unwrap_yaw_step_deg(prev_skew, float(curr_skew), eff_dx)
+            step_deg = unwrap_yaw_step_deg(prev_skew, float(curr_skew), eff_dx)
             cal.record(eff_dx, step_deg)
             if cal.px_per_deg is None and float(eff_dx) * step_deg > 0.0:
                 probe_dx_acc += abs(eff_dx)

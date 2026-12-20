@@ -896,6 +896,55 @@ class ReconnectStateResetTests(unittest.TestCase):
         self.assertEqual(route.corners, 1)
         self.assertIs(route.track, recovered_track)
 
+    def test_network_recovered_breaks_vo_before_align_yaw_so_new_track_has_no_bogus_shift(self) -> None:
+        pre_frame = _side_frame("day")
+        post_frame = np.roll(pre_frame, -40, axis=1)  # Shifted ground relative to pre-disconnect frame.
+        route = object.__new__(side._SideRoute)
+        route.runtime = SimpleNamespace(  # type: ignore[assignment]
+            stopped=False,
+            log=lambda text, detail=False: None,
+            capture=lambda: post_frame,
+        )
+        route.adapter = SimpleNamespace()  # type: ignore[assignment]
+        route.vision = SimpleNamespace(tool_tab_ready=False)  # type: ignore[assignment]
+        route.opt = side.SideRouteOptions(tree_side="left")
+        route.ahead = +1
+        route.net_guard = SimpleNamespace(  # type: ignore[assignment]
+            check_and_recover=lambda *a, **k: side.NetworkRecovered(frame=post_frame, retries_in_window=1)
+        )
+        route.mover = SimpleNamespace(  # type: ignore[assignment]
+            drag_yaw_deg=lambda deg, *, damped: None,
+            settle=lambda s=0.0: None,
+            lat_speed=300.0,
+        )
+        route.track = sv.LegTrack(+1)
+        route.sight = None
+        route.prev = pre_frame
+        route.prev_tiles = [(840.0, 383.0)]
+        route.walk_from = (0.0, None)
+        route.walk_dir = +1
+        route.vo_bad = route.vo_good = route.vo_tile = 0
+        route.vo_good_px = 0.0
+        route.walk_mark = (route.track, 0.0)
+        route.pending_turn = None
+        route.turn_bad = 0
+        route.turn_d = 0.0
+        route.no_road = 0
+        route.last_skew = None
+        route.yaw_flips = 0
+        route.last_rail = 0.0
+        route.stuck = route.align_tries = route.corner_tries = route.end_waits = 0
+
+        with patch.object(side.lr, "pitch_to_top_down"):
+            refreshed = route.guards(pre_frame)
+
+        self.assertIsNone(refreshed)
+        self.assertIsNone(route.prev)
+        self.assertIsNone(route.prev_tiles)
+        self.assertEqual(route.vo_good, 0)
+        self.assertEqual(route.track.s, 0.0)
+        self.assertEqual(route.track.walked, 0.0)
+
 
 def _angular_error_deg(actual: float, expected: float) -> float:
     return ((float(actual) - float(expected) + 180.0) % 360.0) - 180.0
@@ -1016,3 +1065,64 @@ class SideYawSensitivityTests(unittest.TestCase):
                 self.assertEqual(res.trees_chopped, 5)
                 _assert_each_spot_chopped_once_facing_up(self, records, spurs)
                 self.assertTrue(any("第 1 个拐角" in m for m in world.logs), world.logs[-8:])
+
+    def test_side_grid_skew_ignores_global_line_light_pollution(self) -> None:
+        cells = {**{(0, y): "path" for y in range(0, -7, -1)}, **{(x, -6): "path" for x in range(1, 8)}}
+        spurs = {(-1, -2): (-2, -2), (-1, -4): (-2, -4)}
+        cells.update({sp: "chop" for sp in spurs})
+        prev_light = side.tl._light
+        polluted_lights = (
+            side.tl.LineLight(),
+            side.tl.LineLight(sun=0.0, dusk=True),
+            side.tl.LineLight(soil_brown_v_max=202, sun=1.0, dusk=False),
+        )
+        try:
+            for lighting in ("day", "night"):
+                world = _line_world(cells, spurs, start_xy=(0.0, -4.0), camera_yaw_deg=22.0, lighting=lighting)
+                frame = world.capture()
+                readings: list[float | None] = []
+                for polluted in polluted_lights:
+                    side.tl.set_line_light(polluted)
+                    got = side._side_grid_skew(frame)
+                    self.assertEqual(side.tl._light, polluted)
+                    readings.append(got)
+                self.assertIsNotNone(readings[0])
+                assert readings[0] is not None
+                self.assertAlmostEqual(readings[0], -22.0, delta=1.5)
+                self.assertTrue(all(r == readings[0] for r in readings), (lighting, readings))
+
+            # Dim dusk pale-blue line (H=116, S=71, V=138 < LINE_V_MIN=160) returns None under daytime
+            # global `_light`, yet `_side_grid_skew` still recovers the rotated grid angle via its explicit
+            # clock-free `LineLight(dusk=True)` fallback without reading or mutating global `tl._light`.
+            cv2 = side.sv.cv2
+
+            def _hsv_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+                bgr = cv2.cvtColor(np.uint8([[[h, s, v]]]), cv2.COLOR_HSV2BGR)[0, 0]
+                return (int(bgr[0]), int(bgr[1]), int(bgr[2]))
+
+            dusk_base = np.full((720, 1280, 3), _hsv_bgr(59, 146, 42), np.uint8)
+            cv2.rectangle(dusk_base, (sv.OX - 30, 60), (sv.OX + 30, 700), _hsv_bgr(5, 130, 45), -1)
+            cv2.rectangle(dusk_base, (sv.OX - 5, 60), (sv.OX + 5, 700), _hsv_bgr(116, 71, 138), -1)
+            rot = cv2.getRotationMatrix2D((float(sv.OX), float(sv.OY)), 22.0, 1.0)
+            dusk_frame = cv2.warpAffine(
+                dusk_base,
+                rot,
+                (1280, 720),
+                flags=cv2.INTER_NEAREST,
+                borderValue=_hsv_bgr(59, 146, 42),
+            )
+
+            daytime_light = side.tl.line_light(15.0)
+            side.tl.set_line_light(daytime_light)
+            self.assertIsNone(side.tl.estimate_route_yaw_deg(dusk_frame))
+            skew = side._side_grid_skew(dusk_frame)
+            self.assertIsNotNone(skew)
+            assert skew is not None
+            self.assertAlmostEqual(
+                skew,
+                side.tl.estimate_route_yaw_deg(dusk_frame, light=side.tl.LineLight(dusk=True)) or 0.0,
+                places=4,
+            )
+            self.assertEqual(side.tl._light, daytime_light)
+        finally:
+            side.tl.set_line_light(prev_light)

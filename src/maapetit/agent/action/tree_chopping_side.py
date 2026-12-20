@@ -178,15 +178,35 @@ class _LastMove:
     turned: bool
 
 
+_SIDE_YAW_LIGHT = tl.LineLight()
+_SIDE_YAW_FALLBACK_LIGHTS: tuple[tl.LineLight, ...] = (
+    tl.LineLight(dusk=True),
+    tl.LineLight(soil_brown_v_max=int(round(tl.SUN_SOIL_V[0] + tl.SUN_SOIL_V[1]))),
+)
+
+
+def _estimate_side_route_yaw_deg(frame: Frame) -> float | None:
+    """Any-angle road grid yaw (`(-45, 45]` deg) using explicit clock-free lights, ignoring global `tl._light`."""
+    est = tl.estimate_route_yaw_deg(frame, light=_SIDE_YAW_LIGHT)
+    if est is not None:
+        return float(est)
+    for fallback_light in _SIDE_YAW_FALLBACK_LIGHTS:
+        est = tl.estimate_route_yaw_deg(frame, light=fallback_light)
+        if est is not None:
+            return float(est)
+    return None
+
+
 def _side_grid_skew(frame: Frame) -> float | None:
     """Continuous 4-fold grid skew `(-45, 45]` deg for closed-loop side-walk turns and grid alignment.
 
-    Prefers the whole-road any-angle gradient estimator (works at intermediate turn angles where the
-    feet-row horizontal road detector returns `None`), falling back to the feet-row slope when needed.
+    Prefers the whole-road any-angle gradient estimator with explicit clock-free `LineLight` presets
+    (works at intermediate turn angles where the feet-row horizontal road detector returns `None`,
+    without depending on global `tree_chopping_line._light`), falling back to the feet-row slope.
     """
-    est = tl.estimate_route_yaw_deg(frame)
+    est = _estimate_side_route_yaw_deg(frame)
     if est is not None:
-        return float(est)
+        return est
     sight = sv.see(frame)
     if sight.road is not None:
         return sv.skew_from_side_slope(sight.road.k)
@@ -479,7 +499,7 @@ class _SideRoute:
             if sk is None:
                 break
             if prev_sk is not None and last_dx is not None and isinstance(yaw_cal, lr.YawSensitivity):
-                step_deg = lr._unwrap_yaw_step_deg(prev_sk, sk, last_dx)
+                step_deg = lr.unwrap_yaw_step_deg(prev_sk, sk, last_dx)
                 yaw_cal.record(last_dx, step_deg)
                 if (
                     yaw_cal.px_per_deg is None
@@ -526,7 +546,7 @@ class _SideRoute:
                 self.mover.quarter_turn(k)
                 break
             # Camera at an angle: straighten it on the road grid (+-45 deg), then look again (it may now face forward).
-            yaw = tl.estimate_route_yaw_deg(frame)
+            yaw = _estimate_side_route_yaw_deg(frame)
             if yaw is None or abs(yaw) <= 4.0:
                 break
             self.log(f"镜头与路网偏 {yaw:+.1f}°，先转正。")
@@ -620,6 +640,7 @@ class _SideRoute:
                 self.align_tries = 0
                 self.corner_tries = 0
                 self.end_waits = 0
+                self.break_vo()
                 self.align_yaw(6)
                 return None
             case NetworkFatal() | NetworkStopped():
