@@ -626,3 +626,156 @@ class SunHoursWarningTests(unittest.TestCase):
                 logs, captured = self._run(line_walk)
                 self.assertEqual(captured["line_walk"], line_walk)
                 self.assertIs(any("日照设置无效" in m for m in logs), warned)
+
+
+class LongStraightLegTests(unittest.TestCase):
+    """A single straight leg longer than 60 cells keeps going while chopping trees, while true empty-road and stuck
+    safety stops (`NO_TILE_STOP_PX` and `max_steps_without_tree`) remain active."""
+
+    def _route(
+        self,
+        tile_us: list[float],
+        *,
+        end_u: float | None,
+        tree_side: str = "left",
+        blocked: bool = False,
+        max_steps_without_tree: int = side.tc.DEFAULT_MAX_STEPS_WITHOUT_TREE,
+    ) -> tuple[side._SideRoute, list[float], list[str]]:
+        route = object.__new__(side._SideRoute)
+        logs: list[str] = []
+        pos = [0.0]
+        chopped_us: list[float] = []
+        frame = np.zeros((1, 1, 3), dtype=np.uint8)
+        tile_scale = sv.pitch_at(383.0) / sv.PITCH_ROAD
+        opt = side.SideRouteOptions(tree_side=tree_side, max_steps_without_tree=max_steps_without_tree)
+
+        route.runtime = SimpleNamespace(stopped=False, log=lambda text, detail=False: logs.append(text))  # type: ignore[assignment]
+        route.opt = opt
+        route.ahead = opt.ahead
+        route.track = sv.LegTrack(opt.ahead)
+        route.sight = None
+        route.mover = SimpleNamespace(settle=lambda s=0.0: None, lat_speed=300.0)  # type: ignore[assignment]
+        route.trees = route.eaten = route.steps = route.chop_step = route.corners = 0
+        route.prev = None
+        route.prev_tiles = None
+        route.vo_bad = route.vo_good = route.vo_tile = 0
+        route.vo_good_px = 0.0
+        route.walk_dir = 0
+        route.walk_turn_s = 0.0
+        route.walk_from = None
+        route.no_tile_px = 0.0
+        route.walk_mark = (route.track, 0.0)
+        route.last_skew = None
+        route.last_rail = 0.0
+        route.yaw_flips = route.stuck = route.end_waits = route.align_tries = route.corner_tries = 0
+        route.turn_d = 0.0
+        route.end_wait_kept = False
+        route.pending_turn = None
+        route.turn_bad = route.no_road = 0
+
+        def make_sight() -> sv.SideSight:
+            visible = [
+                sv.OX + (u - pos[0]) * tile_scale
+                for u in tile_us
+                if (60.0 <= sv.OX + (u - pos[0]) * tile_scale <= 520.0)
+                or (760.0 <= sv.OX + (u - pos[0]) * tile_scale <= 1220.0)
+            ]
+            right: tuple[str, float | None, str | None, float | None] = ("edge", 1276.0, None, None)
+            left: tuple[str, float | None, str | None, float | None] = ("edge", 4.0, None, None)
+            if end_u is not None:
+                ex = sv.OX + (end_u - pos[0])
+                if route.ahead > 0:
+                    if ex < float(sv.CHAR_BOX[2]):
+                        right = ("none", None, None, None)
+                    elif ex < 1240.0:
+                        right = ("stop", ex, None, None)
+                else:
+                    if ex > float(sv.CHAR_BOX[0]):
+                        left = ("none", None, None, None)
+                    elif ex > 40.0:
+                        left = ("stop", ex, None, None)
+            return _sight(visible, right=right, left=left)
+
+        def walk(px: float) -> None:
+            tr = route.track
+            if px * route.ahead > 0:
+                pend = [tr.fwd(r.u) for r in tr.tiles if r.n < 2 and not r.chopped and tr.fwd(r.u) > side.UNSURE_LOOK_PX + 40]
+                if pend:
+                    px = route.ahead * min(abs(px), min(pend) - side.UNSURE_LOOK_PX)
+            if not blocked:
+                pos[0] += px
+                tr.moved(px)
+
+        def chop(tile: sv.TileRec, d: float) -> str:
+            tile.chopped = True
+            route.trees += 1
+            route.chop_step = route.steps
+            chopped_us.append(tile.u)
+            return "砍树"
+
+        def look(cur_frame=None) -> tuple[np.ndarray, sv.SideSight]:
+            sight = make_sight()
+            route.sight = sight
+            return frame if cur_frame is None else cur_frame, sight
+
+        route.startup = lambda: None  # type: ignore[method-assign]
+        route.capture = lambda: frame  # type: ignore[method-assign]
+        route.guards = lambda shot: shot  # type: ignore[method-assign]
+        route.look = look  # type: ignore[method-assign]
+        route.walk = walk  # type: ignore[method-assign]
+        route.chop = chop  # type: ignore[method-assign]
+        return route, chopped_us, logs
+
+    def test_long_straight_leg_past_60_cells_chops_all_trees_to_route_end(self) -> None:
+        for tree_side, sign in (("left", 1.0), ("right", -1.0)):
+            with self.subTest(tree_side=tree_side):
+                tile_us = [sign * float(u) for u in range(300, 9300, 300)]  # 30 trees across a 95-cell straight leg.
+                route, chopped_us, logs = self._route(tile_us, end_u=sign * 9500.0, tree_side=tree_side)
+                with (
+                    patch.object(side.tc, "_reset_trace_sequence"),
+                    patch.object(side.tc, "_save_trace_step"),
+                ):
+                    result = route.run()
+                self.assertTrue(result.succeeded, logs[-8:])
+                self.assertEqual(result.stop_reason, "route_end")
+                self.assertEqual(result.trees_chopped, len(tile_us))
+                self.assertEqual(len(chopped_us), len(tile_us))
+                self.assertGreater(route.track.walked, 9000.0)
+
+    def test_empty_straight_road_still_stops_via_no_tile_limit(self) -> None:
+        route, _, logs = self._route([], end_u=None)
+        with (
+            patch.object(side.tc, "_reset_trace_sequence"),
+            patch.object(side.tc, "_save_trace_step"),
+        ):
+            result = route.run()
+        self.assertTrue(result.succeeded, logs[-8:])
+        self.assertEqual(result.stop_reason, "no_more_trees")
+        self.assertEqual(result.trees_chopped, 0)
+        self.assertGreater(route.no_tile_px, side.NO_TILE_STOP_PX)
+        self.assertLess(route.track.walked, 4000.0)
+
+    def test_blocked_on_straight_road_still_stops_via_step_budget(self) -> None:
+        route, _, logs = self._route([], end_u=None, blocked=True, max_steps_without_tree=25)
+        with (
+            patch.object(side.tc, "_reset_trace_sequence"),
+            patch.object(side.tc, "_save_trace_step"),
+        ):
+            result = route.run()
+        self.assertFalse(result.succeeded, logs[-8:])
+        self.assertEqual(result.stop_reason, "steps_without_tree")
+        self.assertEqual(result.grid_steps, 25)
+        self.assertEqual(route.no_tile_px, 0.0)
+
+    def test_tiles_seen_while_blocked_still_stops_via_step_budget(self) -> None:
+        route, _, logs = self._route([300.0, 600.0], end_u=None, blocked=True, max_steps_without_tree=25)
+        with (
+            patch.object(side.tc, "_reset_trace_sequence"),
+            patch.object(side.tc, "_save_trace_step"),
+        ):
+            result = route.run()
+        self.assertFalse(result.succeeded, logs[-8:])
+        self.assertEqual(result.stop_reason, "steps_without_tree")
+        self.assertEqual(result.grid_steps, 25)
+        self.assertEqual(route.trees, 0)
+        self.assertEqual(route.no_tile_px, 0.0)

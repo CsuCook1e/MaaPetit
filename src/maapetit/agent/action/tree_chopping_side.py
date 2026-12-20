@@ -96,7 +96,6 @@ TURN_VERIFY_FRAMES = 3
 TURN_AHEAD_PX = 150.0  # After a turn the road at the feet goes on at least this far, or the turn was wrong.
 LOST_STOP = 4
 NO_TILE_STOP_PX = 3200.0  # 32 cells without a tile (longer than any tree-less connector): the route is done.
-LEG_MAX_PX = 6000.0
 VO_MIN_R = 0.08
 VO_TILE_DISAGREE_PX = 12.0
 STEP_ON_PX = 60.0  # Chopping: one step toward the tile puts the road center this far below the feet.
@@ -740,10 +739,6 @@ class _SideRoute:
             self.last_rail = road.dy
             return f"路离脚 {road.dy:+.0f}px，上下回正"
         self.last_rail = 0.0
-
-        if tr.walked > LEG_MAX_PX:
-            raise _Stop(False, "leg_too_long",
-                        f"侧向平移：这一段路走了 {tr.walked / 100:.0f} 格还没到拐角或尽头，停止（共砍了 {self.trees} 处）。")
 
         # 4. Tiles.
         stop = tr.stop_at()
