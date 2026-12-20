@@ -33,6 +33,7 @@ from maapetit.agent.fishing_vision import (
     TOOL_TAB_SQ_THRESHOLD,
     WHEEL_BADGE_ROI,
     WHEEL_CENTER_XY,
+    WHEEL_ROD_SCALES,
     WHEEL_SEARCH_ROI,
     dismiss_fishing_blocking_popup,
 )
@@ -72,6 +73,8 @@ CANOPY_OCCLUSION_MIN_RATIO: float = 0.32
 AXE_ACTION_CC_THRESHOLD: float = 0.62
 WHEEL_AXE_CC_THRESHOLD: float = 0.62
 WHEEL_AXE_DEFAULT_XY: tuple[int, int] = (784, 444)
+AXE_CONFIRM_RECHECKS: int = 2
+AXE_CONFIRM_DELAY_S: float = 0.15
 VK_TAB: int = 0x09
 
 CARDINAL_DIRS: tuple[str, ...] = ("north", "east", "south", "west")
@@ -2311,6 +2314,7 @@ class TreeChoppingVision:
         self._tool_tab: Frame | None = None
         self._axe_action_templates: list[Frame] = []
         self._wheel_axe_mask: Frame | None = None
+        self._wheel_axe_templates: list[Frame] = []
         self._load_templates()
 
     @staticmethod
@@ -2335,14 +2339,29 @@ class TreeChoppingVision:
         self._tool_tab = self._load_bgr_path(self._fishing_image_root / "tool_tab.png")
         axe_action = self._load_gray_path(self._image_root / "axe_action_icon.png")
         if axe_action is not None:
-            scales = ROD_ACTION_SCALES if self._fullscreen else (1.0,)
+            # Always match across fullscreen/borderless 16:9 HUD scales too (DisplayProfile
+            # stays Windowed16x9 on 2560x1440 borderless, matching FishingVision #181).
             self._axe_action_templates = [
                 axe_action
                 if scale == 1.0
                 else cv2.resize(axe_action, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-                for scale in scales
+                for scale in ROD_ACTION_SCALES
             ]
-        self._wheel_axe_mask = self._load_gray_path(self._image_root / "wheel_axe_icon.png")
+        wheel_axe = self._load_gray_path(self._image_root / "wheel_axe_icon.png")
+        self._wheel_axe_mask = wheel_axe
+        if wheel_axe is not None:
+            self._wheel_axe_templates = [
+                wheel_axe
+                if scale == 1.0
+                else cv2.resize(
+                    wheel_axe,
+                    None,
+                    fx=scale,
+                    fy=scale,
+                    interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC,
+                )
+                for scale in WHEEL_ROD_SCALES
+            ]
 
     @property
     def tool_tab_ready(self) -> bool:
@@ -2442,12 +2461,19 @@ class TreeChoppingVision:
 
     def find_wheel_axe_slot(self, frame: Frame | None) -> tuple[int, int] | None:
         """Locate the axe slot center `(x, y)` inside an open `Tab` radial tool wheel."""
-        if frame is None or frame.ndim != 3 or self._wheel_axe_mask is None:
+        if frame is None or frame.ndim != 3:
             return None
+        templates = self._wheel_axe_templates
+        if not templates:
+            if self._wheel_axe_mask is None:
+                return None
+            templates = [self._wheel_axe_mask]
         rx, ry, rw, rh = WHEEL_SEARCH_ROI
         crop = frame[ry : ry + rh, rx : rx + rw]
-        th, tw = self._wheel_axe_mask.shape[:2]
-        if crop.shape[0] < th or crop.shape[1] < tw:
+        if not crop.size:
+            return None
+        ch, cw = crop.shape[:2]
+        if not any(ch >= tpl.shape[0] and cw >= tpl.shape[1] for tpl in templates):
             return None
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
         bright_bg = (hsv[:, :, 2] >= 170).astype(np.uint8) * 255
@@ -2455,11 +2481,21 @@ class TreeChoppingVision:
         glyph_mask = ((hsv[:, :, 2] < 135) & (bright_dil > 0)).astype(np.uint8) * 255
         if int(np.count_nonzero(glyph_mask)) < 120:
             return None
-        res = cv2.matchTemplate(glyph_mask, self._wheel_axe_mask, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if float(max_val) < WHEEL_AXE_CC_THRESHOLD:
+        best_val = -1.0
+        best_center: tuple[int, int] | None = None
+        for tpl in templates:
+            th, tw = tpl.shape[:2]
+            if ch < th or cw < tw:
+                continue
+            res = cv2.matchTemplate(glyph_mask, tpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            score = float(max_val)
+            if score > best_val:
+                best_val = score
+                best_center = (rx + int(max_loc[0]) + tw // 2, ry + int(max_loc[1]) + th // 2)
+        if best_center is None or best_val < WHEEL_AXE_CC_THRESHOLD:
             return None
-        return (rx + int(max_loc[0]) + tw // 2, ry + int(max_loc[1]) + th // 2)
+        return best_center
 
     @staticmethod
     def is_wheel_slot_highlighted(frame: Frame | None, slot_xy: tuple[int, int]) -> bool:
@@ -2489,6 +2525,8 @@ def ensure_axe_equipped(
     *,
     frame: Frame | None = None,
     max_attempts: int = 3,
+    confirm_rechecks: int = AXE_CONFIRM_RECHECKS,
+    confirm_delay_s: float = AXE_CONFIRM_DELAY_S,
 ) -> bool:
     """Auto-switch to the axe via the `Tab` radial tool wheel if not currently holding an axe."""
     if not vision.axe_action_ready:
@@ -2498,17 +2536,44 @@ def ensure_axe_equipped(
     if vision.is_axe_equipped(curr, runtime=runtime):
         return True
 
-    if (
-        curr is not None
-        and vision.tool_tab_ready
-        and not vision.is_tool_visible(curr, runtime=runtime)
-        and callable(getattr(runtime, "ocr", None))
-    ):
-        cleared, refreshed = dismiss_fishing_blocking_popup(runtime, curr)
-        if cleared and refreshed is not None:
-            curr = refreshed
-            if vision.is_axe_equipped(curr, runtime=runtime):
-                return True
+    def _clear_popup_and_recheck(img: Frame | None) -> tuple[bool, Frame | None]:
+        if (
+            img is not None
+            and vision.tool_tab_ready
+            and not vision.is_tool_visible(img, runtime=runtime)
+            and callable(getattr(runtime, "ocr", None))
+        ):
+            cleared, refreshed = dismiss_fishing_blocking_popup(runtime, img)
+            if cleared and refreshed is not None:
+                if vision.is_axe_equipped(refreshed, runtime=runtime):
+                    return (True, refreshed)
+                return (False, refreshed)
+        return (False, img)
+
+    equipped, curr = _clear_popup_and_recheck(curr)
+    if equipped:
+        return True
+
+    # Confirm across fresh captures before touching the tool wheel so a single transient
+    # frame (e.g. post-walk HUD transition) never triggers a spurious Tab+click.
+    rechecks = max(0, int(confirm_rechecks))
+    delay_s = max(0.0, float(confirm_delay_s))
+    for _ in range(rechecks):
+        if runtime.stopped:
+            return False
+        if delay_s > 0.0:
+            runtime.sleep(delay_s)
+        if runtime.stopped:
+            return False
+        fresh = runtime.capture()
+        if fresh is None:
+            continue
+        curr = fresh
+        if vision.is_axe_equipped(curr, runtime=runtime):
+            return True
+        equipped, curr = _clear_popup_and_recheck(curr)
+        if equipped:
+            return True
 
     from maapetit.agent.navigation.controller import relative_camera
 

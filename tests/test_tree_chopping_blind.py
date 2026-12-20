@@ -354,3 +354,196 @@ def test_face_wait_applies_to_reface_without_face_seconds():
             face_wait_s=0.33, chop_hits=3, chop_interval_s=1.7, pickup_hold_s=1.0, auto_eat=True, chop_hold_s=3.5,
         )
     assert hold.call_args.kwargs['reface_wait_s'] == 0.33
+
+
+def test_windowed_profile_recognizes_borderless_16x9_scaled_and_dim_axe_icon():
+    import cv2
+    import numpy as np
+
+    from maapetit.agent.fishing_vision import TOOL_TAB_ROI
+    from maapetit.agent.game_view import DisplayProfile
+    from maapetit.agent.tree_chopping_vision import TreeChoppingVision
+
+    vision = TreeChoppingVision(profile=DisplayProfile.WINDOWED)
+    assert vision.axe_action_ready and vision.wheel_axe_ready and vision.tool_tab_ready
+
+    axe_tpl = vision._load_gray_path(vision._image_root / 'axe_action_icon.png')
+    rod_tpl = vision._load_gray_path(vision._fishing_image_root / 'rod_action_icon.png')
+    wheel_tpl = vision._load_gray_path(vision._image_root / 'wheel_axe_icon.png')
+    tab_tpl = vision._load_bgr_path(vision._fishing_image_root / 'tool_tab.png')
+    assert axe_tpl is not None and rod_tpl is not None and wheel_tpl is not None and tab_tpl is not None
+
+    def _stamp_tab(frame: np.ndarray) -> None:
+        tx, ty, _, _ = TOOL_TAB_ROI
+        th, tw = tab_tpl.shape[:2]
+        frame[ty + 18:ty + 18 + th, tx + 22:tx + 22 + tw] = tab_tpl
+
+    # 16:9 borderless (e.g. 2560x1440) keeps DisplayProfile.WINDOWED while shrinking and shifting the HUD icon.
+    for scale in (0.95, 0.90, 0.85):
+        scaled = cv2.resize(axe_tpl, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        sh, sw = scaled.shape[:2]
+
+        bright = np.zeros((720, 1280, 3), dtype=np.uint8)
+        bright[649:649 + sh, 1158:1158 + sw][scaled > 127] = (248, 248, 248)
+        assert vision.is_axe_equipped(bright), f'bright axe scale={scale} not recognized'
+
+        dim = np.zeros((720, 1280, 3), dtype=np.uint8)
+        _stamp_tab(dim)
+        dim[649:649 + sh, 1158:1158 + sw][scaled > 127] = (180, 180, 180)
+        assert vision.is_axe_equipped(dim), f'dim axe scale={scale} not recognized'
+
+    # Multi-scale axe templates must still reject fishing-rod icons across all scales.
+    for scale in (1.0, 0.95, 0.90, 0.85):
+        scaled_rod = rod_tpl if scale == 1.0 else cv2.resize(rod_tpl, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        rh, rw = scaled_rod.shape[:2]
+        rod_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        _stamp_tab(rod_frame)
+        rod_frame[649:649 + rh, 1158:1158 + rw][scaled_rod > 127] = (248, 248, 248)
+        assert not vision.is_axe_equipped(rod_frame), f'fishing rod scale={scale} falsely matched as axe'
+
+    # Scaled wheel icons (borderless/fullscreen or highlighted hover zoom) must also match.
+    for scale, center in ((0.90, (784, 444)), (1.05, (790, 446))):
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+        scaled_wheel = cv2.resize(wheel_tpl, None, fx=scale, fy=scale, interpolation=interp)
+        wh, ww = scaled_wheel.shape[:2]
+        wheel_frame = np.full((720, 1280, 3), (60, 80, 90), dtype=np.uint8)
+        cx, cy = center
+        cv2.circle(wheel_frame, (cx, cy), 38, (220, 232, 240), -1)
+        x0, y0 = cx - ww // 2, cy - wh // 2
+        wheel_frame[y0:y0 + wh, x0:x0 + ww][scaled_wheel > 127] = (30, 40, 50)
+        hit = vision.find_wheel_axe_slot(wheel_frame)
+        assert hit is not None
+        assert abs(hit[0] - cx) <= 3 and abs(hit[1] - cy) <= 3
+
+
+def test_ensure_axe_equipped_rechecks_fresh_frames_before_opening_wheel():
+    from maapetit.agent.tree_chopping_vision import ensure_axe_equipped
+
+    stale_frame = object()
+    miss_frame = object()
+    ok_frame = object()
+    rt = Mock(stopped=False, capture=Mock(side_effect=[miss_frame, ok_frame]))
+    adapter = Mock(held=set())
+    vision = Mock(
+        axe_action_ready=True,
+        tool_tab_ready=True,
+        is_tool_visible=Mock(return_value=True),
+        is_axe_equipped=Mock(side_effect=lambda frame, runtime=None: frame is ok_frame),
+    )
+
+    assert ensure_axe_equipped(rt, adapter, vision, frame=stale_frame) is True  # type: ignore[arg-type]
+    assert rt.capture.call_count == 2
+    assert rt.sleep.call_count == 2
+    adapter.controller.post_key_down.assert_not_called()
+    rt.click.assert_not_called()
+    rt.log.assert_not_called()
+
+
+def test_ensure_axe_equipped_still_switches_when_axe_truly_missing():
+    from maapetit.agent.tree_chopping_vision import VK_TAB, ensure_axe_equipped
+
+    missing = object()
+    wheel_open = object()
+    wheel_sel = object()
+    equipped = object()
+
+    rt = Mock(
+        stopped=False,
+        capture_vertical_scale=1.0,
+        capture=Mock(side_effect=[missing, missing, wheel_open, wheel_sel, equipped]),
+        find_text=Mock(return_value=None),
+    )
+    adapter = Mock(held=set(), foreground=Mock(return_value=True))
+    adapter.controller.post_key_down.return_value.wait.return_value.succeeded = True
+    vision = Mock(
+        axe_action_ready=True,
+        tool_tab_ready=True,
+        is_tool_visible=Mock(return_value=True),
+        is_axe_equipped=Mock(side_effect=lambda frame, runtime=None: frame is equipped),
+        find_wheel_axe_slot=Mock(side_effect=lambda frame: (790, 446) if frame is wheel_open else None),
+        is_wheel_slot_highlighted=Mock(side_effect=lambda frame, _xy: frame is wheel_sel),
+    )
+
+    with patch('maapetit.agent.navigation.controller.relative_camera'):
+        assert ensure_axe_equipped(rt, adapter, vision, frame=missing, confirm_rechecks=2, confirm_delay_s=0.0) is True  # type: ignore[arg-type]
+
+    adapter.controller.post_key_down.assert_called_once_with(VK_TAB)
+    adapter.release_key.assert_called_once_with(VK_TAB)
+    rt.log.assert_called_once_with('检测到当前未手持斧头，已自动通过工具轮盘切换为斧头。')
+
+
+def test_execute_chop_rechecks_after_facing_tree_before_switching_axe():
+    pre_frame = object()
+    post_turn_frame = object()
+    rt = Mock(stopped=False, capture=Mock(return_value=post_turn_frame))
+    vision = Mock(
+        axe_action_ready=True,
+        is_axe_equipped=Mock(side_effect=lambda frame, runtime=None: frame is post_turn_frame),
+    )
+    events: list[tuple] = []
+    rt.sleep.side_effect = lambda seconds: events.append(('wait', seconds))
+
+    with (patch.object(tc, '_ensure_stamina', return_value=(True, 0, pre_frame)),
+          patch.object(tc, 'ensure_axe_equipped') as equip,
+          patch.object(tc, '_hold_binding_timed', side_effect=lambda _, key, secs: events.append(('turn', key, secs))),
+          patch.object(tc, '_hold_chop', side_effect=lambda *a, **kw: (events.append(('swing',)), ('stopped', 0))[1])):
+        outcome, _, _ = tc._execute_chop_and_pickup(
+            rt, Mock(), vision, Mock(), None, None, ref_frame=pre_frame, grid=None, forced_tree_dir='east',  # type: ignore[arg-type]
+            face_seconds=0.02, face_wait_s=0.5, chop_hits=3, chop_interval_s=1.7,
+            pickup_hold_s=1.0, auto_eat=True, chop_hold_s=1.65,
+        )
+
+    assert outcome == 'stopped'
+    equip.assert_not_called()
+    assert events == [('turn', 'right', 0.02), ('wait', 0.5), ('swing',)]
+
+
+def test_execute_chop_defers_genuine_axe_switch_until_after_facing_tree():
+    pre_frame = object()
+    post_turn_frame = object()
+    rt = Mock(stopped=False, capture=Mock(return_value=post_turn_frame))
+    vision = Mock(axe_action_ready=True, is_axe_equipped=Mock(return_value=False))
+    events: list[tuple] = []
+    rt.sleep.side_effect = lambda seconds: events.append(('wait', seconds))
+
+    def fake_equip(*_args, **kwargs):
+        events.append(('equip', kwargs.get('frame')))
+        return True
+
+    with (patch.object(tc, '_ensure_stamina', return_value=(True, 0, pre_frame)),
+          patch.object(tc, 'ensure_axe_equipped', side_effect=fake_equip) as equip,
+          patch.object(tc, '_hold_binding_timed', side_effect=lambda _, key, secs: events.append(('turn', key, secs))),
+          patch.object(tc, '_hold_chop', side_effect=lambda *a, **kw: (events.append(('swing',)), ('stopped', 0))[1])):
+        outcome, _, _ = tc._execute_chop_and_pickup(
+            rt, Mock(), vision, Mock(), None, None, ref_frame=pre_frame, grid=None, forced_tree_dir='east',  # type: ignore[arg-type]
+            face_seconds=0.02, face_wait_s=0.5, chop_hits=3, chop_interval_s=1.7,
+            pickup_hold_s=1.0, auto_eat=True, chop_hold_s=1.65,
+        )
+
+    assert outcome == 'stopped'
+    equip.assert_called_once()
+    assert events == [('turn', 'right', 0.02), ('wait', 0.5), ('equip', post_turn_frame), ('swing',)]
+
+
+def test_execute_chop_rechecks_axe_after_eating_food():
+    pre_frame = object()
+    after_eat_frame = object()
+    post_turn_frame = object()
+    rt = Mock(stopped=False, capture=Mock(return_value=post_turn_frame))
+    vision = Mock(
+        axe_action_ready=True,
+        is_axe_equipped=Mock(side_effect=lambda frame, runtime=None: frame is pre_frame),
+    )
+
+    with (patch.object(tc, '_ensure_stamina', return_value=(True, 1, after_eat_frame)),
+          patch.object(tc, 'ensure_axe_equipped', return_value=False) as equip,
+          patch.object(tc, '_hold_binding_timed')):
+        outcome, eaten, tree_dir = tc._execute_chop_and_pickup(
+            rt, Mock(), vision, Mock(), None, None, ref_frame=pre_frame, grid=None, forced_tree_dir='west',  # type: ignore[arg-type]
+            face_seconds=0.02, face_wait_s=0.5, chop_hits=3, chop_interval_s=1.7,
+            pickup_hold_s=1.0, auto_eat=True, chop_hold_s=1.65,
+        )
+
+    assert (outcome, eaten, tree_dir) == ('axe_lost', 1, 'west')
+    equip.assert_called_once()
+    assert equip.call_args.kwargs['frame'] is post_turn_frame

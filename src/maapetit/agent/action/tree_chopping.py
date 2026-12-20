@@ -683,10 +683,14 @@ def _execute_chop_and_pickup(
     eaten_total = 0
 
     pre_frame = runtime.capture() if ref_frame is None else ref_frame
-    if pre_frame is not None and vision.axe_action_ready and not vision.is_axe_equipped(pre_frame, runtime=runtime):
-        if not ensure_axe_equipped(runtime, adapter, vision, frame=pre_frame):
-            return ("axe_lost", eaten_total, "north")
-        pre_frame = runtime.capture()
+    # Fast-path check on the pre-existing frame (zero extra captures when already holding the axe).
+    # Defer any actual tool-wheel recovery until after stamina recovery and turning to face the tree,
+    # so a settled post-turn frame can confirm the axe state first and any real wheel click happens
+    # while facing the trunk rather than an open lane.
+    axe_confirmed = (
+        not vision.axe_action_ready
+        or (pre_frame is not None and vision.is_axe_equipped(pre_frame, runtime=runtime))
+    )
 
     ok_stam, eaten_now, pre_frame = _ensure_stamina(
         runtime,
@@ -700,6 +704,8 @@ def _execute_chop_and_pickup(
     eaten_total += eaten_now
     if not ok_stam:
         return ("no_stamina", eaten_total, "north")
+    if eaten_now > 0 and vision.axe_action_ready:
+        axe_confirmed = pre_frame is not None and vision.is_axe_equipped(pre_frame, runtime=runtime)
 
     if forced_tree_dir in CARDINAL_DIRS:
         tree_dir = str(forced_tree_dir)
@@ -716,6 +722,16 @@ def _execute_chop_and_pickup(
         runtime.sleep(0.12 if face_wait_s is None else face_wait_s)
     else:
         runtime.sleep(0.06)
+
+    if not axe_confirmed and not runtime.stopped:
+        axe_frame = runtime.capture()
+        if axe_frame is not None:
+            if not vision.is_axe_equipped(axe_frame, runtime=runtime):
+                if not ensure_axe_equipped(runtime, adapter, vision, frame=axe_frame):
+                    return ("axe_lost", eaten_total, tree_dir)
+        elif pre_frame is not None:
+            if not ensure_axe_equipped(runtime, adapter, vision, frame=pre_frame):
+                return ("axe_lost", eaten_total, tree_dir)
 
     if chop_hold_s > 0.0:
         held_outcome, eaten_held = _hold_chop(
