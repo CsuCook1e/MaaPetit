@@ -3,7 +3,7 @@
 `src/maapetit/mcp.py` (`python -m maapetit.mcp`) implements a self-contained Model Context Protocol (MCP) server using only the Python 3.12 standard library. It enables a user's own AI client to inspect first-time setup status, read the user manual, and edit task queues or options in `config/mxu-MaaPetit.json`. (A deprecated shim remains at `ai/mcp_server.py` until `v0.4.0`.)
 
 > [!IMPORTANT]
-> `ai/mcp_server.py` exposes **8 tools over `stdio` and zero `resources/*` or `prompts/*` endpoints**. It never starts tasks, manipulates the game window, or makes network requests.
+> `src/maapetit/mcp.py` (`ai/mcp_server.py`) exposes **12 tools over `stdio` and zero `resources/*` or `prompts/*` endpoints**. It never starts tasks, manipulates the game window, or makes network requests.
 
 ## Transport & Protocol Metadata
 
@@ -15,7 +15,7 @@
 - **Supported JSON-RPC methods**:
   - `initialize`: returns `protocolVersion`, `capabilities`, `serverInfo`, and onboarding `instructions`.
   - `ping`: returns `{}`.
-  - `tools/list`: returns `{"tools": [...]}` (4 tools in read-only mode, 8 tools with `--allow-write`).
+  - `tools/list`: returns `{"tools": [...]}` (5 tools in read-only mode, 12 tools with `--allow-write`).
   - `tools/call`: executes `params.name` with `params.arguments` (defaults to `{}`) and returns `{"content": [{"type": "text", "text": "..."}], "isError": false|true}`.
   - Any other method returns JSON-RPC error `{"code": -32601, "message": "Method not found: <method>"}`.
 
@@ -23,10 +23,10 @@
 
 | Mode | Command | Exposed Tools | Config Mutation |
 | --- | --- | --- | --- |
-| Read-only (default) | `./python/python.exe -m maapetit.mcp` (`./python/bin/python3` on Linux) | 4 read tools (`READ_TOOLS`) | Blocked (`WRITE_TOOLS` omitted from `tools/list` and rejected by `writable_config()`) |
-| Write-enabled | `./python/python.exe -m maapetit.mcp --allow-write` (`./python/bin/python3` on Linux) | 4 read tools + 4 write tools (8 total) | Allowed only when the client (`MaaPetit.exe` on Windows, `MaaPetit`/`mxu` on Linux) is not running and `config/mxu-MaaPetit.json` already exists |
+| Read-only (default) | `./python/python.exe -m maapetit.mcp` (`./python/bin/python3` on Linux) | 5 read tools (`READ_TOOLS`) | Blocked (`WRITE_TOOLS` omitted from `tools/list` and rejected by `writable_config()`) |
+| Write-enabled | `./python/python.exe -m maapetit.mcp --allow-write` (`./python/bin/python3` on Linux) | 5 read tools + 7 write tools (12 total) | Allowed only when the client (`MaaPetit.exe` on Windows, `MaaPetit`/`mxu` on Linux) is not running and `config/mxu-MaaPetit.json` already exists |
 
-## Tool Reference (All 8 Tools)
+## Tool Reference (All 12 Tools)
 
 All successful `tools/call` responses serialize their payload as pretty-printed UTF-8 JSON inside `content[0].text` with `isError: false`. Domain validation failures (`ToolError`), missing required keys (`KeyError`), or file errors (`OSError`, `ValueError`) return human-readable explanation text in `content[0].text` with `isError: true`.
 
@@ -60,7 +60,18 @@ Lists all user-visible tasks and pretasks after filtering out `HIDDEN_GROUPS` (`
   - `default_enabled` (`boolean`): `default_check` from task definition.
   - `options` (`string[]`): top-level option keys attached to the task.
 
-#### 3. `get_task_options`
+#### 3. `list_presets`
+
+Lists all user-visible task presets declared in `interface.json` (including imported fragments), filtering out hidden developer tasks/presets and redacting any `"password": true` fields or `encryptedValues`.
+
+- **Arguments**: `{}`
+- **Returns**: array of preset descriptors:
+  - `name` (`string`): unique preset identifier (for example `"DailyClaims"` or `"CoastalFishing"`), passed to `apply_preset`.
+  - `label` (`string`): localized display title (`zh_cn` preferred, `en_us` fallback).
+  - `description` (`string | null`): localized preset summary.
+  - `tasks` (`array`): visible task summaries in preset order, each with `task` (canonical name), `label`, `enabled` (`boolean`), and `options` (redacted preset option override map).
+
+#### 4. `get_task_options`
 
 Returns the recursive option tree (including child options nested under `cases[].option`) for one visible task, plus current saved values when `page` is supplied.
 
@@ -72,7 +83,7 @@ Returns the recursive option tree (including child options nested under `cases[]
   - `current` (`object`, present when `page` is passed): saved `optionValues` entries for this task on that page, with `encryptedValues` stripped, configured secret fields masked as `"[REDACTED]"` in `values`, and a `configuredSecrets` boolean map attached.
 - **Errors**: unknown or hidden `task`; missing config file, missing `page`, or `task` not yet added to `page` when `page` is provided.
 
-#### 4. `read_manual`
+#### 5. `read_manual`
 
 Reads user manual pages or sections without scraping external websites.
 
@@ -89,7 +100,7 @@ Reads user manual pages or sections without scraping external websites.
 
 Every write tool requires user confirmation in conversation before calling, validates all inputs before touching disk, creates a backup in `config/ai-backups/`, and returns the relative `backup` file path.
 
-#### 5. `set_task_enabled`
+#### 6. `set_task_enabled`
 
 Enables or disables an existing task entry on a configuration page.
 
@@ -99,7 +110,7 @@ Enables or disables an existing task entry on a configuration page.
   - `enabled` (`boolean`, **required**): `true` or `false` (non-booleans raise `ToolError`).
 - **Returns**: `{"task": "<task>", "enabled": true|false, "backup": "config/ai-backups/mxu-MaaPetit-...json"}`
 
-#### 6. `add_task`
+#### 7. `add_task`
 
 Appends a visible task to the end of a configuration page with `enabled: true` and empty `optionValues`.
 
@@ -109,7 +120,56 @@ Appends a visible task to the end of a configuration page with `enabled: true` a
 - **Returns**: `{"task": "<task>", "backup": "config/ai-backups/mxu-MaaPetit-...json"}`
 - **Errors**: rejects unknown tasks, hidden developer tasks, or tasks already present on `page`.
 
-#### 7. `set_task_option`
+#### 8. `remove_task`
+
+Safely removes one task entry from a configuration page's visible task queue. Targets a task by `task` name, unique `task_id`, or 0-based `index` (when multiple locators are provided, all must agree on the same entry).
+
+- **Arguments**:
+  - `page` (`string`, **required**): page `name` or `id`.
+  - `task` (`string`, optional): task name (accepts legacy alias `"__MXU_PRETASK__start_game"`). Raises an ambiguity error listing matching `index` and `id` values if duplicate entries share the same `taskName`.
+  - `task_id` (`string`, optional): unique task `id`.
+  - `index` (`integer`, optional, min `0`): 0-based position in the page's visible task queue.
+- **Returns**:
+  - `page` (`string`): target page name.
+  - `removed` (`object`): `{"index": <int>, "id": "<id>", "task": "<task>", "enabled": true|false}`.
+  - `tasks` (`array`): remaining visible queue summary (`index`, `id`, `task`, `enabled`).
+  - `backup` (`string`): atomic backup path created prior to writing.
+- **Errors**: no locator provided, out-of-bounds or non-integer `index`, hidden developer task, non-existent task, ambiguous duplicate `task`, or conflicting locators.
+
+#### 9. `reorder_tasks`
+
+Reorders the visible task queue of a configuration page using one of two mutually exclusive modes: (1) full permutation via `order`, or (2) single-task move via `from_index` + `to_index`. Enforces a strict 1-to-1 bijection over the current visible queue (no duplicates, missing items, or out-of-bounds indices) so tasks are never silently dropped, while preserving all `optionValues` (including `encryptedValues`) and keeping hidden developer tasks untouched in their slots.
+
+- **Arguments**:
+  - `page` (`string`, **required**): page `name` or `id`.
+  - `order` (`array`, optional; mutually exclusive with `from_index`/`to_index`): complete new queue order as one of:
+    - 0-based integer indices (e.g. `[2, 0, 1]`),
+    - unique task `id` strings (works even when duplicate `taskName`s exist), or
+    - canonical task name strings (only when the page has no duplicate `taskName`s).
+  - `from_index` (`integer`, optional, min `0`): current 0-based index of the task to move (must be paired with `to_index`).
+  - `to_index` (`integer`, optional, min `0`): target 0-based index (matches desktop `moveItem` semantics).
+- **Returns**: `{"page": "<page>", "tasks": [{"index": 0, "id": "...", "task": "...", "enabled": true}, ...], "backup": "config/ai-backups/mxu-MaaPetit-...json"}`
+- **Errors**: both or neither mode provided, missing `from_index`/`to_index` pair, duplicate/missing/unknown/out-of-bounds entries, mixed element types, ordering by `taskName` on a page with duplicate task names, or empty queue.
+
+#### 10. `apply_preset`
+
+Applies a task preset defined in `interface.json` to a configuration page using the same `SavedTask` structure as the desktop client (`id`, `taskName`, `enabled`, initialized default + nested `optionValues`, preset option overrides, `expanded: false`). Preserves all page metadata (`controllerId`, `resourceName`, `savedDevice`, `schedulePolicies`, `preActions`) and root settings, never writes plaintext `"password": true` fields, and preserves existing `encryptedValues` on matching task names.
+
+- **Arguments**:
+  - `page` (`string`, **required**): page `name` or `id`.
+  - `preset` (`string`, **required**): preset `name` from `list_presets` (e.g. `"DailyClaims"`).
+  - `mode` (`string`, optional, `"replace"` | `"append"`, default `"replace"`):
+    - `"replace"` (default, matching desktop `applyPreset`): replaces the page's task list with the preset's tasks while carrying over existing `encryptedValues` for overlapping task names (and backing up the previous config atomically).
+    - `"append"`: keeps all existing tasks and options intact, appending only preset tasks not yet present on the page (existing tasks are listed in `skipped`).
+- **Returns**:
+  - `page` (`string`), `preset` (`string`), `label` (`string`), `mode` (`"replace" | "append"`),
+  - `added` (`string[]`): newly written task names,
+  - `skipped` (`string[]`): preset task names skipped in `"append"` mode because they already exist on `page`,
+  - `tasks` (`array`): resulting visible queue summary (`index`, `id`, `task`, `enabled`),
+  - `backup` (`string`): atomic backup path.
+- **Errors**: unknown preset name, unknown page, invalid `mode`, read-only mode, or running desktop client.
+
+#### 11. `set_task_option`
 
 Updates one option value on a task within a configuration page.
 
@@ -124,7 +184,7 @@ Updates one option value on a task within a configuration page.
     - `input` / `hotkey`: `{field_name: string}` object verified against each field's `verify` regex and merged over field defaults -> stored as `{"type": "input"|"hotkey", "values": {...}}`. Secret fields marked `"password": true` cannot be written or cleared via MCP (the tool returns an error directing the user to set them in the desktop client); updating sibling non-secret fields automatically preserves existing `encryptedValues` on disk and returns a redacted `stored` view.
 - **Returns**: `{"option": "<option>", "stored": {...}, "backup": "config/ai-backups/mxu-MaaPetit-...json"}`
 
-#### 8. `set_game_keys`
+#### 12. `set_game_keys`
 
 Updates global game keybind options in `config["globalOptionValues"]`.
 

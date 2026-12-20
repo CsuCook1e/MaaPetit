@@ -33,7 +33,7 @@ Reference schemas for configuration files, pipeline nodes, and local AI tool int
 - [Protocol Overview](protocol/README.md): Scope and source locations of MaaPetit configuration and RPC contracts.
 - [Interface & Task Schema](protocol/interface-schema.md): Structure and full key reference for `interface.json`, `tasks/*.json`, and `options/*.json`.
 - [Pipeline & Model Spec](protocol/pipeline-schema.md): Node conventions under `resource/pipeline/`, registered custom actions/recognitions, and ONNX models.
-- [MCP Tool Protocol](protocol/mcp-protocol.md): JSON-RPC 2.0 stdio transport, all 8 tools, and write-safety rules for `ai/mcp_server.py`.
+- [MCP Tool Protocol](protocol/mcp-protocol.md): JSON-RPC 2.0 stdio transport, all 12 tools, and write-safety rules for `src/maapetit/mcp.py`.
 
 ## Development
 

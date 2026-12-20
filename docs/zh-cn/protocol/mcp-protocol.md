@@ -2,7 +2,7 @@
 
 `src/maapetit/mcp.py`（通过 `python -m maapetit.mcp` 启动）是 MaaPetit 随包附带的本地 Model Context Protocol（MCP）服务器，供用户使用自有 AI 客户端（如 Codex、Claude Code、Cursor 等）查询任务说明并辅助完成首次配置（`ai/mcp_server.py` 保留弃用兼容垫片至 `v0.4.0`）。
 
-该服务仅依赖 Python 标准库，直接由运行包内置的 `./python/python.exe`（Windows）或 `./python/bin/python3`（Linux）启动，不发起任何网络请求，不暴露 `resources/*`、`prompts/*` 或 `sampling/*` 接口，仅声明 `tools` 能力（共 8 个工具）。任何模式下均无法启动任务、操控游戏窗口或读取账号凭据。
+该服务仅依赖 Python 标准库，直接由运行包内置的 `./python/python.exe`（Windows）或 `./python/bin/python3`（Linux）启动，不发起任何网络请求，不暴露 `resources/*`、`prompts/*` 或 `sampling/*` 接口，仅声明 `tools` 能力（共 12 个工具）。任何模式下均无法启动任务、操控游戏窗口或读取账号凭据。
 
 ## 传输层与 JSON-RPC 2.0 握手
 
@@ -18,7 +18,7 @@
 | --- | --- |
 | `initialize` | 返回 `protocolVersion`（`"2025-06-18"`）、`capabilities: {"tools": {}}`、`serverInfo: {"name": "maapetit", "version": "<interface.json 版本>"}` 以及中文操作守则 `instructions` |
 | `ping` | 返回空对象 `{}` |
-| `tools/list` | 返回当前权限模式下可用的工具数组 `{"tools": [...]}`（只读模式 4 个，`--allow-write` 模式 8 个）；每个工具的 `inputSchema` 均带 `"additionalProperties": false` |
+| `tools/list` | 返回当前权限模式下可用的工具数组 `{"tools": [...]}`（只读模式 5 个，`--allow-write` 模式 12 个）；每个工具的 `inputSchema` 均带 `"additionalProperties": false` |
 | `tools/call` | 按 `params.name` 与 `params.arguments` 执行工具，返回 `{"content": [{"type": "text", "text": "..."}], "isError": false \| true}` |
 | 其他未知方法 | 返回 JSON-RPC 标准错误 `"error": {"code": -32601, "message": "Method not found: <method>"}` |
 
@@ -48,14 +48,14 @@
 
 | 模式 | 启动命令示例 | 暴露工具数 | 权限边界 |
 | --- | --- | --- | --- |
-| 只读模式（默认） | `./python/python.exe -m maapetit.mcp`（Linux 为 `./python/bin/python3`） | 4 个只读工具 | 仅读取版本、运行状态、`config/mxu-MaaPetit.json`、任务/选项定义与用户手册 |
-| 写入模式 | `./python/python.exe -m maapetit.mcp --allow-write`（Linux 为 `./python/bin/python3`） | 4 个只读 + 4 个写入工具 | 允许切换任务启用状态、向配置页追加任务、修改任务选项与全局 `GameKey*` 键位 |
+| 只读模式（默认） | `./python/python.exe -m maapetit.mcp`（Linux 为 `./python/bin/python3`） | 5 个只读工具 | 仅读取版本、运行状态、`config/mxu-MaaPetit.json`、任务/预设/选项定义与用户手册 |
+| 写入模式 | `./python/python.exe -m maapetit.mcp --allow-write`（Linux 为 `./python/bin/python3`） | 5 个只读 + 7 个写入工具 | 允许切换任务启用状态、增删/重排任务队列、应用任务预设、修改任务选项与全局 `GameKey*` 键位 |
 
 桌面客户端「设置 → AI 助手」页面会根据用户是否勾选允许写入，自动生成带本机绝对路径的接入命令。
 
 ## 写入前置检查与原子备份
 
-所有 4 个写入工具在落盘前都会依次执行 `writable_config()`、`checked_value()` 与 `save_config()` 三道保护：
+所有 7 个写入工具在落盘前都会依次执行 `writable_config()`、`checked_value()`（或队列/预设合法性校验）与 `save_config()` 三道保护：
 
 1. **写入开关检查**：未传入 `--allow-write` 时，写入工具不会在 `tools/list` 中注册；即使客户端强行通过 `tools/call` 调用，也会因找不到工具或 `ALLOW_WRITE == False` 被拦截。
 2. **主程序互斥检测（Fail-Closed）**：因为 MaaPetit 客户端在运行期将配置保留在内存中，退出或保存时会覆盖外部写入，服务器在 Windows 下会执行 `tasklist /FI "IMAGENAME eq MaaPetit.exe" /NH` 检查进程（校验退出码为 0），在 Linux 下会扫描 `/proc` 检查 `MaaPetit` / `mxu` 进程。若检测到客户端正在运行、在不支持自动检测的其他平台运行，或检测过程异常，一律按「正在运行」处理并拒绝写入。
@@ -67,7 +67,7 @@
    - `input` / `hotkey`：只接受 `{字段名: 字符串}` 对象，逐字段校验字段名存在且满足 `verify` 正则表达式（如 `StartGameTimeout.seconds` 要求 `30` 至 `900`），未传入的同组字段自动补齐 `default` 值，转换为 `{"type": "input", "values": {...}}`。声明 `"password": true` 的加密敏感字段禁止通过 MCP 写入或清空（会直接返回提示请在桌面客户端内手动设置）；修改同组其他普通字段时，会自动保留原有的 `encryptedValues` 密文与敏感字段状态，且返回值同样脱敏，不泄露密文。
 5. **备份轮转与原子替换**：每次写入前先将原 `config/mxu-MaaPetit.json` 原样复制到 `config/ai-backups/mxu-MaaPetit-<YYYYMMDD-HHMMSS>-<6位hex>.json`，按文件名排序清理超出 `MAX_BACKUPS = 20` 的旧备份；随后在同一目录下写入临时文件 `.mxu-ai-*.json` 并调用 `os.replace()` 原子替换目标文件，写入中途异常时自动清理临时文件，原配置不受损。返回字段 `backup` 优先展示相对 `ROOT` 的路径；当配置目录位于 `MAAPETIT_DATA_DIR` 或 macOS `.app` 外部数据目录时，自动回退为相对 `DATA_DIR` 或完整备份路径，不再在落盘后抛出 `ValueError`。
 
-## 全部 8 个工具定义
+## 全部 12 个工具定义
 
 ### 1. `get_setup_status`（只读）
 
@@ -96,7 +96,17 @@
   - `default_enabled`（`bool`）：对应清单中的 `default_check`。
   - `options`（`string[]`）：该任务直接关联的顶层选项键名列表。
 
-### 3. `get_task_options`（只读）
+### 3. `list_presets`（只读）
+
+列出 `interface.json`（含 `import` 合并分片）中所有面向用户的可用任务预设，自动过滤开发者隐藏任务与仅包含隐藏任务的预设，并对预设内涉及 `"password": true` 的敏感字段与 `encryptedValues` 执行脱敏。
+
+- **请求参数**：`{}`（无参数）
+- **返回结构**：对象数组，每项包含：
+  - `name`（`string`）：预设唯一标识（如 `"DailyClaims"`、`"CoastalFishing"`），用于传给 `apply_preset`。
+  - `label` / `description`（`string`）：已按 `zh_cn`（回退 `en_us`）解析后的本地化显示名与简介。
+  - `tasks`（`array`）：该预设包含的可见任务概要数组，每项含 `task`（规范任务名）、`label`（本地化标题）、`enabled`（默认是否启用）与 `options`（脱敏后的预设选项覆盖字典）。
+
+### 4. `get_task_options`（只读）
 
 查询指定任务的全部可调选项（会自动递归展开 `cases[].option` 下的嵌套子选项），提供 `page` 时一并返回该配置页中已保存的值。
 
@@ -108,7 +118,7 @@
   - `current`（`object`，仅传入 `page` 时返回）：该配置页下此任务当前已显式保存的 `optionValues` 子集；返回前会剥离 `encryptedValues` 密文，已配置的敏感字段在 `values` 中以 `"[REDACTED]"` 脱敏展示，并附带 `configuredSecrets` 布尔状态映射。
 - **常见报错**：任务不存在或属于隐藏开发组、指定的 `page` 不存在、该配置页尚未包含此任务。
 
-### 4. `read_manual`（只读）
+### 5. `read_manual`（只读）
 
 按页面或章节读取中文用户手册。该工具已升级支持多文件 `docs/zh-cn/manual/` 目录结构（优先按 `docs/nav.json` 中 `manual` 分组的阅读顺序加载），当 `docs/zh-cn/manual/` 不存在时自动回退读取旧版单文件 `docs/manual.md`。
 
@@ -119,7 +129,7 @@
   - **传入 `section` 时**：依次按以下优先级做精确或前缀匹配：① 页面 `slug` 或文件名（如 `"manual/features/fishing"` 或 `"fishing"`）；② 页面导航标题或 `# ` 一级标题（如 `"自动钓鱼"`、`"快速开始"`、`"常见问题"`）；③ 任意页面内的 `## ` 二级标题（命中时返回该二级小节正文及 `source` 来源路径）。
 - **常见报错**：未命中任何页面或二级标题时返回 `isError: true`，并在错误信息中列出当前可用的章节列表。
 
-### 5. `set_task_enabled`（写入）
+### 6. `set_task_enabled`（写入）
 
 在指定配置页中勾选或取消勾选已存在的任务。调用前须先向用户说明并取得同意。
 
@@ -130,7 +140,7 @@
 - **返回字段**：`{"task": "<task>", "enabled": <bool>, "backup": "config/ai-backups/mxu-MaaPetit-...json"}`。
 - **常见报错**：软件正在运行、配置页无此任务（需先调 `add_task`）、`enabled` 非布尔类型。
 
-### 6. `add_task`（写入）
+### 7. `add_task`（写入）
 
 将任务追加到指定配置页队列末尾，并默认设为启用（`enabled: true`）与空选项覆盖（`optionValues: {}`）。
 
@@ -140,7 +150,61 @@
 - **返回字段**：`{"task": "<task>", "backup": "config/ai-backups/mxu-MaaPetit-...json"}`。
 - **常见报错**：任务不存在或属于隐藏/开发者任务、目标配置页中已存在同名任务。
 
-### 7. `set_task_option`（写入）
+### 8. `remove_task`（写入）
+
+从指定配置页的可见任务队列中安全移除单个任务。支持通过 `task`（任务名）、`task_id`（任务唯一 `id`）或 `index`（0 开始的可见队列位置）定位；若同时传入多个定位条件，必须指向同一个任务。
+
+- **请求参数**：
+  - `page`（`string`，必填）：配置页名称（或 `id`）。
+  - `task`（`string`，可选）：任务名（支持历史别名 `"__MXU_PRETASK__start_game"`）；当配置页存在多个同名任务时会报错并列出各自的 `index` 与 `id`，提示改用 `task_id` 或 `index` 精确定位。
+  - `task_id`（`string`，可选）：任务唯一 `id`。
+  - `index`（`integer`，可选，最小 `0`）：任务在当前可见队列中的 0-based 位置索引。
+- **返回字段**：
+  - `page`（`string`）：目标配置页名称。
+  - `removed`（`object`）：被移除的任务摘要 `{"index": <int>, "id": "<id>", "task": "<task>", "enabled": <bool>}`。
+  - `tasks`（`array`）：移除后剩余的可见任务队列摘要（每项含 `index`、`id`、`task`、`enabled`）。
+  - `backup`（`string`）：写入前生成的原子备份路径。
+- **常见报错**：未提供任何定位参数、`index` 越界或非整数、目标任务不存在或属于隐藏开发者任务、多个同名任务存在歧义、多个定位参数指向冲突。
+
+### 9. `reorder_tasks`（写入）
+
+重新排列指定配置页的任务队列顺序，支持两种互斥方式二选一：① 传入完整新顺序 `order`；② 传入 `from_index` 与 `to_index` 移动单个任务到目标位置。校验严格保证与当前可见任务一一对应（无重复、无越界、无遗漏），绝不静默丢弃任务，且原位保留任务选项（含 `encryptedValues`）及隐藏开发者任务。
+
+- **请求参数**：
+  - `page`（`string`，必填）：配置页名称（或 `id`）。
+  - `order`（`array`，可选，与 `from_index`/`to_index` 二选一）：完整的新队列顺序，支持以下三种全排列形式之一：
+    - 0-based 整数索引数组（如 `[2, 0, 1]`）；
+    - 任务唯一 `id` 字符串数组（即使配置页存在重复任务名也适用）；
+    - 任务名字符串数组（仅在当前配置页无重复任务名时适用，支持历史别名）。
+  - `from_index`（`integer`，可选，最小 `0`）：要移动任务的当前 0-based 位置索引，需与 `to_index` 同时传入。
+  - `to_index`（`integer`，可选，最小 `0`）：目标 0-based 位置索引，行为与桌面端 `moveItem` 一致。
+- **返回字段**：
+  - `page`（`string`）：目标配置页名称。
+  - `tasks`（`array`）：重排后的可见任务队列摘要（每项含 `index`、`id`、`task`、`enabled`）。
+  - `backup`（`string`）：写入前生成的原子备份路径。
+- **常见报错**：同时传入或均未传入 `order` 与 `from_index`/`to_index`、只传其一、`order` 含重复/遗漏/越界/未知项或混杂类型、存在重复任务名却按任务名排序、配置页当前无可见任务。
+
+### 10. `apply_preset`（写入）
+
+将 `interface.json` 中定义的任务预设应用到指定配置页。按与桌面客户端一致的 `SavedTask` 结构初始化每个任务的默认选项（含递归嵌套子选项）与预设覆盖值；绝不修改配置页元数据（控制器、资源、定时策略、前置动作等）或全局设置，且不会写入明文密码字段，并自动保留同名任务已有的 `encryptedValues` 密文。
+
+- **请求参数**：
+  - `page`（`string`，必填）：配置页名称（或 `id`）。
+  - `preset`（`string`，必填）：预设名称 `name`（来自 `list_presets`，如 `"DailyClaims"`）。
+  - `mode`（`string`，可选，枚举 `"replace"` | `"append"`，默认 `"replace"`）：
+    - `"replace"`（默认，与桌面端 `applyPreset` 行为一致）：用预设任务队列替换当前配置页的任务列表；若原队列中存在同名任务且带有已加密敏感字段（`encryptedValues`），会自动继承保留其密文，且原配置整体已备份至 `config/ai-backups/`。
+    - `"append"`：保留配置页现有全部任务及配置不变，仅按顺序追加预设中当前尚未存在的任务，已存在的同名任务自动跳过并记录在 `skipped` 中。
+- **返回字段**：
+  - `page`（`string`）：目标配置页名称。
+  - `preset` / `label`（`string`）：应用的预设名称与本地化显示名。
+  - `mode`（`string`）：实际生效模式（`"replace"` 或 `"append"`）。
+  - `added`（`string[]`）：本次写入的任务名列表。
+  - `skipped`（`string[]`）：`append` 模式下因已存在而跳过的任务名列表。
+  - `tasks`（`array`）：应用后的可见任务队列摘要（每项含 `index`、`id`、`task`、`enabled`）。
+  - `backup`（`string`）：写入前生成的原子备份路径。
+- **常见报错**：未知预设名、配置页不存在、`mode` 不是 `"replace"` 或 `"append"`、客户端正在运行或未开启 `--allow-write`。
+
+### 11. `set_task_option`（写入）
 
 修改指定配置页中某个任务的选项值。
 
@@ -152,7 +216,7 @@
 - **返回字段**：`{"option": "<option>", "stored": <脱敏后的落盘对象>, "backup": "config/ai-backups/mxu-MaaPetit-...json"}`。
 - **常见报错**：选项不属于该任务、枚举值不在 `cases` 中、输入文本未通过 `verify` 正则校验、尝试写入或修改 `"password": true` 加密敏感字段。
 
-### 8. `set_game_keys`（写入）
+### 12. `set_game_keys`（写入）
 
 修改根级 `globalOptionValues` 中的全局游戏键位选项。
 

@@ -1,0 +1,1 @@
+- (MCP / AI 助手) 新增 `list_presets`、`apply_preset`、`remove_task` 与 `reorder_tasks` 四个 MCP 工具，支持查看与应用任务预设（替换或追加并保留已加密敏感字段）、安全移除任务及严格校验任务队列重排。 @CsuCook1e

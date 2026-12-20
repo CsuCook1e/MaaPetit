@@ -140,6 +140,297 @@ def _password_field_names(definition):
     }
 
 
+_YES_CASE_NAMES = frozenset({"Yes", "yes", "Y", "y"})
+_NO_CASE_NAMES = frozenset({"No", "no", "N", "n"})
+
+
+def _is_visible_entry(entry, definitions):
+    if not isinstance(entry, dict):
+        return False
+    defn = definitions.get(canonical_task_name(entry.get("taskName")))
+    return defn is None or visible(defn)
+
+
+def _visible_task_entries(page, definitions):
+    return [
+        (raw_idx, entry)
+        for raw_idx, entry in enumerate(page.get("tasks", []))
+        if _is_visible_entry(entry, definitions)
+    ]
+
+
+def _summarize_page_tasks(page, definitions):
+    return [
+        {
+            "index": vis_idx,
+            "id": entry.get("id"),
+            "task": canonical_task_name(entry.get("taskName")),
+            "enabled": bool(entry.get("enabled", False)),
+        }
+        for vis_idx, (_, entry) in enumerate(_visible_task_entries(page, definitions))
+    ]
+
+
+def _find_duplicates(items):
+    seen = set()
+    dups = []
+    for item in items:
+        if item in seen and item not in dups:
+            dups.append(item)
+        seen.add(item)
+    return dups
+
+
+def _new_task_id(used_ids):
+    while True:
+        candidate = uuid4().hex[:7]
+        if candidate not in used_ids:
+            used_ids.add(candidate)
+            return candidate
+
+
+def _resolve_preset_task_def(raw_name, definitions):
+    if not isinstance(raw_name, str) or not raw_name:
+        return None, None
+    canonical = canonical_task_name(raw_name)
+    task_def = (
+        definitions.get(canonical)
+        or definitions.get(raw_name)
+        or definitions.get(f"__MXU_PRETASK__{raw_name}")
+    )
+    if not task_def or not visible(task_def):
+        return None, None
+    return canonical_task_name(task_def["name"]), task_def
+
+
+def _find_switch_case(cases, is_checked):
+    target = _YES_CASE_NAMES if is_checked else _NO_CASE_NAMES
+    for case in cases or []:
+        if isinstance(case, dict) and case.get("name") in target:
+            return case
+    return None
+
+
+def _default_option_value(definition):
+    kind = definition.get("type", "select")
+    if kind == "input":
+        return {
+            "type": "input",
+            "values": {
+                item["name"]: item.get("default") or ""
+                for item in definition.get("inputs", [])
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            },
+        }
+    if kind == "hotkey":
+        return {
+            "type": "hotkey",
+            "values": {
+                item["name"]: item.get("default") or ""
+                for item in definition.get("hotkeys", [])
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            },
+        }
+    if kind == "switch":
+        cases = definition.get("cases", [])
+        default_case = definition.get("default_case") or (cases[0]["name"] if cases else "Yes")
+        return {"type": "switch", "value": default_case in _YES_CASE_NAMES}
+    if kind == "checkbox":
+        default_cases = definition.get("default_case") or []
+        return {"type": "checkbox", "caseNames": list(default_cases)}
+    cases = definition.get("cases", [])
+    default_case = definition.get("default_case") or (cases[0]["name"] if cases else "")
+    return {"type": "select", "caseName": default_case}
+
+
+def _initialize_option_values(keys, all_options, result=None, visited=None):
+    result = {} if result is None else result
+    visited = set() if visited is None else visited
+    for key in keys or []:
+        opt_def = all_options.get(key)
+        if not isinstance(opt_def, dict) or key in visited:
+            continue
+        visited.add(key)
+        current = result.setdefault(key, _default_option_value(opt_def))
+        kind = opt_def.get("type", "select")
+        cases = opt_def.get("cases")
+        if kind in ("switch", "select") and isinstance(cases, list):
+            if kind == "switch":
+                selected_case = _find_switch_case(
+                    cases,
+                    isinstance(current, dict) and current.get("type") == "switch" and bool(current.get("value")),
+                )
+            else:
+                case_name = (
+                    current.get("caseName")
+                    if isinstance(current, dict) and current.get("type") == "select"
+                    else (cases[0]["name"] if cases else None)
+                )
+                selected_case = next((c for c in cases if isinstance(c, dict) and c.get("name") == case_name), None)
+            nested = selected_case.get("option") if isinstance(selected_case, dict) else None
+            if nested:
+                _initialize_option_values(nested, all_options, result, visited)
+    return result
+
+
+def _convert_preset_option_value(option_key, preset_value, all_options):
+    """Convert an interface.json preset option override to stored OptionValue, never writing password fields."""
+    opt_def = all_options.get(option_key)
+    if not isinstance(opt_def, dict):
+        return None
+    kind = opt_def.get("type", "select")
+    if kind == "switch":
+        if isinstance(preset_value, bool):
+            return {"type": "switch", "value": preset_value}
+        if isinstance(preset_value, str):
+            return {"type": "switch", "value": preset_value in _YES_CASE_NAMES}
+        return None
+    if kind == "checkbox" and isinstance(preset_value, list):
+        valid_names = {c["name"] for c in opt_def.get("cases", []) if isinstance(c, dict) and "name" in c}
+        return {
+            "type": "checkbox",
+            "caseNames": [name for name in preset_value if isinstance(name, str) and name in valid_names],
+        }
+    if kind == "input" and isinstance(preset_value, dict):
+        password_fields = _password_field_names(opt_def)
+        merged = {}
+        for item in opt_def.get("inputs", []):
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            name = item["name"]
+            if name in password_fields:
+                merged[name] = item.get("default") or ""
+            elif isinstance(preset_value.get(name), str):
+                merged[name] = preset_value[name]
+            else:
+                merged[name] = item.get("default") or ""
+        return {"type": "input", "values": merged}
+    if kind == "hotkey" and isinstance(preset_value, dict):
+        merged = {}
+        for item in opt_def.get("hotkeys", []):
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            name = item["name"]
+            if isinstance(preset_value.get(name), str):
+                merged[name] = preset_value[name]
+            else:
+                merged[name] = item.get("default") or ""
+        return {"type": "hotkey", "values": merged}
+    if kind == "select" and isinstance(preset_value, str):
+        valid_names = {c["name"] for c in opt_def.get("cases", []) if isinstance(c, dict) and "name" in c}
+        if preset_value in valid_names:
+            return {"type": "select", "caseName": preset_value}
+        return None
+    return None
+
+
+def _preserve_task_secrets(option_values, existing_tasks, all_options):
+    """Carry over existing encryptedValues / password field values onto rebuilt preset tasks."""
+    for existing_task in existing_tasks:
+        existing_opts = existing_task.get("optionValues")
+        if not isinstance(existing_opts, dict):
+            continue
+        for opt_key, existing_val in existing_opts.items():
+            if not isinstance(existing_val, dict) or existing_val.get("type") != "input":
+                continue
+            opt_def = all_options.get(opt_key)
+            password_fields = _password_field_names(opt_def)
+            raw_enc = existing_val.get("encryptedValues")
+            existing_enc = (
+                {k: v for k, v in raw_enc.items() if isinstance(k, str) and isinstance(v, str) and v}
+                if isinstance(raw_enc, dict)
+                else {}
+            )
+            raw_vals = existing_val.get("values")
+            existing_vals = raw_vals if isinstance(raw_vals, dict) else {}
+            secret_fields = password_fields | set(existing_enc.keys())
+            if not secret_fields:
+                continue
+            has_secret = bool(existing_enc) or any(
+                isinstance(existing_vals.get(name), str) and existing_vals[name].strip()
+                for name in secret_fields
+            )
+            if not has_secret:
+                continue
+            target = option_values.get(opt_key)
+            if not isinstance(target, dict) or target.get("type") != "input":
+                target = _default_option_value(opt_def) if isinstance(opt_def, dict) else {"type": "input", "values": {}}
+                option_values[opt_key] = target
+            raw_target_vals = target.get("values")
+            if isinstance(raw_target_vals, dict):
+                target_vals = raw_target_vals
+            else:
+                target_vals = {}
+                target["values"] = target_vals
+            target_enc = target.get("encryptedValues")
+            if not isinstance(target_enc, dict):
+                target_enc = {}
+            for name in secret_fields:
+                if name in existing_enc and name not in target_enc:
+                    target_enc[name] = existing_enc[name]
+                if (
+                    isinstance(existing_vals.get(name), str)
+                    and not str(target_vals.get(name) or "").strip()
+                ):
+                    target_vals[name] = existing_vals[name]
+            if target_enc:
+                target["encryptedValues"] = target_enc
+
+
+def _redact_preset_option_value(definition, raw_value):
+    """Redact password fields and strip encryptedValues in preset summaries returned by list_presets."""
+    if isinstance(raw_value, list):
+        return list(raw_value)
+    if not isinstance(raw_value, dict):
+        return raw_value
+    if "values" in raw_value or "encryptedValues" in raw_value:
+        return _redact_option_value(definition, raw_value)
+    password_fields = _password_field_names(definition)
+    if not password_fields:
+        return dict(raw_value)
+    return {
+        key: ("[REDACTED]" if str(val or "").strip() else "") if key in password_fields else val
+        for key, val in raw_value.items()
+    }
+
+
+def _visible_presets(interface, definitions):
+    options_defs = interface.get("options", {})
+    result = []
+    for preset in interface.get("presets", []):
+        if not isinstance(preset, dict) or not isinstance(preset.get("name"), str) or not preset["name"]:
+            continue
+        visible_tasks = []
+        for item in preset.get("task", []):
+            if not isinstance(item, dict):
+                continue
+            task_name, task_def = _resolve_preset_task_def(item.get("name"), definitions)
+            if not task_name or not task_def:
+                continue
+            raw_opts = item.get("option")
+            safe_opts = {}
+            if isinstance(raw_opts, dict):
+                for opt_key, opt_val in raw_opts.items():
+                    safe_opts[opt_key] = _redact_preset_option_value(options_defs.get(opt_key), opt_val)
+            visible_tasks.append({
+                "task": task_name,
+                "label": task_def.get("label"),
+                "enabled": item.get("enabled", True) is not False,
+                "task_def": task_def,
+                "raw_options": raw_opts if isinstance(raw_opts, dict) else {},
+                "redacted_options": safe_opts,
+            })
+        if not visible_tasks:
+            continue
+        result.append({
+            "name": preset["name"],
+            "label": preset.get("label") or preset["name"],
+            "description": preset.get("description"),
+            "tasks": visible_tasks,
+        })
+    return result
+
+
 def _redact_option_value(definition, stored):
     """Strip encryptedValues and mask password fields before returning option values via MCP."""
     if not isinstance(stored, dict):
@@ -508,6 +799,28 @@ def list_tasks(_):
             for name, task in definitions.items() if visible(task)]
 
 
+def list_presets(_):
+    interface = load_interface()
+    definitions = task_definitions(interface)
+    return [
+        {
+            "name": preset["name"],
+            "label": preset["label"],
+            "description": preset["description"],
+            "tasks": [
+                {
+                    "task": item["task"],
+                    "label": item["label"],
+                    "enabled": item["enabled"],
+                    "options": item["redacted_options"],
+                }
+                for item in preset["tasks"]
+            ],
+        }
+        for preset in _visible_presets(interface, definitions)
+    ]
+
+
 def get_task_options(args):
     interface = load_interface()
     task_name = canonical_task_name(args["task"])
@@ -761,9 +1074,294 @@ def add_task(args):
         raise ToolError(f"没有任务 {args['task']}，可以先调用 list_tasks。")
     if any(canonical_task_name(task.get("taskName")) == task_name for task in page.get("tasks", [])):
         raise ToolError(f"配置页已经有任务 {task_name}。")
-    page.setdefault("tasks", []).append({"id": uuid4().hex[:7], "taskName": task_name, "enabled": True,
+    used_ids = {
+        task.get("id")
+        for task in page.get("tasks", [])
+        if isinstance(task, dict) and isinstance(task.get("id"), str)
+    }
+    page.setdefault("tasks", []).append({"id": _new_task_id(used_ids), "taskName": task_name, "enabled": True,
                                          "optionValues": {}, "expanded": False})
     return {"task": task_name, "backup": save_config(config)}
+
+
+def remove_task(args):
+    config = writable_config()
+    page = page_of(config, args["page"])
+    interface = load_interface()
+    definitions = task_definitions(interface)
+
+    raw_task = args.get("task")
+    raw_task_id = args.get("task_id")
+    raw_index = args.get("index")
+    if raw_task is None and raw_task_id is None and raw_index is None:
+        raise ToolError("请至少提供 task、task_id 或 index 之一以定位要移除的任务。")
+
+    if raw_task is not None:
+        if not isinstance(raw_task, str) or not raw_task.strip():
+            raise ToolError("task 需要是非空字符串。")
+        target_name = canonical_task_name(raw_task)
+        definition = definitions.get(target_name)
+        if definition is not None and not visible(definition):
+            raise ToolError(f"没有任务 {raw_task}，可以先调用 list_tasks。")
+    else:
+        target_name = None
+
+    if raw_task_id is not None and (not isinstance(raw_task_id, str) or not raw_task_id.strip()):
+        raise ToolError("task_id 需要是非空字符串。")
+
+    if raw_index is not None and (isinstance(raw_index, bool) or not isinstance(raw_index, int)):
+        raise ToolError("index 需要是整数。")
+
+    raw_tasks = page.setdefault("tasks", [])
+    visible_entries = _visible_task_entries(page, definitions)
+    if not visible_entries:
+        raise ToolError(f"配置页「{page.get('name')}」当前没有可移除的任务。")
+
+    if raw_index is not None and (raw_index < 0 or raw_index >= len(visible_entries)):
+        raise ToolError(
+            f"index {raw_index} 越界，配置页「{page.get('name')}」共有 {len(visible_entries)} 个可见任务"
+            f"（合法范围 0..{len(visible_entries) - 1}）。"
+        )
+
+    candidates = list(enumerate(visible_entries))
+    if raw_index is not None:
+        candidates = [item for item in candidates if item[0] == raw_index]
+    if raw_task_id is not None:
+        candidates = [item for item in candidates if item[1][1].get("id") == raw_task_id]
+    if target_name is not None:
+        candidates = [
+            item for item in candidates
+            if canonical_task_name(item[1][1].get("taskName")) == target_name
+        ]
+
+    if not candidates:
+        raise ToolError(
+            f"在配置页「{page.get('name')}」中找不到匹配条件的任务；请核对当前任务队列后再重试。"
+        )
+    if len(candidates) > 1:
+        matched = [
+            {"index": vis_idx, "id": entry.get("id"), "task": canonical_task_name(entry.get("taskName"))}
+            for vis_idx, (_, entry) in candidates
+        ]
+        raise ToolError(
+            f"配置页「{page.get('name')}」存在多个同名任务 {target_name}，请改用 task_id 或 index 精确定位：{matched}"
+        )
+
+    vis_idx, (raw_idx, _) = candidates[0]
+    removed = raw_tasks.pop(raw_idx)
+    return {
+        "page": page.get("name"),
+        "removed": {
+            "index": vis_idx,
+            "id": removed.get("id"),
+            "task": canonical_task_name(removed.get("taskName")),
+            "enabled": bool(removed.get("enabled", False)),
+        },
+        "tasks": _summarize_page_tasks(page, definitions),
+        "backup": save_config(config),
+    }
+
+
+def reorder_tasks(args):
+    config = writable_config()
+    page = page_of(config, args["page"])
+    interface = load_interface()
+    definitions = task_definitions(interface)
+
+    raw_order = args.get("order")
+    from_index = args.get("from_index")
+    to_index = args.get("to_index")
+    has_order = raw_order is not None
+    has_move = from_index is not None or to_index is not None
+
+    if has_order and has_move:
+        raise ToolError("order 与 from_index/to_index 不能同时传入，请二选一。")
+    if not has_order and not has_move:
+        raise ToolError("请传入 order（完整新顺序数组），或同时传入 from_index 与 to_index。")
+
+    raw_tasks = page.setdefault("tasks", [])
+    visible_entries = _visible_task_entries(page, definitions)
+    count = len(visible_entries)
+    if count == 0:
+        raise ToolError(f"配置页「{page.get('name')}」当前没有可排序的任务。")
+
+    if has_move:
+        if from_index is None or to_index is None:
+            raise ToolError("from_index 和 to_index 必须同时传入。")
+        if isinstance(from_index, bool) or not isinstance(from_index, int):
+            raise ToolError("from_index 需要是整数。")
+        if isinstance(to_index, bool) or not isinstance(to_index, int):
+            raise ToolError("to_index 需要是整数。")
+        if from_index < 0 or from_index >= count or to_index < 0 or to_index >= count:
+            raise ToolError(
+                f"from_index/to_index 越界，配置页「{page.get('name')}」共有 {count} 个可见任务"
+                f"（合法范围 0..{count - 1}）。"
+            )
+        reordered = [entry for _, entry in visible_entries]
+        moved = reordered.pop(from_index)
+        reordered.insert(to_index, moved)
+    else:
+        if not isinstance(raw_order, list):
+            raise ToolError("order 需要是数组。")
+        if not raw_order:
+            raise ToolError(f"order 不能为空；当前配置页共有 {count} 个可见任务，必须与现有队列一一对应。")
+
+        all_ints = all(isinstance(item, int) and not isinstance(item, bool) for item in raw_order)
+        all_strs = all(isinstance(item, str) for item in raw_order)
+        if not all_ints and not all_strs:
+            raise ToolError("order 元素必须全部为 0-based 整数索引，或全部为任务 ID / 任务名字符串。")
+
+        if all_ints:
+            out_of_range = [item for item in raw_order if item < 0 or item >= count]
+            if out_of_range:
+                raise ToolError(f"order 包含越界索引 {out_of_range}，合法范围为 0..{count - 1}。")
+            dups = _find_duplicates(raw_order)
+            if dups:
+                raise ToolError(f"order 包含重复索引 {dups}，不能重复指定同一任务。")
+            if len(raw_order) != count:
+                missing = [idx for idx in range(count) if idx not in set(raw_order)]
+                raise ToolError(
+                    f"order 长度不匹配（传入 {len(raw_order)} 项，当前队列共 {count} 项），缺少索引 {missing}。"
+                )
+            reordered = [visible_entries[idx][1] for idx in raw_order]
+        else:
+            current_ids = [entry.get("id") for _, entry in visible_entries]
+            has_unique_ids = (
+                all(isinstance(tid, str) and tid for tid in current_ids)
+                and len(set(current_ids)) == count
+            )
+            id_set = set(current_ids) if has_unique_ids else set()
+            current_names = [canonical_task_name(entry.get("taskName")) for _, entry in visible_entries]
+            name_set = set(current_names)
+
+            use_ids = has_unique_ids and (
+                all(item in id_set for item in raw_order)
+                or any(item in id_set and canonical_task_name(item) not in name_set for item in raw_order)
+            )
+            if use_ids:
+                unknown = [item for item in raw_order if item not in id_set]
+                if unknown:
+                    raise ToolError(f"order 包含不属于当前配置页的任务 ID：{unknown}。")
+                dups = _find_duplicates(raw_order)
+                if dups:
+                    raise ToolError(f"order 包含重复任务 ID：{dups}。")
+                if len(raw_order) != count:
+                    missing = [tid for tid in current_ids if tid not in set(raw_order)]
+                    raise ToolError(f"order 缺少以下任务 ID：{missing}，必须与当前队列一一对应。")
+                by_id = {entry["id"]: entry for _, entry in visible_entries}
+                reordered = [by_id[tid] for tid in raw_order]
+            else:
+                if len(name_set) != count:
+                    raise ToolError(
+                        f"配置页「{page.get('name')}」存在重复任务名，无法仅按任务名重排；"
+                        "请改用 0-based 索引数组、任务 ID 数组或 from_index/to_index。"
+                    )
+                normalized_order = [canonical_task_name(item) for item in raw_order]
+                unknown = [item for item in normalized_order if item not in name_set]
+                if unknown:
+                    raise ToolError(f"order 包含当前配置页不存在的任务：{unknown}。")
+                dups = _find_duplicates(normalized_order)
+                if dups:
+                    raise ToolError(f"order 包含重复任务：{dups}。")
+                if len(normalized_order) != count:
+                    missing = [name for name in current_names if name not in set(normalized_order)]
+                    raise ToolError(f"order 缺少当前配置页中的任务：{missing}，不能遗漏任务。")
+                by_name = {canonical_task_name(entry.get("taskName")): entry for _, entry in visible_entries}
+                reordered = [by_name[name] for name in normalized_order]
+
+    for (raw_idx, _), entry in zip(visible_entries, reordered):
+        raw_tasks[raw_idx] = entry
+
+    return {
+        "page": page.get("name"),
+        "tasks": _summarize_page_tasks(page, definitions),
+        "backup": save_config(config),
+    }
+
+
+def apply_preset(args):
+    config = writable_config()
+    page = page_of(config, args["page"])
+    preset_name = args["preset"]
+    if not isinstance(preset_name, str) or not preset_name.strip():
+        raise ToolError("preset 需要是非空字符串。")
+    mode = args.get("mode")
+    if mode is None:
+        mode = "replace"
+    if mode not in ("replace", "append"):
+        raise ToolError("mode 只能是 'replace' 或 'append'。")
+
+    interface = load_interface()
+    definitions = task_definitions(interface)
+    options_defs = interface.get("options", {})
+    presets = _visible_presets(interface, definitions)
+    chosen = next((item for item in presets if item["name"] == preset_name), None)
+    if chosen is None:
+        raise ToolError(
+            f"没有预设「{preset_name}」，可以先调用 list_presets。可用预设：{[item['name'] for item in presets]}"
+        )
+
+    existing_tasks = list(page.get("tasks", []))
+    used_ids = {
+        task.get("id")
+        for task in existing_tasks
+        if isinstance(task, dict) and isinstance(task.get("id"), str)
+    }
+    existing_by_name = {}
+    for task in existing_tasks:
+        if isinstance(task, dict):
+            existing_by_name.setdefault(canonical_task_name(task.get("taskName")), []).append(task)
+
+    def build_preset_task(item):
+        task_def = item["task_def"]
+        option_values = _initialize_option_values(task_def.get("option", []), options_defs)
+        for opt_key, preset_val in item["raw_options"].items():
+            converted = _convert_preset_option_value(opt_key, preset_val, options_defs)
+            if converted is not None:
+                option_values[opt_key] = converted
+        _initialize_option_values(task_def.get("option", []), options_defs, option_values)
+        _preserve_task_secrets(option_values, existing_by_name.get(item["task"], []), options_defs)
+        return {
+            "id": _new_task_id(used_ids),
+            "taskName": item["task"],
+            "enabled": item["enabled"],
+            "optionValues": option_values,
+            "expanded": False,
+        }
+
+    added_names = []
+    skipped_names = []
+    if mode == "replace":
+        new_tasks = []
+        for item in chosen["tasks"]:
+            new_tasks.append(build_preset_task(item))
+            added_names.append(item["task"])
+        page["tasks"] = new_tasks
+    else:
+        existing_names = {
+            canonical_task_name(task.get("taskName"))
+            for task in existing_tasks
+            if isinstance(task, dict)
+        }
+        target_list = page.setdefault("tasks", [])
+        for item in chosen["tasks"]:
+            if item["task"] in existing_names:
+                skipped_names.append(item["task"])
+                continue
+            target_list.append(build_preset_task(item))
+            existing_names.add(item["task"])
+            added_names.append(item["task"])
+
+    return {
+        "page": page.get("name"),
+        "preset": chosen["name"],
+        "label": chosen["label"],
+        "mode": mode,
+        "added": added_names,
+        "skipped": skipped_names,
+        "tasks": _summarize_page_tasks(page, definitions),
+        "backup": save_config(config),
+    }
 
 
 def set_task_option(args):
@@ -814,6 +1412,7 @@ TASK = {"type": "string", "description": "任务名，来自 list_tasks"}
 READ_TOOLS = {
     "get_setup_status": (get_setup_status, "首先调用。返回版本、软件是否运行、能否写入、现有配置页和任务，以及开始前要向用户确认的事项。", {}, []),
     "list_tasks": (list_tasks, "列出面向用户的全部任务及其说明和选项。", {}, []),
+    "list_presets": (list_presets, "列出 interface.json 中面向用户的全部任务预设（名称、显示名、简介及包含的任务概要，加密敏感字段自动脱敏）。", {}, []),
     "get_task_options": (get_task_options, "返回任务的选项、可选值和默认值；提供 page 时同时返回当前值。", {"task": TASK, "page": PAGE}, ["task"]),
     "read_manual": (
         read_manual,
@@ -825,6 +1424,46 @@ READ_TOOLS = {
 WRITE_TOOLS = {
     "set_task_enabled": (set_task_enabled, "勾选或取消勾选任务。需要先取得用户同意。", {"page": PAGE, "task": TASK, "enabled": {"type": "boolean"}}, ["page", "task", "enabled"]),
     "add_task": (add_task, "把任务添加到配置页末尾。需要先取得用户同意。", {"page": PAGE, "task": TASK}, ["page", "task"]),
+    "remove_task": (
+        remove_task,
+        "从配置页移除一个任务。可通过 task（任务名）、task_id（任务唯一 ID）或 index（0 开始的队列位置）定位；若存在多个同名任务，需用 task_id 或 index 精确定位。需要先取得用户同意。",
+        {
+            "page": PAGE,
+            "task": {"type": "string", "description": "可选。任务名，来自 list_tasks 或 get_setup_status。"},
+            "task_id": {"type": "string", "description": "可选。任务唯一 ID，用于在存在同名任务时精确定位。"},
+            "index": {"type": "integer", "minimum": 0, "description": "可选。任务在当前可见队列中的 0-based 位置索引。"},
+        },
+        ["page"],
+    ),
+    "reorder_tasks": (
+        reorder_tasks,
+        "调整配置页任务队列顺序。支持两种方式二选一：① 传 order 指定完整新顺序（0-based 索引数组、任务 ID 数组或无重名时的任务名数组，必须与当前队列一一对应且无重复/遗漏）；② 传 from_index 与 to_index 将单个任务移动到目标位置。需要先取得用户同意。",
+        {
+            "page": PAGE,
+            "order": {
+                "type": "array",
+                "items": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "string"}]},
+                "description": "可选。完整的新队列顺序：0-based 索引数组、任务 ID 数组或（无重名时）任务名数组。与 from_index/to_index 二选一。",
+            },
+            "from_index": {"type": "integer", "minimum": 0, "description": "可选。要移动任务的当前 0-based 位置索引，需与 to_index 配合使用。"},
+            "to_index": {"type": "integer", "minimum": 0, "description": "可选。目标 0-based 位置索引，需与 from_index 配合使用。"},
+        },
+        ["page"],
+    ),
+    "apply_preset": (
+        apply_preset,
+        "将任务预设应用到指定配置页。默认 mode='replace'（与桌面端一致，替换任务队列并保留同名任务的已加密敏感字段）；传 mode='append' 仅追加当前配置页尚未包含的预设任务。需要先取得用户同意。",
+        {
+            "page": PAGE,
+            "preset": {"type": "string", "description": "预设名称（name），来自 list_presets。"},
+            "mode": {
+                "type": "string",
+                "enum": ["replace", "append"],
+                "description": "可选，默认 replace。replace 替换当前配置页的任务队列；append 保留现有任务并追加预设中尚未存在的任务。",
+            },
+        },
+        ["page", "preset"],
+    ),
     "set_task_option": (set_task_option, "修改任务选项。switch 传布尔值，select 传 case 名，checkbox 传 case 名数组，input 传字段对象（加密敏感字段不能通过 MCP 修改，修改同组普通字段时会自动保留原有密文）。需要先取得用户同意。",
                         {"page": PAGE, "task": TASK, "option": {"type": "string"}, "value": {}}, ["page", "task", "option", "value"]),
     "set_game_keys": (set_game_keys, "修改全局游戏键位选项（如 GameKey_Skip）。select 传 case 名到 value，input/hotkey 传字段对象到 value 或 values。需要先取得用户同意。",
@@ -873,9 +1512,16 @@ def handle(message):
         handler, _, properties, required = entry
         for key, value in arguments.items():
             if value is None and key not in required:
-                continue  # Optional page and section accept null as their default.
-            if properties.get(key, {}).get("type") == "string" and not isinstance(value, str):
+                continue  # Optional arguments accept null as their default.
+            expected_type = properties.get(key, {}).get("type")
+            if expected_type == "string" and not isinstance(value, str):
                 return text_result(f"{key} 需要是字符串。", True)
+            if expected_type == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
+                return text_result(f"{key} 需要是整数。", True)
+            if expected_type == "boolean" and not isinstance(value, bool):
+                return text_result(f"{key} 需要 true 或 false。", True)
+            if expected_type == "array" and not isinstance(value, list):
+                return text_result(f"{key} 需要是数组。", True)
         try:
             return text_result(json.dumps(handler(arguments), ensure_ascii=False, indent=2))
         except ToolError as error:

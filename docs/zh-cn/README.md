@@ -33,7 +33,7 @@
 - [协议规范总览](protocol/README.md)：三类协议文档的适用范围与源码对应位置。
 - [Interface 与任务配置](protocol/interface-schema.md)：`interface.json`、`tasks/*.json` 与 `options/*.json` 的字段结构及键值表。
 - [Pipeline 与模型约定](protocol/pipeline-schema.md)：`resource/pipeline/` 节点写法、自定义识别/动作注册名与 ONNX 模型清单。
-- [MCP 工具协议](protocol/mcp-protocol.md)：`ai/mcp_server.py` 的 JSON-RPC 2.0 传输、8 个工具参数与写入备份规则。
+- [MCP 工具协议](protocol/mcp-protocol.md)：`src/maapetit/mcp.py` 的 JSON-RPC 2.0 传输、12 个工具参数与写入备份规则。
 
 ## 开发文档
 
