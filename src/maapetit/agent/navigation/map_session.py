@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import cv2
@@ -44,12 +45,119 @@ MAP_TRACK_START_LABELS = ("寻找房屋", "寻找友邻", "寻找设施", "寻�
 MAP_TRACK_ACTIVE_LABELS = ("取消寻找", "取消追踪")
 MAP_TRACK_CONFIRM_ROI = (400, 360, 480, 200)
 MAP_TRACK_CONFIRM_LABELS = ("确认", "确定", "替换")
+MAP_CATEGORY_TAB_ALIASES: dict[str, tuple[str, ...]] = {
+    "友邻": ("友邻", "Neighbors"),
+    "设施": ("设施", "Facilities"),
+    "房屋": ("房屋", "Houses"),
+}
+MAP_CATEGORY_TRACK_LABELS: dict[str, tuple[str, ...]] = {
+    "友邻": ("寻找友邻",),
+    "设施": ("寻找设施",),
+    "房屋": ("寻找房屋",),
+}
+MAP_PORTRAIT_SWIPE_START_X = 880
+MAP_PORTRAIT_SWIPE_END_X = 180
+MAP_PORTRAIT_MAX_PAGES = 5
+MAP_PORTRAIT_DIFF_ROI = (30, MAP_PORTRAIT_Y - 28, 1020, 56)
+MAP_PORTRAIT_SCROLL_MIN_DIFF = 2.5
+MAP_TAB_SWITCH_MAX_ATTEMPTS = 3
+MAP_TAB_RESWITCH_MAX_RETRIES = 2
 MAP_NPC_TEMPLATES: dict[str, str] = {
     "艾莎莎尼": "nav/npc_aisashani.png",
 }
 
 _DIALOGUE_BUBBLE_ROI = (360, 535, 560, 145)
 _SLOT_NAME_SKIP_KEYWORDS = ("亲密度", "每日", "寻找", "取消", "等级")
+_NAME_STRIP_CHARS = "[]()【】<>《》·•:：,，.。!！?？-_+/\\|"
+_STOP_REASON_LABELS: dict[str, str] = {
+    "boundary_unchanged": "列表已到底",
+    "no_new_names": "翻页无新项",
+    "bar_not_full": "单页未满",
+    "swipe_unavailable": "无滑动能力",
+    "max_pages": "达翻页上限",
+    "stopped": "任务已停止",
+    "tab_mismatch": "页签未切换",
+}
+
+
+@dataclass(frozen=True)
+class TabSwitchResult:
+    """大地图底部分类页签切换与校验结果。"""
+
+    category: str
+    clicked: bool
+    attempts: int
+    portrait_bar_changed: bool
+    detected_category: str | None = None
+    tab_texts: tuple[str, ...] = ()
+    frame: Any = None
+
+
+@dataclass(frozen=True)
+class TargetSearchDiagnostic:
+    """大地图目标检索的结构化诊断摘要（区分页签切换失败与头像/名称识别及翻页边界）。"""
+
+    category: str
+    target_name: str
+    found: bool
+    tab_clicked: bool
+    tab_attempts: int
+    tab_confirmed: bool
+    tab_reswitches: int
+    detected_category: str | None
+    tab_texts: tuple[str, ...]
+    template_attempted: bool
+    template_matched: bool
+    template_rejected: bool
+    pages_scanned: int
+    slots_scanned: int
+    stop_reason: str
+    seen_names: tuple[str, ...] = ()
+
+    def format_summary(self) -> str:
+        parts: list[str] = []
+        if self.category:
+            if self.detected_category and self.detected_category != self.category:
+                parts.append(f"页签=停留在「{self.detected_category}」")
+            elif self.tab_confirmed:
+                parts.append("页签=已确认")
+            elif self.tab_clicked:
+                parts.append("页签=已点击未校验")
+            else:
+                if self.tab_texts:
+                    seen_tabs = "/".join(self.tab_texts[:4])
+                    parts.append(f"页签=未识别到「{self.category}」(可见:{seen_tabs})")
+                else:
+                    parts.append(f"页签=未识别到「{self.category}」")
+            if self.tab_reswitches > 0:
+                parts.append(f"重切={self.tab_reswitches}次")
+        if self.template_attempted:
+            if self.template_matched and not self.template_rejected:
+                parts.append("模板=已命中")
+            elif self.template_rejected:
+                parts.append("模板=命中但名牌不符")
+            else:
+                parts.append("模板=未命中")
+        parts.append(f"扫描={self.pages_scanned}页/{self.slots_scanned}槽")
+        reason_label = _STOP_REASON_LABELS.get(self.stop_reason, self.stop_reason)
+        if reason_label:
+            parts.append(f"停止={reason_label}")
+        if self.seen_names:
+            safe_names: list[str] = []
+            for raw in self.seen_names:
+                cleaned = _clean_ocr_name(raw)
+                if not cleaned:
+                    continue
+                if cleaned.endswith("的家"):
+                    safe_names.append("<房屋>")
+                else:
+                    safe_names.append(cleaned)
+            if safe_names:
+                preview = "/".join(safe_names[:6])
+                if len(safe_names) > 6:
+                    preview = f"{preview}等{len(safe_names)}项"
+                parts.append(f"已见={preview}")
+        return "，".join(parts)
 
 
 def is_map_overlay_frame(bgr: Frame) -> bool:
@@ -469,6 +577,648 @@ def click_track_and_close(
     return bool(closer(runtime))
 
 
+def _safe_sleep(runtime: Any, seconds: float) -> None:
+    if seconds <= 0 or getattr(runtime, "stopped", False):
+        return
+    sleep_fn = getattr(runtime, "sleep", None)
+    if callable(sleep_fn):
+        sleep_fn(float(seconds))
+
+
+def _safe_log(runtime: Any, text: str, *, detail: bool = False) -> None:
+    log_fn = getattr(runtime, "log", None)
+    if not callable(log_fn):
+        return
+    try:
+        log_fn(text, detail=detail)
+    except TypeError:
+        if not detail:
+            log_fn(text)
+
+
+def _is_native_runtime_find_text(runtime: Any) -> bool:
+    cls = type(runtime)
+    find_text_attr = getattr(cls, "find_text", None)
+    if find_text_attr is None:
+        return False
+    return any(
+        base.__name__ == "Runtime"
+        and base.__module__.endswith("daily.runtime")
+        and base.__dict__.get("find_text") is find_text_attr
+        for base in cls.__mro__
+    )
+
+
+def _ocr_roi_texts(runtime: Any, roi: tuple[int, int, int, int], frame: Any) -> list[str]:
+    ocr_fn = getattr(runtime, "ocr", None)
+    if not callable(ocr_fn) or frame is None:
+        return []
+    try:
+        hits = ocr_fn(roi=roi, frame=frame)
+    except (TaskStopped, GameWindowClosed):
+        raise
+    except TypeError:
+        return []
+    if not hits:
+        return []
+    texts: list[str] = []
+    for hit in hits:
+        txt = str(getattr(hit, "text", "") or "").strip()
+        if txt:
+            texts.append(txt)
+    return texts
+
+
+def _roi_mean_abs_diff(before: Any, after: Any, roi: tuple[int, int, int, int]) -> float:
+    if (
+        not isinstance(before, np.ndarray)
+        or not isinstance(after, np.ndarray)
+        or before.ndim != 3
+        or after.ndim != 3
+        or before.shape != after.shape
+    ):
+        return 0.0
+    h, w = before.shape[:2]
+    rx, ry, rw, rh = roi
+    x0, y0 = max(0, int(rx)), max(0, int(ry))
+    x1, y1 = min(w, int(rx + rw)), min(h, int(ry + rh))
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    return float(
+        np.mean(
+            np.abs(
+                after[y0:y1, x0:x1].astype(np.float32)
+                - before[y0:y1, x0:x1].astype(np.float32)
+            )
+        )
+    )
+
+
+def _clean_ocr_name(text: str) -> str:
+    compact = "".join(str(text or "").split())
+    return normalize_zh_ocr(compact).strip(_NAME_STRIP_CHARS)
+
+
+def _edit_distance_le_one(a: str, b: str) -> bool:
+    """判定两字符串编辑距离是否 <= 1（仅用于 4 字及以上目标名容错单字 OCR 噪声）。"""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if a == b:
+        return True
+    if la == lb:
+        return sum(1 for ca, cb in zip(a, b) if ca != cb) <= 1
+    shorter, longer = (a, b) if la < lb else (b, a)
+    i = j = diffs = 0
+    while i < len(shorter) and j < len(longer):
+        if shorter[i] == longer[j]:
+            i += 1
+            j += 1
+        else:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+    return True
+
+
+def _name_matches_target(raw_text: str, names: tuple[str, ...], *, category: str = "") -> bool:
+    """校验单条右侧名牌 OCR 文本是否命中目标名（防「XX的家」误匹配，容忍空格与长名 1 字 OCR 偏差）。"""
+    cleaned = _clean_ocr_name(raw_text)
+    if not cleaned:
+        return False
+    if any(k in cleaned for k in _SLOT_NAME_SKIP_KEYWORDS):
+        return False
+    if category == "友邻" and cleaned.endswith("的家"):
+        return False
+    for name in names:
+        norm_name = _clean_ocr_name(name)
+        if not norm_name:
+            continue
+        if norm_name in cleaned:
+            return True
+        if len(norm_name) >= 4:
+            if norm_name[:3] in cleaned or norm_name[-3:] in cleaned:
+                return True
+            if len(cleaned) >= 3 and _edit_distance_le_one(cleaned, norm_name):
+                return True
+    return False
+
+
+def _extract_display_name_from_texts(texts: list[str]) -> str | None:
+    for raw in texts:
+        cleaned = _clean_ocr_name(raw)
+        if cleaned and not any(k in cleaned for k in _SLOT_NAME_SKIP_KEYWORDS):
+            return cleaned
+    return None
+
+
+def _read_selected_card(
+    runtime: Any,
+    frame: Any,
+    names: tuple[str, ...],
+    *,
+    category: str = "",
+) -> tuple[bool, str | None, str | None]:
+    """读取右侧详情卡片名称区：返回 `(是否命中目标, 卡片名, 由名牌推断的页签类别)`。"""
+    texts = _ocr_roi_texts(runtime, MAP_SELECTED_NAME_ROI, frame)
+    if texts:
+        matched = any(_name_matches_target(t, names, category=category) for t in texts)
+        disp_name = _extract_display_name_from_texts(texts)
+        inferred_cat = "房屋" if any(_clean_ocr_name(t).endswith("的家") for t in texts) else None
+        return (matched, disp_name, inferred_cat)
+
+    if not _is_native_runtime_find_text(runtime):
+        hit = runtime.find_text(names, roi=MAP_SELECTED_NAME_ROI, frame=frame)
+        if hit is not None:
+            raw_txt = getattr(hit, "text", None)
+            if isinstance(raw_txt, str):
+                cleaned = _clean_ocr_name(raw_txt)
+                if category == "友邻" and cleaned.endswith("的家"):
+                    return (False, cleaned, "房屋")
+                return (True, cleaned or raw_txt, None)
+            return (True, None, None)
+    return (False, None, None)
+
+
+def detect_selected_card_category(
+    runtime: Any,
+    frame: Any,
+    *,
+    expected_category: str = "",
+    name_texts: list[str] | None = None,
+) -> str | None:
+    """根据右侧追踪按钮（「寻找友邻/设施/房屋」）或名牌（「XX的家」）推断当前页签类别。"""
+    ordered_cats = tuple(
+        dict.fromkeys(
+            (
+                *(c for c in (expected_category,) if c in MAP_CATEGORY_TRACK_LABELS),
+                *MAP_CATEGORY_TRACK_LABELS.keys(),
+            )
+        )
+    )
+    btn_texts = _ocr_roi_texts(runtime, MAP_TRACK_BTN_ROI, frame)
+    if btn_texts:
+        norm_btns = [_clean_ocr_name(t) for t in btn_texts]
+        for cat in ordered_cats:
+            labels = MAP_CATEGORY_TRACK_LABELS[cat]
+            if any(label in txt for txt in norm_btns for label in labels):
+                return cat
+    elif not _is_native_runtime_find_text(runtime):
+        for cat in ordered_cats:
+            labels = MAP_CATEGORY_TRACK_LABELS[cat]
+            if runtime.find_text(labels, roi=MAP_TRACK_BTN_ROI, frame=frame) is not None:
+                return cat
+
+    if name_texts:
+        if any(_clean_ocr_name(t).endswith("的家") for t in name_texts):
+            return "房屋"
+    return None
+
+
+def switch_map_category_tab(
+    runtime: Any,
+    category: str,
+    frame: Any = None,
+    *,
+    max_attempts: int = MAP_TAB_SWITCH_MAX_ATTEMPTS,
+    click_delay: float = 0.45,
+    retry_delay: float = 0.30,
+    horizontal_scale: float = 1.0,
+) -> TabSwitchResult:
+    """切换大地图底部分类页签（带 OCR 未命中重试与卡片类别冲突复核）。"""
+    if not category:
+        cur = runtime.capture() if frame is None else frame
+        return TabSwitchResult(
+            category="",
+            clicked=False,
+            attempts=0,
+            portrait_bar_changed=False,
+            frame=cur,
+        )
+
+    scale = min(1.0, max(0.4, float(horizontal_scale)))
+    portrait_diff_roi = (
+        MAP_PORTRAIT_DIFF_ROI
+        if scale >= 0.999
+        else left_scaled_roi(MAP_PORTRAIT_DIFF_ROI, scale)
+    )
+    tab_patterns: str | tuple[str, ...] = MAP_CATEGORY_TAB_ALIASES.get(category, category)
+    total_attempts = max(1, int(max_attempts))
+    last_tab_texts: tuple[str, ...] = ()
+    last_frame = frame
+
+    for attempt in range(1, total_attempts + 1):
+        if getattr(runtime, "stopped", False):
+            break
+        before = frame if (attempt == 1 and frame is not None) else runtime.capture()
+        last_frame = before
+        hit = runtime.click_text(tab_patterns, roi=MAP_TABS_ROI, post_delay=click_delay, frame=before)
+        if hit is None:
+            if attempt < total_attempts and not getattr(runtime, "stopped", False):
+                _safe_log(
+                    runtime,
+                    f"大地图页签「{category}」第 {attempt}/{total_attempts} 次未识别到，等待重试。",
+                    detail=True,
+                )
+                _safe_sleep(runtime, retry_delay)
+                continue
+            ocr_tabs = _ocr_roi_texts(runtime, MAP_TABS_ROI, before)
+            if ocr_tabs:
+                last_tab_texts = tuple(ocr_tabs)
+            return TabSwitchResult(
+                category=category,
+                clicked=False,
+                attempts=attempt,
+                portrait_bar_changed=False,
+                tab_texts=last_tab_texts,
+                frame=before,
+            )
+
+        if getattr(runtime, "stopped", False):
+            return TabSwitchResult(
+                category=category,
+                clicked=True,
+                attempts=attempt,
+                portrait_bar_changed=False,
+                frame=before,
+            )
+        after = runtime.capture()
+        last_frame = after
+        changed = _roi_mean_abs_diff(before, after, portrait_diff_roi) >= MAP_PORTRAIT_SCROLL_MIN_DIFF
+        detected: str | None = None
+        if not changed:
+            detected = detect_selected_card_category(runtime, after, expected_category=category)
+            if detected is not None and detected != category:
+                if attempt < total_attempts and not getattr(runtime, "stopped", False):
+                    _safe_log(
+                        runtime,
+                        f"切换地图页签「{category}」第 {attempt}/{total_attempts} 次后仍检测到「{detected}」卡片，重试切换。",
+                        detail=True,
+                    )
+                    _safe_sleep(runtime, retry_delay)
+                    continue
+                return TabSwitchResult(
+                    category=category,
+                    clicked=True,
+                    attempts=attempt,
+                    portrait_bar_changed=False,
+                    detected_category=detected,
+                    tab_texts=last_tab_texts,
+                    frame=after,
+                )
+        return TabSwitchResult(
+            category=category,
+            clicked=True,
+            attempts=attempt,
+            portrait_bar_changed=changed,
+            detected_category=detected,
+            tab_texts=last_tab_texts,
+            frame=after,
+        )
+
+    return TabSwitchResult(
+        category=category,
+        clicked=False,
+        attempts=0,
+        portrait_bar_changed=False,
+        tab_texts=last_tab_texts,
+        frame=last_frame,
+    )
+
+
+def _swipe_portrait_bar_next_page(
+    runtime: Any,
+    before_frame: Any,
+    *,
+    horizontal_scale: float = 1.0,
+) -> tuple[Any | None, bool]:
+    """向左滑动底部头像栏以翻页显示后续友邻/设施，并基于头像带像素变化检测末尾边界。"""
+    swipe_fn = getattr(runtime, "swipe", None)
+    if not callable(swipe_fn) or getattr(runtime, "stopped", False):
+        return (None, False)
+    scale = min(1.0, max(0.4, float(horizontal_scale)))
+    x1 = int(round(MAP_PORTRAIT_SWIPE_START_X * scale))
+    x2 = int(round(MAP_PORTRAIT_SWIPE_END_X * scale))
+    y = MAP_PORTRAIT_Y
+    try:
+        res = swipe_fn(x1, y, x2, y, duration_ms=360, end_hold_ms=120, post_delay=0.45)
+    except TypeError:
+        res = swipe_fn(x1, y, x2, y, duration_ms=360, post_delay=0.45)
+    if res is False or getattr(runtime, "stopped", False):
+        return (None, False)
+    after = runtime.capture()
+    portrait_diff_roi = (
+        MAP_PORTRAIT_DIFF_ROI
+        if scale >= 0.999
+        else left_scaled_roi(MAP_PORTRAIT_DIFF_ROI, scale)
+    )
+    moved = _roi_mean_abs_diff(before_frame, after, portrait_diff_roi) >= MAP_PORTRAIT_SCROLL_MIN_DIFF
+    return (after, moved)
+
+
+def select_map_target(
+    runtime: Any,
+    target_name: str,
+    *,
+    category: str = "友邻",
+    aliases: tuple[str, ...] = (),
+    slot_has_portrait_fn: Callable[[Any, int], bool] | None = None,
+    load_bgr_fn: Callable[[str], Frame | None] | None = None,
+    match_template_fn: Callable[..., tuple[int, int, float] | None] | None = None,
+    npc_templates: dict[str, str] | None = None,
+    dedupe_names_fn: Callable[[str, tuple[str, ...]], tuple[str, ...]] | None = None,
+    prescale_template: bool = True,
+    max_pages: int = MAP_PORTRAIT_MAX_PAGES,
+) -> tuple[bool, TargetSearchDiagnostic]:
+    """在已打开的大地图中切至 `category` 页签并选中 `target_name`（支持页签校验重试与横向翻页）。"""
+    deduper = dedupe_target_names if dedupe_names_fn is None else dedupe_names_fn
+    names = deduper(target_name, aliases)
+    if not names:
+        return (
+            False,
+            TargetSearchDiagnostic(
+                category=category,
+                target_name=target_name,
+                found=False,
+                tab_clicked=False,
+                tab_attempts=0,
+                tab_confirmed=not bool(category),
+                tab_reswitches=0,
+                detected_category=None,
+                tab_texts=(),
+                template_attempted=False,
+                template_matched=False,
+                template_rejected=False,
+                pages_scanned=0,
+                slots_scanned=0,
+                stop_reason="empty_target",
+            ),
+        )
+
+    hs = horizontal_scale_of(runtime)
+    portrait_chk = (
+        (lambda fr, x: slot_has_portrait(fr, x, horizontal_scale=hs))
+        if slot_has_portrait_fn is None
+        else slot_has_portrait_fn
+    )
+    tpl_map = MAP_NPC_TEMPLATES if npc_templates is None else npc_templates
+    tpl_rel = next((tpl_map[n] for n in names if n in tpl_map), None)
+    tpl_use: Frame | None = None
+    matcher = _default_match_template if match_template_fn is None else match_template_fn
+    portrait_roi = MAP_PORTRAITS_ROI if hs >= 0.999 else left_scaled_roi(MAP_PORTRAITS_ROI, hs)
+    if tpl_rel:
+        loader = _default_load_bgr if load_bgr_fn is None else load_bgr_fn
+        tpl = loader(tpl_rel)
+        if tpl is not None:
+            tpl_use = (
+                anisotropic_scale(tpl, scale_x=hs)
+                if (prescale_template and hs < 0.999)
+                else tpl
+            )
+
+    tab_clicked = False
+    tab_attempts = 0
+    tab_confirmed = not bool(category)
+    tab_reswitches = 0
+    detected_category: str | None = None
+    tab_texts: tuple[str, ...] = ()
+    template_attempted = False
+    template_matched = False
+    template_rejected = False
+    pages_scanned = 0
+    slots_scanned = 0
+    seen_names_ordered: list[str] = []
+    seen_names_set: set[str] = set()
+    stop_reason = ""
+
+    def _build_diag(*, found: bool) -> TargetSearchDiagnostic:
+        return TargetSearchDiagnostic(
+            category=category,
+            target_name=target_name,
+            found=found,
+            tab_clicked=tab_clicked,
+            tab_attempts=tab_attempts,
+            tab_confirmed=tab_confirmed,
+            tab_reswitches=tab_reswitches,
+            detected_category=detected_category,
+            tab_texts=tab_texts,
+            template_attempted=template_attempted,
+            template_matched=template_matched,
+            template_rejected=template_rejected,
+            pages_scanned=pages_scanned,
+            slots_scanned=slots_scanned,
+            stop_reason=stop_reason,
+            seen_names=tuple(seen_names_ordered),
+        )
+
+    page_limit = max(1, int(max_pages))
+    for tab_pass in range(MAP_TAB_RESWITCH_MAX_RETRIES + 1):
+        if getattr(runtime, "stopped", False):
+            stop_reason = "stopped"
+            break
+
+        if tab_pass > 0:
+            detected_category = None
+            seen_names_ordered.clear()
+            seen_names_set.clear()
+
+        tab_bar_changed = False
+        if category:
+            tab_res = switch_map_category_tab(
+                runtime,
+                category,
+                max_attempts=MAP_TAB_SWITCH_MAX_ATTEMPTS if tab_pass == 0 else 2,
+                horizontal_scale=hs,
+            )
+            tab_clicked = tab_clicked or tab_res.clicked
+            tab_attempts += tab_res.attempts
+            tab_bar_changed = tab_res.portrait_bar_changed
+            if tab_res.tab_texts:
+                tab_texts = tab_res.tab_texts
+            if tab_res.detected_category == category:
+                tab_confirmed = True
+                detected_category = category
+            elif tab_res.detected_category is not None:
+                detected_category = tab_res.detected_category
+            elif tab_bar_changed:
+                detected_category = None
+            frame = tab_res.frame if tab_res.frame is not None else runtime.capture()
+        else:
+            frame = runtime.capture()
+
+        page_seen_set: set[str] = set()
+        need_tab_reswitch = False
+        pass_slots_scanned = 0
+
+        for page_idx in range(page_limit):
+            if getattr(runtime, "stopped", False):
+                stop_reason = "stopped"
+                break
+            pages_scanned += 1
+            tpl_clicked_on_page = False
+
+            if tpl_use is not None:
+                template_attempted = True
+                hit = matcher(frame, tpl_use, portrait_roi, threshold=0.80)
+                if hit is not None:
+                    template_matched = True
+                    tpl_clicked_on_page = True
+                    # matcher 返回的 hit 已是压缩帧坐标，直接 click，不能再次 click_natural。
+                    runtime.click(hit[0], hit[1], post_delay=0.6)
+                    if getattr(runtime, "stopped", False):
+                        stop_reason = "stopped"
+                        break
+                    check = runtime.capture()
+                    matched, disp_name, name_cat = _read_selected_card(
+                        runtime, check, names, category=category,
+                    )
+                    if matched:
+                        tab_confirmed = True
+                        return (True, _build_diag(found=True))
+                    template_rejected = True
+                    _safe_log(
+                        runtime,
+                        f"头像模板命中({hit[0]}, {hit[1]}, score={hit[2]:.2f})但右侧名牌未匹配「{target_name}」"
+                        f"（识别={disp_name or '空'}），回退槽位扫描。",
+                        detail=True,
+                    )
+                    if category and not tab_confirmed:
+                        card_cat = name_cat or detect_selected_card_category(
+                            runtime, check, expected_category=category,
+                        )
+                        if card_cat == category:
+                            tab_confirmed = True
+                            detected_category = category
+                        elif card_cat is not None:
+                            detected_category = card_cat
+                            need_tab_reswitch = True
+                            _safe_log(
+                                runtime,
+                                f"模板复核检测到当前页签停留在「{card_cat}」而非「{category}」，准备重试切换页签。",
+                                detail=True,
+                            )
+                            break
+
+            scan_frame = runtime.capture() if (tpl_clicked_on_page or frame is None) else frame
+            occupied = [sx for sx in MAP_PORTRAIT_XS if portrait_chk(scan_frame, sx)]
+            page_names: list[str] = []
+
+            for sx in occupied:
+                if getattr(runtime, "stopped", False):
+                    stop_reason = "stopped"
+                    break
+                slots_scanned += 1
+                pass_slots_scanned += 1
+                click_natural(runtime, sx, MAP_PORTRAIT_Y, post_delay=0.45)
+                if getattr(runtime, "stopped", False):
+                    stop_reason = "stopped"
+                    break
+                check = runtime.capture()
+                matched, disp_name, name_cat = _read_selected_card(
+                    runtime, check, names, category=category,
+                )
+                if disp_name:
+                    page_names.append(disp_name)
+                    if disp_name not in seen_names_set:
+                        seen_names_set.add(disp_name)
+                        seen_names_ordered.append(disp_name)
+                if matched:
+                    tab_confirmed = True
+                    return (True, _build_diag(found=True))
+                if category and not tab_confirmed:
+                    card_cat = name_cat or detect_selected_card_category(
+                        runtime, check, expected_category=category,
+                    )
+                    if card_cat == category:
+                        tab_confirmed = True
+                        detected_category = category
+                    elif card_cat is not None:
+                        detected_category = card_cat
+                        need_tab_reswitch = True
+                        _safe_log(
+                            runtime,
+                            f"槽位扫描检测到当前页签停留在「{card_cat}」而非「{category}」，中止本页扫描并重试切换页签。",
+                            detail=True,
+                        )
+                        break
+
+            if getattr(runtime, "stopped", False) or need_tab_reswitch:
+                break
+
+            if page_idx > 0 and page_names and all(n in page_seen_set for n in page_names):
+                stop_reason = "no_new_names"
+                _safe_log(
+                    runtime,
+                    f"地图「{category or '默认'}」第 {page_idx + 1} 页未出现新名称，停止翻页。",
+                    detail=True,
+                )
+                break
+            page_seen_set.update(page_names)
+
+            has_tail_portrait = any(sx in occupied for sx in MAP_PORTRAIT_XS[-2:])
+            if not has_tail_portrait:
+                stop_reason = "bar_not_full"
+                break
+            if page_idx + 1 >= page_limit:
+                stop_reason = "max_pages"
+                break
+            if not callable(getattr(runtime, "swipe", None)):
+                stop_reason = "swipe_unavailable"
+                break
+
+            _safe_log(
+                runtime,
+                f"地图「{category or '默认'}」第 {page_idx + 1} 页未找到「{target_name}」，左滑底部头像栏翻页查找。",
+                detail=True,
+            )
+            next_frame, moved = _swipe_portrait_bar_next_page(
+                runtime, scan_frame, horizontal_scale=hs,
+            )
+            if getattr(runtime, "stopped", False):
+                stop_reason = "stopped"
+                break
+            if not moved or next_frame is None:
+                stop_reason = "boundary_unchanged"
+                _safe_log(
+                    runtime,
+                    f"地图「{category or '默认'}」底部头像栏左滑后画面无变化，已到达列表末尾。",
+                    detail=True,
+                )
+                break
+            frame = next_frame
+
+        if getattr(runtime, "stopped", False):
+            stop_reason = "stopped"
+            break
+        if need_tab_reswitch:
+            if tab_pass < MAP_TAB_RESWITCH_MAX_RETRIES:
+                tab_reswitches += 1
+                _safe_sleep(runtime, 0.30)
+                continue
+            stop_reason = "tab_mismatch"
+            break
+        if (
+            tab_pass == 0
+            and bool(category)
+            and not tab_confirmed
+            and tab_clicked
+            and not tab_bar_changed
+            and pass_slots_scanned == 0
+        ):
+            tab_reswitches += 1
+            _safe_log(
+                runtime,
+                f"切换页签「{category}」后底部头像栏为空且未确认切换成功，等待后重试切换一次。",
+                detail=True,
+            )
+            _safe_sleep(runtime, 0.30)
+            continue
+        break
+
+    return (False, _build_diag(found=False))
+
+
 def start_map_tracking(
     runtime: Any,
     target_name: str,
@@ -499,13 +1249,6 @@ def start_map_tracking(
         else already_tracking_fn
     )
     opener = (lambda rt: open_map(rt, is_map_open_fn=open_chk)) if open_map_fn is None else open_map_fn
-    hs = horizontal_scale_of(runtime)
-    portrait_chk = (
-        (lambda fr, x: slot_has_portrait(fr, x, horizontal_scale=hs))
-        if slot_has_portrait_fn is None
-        else slot_has_portrait_fn
-    )
-    tpl_map = MAP_NPC_TEMPLATES if npc_templates is None else npc_templates
 
     initial = runtime.capture()
     if any(already_chk(runtime, initial, n) for n in names):
@@ -515,46 +1258,22 @@ def start_map_tracking(
         runtime.log("未能打开地图界面，无法启动自动寻路。")
         return False
 
-    frame = runtime.capture()
-    if category:
-        runtime.click_text(category, roi=MAP_TABS_ROI, post_delay=0.45, frame=frame)
-        frame = runtime.capture()
-
-    selected = False
-    tpl_rel = next((tpl_map[n] for n in names if n in tpl_map), None)
-    if tpl_rel:
-        loader = _default_load_bgr if load_bgr_fn is None else load_bgr_fn
-        matcher = _default_match_template if match_template_fn is None else match_template_fn
-        tpl = loader(tpl_rel)
-        # 21:9 下头像栏左锚定：参考 ROI 与模板都要按横向压缩比映射后再匹配。
-        # matcher 返回的 hit 已是压缩帧坐标，直接 click，不能再次 click_natural。
-        roi = MAP_PORTRAITS_ROI if hs >= 0.999 else left_scaled_roi(MAP_PORTRAITS_ROI, hs)
-        tpl_use = anisotropic_scale(tpl, scale_x=hs) if (tpl is not None and hs < 0.999) else tpl
-        hit = matcher(frame, tpl_use, roi, threshold=0.80)
-        if hit is not None:
-            runtime.click(hit[0], hit[1], post_delay=0.6)
-            check = runtime.capture()
-            if (
-                runtime.find_text(names, roi=MAP_SELECTED_NAME_ROI, frame=check) is not None
-                or runtime.find_text(("寻找友邻", "取消寻找", "寻找", "追踪"), roi=MAP_TRACK_BTN_ROI, frame=check) is not None
-            ):
-                selected = True
+    selected, diag = select_map_target(
+        runtime,
+        target_name,
+        category=category,
+        aliases=aliases,
+        slot_has_portrait_fn=slot_has_portrait_fn,
+        load_bgr_fn=load_bgr_fn,
+        match_template_fn=match_template_fn,
+        npc_templates=npc_templates,
+        dedupe_names_fn=deduper,
+    )
 
     if not selected:
-        frame = runtime.capture()
-        for sx in MAP_PORTRAIT_XS:
-            if runtime.stopped:
-                return False
-            if not portrait_chk(frame, sx):
-                continue
-            click_natural(runtime, sx, MAP_PORTRAIT_Y, post_delay=0.45)
-            check = runtime.capture()
-            if runtime.find_text(names, roi=MAP_SELECTED_NAME_ROI, frame=check) is not None:
-                selected = True
-                break
-
-    if not selected:
-        runtime.log(f"未在地图「{category}」列表中找到「{target_name}」。")
+        if getattr(runtime, "stopped", False):
+            return False
+        runtime.log(f"未在地图「{category}」列表中找到「{target_name}」（{diag.format_summary()}）。")
         if prefer_vk_m_close:
             close_map_safe(runtime, prefer_vk_m=True, is_map_open_fn=open_chk, overlay_fn=overlay_fn)
         else:

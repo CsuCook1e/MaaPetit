@@ -1,0 +1,508 @@
+"""大地图分类页签切换校验重试、底部友邻列表横向翻页与诊断日志离线单测。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from maapetit.agent.game_view import GameViewport
+from maapetit.agent.navigation import beacon_nav, map_session
+
+
+@dataclass
+class _FakeHit:
+    text: str
+    box: tuple[int, int, int, int] = (100, 520, 60, 28)
+    score: float = 0.99
+
+    @property
+    def center(self) -> tuple[int, int]:
+        x, y, w, h = self.box
+        return (x + w // 2, y + h // 2)
+
+
+def _make_map_frame(
+    occupied_count: int = 9,
+    *,
+    portrait_color: tuple[int, int, int] = (180, 150, 120),
+    page_seed: int = 0,
+    horizontal_scale: float = 1.0,
+) -> np.ndarray:
+    """构造含底栏纯灰背景与指定数量头像块的大地图合成帧。"""
+    frame = np.full((720, 1280, 3), (59, 64, 65), dtype=np.uint8)
+    scale = min(1.0, max(0.4, float(horizontal_scale)))
+    half_x = max(8, int(round(18 * scale)))
+    for idx, sx in enumerate(map_session.MAP_PORTRAIT_XS[:occupied_count]):
+        cx = int(round(sx * scale))
+        c0 = min(255, portrait_color[0] + ((idx + page_seed * 7) * 11) % 60)
+        c1 = min(255, portrait_color[1] + ((idx + page_seed * 5) * 13) % 60)
+        c2 = min(255, portrait_color[2] + ((idx + page_seed * 3) * 17) % 60)
+        frame[
+            map_session.MAP_PORTRAIT_Y - 18 : map_session.MAP_PORTRAIT_Y + 18,
+            cx - half_x : cx + half_x,
+        ] = (c0, c1, c2)
+    return frame
+
+
+class _ScriptedMapRuntime:
+    """模拟大地图页签状态、分页头像栏、右侧名牌/追踪按钮与滑动行为的可编程 Runtime。"""
+
+    def __init__(
+        self,
+        *,
+        initial_tab: str = "友邻",
+        tab_pages: dict[str, list[list[str]]] | None = None,
+        visible_tabs_schedule: list[tuple[str, ...]] | None = None,
+        swallow_tab_clicks: int = 0,
+        bounce_same_names_on_swipe: bool = False,
+        allow_swipe: bool = True,
+        horizontal_scale: float = 1.0,
+    ) -> None:
+        self.stopped = False
+        self.map_open = True
+        self.current_tab = initial_tab
+        self.tab_pages: dict[str, list[list[str]]] = tab_pages or {
+            "友邻": [["莫白", "格连", "墨尔斯", "云果", "幻雪", "巴彦", "绵朵莉", "伊佐奇", "萨飞里"]],
+            "设施": [["星海驿站", "广场商店", "工坊"]],
+            "房屋": [["玩家的家", "艾莎莎尼的家"]],
+        }
+        self.page_index = 0
+        self.selected_name: str | None = None
+        self.selected_tab: str | None = None
+        self.visible_tabs_schedule = list(visible_tabs_schedule or [])
+        self._tab_ocr_reads = 0
+        self.swallow_tab_clicks = swallow_tab_clicks
+        self.bounce_same_names_on_swipe = bounce_same_names_on_swipe
+        if horizontal_scale < 0.999:
+            w = int(round(1280.0 / float(horizontal_scale)))
+            self.frame_viewport = GameViewport(frame_size=(w, 720), top=0, height=720)
+        else:
+            self.frame_viewport = GameViewport(frame_size=(1280, 720), top=0, height=720)
+        self.capture_horizontal_scale = self.frame_viewport.horizontal_scale
+
+        self.tab_clicks: list[tuple[str, str]] = []
+        self.portrait_clicks: list[tuple[int, int]] = []
+        self.swipes: list[tuple[int, int, int, int]] = []
+        self.sleeps: list[float] = []
+        self.logs: list[tuple[str, bool]] = []
+        self.keys: list[int | str] = []
+        self.track_started = False
+
+        if not allow_swipe:
+            self.swipe = None  # type: ignore[assignment]
+
+    def _current_visible_tabs(self) -> tuple[str, ...]:
+        if not self.visible_tabs_schedule:
+            return ("友邻", "设施", "房屋")
+        idx = min(self._tab_ocr_reads, len(self.visible_tabs_schedule) - 1)
+        return self.visible_tabs_schedule[idx]
+
+    def _current_page_items(self) -> list[str]:
+        pages = self.tab_pages.get(self.current_tab, [[]])
+        idx = min(self.page_index, len(pages) - 1)
+        return pages[idx]
+
+    def capture(self) -> np.ndarray:
+        if not self.map_open:
+            return np.full((720, 1280, 3), (120, 180, 220), dtype=np.uint8)
+        items = self._current_page_items()
+        base_color = {
+            "友邻": (180, 150, 120),
+            "设施": (120, 180, 190),
+            "房屋": (190, 130, 170),
+        }.get(self.current_tab, (160, 160, 160))
+        seed = self.page_index + (10 if self.current_tab == "设施" else 20 if self.current_tab == "房屋" else 0)
+        return _make_map_frame(
+            len(items),
+            portrait_color=base_color,
+            page_seed=seed,
+            horizontal_scale=self.capture_horizontal_scale,
+        )
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(float(seconds))
+
+    def log(self, text: str, *, detail: bool = False) -> None:
+        self.logs.append((text, detail))
+
+    def press_key(self, key: int | str, *, post_delay: float = 0.0) -> bool:
+        del post_delay
+        self.keys.append(key)
+        if key == map_session.VK_M:
+            self.map_open = not self.map_open
+        return True
+
+    def ocr(self, *, roi: tuple[int, int, int, int], frame: Any = None) -> list[_FakeHit]:
+        del frame
+        if not self.map_open:
+            return []
+        if roi == map_session.MAP_HEADER_ROI:
+            return [_FakeHit("区域负荷显示", (950, 30, 140, 28))]
+        if roi == map_session.MAP_TABS_ROI:
+            tabs = self._current_visible_tabs()
+            self._tab_ocr_reads += 1
+            return [_FakeHit(t, (80 + i * 110, 520, 70, 30)) for i, t in enumerate(tabs)]
+        if roi == map_session.MAP_SELECTED_NAME_ROI:
+            if not self.selected_name:
+                return []
+            return [_FakeHit("亲密度", (1020, 290, 80, 24)), _FakeHit(self.selected_name, (1020, 340, 140, 32))]
+        if roi == map_session.MAP_TRACK_BTN_ROI:
+            if not self.selected_name:
+                return []
+            if self.selected_tab == "房屋" and self.selected_name == "玩家的家":
+                return []  # 自家房屋无追踪按钮
+            label = {
+                "友邻": "寻找友邻",
+                "设施": "寻找设施",
+                "房屋": "寻找房屋",
+            }.get(self.selected_tab or self.current_tab, "寻找")
+            return [_FakeHit(label, (1090, 515, 110, 30))]
+        return []
+
+    def find_text(self, patterns: str | tuple[str, ...], *, roi: tuple[int, int, int, int], frame: Any = None) -> _FakeHit | None:
+        pats = (patterns,) if isinstance(patterns, str) else tuple(patterns)
+        for hit in self.ocr(roi=roi, frame=frame):
+            if any(p in hit.text for p in pats):
+                return hit
+        return None
+
+    def click_text(
+        self,
+        patterns: str | tuple[str, ...],
+        *,
+        roi: tuple[int, int, int, int],
+        post_delay: float = 0.0,
+        frame: Any = None,
+    ) -> _FakeHit | None:
+        del post_delay
+        hit = self.find_text(patterns, roi=roi, frame=frame)
+        if hit is None:
+            return None
+        if roi == map_session.MAP_TABS_ROI:
+            target_tab = {
+                "Neighbors": "友邻",
+                "Facilities": "设施",
+                "Houses": "房屋",
+            }.get(hit.text, hit.text)
+            if self.swallow_tab_clicks > 0:
+                self.swallow_tab_clicks -= 1
+                self.tab_clicks.append((target_tab, "swallowed"))
+            else:
+                self.current_tab = target_tab
+                self.page_index = 0
+                self.tab_clicks.append((target_tab, "switched"))
+            return hit
+        if roi == map_session.MAP_TRACK_BTN_ROI:
+            self.track_started = True
+            return hit
+        return hit
+
+    def click(self, x: int, y: int, *, post_delay: float = 0.0) -> bool:
+        del post_delay
+        if y == map_session.MAP_PORTRAIT_Y:
+            self.portrait_clicks.append((x, y))
+            scale = min(1.0, max(0.4, float(self.capture_horizontal_scale)))
+            ref_x = x / scale
+            nearest_idx = min(
+                range(len(map_session.MAP_PORTRAIT_XS)),
+                key=lambda i: abs(map_session.MAP_PORTRAIT_XS[i] - ref_x),
+            )
+            items = self._current_page_items()
+            if nearest_idx < len(items):
+                self.selected_name = items[nearest_idx]
+                self.selected_tab = self.current_tab
+            else:
+                self.selected_name = None
+                self.selected_tab = None
+            return True
+        if (x, y) == map_session.MAP_CLOSE_PT:
+            self.map_open = False
+        return True
+
+    def click_hud(self, x: int, y: int, *, post_delay: float = 0.0) -> bool:
+        return self.click(x, y, post_delay=post_delay)
+
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        duration_ms: int = 360,
+        end_hold_ms: int = 120,
+        post_delay: float = 0.45,
+    ) -> bool:
+        del duration_ms, end_hold_ms, post_delay
+        self.swipes.append((x1, y1, x2, y2))
+        pages = self.tab_pages.get(self.current_tab, [[]])
+        if x1 > x2:
+            if self.page_index + 1 < len(pages):
+                self.page_index += 1
+            elif self.bounce_same_names_on_swipe:
+                # 模拟列表已到底但轻微回弹导致像素微变、名称不变。
+                self.tab_pages[self.current_tab].append(list(pages[-1]))
+                self.page_index += 1
+        return True
+
+
+class MapSessionNeighborSearchTests(unittest.TestCase):
+    def test_tab_switch_retries_until_ocr_sees_tab_and_supports_english_alias(self) -> None:
+        # 1) 前 2 次淡入阶段未识别到「友邻」，第 3 次成功识别并切换。
+        rt = _ScriptedMapRuntime(
+            initial_tab="设施",
+            visible_tabs_schedule=[(), ("设施", "房屋"), ("友邻", "设施", "房屋")],
+        )
+        res = map_session.switch_map_category_tab(rt, "友邻")
+        self.assertTrue(res.clicked)
+        self.assertEqual(res.attempts, 3)
+        self.assertTrue(res.portrait_bar_changed)
+        self.assertEqual(rt.current_tab, "友邻")
+        self.assertEqual(len(rt.sleeps), 2)
+
+        # 2) 英文界面通过别名 Neighbors 成功点击切换。
+        rt_en = _ScriptedMapRuntime(
+            initial_tab="设施",
+            visible_tabs_schedule=[("Neighbors", "Facilities", "Houses")],
+        )
+        res_en = map_session.switch_map_category_tab(rt_en, "友邻")
+        self.assertTrue(res_en.clicked)
+        self.assertEqual(rt_en.current_tab, "友邻")
+
+        # 3) 连续 3 次均未识别到「友邻」，返回 clicked=False 并记录可见页签供诊断。
+        rt_miss = _ScriptedMapRuntime(
+            initial_tab="设施",
+            visible_tabs_schedule=[("设施", "房屋")],
+        )
+        res_miss = map_session.switch_map_category_tab(rt_miss, "友邻")
+        self.assertFalse(res_miss.clicked)
+        self.assertEqual(res_miss.attempts, 3)
+        self.assertEqual(res_miss.tab_texts, ("设施", "房屋"))
+
+    def test_swallowed_tab_click_recovers_via_card_category_detection(self) -> None:
+        # 首次点击「友邻」被动画吞掉停留在「设施」，扫到第 1 个槽位即检出「寻找设施」并中止错页签扫描，重切「友邻」命中目标。
+        rt = _ScriptedMapRuntime(
+            initial_tab="设施",
+            swallow_tab_clicks=1,
+            tab_pages={
+                "设施": [["星海驿站", "广场商店", "工坊", "灯塔", "码头", "花店", "茶馆", "菜市", "书店"]],
+                "友邻": [["莫白", "艾莎莎尼"]],
+            },
+        )
+        with patch.object(map_session, "_default_load_bgr", return_value=None):
+            found, diag = map_session.select_map_target(rt, "艾莎莎尼", category="友邻")
+        self.assertTrue(found)
+        self.assertEqual(diag.tab_reswitches, 1)
+        self.assertTrue(diag.tab_confirmed)
+        self.assertEqual(rt.current_tab, "友邻")
+        # 设施页仅点 1 槽即中止，绝不傻扫完整 9 槽！
+        self.assertEqual(diag.slots_scanned, 3)  # 1 slot on 设施 + 2 slots on 友邻
+
+    def test_house_tab_rejects_target_house_name_and_reswitches_to_neighbor(self) -> None:
+        # 停留在「房屋」页签且出现「艾莎莎尼的家」（以及无追踪按钮的「玩家的家」）时，绝不误匹配「艾莎莎尼」，并重切至「友邻」。
+        rt = _ScriptedMapRuntime(
+            initial_tab="房屋",
+            swallow_tab_clicks=1,
+            tab_pages={
+                "房屋": [["玩家的家", "艾莎莎尼的家"]],
+                "友邻": [["莫白", "艾莎莎尼"]],
+            },
+        )
+        with patch.object(map_session, "_default_load_bgr", return_value=None):
+            found, diag = map_session.select_map_target(rt, "艾莎莎尼", category="友邻")
+        self.assertTrue(found)
+        self.assertEqual(rt.current_tab, "友邻")
+        self.assertEqual(rt.selected_name, "艾莎莎尼")
+        self.assertEqual(diag.tab_reswitches, 1)
+
+    def test_persistent_tab_mismatch_stops_with_clear_diagnostic_log(self) -> None:
+        # 连续重切均未能离开「设施」页签 -> 有界停机并输出清晰诊断日志。
+        rt = _ScriptedMapRuntime(
+            initial_tab="设施",
+            swallow_tab_clicks=10,
+            tab_pages={"设施": [["星海驿站", "广场商店"]], "友邻": [["艾莎莎尼"]]},
+        )
+        with patch.object(beacon_nav, "_load_bgr", return_value=None):
+            ok = beacon_nav.start_map_tracking(rt, "艾莎莎尼", category="友邻", map_already_open=True)  # type: ignore[arg-type]
+        self.assertFalse(ok)
+        focus_logs = [msg for msg, detail in rt.logs if not detail]
+        self.assertTrue(any("未在地图「友邻」列表中找到「艾莎莎尼」" in m for m in focus_logs))
+        self.assertTrue(any("页签=停留在「设施」" in m and "停止=页签未切换" in m for m in focus_logs))
+
+    def test_horizontal_paging_finds_target_on_second_page_via_ocr_and_template(self) -> None:
+        page1 = ["莫白", "格连", "墨尔斯", "云果", "幻雪", "巴彦", "绵朵莉", "伊佐奇", "萨飞里"]
+        page2 = ["伊佐奇", "萨飞里", "多杰朗", "艾莎莎尼", "热贝尔"]
+
+        # 1) 槽位 OCR 翻页查找命中第 2 页的「艾莎莎尼」。
+        rt = _ScriptedMapRuntime(initial_tab="友邻", tab_pages={"友邻": [page1, page2]})
+        with patch.object(beacon_nav, "_load_bgr", return_value=None):
+            ok = beacon_nav.start_map_tracking(rt, "艾莎莎尼", category="友邻", map_already_open=True)  # type: ignore[arg-type]
+        self.assertTrue(ok)
+        self.assertTrue(rt.track_started)
+        self.assertEqual(len(rt.swipes), 1)
+        self.assertEqual(rt.swipes[0], (880, map_session.MAP_PORTRAIT_Y, 180, map_session.MAP_PORTRAIT_Y))
+        self.assertEqual(rt.selected_name, "艾莎莎尼")
+
+        # 2) 第 2 页翻出后直接走头像模板快径命中，无需扫描第 2 页全部槽位。
+        rt_tpl = _ScriptedMapRuntime(initial_tab="友邻", tab_pages={"友邻": [page1, page2]})
+
+        def _fake_match(_fr: Any, _tpl: Any, _roi: Any, *, threshold: float = 0.80, scale_x: float = 1.0):
+            del threshold, scale_x
+            if rt_tpl.page_index == 1:
+                return (map_session.MAP_PORTRAIT_XS[3], map_session.MAP_PORTRAIT_Y, 0.93)
+            return None
+
+        with (
+            patch.object(beacon_nav, "_load_bgr", return_value=np.zeros((20, 20, 3), dtype=np.uint8)),
+            patch.object(beacon_nav, "_match_template", side_effect=_fake_match),
+        ):
+            ok_tpl = beacon_nav.start_map_tracking(rt_tpl, "艾莎莎尼", category="友邻", map_already_open=True)  # type: ignore[arg-type]
+        self.assertTrue(ok_tpl)
+        self.assertEqual(len(rt_tpl.swipes), 1)
+        # 仅点击第 1 页 9 槽 + 第 2 页模板命中 1 槽
+        self.assertEqual(len(rt_tpl.portrait_clicks), 10)
+
+    def test_horizontal_paging_boundary_stops_and_short_list_skips_swipe(self) -> None:
+        full_page = ["莫白", "格连", "墨尔斯", "云果", "幻雪", "巴彦", "绵朵莉", "伊佐奇", "萨飞里"]
+
+        # 1) 只有 1 页（满 9 槽）：左滑 1 次后画面无变化 -> boundary_unchanged 停机。
+        rt_end = _ScriptedMapRuntime(initial_tab="友邻", tab_pages={"友邻": [full_page]})
+        with patch.object(map_session, "_default_load_bgr", return_value=None):
+            found, diag = map_session.select_map_target(rt_end, "艾莎莎尼", category="友邻")
+        self.assertFalse(found)
+        self.assertEqual(diag.stop_reason, "boundary_unchanged")
+        self.assertEqual(diag.pages_scanned, 1)
+        self.assertEqual(diag.slots_scanned, 9)
+        self.assertEqual(len(rt_end.swipes), 1)
+        summary = diag.format_summary()
+        self.assertIn("页签=已确认", summary)
+        self.assertIn("停止=列表已到底", summary)
+        self.assertIn("已见=莫白/格连", summary)
+
+        # 2) 左滑后像素略有回弹变化但 OCR 名称全部已见过 -> no_new_names 停机。
+        rt_dup = _ScriptedMapRuntime(
+            initial_tab="友邻",
+            tab_pages={"友邻": [list(full_page)]},
+            bounce_same_names_on_swipe=True,
+        )
+        with patch.object(map_session, "_default_load_bgr", return_value=None):
+            found_dup, diag_dup = map_session.select_map_target(rt_dup, "艾莎莎尼", category="友邻")
+        self.assertFalse(found_dup)
+        self.assertEqual(diag_dup.stop_reason, "no_new_names")
+        self.assertEqual(diag_dup.pages_scanned, 2)
+
+        # 3) 短列表（仅 4 个友邻，尾槽无头像）-> 直接停机不触发多余滑动。
+        rt_short = _ScriptedMapRuntime(initial_tab="友邻", tab_pages={"友邻": [["莫白", "格连", "云果", "幻雪"]]})
+        with patch.object(map_session, "_default_load_bgr", return_value=None):
+            found_s, diag_s = map_session.select_map_target(rt_short, "艾莎莎尼", category="友邻")
+        self.assertFalse(found_s)
+        self.assertEqual(diag_s.stop_reason, "bar_not_full")
+        self.assertEqual(rt_short.swipes, [])
+
+    def test_ultrawide_horizontal_swipe_scales_x_coordinates(self) -> None:
+        hs = 1280.0 / 1720.0
+        page1 = ["莫白", "格连", "墨尔斯", "云果", "幻雪", "巴彦", "绵朵莉", "伊佐奇", "萨飞里"]
+        page2 = ["萨飞里", "艾莎莎尼"]
+        rt = _ScriptedMapRuntime(
+            initial_tab="友邻",
+            tab_pages={"友邻": [page1, page2]},
+            horizontal_scale=hs,
+        )
+        with patch.object(map_session, "_default_load_bgr", return_value=None):
+            found, _ = map_session.select_map_target(rt, "艾莎莎尼", category="友邻")
+        self.assertTrue(found)
+        self.assertEqual(len(rt.swipes), 1)
+        actual_hs = rt.capture_horizontal_scale
+        self.assertEqual(
+            rt.swipes[0],
+            (
+                int(round(880 * actual_hs)),
+                map_session.MAP_PORTRAIT_Y,
+                int(round(180 * actual_hs)),
+                map_session.MAP_PORTRAIT_Y,
+            ),
+        )
+
+    def test_name_matching_ocr_tolerance_and_house_guard(self) -> None:
+        names = ("艾莎莎尼",)
+        self.assertTrue(map_session._name_matches_target("艾莎莎尼", names, category="友邻"))
+        self.assertTrue(map_session._name_matches_target("艾 莎 莎 尼", names, category="友邻"))
+        self.assertTrue(map_session._name_matches_target("莎莎尼", names, category="友邻"))
+        self.assertTrue(map_session._name_matches_target("艾莎莎泥", names, category="友邻"))
+        self.assertTrue(map_session._name_matches_target("艾莎尼", names, category="友邻"))
+        self.assertFalse(map_session._name_matches_target("艾莎莎尼的家", names, category="友邻"))
+        self.assertTrue(map_session._name_matches_target("艾莎莎尼的家", names, category="房屋"))
+        self.assertFalse(map_session._name_matches_target("莫白", names, category="友邻"))
+        self.assertFalse(map_session._name_matches_target("绵朵莉", names, category="友邻"))
+
+        # 短名（2 字）不放宽 1 字模糊匹配，但兼容繁体归一。
+        self.assertTrue(map_session._name_matches_target("雲果", ("云果",), category="友邻"))
+        self.assertFalse(map_session._name_matches_target("云", ("云果",), category="友邻"))
+        self.assertFalse(map_session._name_matches_target("云果的家", ("云果",), category="友邻"))
+
+    def test_map_session_start_map_tracking_rejects_mismatched_template_and_logs_diag(self) -> None:
+        # 复核 map_session.start_map_tracking：模板误点邻近居民（名牌为「莫白」但按钮有「寻找友邻」）必须拒绝！
+        rt = _ScriptedMapRuntime(initial_tab="友邻", tab_pages={"友邻": [["莫白", "格连"]]})
+        ok = map_session.start_map_tracking(
+            rt,
+            "艾莎莎尼",
+            category="友邻",
+            prefer_vk_m_close=True,
+            open_map_fn=lambda _rt: True,
+            load_bgr_fn=lambda _rel: np.zeros((20, 20, 3), dtype=np.uint8),
+            match_template_fn=lambda _fr, _tpl, _roi, *, threshold=0.80: (map_session.MAP_PORTRAIT_XS[0], map_session.MAP_PORTRAIT_Y, 0.90),
+        )
+        self.assertFalse(ok)
+        focus_logs = [msg for msg, detail in rt.logs if not detail]
+        self.assertTrue(any("模板=命中但名牌不符" in m and "已见=莫白/格连" in m for m in focus_logs))
+        self.assertFalse(rt.map_open)
+
+    def test_switch_tab_immediately_retries_when_existing_card_shows_wrong_category(self) -> None:
+        # 点击「友邻」被吞且右侧已打开「设施」详情卡片时，switch_map_category_tab 立即复核并重试切换。
+        rt = _ScriptedMapRuntime(initial_tab="设施", swallow_tab_clicks=1)
+        rt.selected_name = "星海驿站"
+        rt.selected_tab = "设施"
+        res = map_session.switch_map_category_tab(rt, "友邻")
+        self.assertTrue(res.clicked)
+        self.assertEqual(res.attempts, 2)
+        self.assertTrue(res.portrait_bar_changed)
+        self.assertEqual(rt.current_tab, "友邻")
+        self.assertEqual(rt.tab_clicks, [("友邻", "swallowed"), ("友邻", "switched")])
+
+    def test_diagnostic_masks_house_names_and_respects_task_stopped(self) -> None:
+        diag = map_session.TargetSearchDiagnostic(
+            category="友邻",
+            target_name="艾莎莎尼",
+            found=False,
+            tab_clicked=True,
+            tab_attempts=2,
+            tab_confirmed=False,
+            tab_reswitches=1,
+            detected_category="房屋",
+            tab_texts=(),
+            template_attempted=True,
+            template_matched=False,
+            template_rejected=False,
+            pages_scanned=1,
+            slots_scanned=2,
+            stop_reason="tab_mismatch",
+            seen_names=("某玩家的家", "艾莎莎尼的家"),
+        )
+        summary = diag.format_summary()
+        self.assertIn("页签=停留在「房屋」", summary)
+        self.assertIn("已见=<房屋>/<房屋>", summary)
+        self.assertNotIn("某玩家", summary)
+
+        rt = _ScriptedMapRuntime(initial_tab="友邻", tab_pages={"友邻": [["莫白", "格连"]]})
+        rt.stopped = True
+        with patch.object(beacon_nav, "_load_bgr", return_value=None):
+            ok = beacon_nav.start_map_tracking(rt, "艾莎莎尼", category="友邻", map_already_open=True)  # type: ignore[arg-type]
+        self.assertFalse(ok)
+        self.assertEqual(rt.logs, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,6 +11,7 @@ Uses the game's built-in Map -> 寻找友邻 cyan bullseye beacon (`◎`):
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 import time as wall_time
 from typing import TYPE_CHECKING
 
@@ -26,7 +27,6 @@ from maapetit.agent.game_view import (
     click_panel,
     panel_roi,
     horizontal_scale_of,
-    left_scaled_roi,
     hud_x,
     scale_bottom_anchored_roi,
     search_roi,
@@ -35,6 +35,11 @@ from maapetit.agent.vision import anisotropic_scale
 from maapetit.agent.img_types import Frame, MaskBool
 from maapetit.agent.jump_vision import has_jump_prompt as _has_jump_prompt
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
+from maapetit.agent.navigation.map_session import (
+    TargetSearchDiagnostic,
+    select_map_target as _select_map_target_shared,
+    switch_map_category_tab as _switch_map_category_tab,
+)
 from maapetit.agent.protocols import RuntimeProtocol
 from maapetit.agent.task_control import task_time
 
@@ -237,6 +242,11 @@ def _close_map_safe(runtime: Runtime, *, max_attempts: int = 3) -> bool:
     return not _is_map_open(runtime, final_f)
 
 
+_LAST_SELECT_DIAG_VAR: ContextVar[TargetSearchDiagnostic | None] = ContextVar(
+    "_LAST_SELECT_DIAG_VAR", default=None,
+)
+
+
 def _select_map_target(
     runtime: Runtime,
     target_name: str,
@@ -244,44 +254,24 @@ def _select_map_target(
     category: str = "友邻",
     aliases: tuple[str, ...] = (),
 ) -> bool:
-    """在已打开的大地图底部列表中选中指定目标或别名（先模板快速匹配，再头像槽 OCR 扫描）。"""
-    names = _dedupe_target_names(target_name, aliases)
-    if not names:
-        return False
-    frame = runtime.capture()
-    if category:
-        runtime.click_text(category, roi=MAP_TABS_ROI, post_delay=0.45, frame=frame)
-        frame = runtime.capture()
-
+    """在已打开的大地图底部列表中选中指定目标或别名（页签校验重试 + 模板快径 + 槽位扫描与翻页）。"""
     hs = horizontal_scale_of(runtime)
-    tpl_rel = next((_NPC_TEMPLATES[n] for n in names if n in _NPC_TEMPLATES), None)
-    if tpl_rel:
-        tpl = _load_bgr(tpl_rel)
-        portrait_roi = MAP_PORTRAITS_ROI if hs >= 0.999 else left_scaled_roi(MAP_PORTRAITS_ROI, hs)
-        hit = (
-            _match_template(frame, tpl, portrait_roi, threshold=0.80, scale_x=hs)
-            if tpl is not None
-            else None
-        )
-        if hit is not None:
-            # 模板在压缩帧的 left_scaled_roi 内匹配，hit 已是压缩帧坐标，不能再用 click_natural 压一次。
-            runtime.click(hit[0], hit[1], post_delay=0.6)
-            check = runtime.capture()
-            # 严格校验右侧已选名称命中目标或别名，防止模板误点邻近居民槽位却因出现「寻找友邻」误判选中。
-            if runtime.find_text(names, roi=MAP_SELECTED_NAME_ROI, frame=check) is not None:
-                return True
-
-    frame = runtime.capture()
-    for sx in MAP_PORTRAIT_XS:
-        if runtime.stopped:
-            return False
-        if not _slot_has_portrait(frame, sx, horizontal_scale=hs):
-            continue
-        click_natural(runtime, sx, MAP_PORTRAIT_Y, post_delay=0.45)
-        check = runtime.capture()
-        if runtime.find_text(names, roi=MAP_SELECTED_NAME_ROI, frame=check) is not None:
-            return True
-    return False
+    found, diag = _select_map_target_shared(
+        runtime,
+        target_name,
+        category=category,
+        aliases=aliases,
+        slot_has_portrait_fn=lambda fr, sx: _slot_has_portrait(fr, sx, horizontal_scale=hs),
+        load_bgr_fn=_load_bgr,
+        match_template_fn=lambda fr, tpl, roi, *, threshold: _match_template(
+            fr, tpl, roi, threshold=threshold, scale_x=hs,
+        ),
+        npc_templates=_NPC_TEMPLATES,
+        dedupe_names_fn=_dedupe_target_names,
+        prescale_template=False,
+    )
+    _LAST_SELECT_DIAG_VAR.set(diag)
+    return found
 
 
 def _click_cancel_track_btn(runtime: Runtime, frame: Frame) -> bool:
@@ -322,10 +312,19 @@ def start_map_tracking(
             runtime.log("未能打开地图界面，无法启动自动寻路。")
             return False
 
+    _LAST_SELECT_DIAG_VAR.set(None)
     if not _select_map_target(runtime, target_name, category=category, aliases=aliases):
-        runtime.log(f"未在地图「{category}」列表中找到「{target_name}」。")
+        diag = _LAST_SELECT_DIAG_VAR.get()
+        _LAST_SELECT_DIAG_VAR.set(None)
+        if runtime.stopped:
+            return False
+        if diag is not None:
+            runtime.log(f"未在地图「{category}」列表中找到「{target_name}」（{diag.format_summary()}）。")
+        else:
+            runtime.log(f"未在地图「{category}」列表中找到「{target_name}」。")
         _close_map_safe(runtime)
         return False
+    _LAST_SELECT_DIAG_VAR.set(None)
 
     # 若目标已处于追踪状态，按钮为「取消寻找」——严禁误点取消！
     btn_frame = runtime.capture()
@@ -390,16 +389,15 @@ def cancel_map_tracking(
                 canceled = _click_cancel_track_btn(runtime, runtime.capture())
         if not canceled:
             # 按名选人 OCR 漏字或点击后未出现取消按钮时，兜底遍历有头像槽位查找带取消按钮的目标。
+            hs = horizontal_scale_of(runtime)
             frame = runtime.capture()
             if category:
-                runtime.click_text(category, roi=MAP_TABS_ROI, post_delay=0.45, frame=frame)
-                frame = runtime.capture()
+                tab_res = _switch_map_category_tab(runtime, category, frame=frame, horizontal_scale=hs)
+                frame = tab_res.frame if tab_res.frame is not None else runtime.capture()
             for sx in MAP_PORTRAIT_XS:
                 if runtime.stopped:
                     break
-                if not _slot_has_portrait(
-                    frame, sx, horizontal_scale=horizontal_scale_of(runtime)
-                ):
+                if not _slot_has_portrait(frame, sx, horizontal_scale=hs):
                     continue
                 click_natural(runtime, sx, MAP_PORTRAIT_Y, post_delay=0.4)
                 if _click_cancel_track_btn(runtime, runtime.capture()):
