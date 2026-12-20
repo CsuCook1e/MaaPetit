@@ -1143,4 +1143,40 @@ describe('multi-client config sync stability (WebUI + Desktop)', () => {
     expect(h.saved.length).toBe(2);
     expect((h.saved[1].config.settings as { multiAccountStats?: boolean }).multiAccountStats).toBe(true);
   });
+
+  it('clears stale isRunning in restoreBackendStates when an instance is absent from the backend snapshot unless excluded', () => {
+    setTauriEnv(false);
+    useAppStore.getState().importConfig(makeConfig());
+    useAppStore.getState().updateInstance('tab-1', {
+      isRunning: true,
+      activeRunId: 'stale-run-1',
+      activeRunStartedAt: 100,
+      runFrameSize: '1280×720',
+    });
+    useAppStore.getState().updateInstance('tab-2', {
+      isRunning: true,
+      activeRunId: 'starting-run-2',
+      activeRunStartedAt: 200,
+    });
+
+    // Empty backend snapshot with skipRunningFor=['tab-2']: tab-1 must be cleared to idle, tab-2 preserved.
+    useAppStore.getState().restoreBackendStates(
+      {
+        instances: {},
+        cachedAdbDevices: [],
+        cachedWin32Windows: [],
+        cachedWlrootsSockets: [],
+        cachedGamescopeInstances: [],
+      },
+      { skipRunningFor: new Set(['tab-2']) },
+    );
+
+    const [tab1, tab2] = useAppStore.getState().instances;
+    expect(tab1.isRunning).toBe(false);
+    expect(tab1.activeRunId).toBeUndefined();
+    expect(tab1.activeRunStartedAt).toBeUndefined();
+    expect(tab1.runFrameSize).toBeUndefined();
+    expect(tab2.isRunning).toBe(true);
+    expect(tab2.activeRunId).toBe('starting-run-2');
+  });
 });

@@ -63,6 +63,7 @@ let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectDelay = 1000;
 let stopped = false;
+let active = false;
 
 const maaCallbackHandlers = new Set<MaaCallbackHandler>();
 const agentOutputHandlers = new Set<AgentOutputHandler>();
@@ -247,6 +248,7 @@ export function connect(): void {
   }
 
   stopped = false;
+  active = true;
   const url = getWsUrl();
   log.info('连接 WebSocket:', url);
 
@@ -260,6 +262,7 @@ export function connect(): void {
 /** 主动断开并停止自动重连 */
 export function disconnect(): void {
   stopped = true;
+  active = false;
   currentlyConnected = false;
   hasEverConnected = false;
   hasUnexpectedDisconnect = false;
@@ -279,6 +282,19 @@ export function disconnect(): void {
 /** 返回当前连接状态 */
 export function isConnected(): boolean {
   return ws?.readyState === WebSocket.OPEN;
+}
+
+/**
+ * 页面切回前台或网络恢复时立即检查连接：
+ * 若已启用连接且当前断开（含处于指数退避等待中），取消退避并立即尝试重连。
+ */
+export function ensureConnected(): void {
+  if (!active || stopped) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  reconnectDelay = 1000;
+  connect();
 }
 
 // ============================================================================

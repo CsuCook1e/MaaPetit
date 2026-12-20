@@ -2286,8 +2286,26 @@ export const useAppStore = create<AppState>()(
         // Keep the host timestamp across reloads and when a new run replaces a running one.
         let instancesChanged = false;
         const mappedInstances = currentState.instances.map((instance) => {
+          if (skipRunning(instance.id)) return instance;
           const backend = states.instances[instance.id];
-          if (!backend || skipRunning(instance.id)) return instance;
+          if (!backend) {
+            if (
+              instance.isRunning ||
+              instance.activeRunId !== undefined ||
+              instance.activeRunStartedAt !== undefined ||
+              instance.runFrameSize !== undefined
+            ) {
+              instancesChanged = true;
+              return {
+                ...instance,
+                isRunning: false,
+                activeRunId: undefined,
+                activeRunStartedAt: undefined,
+                runFrameSize: undefined,
+              };
+            }
+            return instance;
+          }
           const { isRunning, activeRun } = backend;
           const activeRunId = activeRun?.id;
           const activeRunStartedAt = activeRun?.startedAt;

@@ -170,4 +170,31 @@ describe('wsService (Issue #208)', () => {
     unsubThrowingStatus();
     unsubGoodStatus();
   });
+
+  it('ensureConnected reconnects immediately during backoff and stays no-op when inactive or connected', async () => {
+    const wsService = await import('@/services/wsService');
+
+    // Before connect(): no-op
+    wsService.ensureConnected();
+    expect(MockWebSocket.instances).toHaveLength(0);
+
+    // Connect and open: ensureConnected is a no-op while OPEN
+    wsService.connect();
+    const first = MockWebSocket.instances[0];
+    first.readyState = MockWebSocket.OPEN;
+    first.emit('open');
+    wsService.ensureConnected();
+    expect(MockWebSocket.instances).toHaveLength(1);
+
+    // Unexpected close enters backoff timer; ensureConnected cancels backoff and reconnects immediately
+    first.emit('close', { code: 1006 });
+    expect(MockWebSocket.instances).toHaveLength(1);
+    wsService.ensureConnected();
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    // After explicit disconnect(): ensureConnected does not reconnect
+    wsService.disconnect();
+    wsService.ensureConnected();
+    expect(MockWebSocket.instances).toHaveLength(2);
+  });
 });

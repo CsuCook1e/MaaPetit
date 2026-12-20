@@ -9,7 +9,7 @@ import {
   setExplorationEnabled,
   useExplorationStore,
 } from '@/services/explorationService';
-import { refreshBackendStates } from '@/services/taskRuntimeSync';
+import { bindRuntimeStateResync, refreshBackendStates } from '@/services/taskRuntimeSync';
 import { monitorIdleRelease } from '@/services/idleReleaseService';
 import { explorationFeatures } from '@/types/exploration';
 import { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
@@ -192,6 +192,14 @@ function App() {
     if (isTauri() || loadingState !== 'success') return;
     wsService.connect();
     return wsService.disconnect;
+  }, [loadingState]);
+  useEffect(() => {
+    if (loadingState !== 'success') return;
+    return bindRuntimeStateResync({
+      isDesktop: isTauri(),
+      ensureWsConnected: wsService.ensureConnected,
+      subscribeWsStatus: wsService.onConnectionStatus,
+    });
   }, [loadingState]);
   useEffect(() => {
     if (loadingState !== 'success') return;
@@ -1352,7 +1360,8 @@ function App() {
       kind === 'preparing' ||
       kind === 'stopping' ||
       kind === 'task-progress' ||
-      kind === 'tasks-completed';
+      kind === 'tasks-completed' ||
+      kind === 'destroyed';
 
     const handleStateChanged = (instanceId: string, kind: string) => {
       if (isTaskKind(kind)) pendingTaskKind = true;
