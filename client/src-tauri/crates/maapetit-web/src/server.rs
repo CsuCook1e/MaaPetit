@@ -73,7 +73,12 @@ impl WebServer {
             }
         };
         let address = listener.local_addr()?;
-        let sessions = Arc::new(session::Sessions::open(app_config.data().join("config/web-devices.json"))?);
+        let sessions_path = app_config.data().join("config/web-devices.json");
+        let sessions = Arc::new(
+            tokio::task::spawn_blocking(move || session::Sessions::open(sessions_path))
+                .await
+                .map_err(io::Error::other)??,
+        );
         let restart = Arc::new(tokio::sync::Notify::new());
         let router = router(WebState {
             restart: restart.clone(),

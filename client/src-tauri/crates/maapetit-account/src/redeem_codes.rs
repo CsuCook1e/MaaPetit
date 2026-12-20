@@ -306,7 +306,13 @@ async fn resolve_catalog(
     force_refresh: bool,
     user_agent: &str,
 ) -> CatalogSnapshot {
-    let cached = read_cached_catalog(root);
+    let cached = {
+        let root = root.to_path_buf();
+        tokio::task::spawn_blocking(move || read_cached_catalog(&root))
+            .await
+            .ok()
+            .flatten()
+    };
     let now_ts = Utc::now().timestamp();
 
     if !force_refresh {
@@ -320,7 +326,14 @@ async fn resolve_catalog(
     match fetch_remote_catalog(user_agent).await {
         Ok((author, codes)) => {
             let fetched_at = now_server_rfc3339();
-            save_catalog_cache(root, &author, &codes, &fetched_at);
+            let root = root.to_path_buf();
+            let author_cache = author.clone();
+            let codes_cache = codes.clone();
+            let fetched_at_cache = fetched_at.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                save_catalog_cache(&root, &author_cache, &codes_cache, &fetched_at_cache);
+            })
+            .await;
             CatalogSnapshot {
                 author,
                 codes,
@@ -336,7 +349,17 @@ async fn resolve_catalog(
                 c.error = Some(err);
                 return c;
             }
-            let mut fallback = read_builtin_catalog(exe_dir);
+            let exe_dir = exe_dir.to_path_buf();
+            let mut fallback = tokio::task::spawn_blocking(move || read_builtin_catalog(&exe_dir))
+                .await
+                .unwrap_or_else(|_| CatalogSnapshot {
+                    author: String::new(),
+                    codes: Vec::new(),
+                    source: "builtin".to_string(),
+                    fetched_at: None,
+                    stale: true,
+                    error: None,
+                });
             fallback.stale = true;
             fallback.error = Some(err);
             fallback
@@ -842,9 +865,9 @@ pub async fn set_redeem_code_status(
     .await
     .map_err(|e| e.to_string())??;
 
-    let catalog = read_cached_catalog(&root).unwrap_or_else(|| read_builtin_catalog(&exe_dir));
     let now_utc = Utc::now();
     let result = tokio::task::spawn_blocking(move || {
+        let catalog = read_cached_catalog(&root).unwrap_or_else(|| read_builtin_catalog(&exe_dir));
         build_state_response(&root, catalog, Some(target_key), now_utc)
     })
     .await

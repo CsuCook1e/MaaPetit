@@ -7,7 +7,7 @@ use super::super::{compute_custom_drag_offset, Measurement, ResolvedOverlayGeome
 use super::{
     default_header_height, FishingOverlayDragResult, FishingOverlayOptions, DEFAULT_POSITION,
 };
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use DragFinishOutcome::{
     Discard, PersistDesktopPosition, PersistGameOffset, StoreTransientPreview,
@@ -184,6 +184,10 @@ fn state_pair() -> &'static (Mutex<OverlayState>, Condvar) {
     OVERLAY_STATE.get_or_init(|| (Mutex::new(OverlayState::default()), Condvar::new()))
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(super) struct CoordinatorGuard {
     owner_id: u64,
 }
@@ -207,9 +211,8 @@ impl Drop for CoordinatorGuard {
             return;
         }
         let (lock, _) = state_pair();
-        if let Ok(mut st) = lock.lock() {
-            self.release_locked(&mut st);
-        }
+        let mut st = lock_unpoisoned(lock);
+        self.release_locked(&mut st);
     }
 }
 
@@ -400,7 +403,7 @@ fn compute_fishing_anchor_position(
 pub(super) fn claim_coordinator() -> Option<CoordinatorGuard> {
     let (lock, cvar) = state_pair();
     let spawned_owner_id = {
-        let mut st = lock.lock().unwrap();
+        let mut st = lock_unpoisoned(lock);
         st.claim()
     };
     cvar.notify_one();
@@ -410,7 +413,7 @@ pub(super) fn claim_coordinator() -> Option<CoordinatorGuard> {
 impl CoordinatorGuard {
     pub(super) fn should_poll(&self, window_exists: bool, tick: u32) -> bool {
         let (lock, _) = state_pair();
-        let st = lock.lock().unwrap();
+        let st = lock_unpoisoned(lock);
         st.should_poll(window_exists, tick)
     }
     pub(super) fn plan(
@@ -422,7 +425,7 @@ impl CoordinatorGuard {
         now: Instant,
     ) -> Plan<'static> {
         let (lock, _) = state_pair();
-        let mut st = lock.lock().unwrap();
+        let mut st = lock_unpoisoned(lock);
         Plan {
             state: lock,
             action: st.plan_reconcile_step(
@@ -437,7 +440,7 @@ impl CoordinatorGuard {
     }
     pub(super) fn next_poll(&mut self, window_exists: bool, now: Instant) -> Option<Poll> {
         let (lock, _) = state_pair();
-        let mut st = lock.lock().unwrap();
+        let mut st = lock_unpoisoned(lock);
         if st.should_coordinator_exit(window_exists) {
             self.release_locked(&mut st);
             return None;
@@ -446,13 +449,16 @@ impl CoordinatorGuard {
     }
     pub(super) fn wait(&self, wait_duration: Duration, window_exists: bool) {
         let (lock, cvar) = state_pair();
-        let st = lock.lock().unwrap();
+        let st = lock_unpoisoned(lock);
         // Config changes and shutdown signal this same condvar under the state lock.
         // A parked harvest listener needs no periodic window lookup.
         if st.harvest_standby(window_exists) {
-            drop(cvar.wait(st).unwrap());
+            drop(cvar.wait(st).unwrap_or_else(|e| e.into_inner()));
         } else if st.can_wait() {
-            let _ = cvar.wait_timeout(st, wait_duration);
+            drop(
+                cvar.wait_timeout(st, wait_duration)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
         }
     }
 }
@@ -469,7 +475,7 @@ pub(super) struct Poll {
 }
 pub(super) fn create_failed(now: Instant) -> Duration {
     let (lock, _) = state_pair();
-    let mut st = lock.lock().unwrap();
+    let mut st = lock_unpoisoned(lock);
     st.record_create_failure(now)
 }
 
@@ -1231,12 +1237,13 @@ impl OverlayState {
     }
 }
 pub(super) fn created() -> Option<WindowId> {
-    let mut st = state_pair().0.lock().unwrap();
+    let mut st = lock_unpoisoned(&state_pair().0);
     st.created()
 }
 pub(super) fn destroyed(id: WindowId) {
     let (lock, cvar) = state_pair();
-    if let Ok(mut st) = lock.lock() {
+    {
+        let mut st = lock_unpoisoned(lock);
         st.destroyed(id);
     }
     cvar.notify_all();
@@ -1244,14 +1251,14 @@ pub(super) fn destroyed(id: WindowId) {
 pub(super) fn shutdown() {
     let (lock, cvar) = state_pair();
     {
-        let mut st = lock.lock().unwrap();
+        let mut st = lock_unpoisoned(lock);
         st.shutdown(Instant::now());
     }
     cvar.notify_all();
 }
 pub(super) fn sync(options: FishingOverlayOptions) -> Option<bool> {
     let (lock, cvar) = state_pair();
-    let mut st = lock.lock().unwrap();
+    let mut st = lock_unpoisoned(lock);
     if !st.apply_synced_options(options) {
         return None;
     }
@@ -1261,12 +1268,12 @@ pub(super) fn sync(options: FishingOverlayOptions) -> Option<bool> {
 }
 pub(super) fn snapshot() -> FishingOverlayOptions {
     let (lock, _) = state_pair();
-    let st = lock.lock().unwrap();
+    let st = lock_unpoisoned(lock);
     st.build_config_snapshot()
 }
 fn update<R>(change: impl FnOnce(&mut OverlayState) -> R) -> R {
     let (lock, cvar) = state_pair();
-    let result = change(&mut lock.lock().unwrap());
+    let result = change(&mut lock_unpoisoned(lock));
     cvar.notify_one();
     result
 }
@@ -1287,10 +1294,10 @@ pub(super) fn finish_drag(
     update(|st| st.finish_drag(anchor_state, scale, (origin_x, origin_y)))
 }
 pub(super) fn may_focus_game() -> bool {
-    state_pair().0.lock().unwrap().may_focus_game()
+    lock_unpoisoned(&state_pair().0).may_focus_game()
 }
 pub(super) fn desktop_anchor_request() -> Option<Option<(i32, i32)>> {
-    state_pair().0.lock().unwrap().desktop_anchor_request()
+    lock_unpoisoned(&state_pair().0).desktop_anchor_request()
 }
 
 /// The executor sees native work only. Keep the revisions that authorize its commit here.
@@ -1324,7 +1331,7 @@ impl Plan<'_> {
         else {
             return false;
         };
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(self.state);
         if !state.is_current(generation) {
             return false;
         }
@@ -1364,7 +1371,7 @@ impl Plan<'_> {
     pub(super) fn is_current(&self) -> bool {
         match self.action {
             Hide { generation, .. } | ShowAndUpdate { generation, .. } => {
-                self.state.lock().unwrap().is_current(generation)
+                lock_unpoisoned(self.state).is_current(generation)
             }
             _ => false,
         }
@@ -1377,7 +1384,7 @@ impl Plan<'_> {
     ) {
         let lock = self.state;
         let (generation, layout, config) = {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock_unpoisoned(lock);
             match self.action {
                 Hide {
                     generation,
@@ -1413,16 +1420,16 @@ impl Plan<'_> {
         };
         if let Some(event) = layout {
             if send_layout(&event) {
-                let mut state = lock.lock().unwrap();
+                let mut state = lock_unpoisoned(lock);
                 if state.is_current(generation) {
                     state.confirm_layout_emitted(&event);
                 }
             }
         }
         if let Some((cfg, rev)) = config {
-            let current = lock.lock().unwrap().is_current(generation);
+            let current = lock_unpoisoned(lock).is_current(generation);
             if current && send_config(&cfg) {
-                let mut state = lock.lock().unwrap();
+                let mut state = lock_unpoisoned(lock);
                 if state.is_current(generation) {
                     state.confirm_config_emitted(rev, cfg.visible);
                 }

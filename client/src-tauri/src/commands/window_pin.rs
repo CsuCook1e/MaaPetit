@@ -49,12 +49,17 @@ const CLICK_THROUGH_SUPPORTED: bool = true;
 #[cfg(not(target_os = "windows"))]
 const CLICK_THROUGH_SUPPORTED: bool = false;
 
+#[cfg(target_os = "windows")]
 const GWL_EXSTYLE: i32 = -20;
+#[cfg(any(target_os = "windows", test))]
 const WS_EX_TRANSPARENT: isize = 0x0000_0020;
+#[cfg(any(target_os = "windows", test))]
 const WS_EX_LAYERED: isize = 0x0008_0000;
+#[cfg(target_os = "windows")]
 const LWA_ALPHA: u32 = 0x0000_0002;
 
 /// 我们自己负责的两个扩展样式位。写入时只改这两位，其余位原样保留。
+#[cfg(target_os = "windows")]
 const EX_STYLE_MASK: isize = WS_EX_TRANSPARENT | WS_EX_LAYERED;
 
 /// 目标扩展样式位：穿透用 `WS_EX_TRANSPARENT`，半透明用 `WS_EX_LAYERED`。
@@ -66,6 +71,7 @@ const EX_STYLE_MASK: isize = WS_EX_TRANSPARENT | WS_EX_LAYERED;
 ///
 /// 抽成纯函数是为了能在任意平台单测——真正的 Win32 调用没法在 CI 上验证，
 /// 但「该置哪些位」这个判断是所有 bug 的高发区，必须能测。
+#[cfg(any(target_os = "windows", test))]
 fn desired_ex_bits(click_through: bool, alpha: f64) -> isize {
     let mut bits = 0;
     if click_through || alpha < 0.999 {
@@ -77,6 +83,7 @@ fn desired_ex_bits(click_through: bool, alpha: f64) -> isize {
     bits
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn alpha_byte(alpha: f64) -> u8 {
     (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
 }

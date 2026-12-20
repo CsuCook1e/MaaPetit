@@ -221,7 +221,7 @@ pub(super) async fn send_webhook(
     let request = custom_webhook_request(&client, config, title, content)
         .map_err(|error| (DeliveryCode::InvalidConfig, error))?;
     {
-        let mut progress = progress.lock().unwrap();
+        let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
         progress.prepare(1, 1, DeliveryPhase::Connect);
     }
     let response = send_request(
@@ -232,7 +232,7 @@ pub(super) async fn send_webhook(
         progress,
     )
     .await?;
-    let mut progress = progress.lock().unwrap();
+    let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
     if response.status().is_success() {
         progress.accept();
         Ok(())

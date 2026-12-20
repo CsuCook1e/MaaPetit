@@ -1580,3 +1580,46 @@ fn failed_capture_hides_until_retry_and_recovers_without_repeated_alerts() {
         }
     ));
 }
+
+#[test]
+fn lock_unpoisoned_and_plan_recover_after_poisoned_local_mutex() {
+    let state = Mutex::new(OverlayState::default());
+    let options = FishingOverlayOptions {
+        enabled: true,
+        visible: true,
+        ..Default::default()
+    };
+    assert!(lock_unpoisoned(&state).apply_synced_options(options));
+    let action = lock_unpoisoned(&state).plan_reconcile_step(
+        true,
+        Some(false),
+        GameActive(test_rect()),
+        1.0,
+        true,
+        Instant::now(),
+    );
+    assert!(matches!(action, ShowAndUpdate { .. }));
+
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = lock_unpoisoned(&state);
+        panic!("simulate poisoned local fishing overlay mutex");
+    }))
+    .is_err());
+    assert!(state.lock().is_err());
+
+    let plan = Plan {
+        state: &state,
+        action,
+    };
+    assert!(plan.is_current());
+    let mut emitted_visible = None;
+    plan.complete(
+        |_| true,
+        |cfg| {
+            emitted_visible = Some(cfg.visible);
+            true
+        },
+    );
+    assert_eq!(emitted_visible, Some(true));
+    assert!(!lock_unpoisoned(&state).window_is_hidden);
+}
