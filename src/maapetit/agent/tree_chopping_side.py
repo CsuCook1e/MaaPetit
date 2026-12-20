@@ -344,7 +344,10 @@ def _scan_side(side: str, y0: float, k: float, road_cols: set[int], tex: Frame, 
         return RoadEnd(last, "edge")
     after = [x for x in xs if (x + ROAD_BIN / 2 < last if side == "left" else x + ROAD_BIN / 2 > last)][:GAP_END_BINS + 2]
     occ = sum(_occluded(tex, hudm, x, x + ROAD_BIN, y0 + k * (x + ROAD_BIN / 2 - OX)) for x in after)
-    return RoadEnd(last, "hidden" if occ >= 2 else "stop")
+    # A 9x9 texture halo on the bare soil-to-grass border at the end of a road tile spans ~9 px and
+    # straddles two 8-px bins whenever it falls near a bin boundary; require at least 3 occluded bins
+    # (half the 6-bin window, matching `BRIDGE_OCC_FRAC`) to treat the road end as genuinely covered.
+    return RoadEnd(last, "hidden" if occ >= 3 else "stop")
 
 
 def find_road(img: Frame, lab: Frame | None = None, tex: Frame | None = None) -> SideRoad | None:

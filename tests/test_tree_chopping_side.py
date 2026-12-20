@@ -67,6 +67,34 @@ class SideVisionTests(unittest.TestCase):
         # Walking left the ground moves right, and one cell (187 px) the other way is more than a frame's shift.
         self.assertIsNone(sv.tile_shift(prev, cur, direction=-1))
 
+    def test_open_road_end_stays_stop_across_sub_bin_offsets_and_detects_real_occluder(self) -> None:
+        cells = {(0, y): "path" for y in range(0, -12, -1)}
+        spurs = {(1, y): (2, y) for y in (-2, -4, -6, -8, -10)}
+        cells.update({sp: "chop" for sp in spurs})
+        for i in range(16):
+            wy = -8.0 - i * 0.01
+            with self.subTest(wy=round(wy, 2)):
+                world = _line_world(cells, spurs, start_xy=(0.0, wy), camera_yaw_deg=90.0, lighting="day")
+                sight = sv.see(world.capture())
+                self.assertIsNotNone(sight.road)
+                assert sight.road is not None
+                self.assertEqual(sight.road.left.reason, "stop")
+
+        # A genuine high-texture occluder (e.g., foliage/prompt) spanning >= 3 bins past the end still reads "hidden".
+        world = _line_world(cells, spurs, start_xy=(0.0, -8.0), camera_yaw_deg=90.0, lighting="day")
+        frame = world.capture()
+        sight = sv.see(frame)
+        assert sight.road is not None and sight.road.left.x is not None
+        x1 = int(sight.road.left.x) - 4
+        x0 = max(0, x1 - 36)
+        patch_h, patch_w = 80, x1 - x0
+        checker = ((np.indices((patch_h, patch_w)).sum(axis=0) % 2) * 180 + 30).astype(np.uint8)
+        frame[410:490, x0:x1] = np.repeat(checker[:, :, None], 3, axis=2)
+        occluded_sight = sv.see(frame)
+        self.assertIsNotNone(occluded_sight.road)
+        assert occluded_sight.road is not None
+        self.assertEqual(occluded_sight.road.left.reason, "hidden")
+
 
 class LegTrackTests(unittest.TestCase):
     def test_tiles_scale_to_the_road_row_and_correct_the_position(self) -> None:
