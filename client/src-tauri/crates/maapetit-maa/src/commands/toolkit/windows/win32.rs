@@ -171,6 +171,17 @@ unsafe fn read_window_candidate(hwnd: *mut c_void) -> DesktopWindowCandidate {
 }
 
 unsafe extern "system" fn enum_windows_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+    enum_windows_cb_guarded(hwnd, lparam)
+}
+
+fn enum_windows_cb_guarded(hwnd: *mut c_void, lparam: isize) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        enum_windows_cb_inner(hwnd, lparam)
+    }))
+    .unwrap_or(1)
+}
+
+unsafe fn enum_windows_cb_inner(hwnd: *mut c_void, lparam: isize) -> i32 {
     if hwnd.is_null() || lparam == 0 {
         return 1;
     }
@@ -185,6 +196,17 @@ unsafe extern "system" fn enum_monitors_cb(
     _rect: *mut Rect,
     lparam: isize,
 ) -> i32 {
+    enum_monitors_cb_guarded(hmon, lparam)
+}
+
+fn enum_monitors_cb_guarded(hmon: *mut c_void, lparam: isize) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        enum_monitors_cb_inner(hmon, lparam)
+    }))
+    .unwrap_or(1)
+}
+
+unsafe fn enum_monitors_cb_inner(hmon: *mut c_void, lparam: isize) -> i32 {
     if hmon.is_null() || lparam == 0 {
         return 1;
     }

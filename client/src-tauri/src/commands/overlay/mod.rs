@@ -740,6 +740,17 @@ mod win32_overlay {
     }
 
     unsafe extern "system" fn find_game_window_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        find_game_window_cb_guarded(hwnd, lparam)
+    }
+
+    fn find_game_window_cb_guarded(hwnd: *mut c_void, lparam: isize) -> i32 {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            find_game_window_cb_inner(hwnd, lparam)
+        }))
+        .unwrap_or(1)
+    }
+
+    unsafe fn find_game_window_cb_inner(hwnd: *mut c_void, lparam: isize) -> i32 {
         if hwnd.is_null() || lparam == 0 {
             return 1;
         }
@@ -886,6 +897,17 @@ mod win32_overlay {
         _lprc: *mut Rect,
         lparam: isize,
     ) -> i32 {
+        find_non_game_monitor_cb_guarded(hmon, lparam)
+    }
+
+    fn find_non_game_monitor_cb_guarded(hmon: *mut c_void, lparam: isize) -> i32 {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            find_non_game_monitor_cb_inner(hmon, lparam)
+        }))
+        .unwrap_or(1)
+    }
+
+    unsafe fn find_non_game_monitor_cb_inner(hmon: *mut c_void, lparam: isize) -> i32 {
         if hmon.is_null() || lparam == 0 {
             return 1;
         }

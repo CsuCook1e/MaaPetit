@@ -6,7 +6,7 @@
 //! 2. **零二次缩放**：内层 `inner: Win32Controller` 强制启用 `set_screenshot_use_raw_size(true)`（原生 1:1 客户区坐标），
 //!    仅在外层 `CustomController` 设置 `set_screenshot_target_short_side(display_short_side)`；
 //! 3. **零内存泄漏 / 零 UAF**：`HdrControllerHandle::drop` 严格按
-//!    `ClearSinks -> 释放 sink 回调 -> MaaControllerDestroy -> drop(Box::from_raw(ctx_ptr))` 顺序释放；
+//!    `ClearSinks -> MaaControllerDestroy -> 释放 sink 回调 -> drop(Box::from_raw(ctx_ptr))` 顺序释放；
 //! 4. **零 FFI panic UB**：所有 `extern "C"` trampoline 均用 `catch_unwind` 兜底。
 
 use super::display::{query_window_hdr_info, window_monitor_handle, MonitorHdrInfo};

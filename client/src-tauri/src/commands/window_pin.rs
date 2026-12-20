@@ -134,6 +134,10 @@ fn state_lock() -> &'static Mutex<PinState> {
     PIN_STATE.get_or_init(|| Mutex::new(PinState::default()))
 }
 
+fn lock_pin_state() -> std::sync::MutexGuard<'static, PinState> {
+    state_lock().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(target_os = "windows")]
 mod win32_pin {
     use std::ffi::c_void;
@@ -230,6 +234,18 @@ mod win32_pin {
     /// 用 `Mutex` 而不是 `thread_local`：同步命令与跟踪线程都会写，必须共享同一份。
     static LAST_APPLIED: Mutex<Option<(bool, u8)>> = Mutex::new(None);
 
+    fn lock_last_applied() -> std::sync::MutexGuard<'static, Option<(bool, u8)>> {
+        LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn last_applied_matches(target: (bool, u8)) -> bool {
+        *lock_last_applied() == Some(target)
+    }
+
+    fn set_last_applied(value: Option<(bool, u8)>) {
+        *lock_last_applied() = value;
+    }
+
     /// 一次性同步「点击穿透 + 整窗 alpha」。
     ///
     /// 必须自己写 `GWL_EXSTYLE`，不能用 Tauri 的 `set_ignore_cursor_events`：
@@ -248,17 +264,20 @@ mod win32_pin {
         // 这样还原或重新 show 之后的第一轮一定会重设 alpha，不会因为缓存命中而漏掉。
         let inactive = unsafe { IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 };
         if inactive {
-            *LAST_APPLIED.lock().unwrap() = None;
+            set_last_applied(None);
             return;
         }
 
         let want = desired_ex_bits(click_through, alpha);
         let alpha_b = alpha_byte(alpha);
-        let mut applied = LAST_APPLIED.lock().unwrap();
-        unsafe {
-            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let drifted = (style & EX_STYLE_MASK) != want;
-            if drifted {
+        let desired = (want & WS_EX_LAYERED != 0).then_some((click_through, alpha_b));
+
+        // 严禁在持有 LAST_APPLIED 锁期间调用同步 Win32 窗口 API（如 SetWindowPos）：
+        // 后台跟踪线程持锁等待 UI 线程处理消息，而 UI 线程在 sync_window_pin/reset 等待同一把锁会形成 AB-BA 死锁。
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let drifted = (style & EX_STYLE_MASK) != want;
+        if drifted {
+            unsafe {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style & !EX_STYLE_MASK) | want);
                 // 新加的 WS_EX_LAYERED 必须刷新一次窗口框架才会参与合成，否则 alpha 不生效。
                 SetWindowPos(
@@ -271,15 +290,18 @@ mod win32_pin {
                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            if want & WS_EX_LAYERED != 0 {
-                // 样式位漂移会清掉 alpha，必须补；目标值变了也要重设。其余情况跳过。
-                if drifted || *applied != Some((click_through, alpha_b)) {
+        }
+
+        if let Some(target) = desired {
+            // 样式位漂移会清掉 alpha，必须补；目标值变了也要重设。其余情况跳过。
+            if drifted || !last_applied_matches(target) {
+                unsafe {
                     SetLayeredWindowAttributes(hwnd, 0, alpha_b, LWA_ALPHA);
-                    *applied = Some((click_through, alpha_b));
                 }
-            } else {
-                *applied = None;
+                set_last_applied(Some(target));
             }
+        } else {
+            set_last_applied(None);
         }
     }
 
@@ -311,6 +333,30 @@ mod win32_pin {
 
     pub fn is_alt_pressed() -> bool {
         unsafe { (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0 }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn last_applied_helpers_recover_from_poison_and_release_lock_immediately() {
+            set_last_applied(Some((true, 200)));
+            assert!(last_applied_matches((true, 200)));
+            assert!(!last_applied_matches((false, 200)));
+
+            assert!(std::panic::catch_unwind(|| {
+                let _guard = LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner());
+                panic!("simulate poisoned LAST_APPLIED");
+            })
+            .is_err());
+            assert!(LAST_APPLIED.lock().is_err());
+
+            set_last_applied(Some((false, 180)));
+            assert!(last_applied_matches((false, 180)));
+            set_last_applied(None);
+            assert!(!last_applied_matches((false, 180)));
+        }
     }
 }
 
@@ -388,7 +434,7 @@ fn finish_tracker_locked(st: &mut PinState, thread_flag: &Arc<AtomicBool>) -> bo
 
 fn ensure_tracker_running(app: &AppHandle) {
     let stop_flag = {
-        let mut st = state_lock().lock().unwrap();
+        let mut st = lock_pin_state();
         // 只要置顶就持续跑：除了处理 Alt，它还负责把被外部覆盖掉的样式位补回来
         // （窗口 show/hide、最小化还原等 tao 操作都会整样式重写 `GWL_EXSTYLE`）。
         if !st.options.enabled {
@@ -419,7 +465,7 @@ fn ensure_tracker_running(app: &AppHandle) {
                 };
 
                 let (enabled, click_through, opacity) = {
-                    let st = state_lock().lock().unwrap();
+                    let st = lock_pin_state();
                     (
                         st.options.enabled,
                         st.options.click_through,
@@ -451,7 +497,7 @@ fn ensure_tracker_running(app: &AppHandle) {
             // 退出时清理自身标志；若已被新线程接管或配置已重新启用置顶，则跳过兜底清理，
             // 避免快速「取消置顶 → 再置顶」时旧线程把刚恢复的置顶位与样式冲掉。
             let superseded = {
-                let mut st = state_lock().lock().unwrap();
+                let mut st = lock_pin_state();
                 finish_tracker_locked(&mut st, &thread_flag)
             };
 
@@ -475,7 +521,7 @@ pub fn sync_window_pin(app: AppHandle, options: WindowPinOptions) -> Result<(), 
     // 启用时的线程拉起与复用统一交给 ensure_tracker_running。
     // 顺便取出上一次的 `enabled`，用来跳过与置顶无关的重复 Win32 调用。
     let enabled_changed = {
-        let mut st = state_lock().lock().unwrap();
+        let mut st = lock_pin_state();
         let changed = st.options.enabled != options.enabled;
         st.options = options;
         if !options.enabled {
@@ -496,7 +542,7 @@ pub fn sync_window_pin(app: AppHandle, options: WindowPinOptions) -> Result<(), 
 /// 主窗口销毁/应用退出时复位窗口样式，避免残留置顶或半透明状态。
 pub fn reset(app: &AppHandle) {
     {
-        let mut st = state_lock().lock().unwrap();
+        let mut st = lock_pin_state();
         stop_tracker_locked(&mut st);
         st.options = WindowPinOptions::default();
     }

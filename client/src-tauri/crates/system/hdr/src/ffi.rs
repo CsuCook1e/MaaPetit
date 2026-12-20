@@ -325,9 +325,10 @@ impl HdrControllerHandle {
             }
             return Err("MaaControllerAddSink 返回 0".to_string());
         }
-        if let Ok(mut map) = self.callbacks.lock() {
-            map.insert(sink_id, cb_arg as usize);
-        }
+        self.callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sink_id, cb_arg as usize);
         Ok(sink_id)
     }
 
@@ -362,18 +363,112 @@ impl HdrControllerHandle {
     }
 }
 
+/// 按 `ClearSinks -> MaaControllerDestroy -> 释放 sink 回调 -> 释放 ProxyContext` 顺序执行析构，
+/// 确保 C++ 工作线程完全停止且无在途回调后再回收 Rust 回调与上下文内存，并在互斥锁中毒时仍完整回收。
+fn teardown_controller<FClear, FDestroy, FDropCb, FDropCtx>(
+    clear_sinks: FClear,
+    destroy_controller: FDestroy,
+    callbacks: &Mutex<HashMap<sys::MaaSinkId, usize>>,
+    mut drop_callback: FDropCb,
+    drop_context: FDropCtx,
+) where
+    FClear: FnOnce(),
+    FDestroy: FnOnce(),
+    FDropCb: FnMut(usize),
+    FDropCtx: FnOnce(),
+{
+    clear_sinks();
+    destroy_controller();
+    let mut map = callbacks.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, ptr) in map.drain() {
+        drop_callback(ptr);
+    }
+    drop(map);
+    drop_context();
+}
+
 impl Drop for HdrControllerHandle {
     fn drop(&mut self) {
-        // 严格先销毁 C++ MaaController（停止工作线程与全部回调），再释放 ProxyContext 防止 UAF。
-        unsafe {
-            sys::MaaControllerClearSinks(self.handle.as_ptr());
-            if let Ok(mut map) = self.callbacks.lock() {
-                for (_, ptr) in map.drain() {
-                    EventCallback::drop_callback(ptr as *mut c_void);
-                }
-            }
-            sys::MaaControllerDestroy(self.handle.as_ptr());
-            drop(Box::from_raw(self.ctx_ptr));
-        }
+        // 严格按 ClearSinks -> MaaControllerDestroy -> 释放 sink 回调 -> 释放 ProxyContext 顺序销毁：
+        // 先彻底停止 C++ 工作线程与在途事件派发，再回收全部 Rust 回调 Box 与上下文，防止 UAF。
+        let handle = self.handle.as_ptr();
+        let ctx_ptr = self.ctx_ptr;
+        teardown_controller(
+            || unsafe {
+                sys::MaaControllerClearSinks(handle);
+            },
+            || unsafe {
+                sys::MaaControllerDestroy(handle);
+            },
+            &self.callbacks,
+            |ptr| unsafe {
+                EventCallback::drop_callback(ptr as *mut c_void);
+            },
+            || unsafe {
+                drop(Box::from_raw(ctx_ptr));
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teardown_controller_destroys_cpp_before_dropping_callbacks_and_context() {
+        let callbacks =
+            Mutex::new(HashMap::<sys::MaaSinkId, usize>::from([(1, 0x1000), (2, 0x2000)]));
+        let events = Mutex::new(Vec::<String>::new());
+
+        teardown_controller(
+            || events.lock().unwrap().push("clear_sinks".to_string()),
+            || events.lock().unwrap().push("destroy_controller".to_string()),
+            &callbacks,
+            |ptr| events.lock().unwrap().push(format!("drop_cb:{ptr:#x}")),
+            || events.lock().unwrap().push("drop_context".to_string()),
+        );
+
+        let log = events.lock().unwrap();
+        assert_eq!(log.len(), 5);
+        assert_eq!(log[0], "clear_sinks");
+        assert_eq!(log[1], "destroy_controller");
+        assert!(log[2].starts_with("drop_cb:"));
+        assert!(log[3].starts_with("drop_cb:"));
+        assert_ne!(log[2], log[3]);
+        assert_eq!(log[4], "drop_context");
+        assert!(callbacks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn teardown_controller_drains_callbacks_when_mutex_is_poisoned() {
+        let callbacks = Mutex::new(HashMap::<sys::MaaSinkId, usize>::from([(7, 0x7000)]));
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let _guard = callbacks.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("simulate poisoned callbacks mutex");
+        }))
+        .is_err());
+        assert!(callbacks.lock().is_err());
+
+        let events = Mutex::new(Vec::<&'static str>::new());
+        teardown_controller(
+            || events.lock().unwrap().push("clear_sinks"),
+            || events.lock().unwrap().push("destroy_controller"),
+            &callbacks,
+            |ptr| {
+                assert_eq!(ptr, 0x7000);
+                events.lock().unwrap().push("drop_cb");
+            },
+            || events.lock().unwrap().push("drop_context"),
+        );
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["clear_sinks", "destroy_controller", "drop_cb", "drop_context"]
+        );
+        assert!(callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
     }
 }

@@ -257,8 +257,8 @@ impl ThreadDpiGuard {
         static SETTER: OnceLock<Option<SetThreadDpiAwarenessContextFn>> = OnceLock::new();
         let setter = *SETTER.get_or_init(|| unsafe {
             // 动态解析避免新增 windows 特性或改动 Cargo.lock，并兼容 Win10 1703 之前的系统；
-            // `user32.dll` 随 GUI 进程常驻，`forget` 保证函数指针在进程生命周期内有效。
-            let lib = libloading::Library::new("user32.dll").ok()?;
+            // 仅从 System32 加载 `user32.dll` 防劫持，`forget` 保证函数指针在进程生命周期内有效。
+            let lib = super::shader::load_system_dll("user32.dll").ok()?;
             let sym = lib
                 .get::<SetThreadDpiAwarenessContextFn>(b"SetThreadDpiAwarenessContext\0")
                 .ok()?;

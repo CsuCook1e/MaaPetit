@@ -96,6 +96,71 @@ impl Drop for EventHandle {
     }
 }
 
+/// 轻量 RAII `Map`/`Unmap` 守卫：在作用域退出、提前返回或 panic 展开时自动执行 `Unmap`，
+/// 避免 D3D11 常量缓冲或 Staging 纹理遗留永久映射的脏状态。
+struct MappedResourceGuard<F: FnOnce()> {
+    unmap: Option<F>,
+}
+
+impl<F: FnOnce()> MappedResourceGuard<F> {
+    fn new(unmap: F) -> Self {
+        Self { unmap: Some(unmap) }
+    }
+}
+
+impl<F: FnOnce()> Drop for MappedResourceGuard<F> {
+    fn drop(&mut self) {
+        if let Some(unmap) = self.unmap.take() {
+            unmap();
+        }
+    }
+}
+
+/// 部分初始化清理守卫：在 `WgcHdrCapturer::new` 任一中途错误或 panic 路径自动注销
+/// `FrameArrived` 并关闭 `session` / `frame_pool`，避免泄漏回调与 `Arc<EventHandle>`。
+struct WgcInitGuard {
+    frame_pool: Option<Direct3D11CaptureFramePool>,
+    frame_token: Option<i64>,
+    session: Option<GraphicsCaptureSession>,
+}
+
+impl WgcInitGuard {
+    fn new(frame_pool: Direct3D11CaptureFramePool) -> Self {
+        Self {
+            frame_pool: Some(frame_pool),
+            frame_token: None,
+            session: None,
+        }
+    }
+
+    fn frame_pool(&self) -> &Direct3D11CaptureFramePool {
+        self.frame_pool
+            .as_ref()
+            .expect("frame_pool present during init")
+    }
+
+    fn into_parts(mut self) -> (Direct3D11CaptureFramePool, i64, GraphicsCaptureSession) {
+        let frame_pool = self.frame_pool.take().expect("frame_pool initialized");
+        let frame_token = self.frame_token.take().expect("frame_token initialized");
+        let session = self.session.take().expect("session initialized");
+        (frame_pool, frame_token, session)
+    }
+}
+
+impl Drop for WgcInitGuard {
+    fn drop(&mut self) {
+        if let Some(pool) = self.frame_pool.take() {
+            if let Some(token) = self.frame_token.take() {
+                let _ = pool.RemoveFrameArrived(token);
+            }
+            if let Some(session) = self.session.take() {
+                let _ = session.Close();
+            }
+            let _ = pool.Close();
+        }
+    }
+}
+
 pub(crate) fn is_device_lost_hr(code: HRESULT) -> bool {
     code == DXGI_ERROR_DEVICE_REMOVED
         || code == DXGI_ERROR_DEVICE_RESET
@@ -174,6 +239,7 @@ impl WgcHdrCapturer {
             item_size,
         )
         .map_err(|e| CaptureError::Fatal(format!("CreateFreeThreaded(FP16) 失败: {e}")))?;
+        let mut init_guard = WgcInitGuard::new(frame_pool);
 
         let raw_ev = unsafe { CreateEventW(None, false, false, None) }
             .map_err(|e| CaptureError::Fatal(format!("CreateEventW 失败: {e}")))?;
@@ -187,11 +253,14 @@ impl WgcHdrCapturer {
                 Ok(())
             },
         );
-        let frame_token = frame_pool
+        let frame_token = init_guard
+            .frame_pool()
             .FrameArrived(&handler)
             .map_err(|e| CaptureError::Fatal(format!("注册 FrameArrived 失败: {e}")))?;
+        init_guard.frame_token = Some(frame_token);
 
-        let session = frame_pool
+        let session = init_guard
+            .frame_pool()
             .CreateCaptureSession(&item)
             .map_err(|e| CaptureError::Fatal(format!("CreateCaptureSession 失败: {e}")))?;
         // 尽力关闭黄色采集边框与光标叠加（旧版 Windows 10 不支持时忽略错误）。
@@ -203,9 +272,15 @@ impl WgcHdrCapturer {
                 Duration: MIN_UPDATE_INTERVAL_60FPS_100NS,
             });
         }
-        session
+        init_guard.session = Some(session);
+        init_guard
+            .session
+            .as_ref()
+            .expect("session initialized")
             .StartCapture()
             .map_err(|e| CaptureError::Fatal(format!("StartCapture 失败: {e}")))?;
+
+        let (frame_pool, frame_token, session) = init_guard.into_parts();
 
         Ok(Self {
             hwnd,
@@ -428,22 +503,38 @@ impl WgcHdrCapturer {
             .map_err(|e| self.classify_d3d_err("CreateShaderResourceView", e))?;
         let srv = srv_opt.ok_or_else(|| CaptureError::Transient("SRV 为空".into()))?;
 
-        // 更新常量缓冲
-        let mut cb_map = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
-            self.context.Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut cb_map))
-        }
-        .map_err(|e| self.classify_d3d_err("Map(cbuffer)", e))?;
-        unsafe {
-            *(cb_map.pData as *mut ShaderParams) = ShaderParams {
-                exposure_scale,
-                crop_left: crop.left,
-                crop_top: crop.top,
-                image_width: crop.width,
-                image_height: crop.height,
-                _pad: [0; 3],
-            };
-            self.context.Unmap(&self.cbuffer, 0);
+        // 更新常量缓冲（RAII 守卫确保空指针提前返回或异常展开时均自动 Unmap）
+        {
+            let mut cb_map = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context.Map(
+                    &self.cbuffer,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut cb_map),
+                )
+            }
+            .map_err(|e| self.classify_d3d_err("Map(cbuffer)", e))?;
+            let _cb_guard = MappedResourceGuard::new(|| unsafe {
+                self.context.Unmap(&self.cbuffer, 0);
+            });
+            if cb_map.pData.is_null() {
+                return Err(CaptureError::Transient("Map(cbuffer) 返回空指针".into()));
+            }
+            unsafe {
+                std::ptr::write_unaligned(
+                    cb_map.pData as *mut ShaderParams,
+                    ShaderParams {
+                        exposure_scale,
+                        crop_left: crop.left,
+                        crop_top: crop.top,
+                        image_width: crop.width,
+                        image_height: crop.height,
+                        _pad: [0; 3],
+                    },
+                );
+            }
         }
 
         let targets = self.targets.as_ref().expect("ensure_targets initialized");
@@ -466,20 +557,31 @@ impl WgcHdrCapturer {
             self.context.CopyResource(&targets.staging, &targets.uav_tex);
         }
 
-        let mut stg_map = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { self.context.Map(&targets.staging, 0, D3D11_MAP_READ, 0, Some(&mut stg_map)) }
+        let ok = {
+            let mut stg_map = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context
+                    .Map(&targets.staging, 0, D3D11_MAP_READ, 0, Some(&mut stg_map))
+            }
             .map_err(|e| self.classify_d3d_err("Map(staging)", e))?;
-        let row_pitch = stg_map.RowPitch as usize;
-        let w = crop.width as usize;
-        let h = crop.height as usize;
-        let mapped_len = (h - 1).saturating_mul(row_pitch).saturating_add(w.saturating_mul(4));
-        let ok = if stg_map.pData.is_null() {
-            false
-        } else {
-            let slice = unsafe { std::slice::from_raw_parts(stg_map.pData as *const u8, mapped_len) };
-            strip_bgra_to_bgr(slice, row_pitch, w, h, out_bgr)
+            let _stg_guard = MappedResourceGuard::new(|| unsafe {
+                self.context.Unmap(&targets.staging, 0);
+            });
+            let row_pitch = stg_map.RowPitch as usize;
+            let w = crop.width as usize;
+            let h = crop.height as usize;
+            let mapped_len = h
+                .saturating_sub(1)
+                .saturating_mul(row_pitch)
+                .saturating_add(w.saturating_mul(4));
+            if stg_map.pData.is_null() {
+                false
+            } else {
+                let slice =
+                    unsafe { std::slice::from_raw_parts(stg_map.pData as *const u8, mapped_len) };
+                strip_bgra_to_bgr(slice, row_pitch, w, h, out_bgr)
+            }
         };
-        unsafe { self.context.Unmap(&targets.staging, 0) };
         if !ok {
             return Err(CaptureError::Transient("Staging BGRA->BGR 剥离失败".into()));
         }
@@ -506,6 +608,8 @@ impl WgcHdrCapturer {
 
 impl Drop for WgcHdrCapturer {
     fn drop(&mut self) {
+        // 确保跨线程析构时当前线程已初始化 WinRT，避免在非 MTA 线程释放 WinRT 对象异常。
+        ensure_winrt_mta();
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_token);
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
@@ -515,6 +619,8 @@ impl Drop for WgcHdrCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use windows::Win32::Foundation::{E_FAIL, S_OK};
 
     #[test]
@@ -530,5 +636,26 @@ mod tests {
         }
         assert!(!is_device_lost_hr(S_OK));
         assert!(!is_device_lost_hr(E_FAIL));
+    }
+
+    #[test]
+    fn mapped_resource_guard_unmaps_on_normal_exit_and_panic_unwind() {
+        let unmap_count = Cell::new(0usize);
+        {
+            let _guard = MappedResourceGuard::new(|| {
+                unmap_count.set(unmap_count.get() + 1);
+            });
+            assert_eq!(unmap_count.get(), 0);
+        }
+        assert_eq!(unmap_count.get(), 1);
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = MappedResourceGuard::new(|| {
+                unmap_count.set(unmap_count.get() + 1);
+            });
+            panic!("simulated map write panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(unmap_count.get(), 2);
     }
 }

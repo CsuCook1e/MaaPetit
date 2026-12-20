@@ -87,8 +87,17 @@ pub fn cached_tonemap_shader() -> Result<&'static [u8], String> {
         .as_slice())
 }
 
+/// 仅从 `%SystemRoot%\System32` 加载 Windows 系统 DLL，防止便携目录或 `SetDllDirectory` 路径劫持。
+pub(crate) unsafe fn load_system_dll(name: &str) -> Result<libloading::Library, libloading::Error> {
+    let lib = libloading::os::windows::Library::load_with_flags(
+        name,
+        libloading::os::windows::LOAD_LIBRARY_SEARCH_SYSTEM32,
+    )?;
+    Ok(libloading::Library::from(lib))
+}
+
 fn compile_tonemap_shader_uncached() -> Result<Vec<u8>, String> {
-    let lib = unsafe { libloading::Library::new("d3dcompiler_47.dll") }
+    let lib = unsafe { load_system_dll("d3dcompiler_47.dll") }
         .map_err(|e| format!("无法加载 d3dcompiler_47.dll: {e}"))?;
     let compile: libloading::Symbol<D3DCompileFn> = unsafe { lib.get(b"D3DCompile\0") }
         .map_err(|e| format!("d3dcompiler_47.dll 缺少 D3DCompile 导出: {e}"))?;
@@ -152,7 +161,7 @@ pub fn windows_build_number() -> u32 {
         csd_version: [u16; 128],
     }
     type RtlGetVersionFn = unsafe extern "system" fn(*mut OsVersionInfoW) -> i32;
-    let Ok(lib) = (unsafe { libloading::Library::new("ntdll.dll") }) else {
+    let Ok(lib) = (unsafe { load_system_dll("ntdll.dll") }) else {
         return 0;
     };
     let Ok(func) = (unsafe { lib.get::<RtlGetVersionFn>(b"RtlGetVersion\0") }) else {
@@ -292,4 +301,14 @@ pub fn create_output_targets(
     let staging = stg_opt.expect("D3D11 returned S_OK with null staging texture");
 
     Ok(OutputTargets { width, height, uav_tex, uav, staging })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_build_number_loads_ntdll_from_system32() {
+        assert!(windows_build_number() > 0);
+    }
 }
