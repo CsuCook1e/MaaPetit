@@ -11,7 +11,7 @@ use tokio::sync::oneshot::Sender;
 use tokio_util::task::TaskTracker;
 
 use crate::StopSignal;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -269,6 +269,12 @@ pub struct InstanceRuntime {
     pub(super) remaining_segments: usize,
     /// 仅属于当前分段 Tasker 的原生任务 ID（供 TaskGroup 查询状态，避免跨分段查旧 ID）
     pub(super) segment_task_ids: Vec<i64>,
+    /// 已加载资源包中绑定宿主机特权动作的节点名集合（规范化小写）
+    pub(super) resource_privileged_nodes: HashSet<String>,
+    /// 当前运行期（含桌面端提交）涉及宿主机特权动作的任务 ID 集合
+    pub(super) privileged_task_ids: HashSet<i64>,
+    /// 当前运行期（含桌面端提交）绑定宿主机特权动作的节点名集合（规范化小写）
+    pub(super) runtime_privileged_nodes: HashSet<String>,
 }
 
 impl InstanceRuntime {
@@ -303,6 +309,37 @@ impl InstanceRuntime {
         }
         self.connection = None;
         Ok(())
+    }
+
+    pub(super) fn known_privileged_nodes(&self) -> HashSet<String> {
+        let mut nodes = self.resource_privileged_nodes.clone();
+        nodes.extend(self.runtime_privileged_nodes.iter().cloned());
+        nodes
+    }
+
+    pub(super) fn record_submitted_task(
+        &mut self,
+        task_id: i64,
+        entry: &str,
+        pipeline_override: &str,
+    ) {
+        let known = self.known_privileged_nodes();
+        let (is_priv, priv_nodes) =
+            crate::pipeline_guard::inspect_submitted_task(entry, pipeline_override, &known);
+        if is_priv {
+            self.privileged_task_ids.insert(task_id);
+        }
+        self.runtime_privileged_nodes.extend(priv_nodes);
+    }
+
+    pub(super) fn record_submitted_override(&mut self, task_id: i64, pipeline_override: &str) {
+        let known = self.known_privileged_nodes();
+        let (is_priv, priv_nodes) =
+            crate::pipeline_guard::inspect_submitted_override(pipeline_override, &known);
+        if is_priv {
+            self.privileged_task_ids.insert(task_id);
+        }
+        self.runtime_privileged_nodes.extend(priv_nodes);
     }
 }
 

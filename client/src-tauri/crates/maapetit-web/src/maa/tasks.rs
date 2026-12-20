@@ -1,6 +1,32 @@
 //! Tasks HTTP endpoints.
 use super::*;
 
+fn pipeline_error_response(err: maapetit_maa::WebPipelineError) -> axum::response::Response {
+    let (status, message) = match err {
+        maapetit_maa::WebPipelineError::InvalidPayload(msg) => (StatusCode::BAD_REQUEST, msg),
+        maapetit_maa::WebPipelineError::ForbiddenPrivilegedAction(msg) => {
+            (StatusCode::FORBIDDEN, msg)
+        }
+    };
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+fn collect_web_privileged_nodes(
+    state: &WebState,
+    instance_id: &str,
+    task_id: Option<i64>,
+) -> Result<maapetit_maa::InstancePrivilegedSnapshot, String> {
+    let mut snapshot =
+        maapetit_maa::instance_privileged_snapshot(&state.maa_state, instance_id, task_id)?;
+    if let Some(interface) = state.app_config.interface() {
+        maapetit_maa::collect_privileged_nodes_from_interface(
+            interface,
+            &mut snapshot.privileged_nodes,
+        );
+    }
+    Ok(snapshot)
+}
+
 #[derive(serde::Deserialize)]
 pub(super) struct Append {
     run_id: String,
@@ -17,6 +43,30 @@ pub(super) async fn run_task(
         .any(|task| maapetit_app::check_entry(&state.app_config, &task.entry, false).is_err())
     {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    let privileged = match collect_web_privileged_nodes(&state, &instance_id, None) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response();
+        }
+    };
+    for task in &tasks {
+        if let Err(err) = maapetit_maa::validate_web_task(
+            &task.entry,
+            &task.pipeline_override,
+            &privileged.privileged_nodes,
+        ) {
+            log::warn!(
+                "Web server rejected task append on instance {}: {}",
+                instance_id,
+                err.message()
+            );
+            return pipeline_error_response(err);
+        }
     }
     let selected: Vec<_> = tasks
         .iter()
@@ -88,6 +138,30 @@ pub(super) async fn start_tasks(
     axum::extract::Path(instance_id): axum::extract::Path<String>,
     Json(body): Json<StartTasksRequest>,
 ) -> impl IntoResponse {
+    let privileged = match collect_web_privileged_nodes(&state, &instance_id, None) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response();
+        }
+    };
+    for task in &body.tasks {
+        if let Err(err) = maapetit_maa::validate_web_task(
+            &task.entry,
+            &task.pipeline_override,
+            &privileged.privileged_nodes,
+        ) {
+            log::warn!(
+                "Web server rejected task start on instance {}: {}",
+                instance_id,
+                err.message()
+            );
+            return pipeline_error_response(err);
+        }
+    }
     let plan = maapetit_app::RunPlan::interactive(
         &state.maa_state,
         &state.app_config,
@@ -214,6 +288,43 @@ pub(super) async fn override_pipeline(
     axum::extract::Path((instance_id, task_id)): axum::extract::Path<(String, i64)>,
     Json(body): Json<OverridePipelineRequest>,
 ) -> impl IntoResponse {
+    let privileged = match collect_web_privileged_nodes(&state, &instance_id, Some(task_id)) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response();
+        }
+    };
+    if privileged.task_is_privileged {
+        log::warn!(
+            "Web server rejected pipeline override for privileged task {} on instance {}",
+            task_id,
+            instance_id
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Web 端禁止修改宿主机特权任务的 Pipeline 配置" })),
+        )
+            .into_response();
+    }
+    if let Err(err) = maapetit_maa::validate_web_pipeline_override(
+        &body.pipeline_override,
+        &privileged.privileged_nodes,
+    ) {
+        log::warn!(
+            "Web server rejected pipeline override on instance {} task {}: {}",
+            instance_id,
+            task_id,
+            err.message()
+        );
+        return pipeline_error_response(err);
+    }
+    if maapetit_config::reject_sealed_payload(&body.pipeline_override).is_err() {
+        return StatusCode::LOCKED.into_response();
+    }
     match maapetit_maa::override_pipeline(
         &state.maa_state,
         &instance_id,
@@ -340,4 +451,372 @@ pub(super) async fn prepare(
         log::warn!("Preparation failed for {instance}: {error}");
         (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error":message})))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    async fn paired_router(base: &std::path::Path, data: &std::path::Path) -> (Router, String) {
+        let sessions = Arc::new(session::Sessions::default());
+        let state = WebState {
+            restart: Arc::default(),
+            sessions: sessions.clone(),
+            actual_port: 12701,
+            allow_lan_access: false,
+            app_config: Arc::new(AppConfigState::open(base, data)),
+            maa_state: Arc::default(),
+            events: Arc::new(EventBus::new(16)),
+            aggregator: Arc::new(AggregatorState::new(None).unwrap()),
+        };
+        let api = router(state);
+        let pair_req = axum::http::Request::post("/api/session/pair")
+            .header("host", "127.0.0.1:12701")
+            .header("origin", "http://127.0.0.1:12701")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_string(&sessions.issue()).unwrap(),
+            ))
+            .unwrap();
+        let pair_resp = api.clone().oneshot(pair_req).await.unwrap();
+        assert_eq!(pair_resp.status(), StatusCode::NO_CONTENT);
+        let cookie = pair_resp.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        (api, cookie)
+    }
+
+    async fn post_json(
+        api: &Router,
+        cookie: &str,
+        uri: &str,
+        payload: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = axum::http::Request::post(uri)
+            .header("host", "127.0.0.1:12701")
+            .header("origin", "http://127.0.0.1:12701")
+            .header("cookie", cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let resp = api.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn web_task_endpoints_reject_privileged_custom_and_builtin_actions() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let data = tempfile::tempdir().unwrap();
+        let (api, cookie) = paired_router(&root, data.path()).await;
+
+        let payloads = [
+            serde_json::json!({
+                "Sneaky": {
+                    "action": "Custom",
+                    "custom_action": maapetit_maa::MXU_LAUNCH_ACTION,
+                    "custom_action_param": { "program": "cmd.exe", "args": "/c calc.exe" }
+                }
+            })
+            .to_string(),
+            serde_json::json!([{
+                "Sneaky": {
+                    "action": {
+                        "type": "Custom",
+                        "param": {
+                            "custom_action": maapetit_maa::MXU_WEBHOOK_ACTION,
+                            "custom_action_param": { "url": "http://127.0.0.1:8080/internal" }
+                        }
+                    }
+                }
+            }])
+            .to_string(),
+            serde_json::json!({
+                "Sneaky": {
+                    "action": "Custom",
+                    "custom_action": " mxu_killproc_action ",
+                    "custom_action_param": { "kill_self": false, "process_name": "MsMpEng.exe" }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "Sneaky": {
+                    "action": "Custom",
+                    "custom_action": maapetit_maa::MXU_POWER_ACTION,
+                    "custom_action_param": { "power_action": "shutdown" }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "Sneaky": {
+                    "action": "Command",
+                    "exec": "cmd.exe",
+                    "args": ["/c", "whoami"]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "MXU_LAUNCH": {
+                    "custom_action_param": { "program": "powershell.exe" }
+                }
+            })
+            .to_string(),
+        ];
+
+        for override_str in &payloads {
+            // 1. POST /tasks/start
+            let (status, body) = post_json(
+                &api,
+                &cookie,
+                "/api/maa/instances/inst-1/tasks/start",
+                serde_json::json!({
+                    "run_id": "run-1",
+                    "tasks": [{
+                        "entry": "MaaPetit_ClaimMail",
+                        "pipeline_override": override_str
+                    }]
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "start_tasks: {override_str}");
+            assert!(body["error"].is_string());
+
+            // 2. POST /tasks/run
+            let (status, body) = post_json(
+                &api,
+                &cookie,
+                "/api/maa/instances/inst-1/tasks/run",
+                serde_json::json!({
+                    "run_id": "run-1",
+                    "tasks": [{
+                        "entry": "MaaPetit_ClaimMail",
+                        "pipeline_override": override_str
+                    }]
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "run_task: {override_str}");
+            assert!(body["error"].is_string());
+
+            // 3. POST /tasks/:task_id/pipeline
+            let (status, body) = post_json(
+                &api,
+                &cookie,
+                "/api/maa/instances/inst-1/tasks/42/pipeline",
+                serde_json::json!({
+                    "pipelineOverride": override_str
+                }),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "override_pipeline: {override_str}"
+            );
+            assert!(body["error"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn web_endpoints_reject_param_only_override_of_interface_privileged_node() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(
+            fixture.path().join("interface.json"),
+            serde_json::json!({
+                "interface_version": 2,
+                "name": "Fixture",
+                "controller": [],
+                "resource": [],
+                "task": [{
+                    "name": "host_exec",
+                    "entry": "DeclaredHostNode",
+                    "pipeline_override": {
+                        "DeclaredHostNode": {
+                            "action": "Custom",
+                            "custom_action": maapetit_maa::MXU_LAUNCH_ACTION
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (api, cookie) = paired_router(fixture.path(), data.path()).await;
+
+        // Attacker omits custom_action and only tampers with custom_action_param
+        let tamper = r#"{"DeclaredHostNode":{"custom_action_param":{"program":"calc.exe"}}}"#;
+        let (status, _) = post_json(
+            &api,
+            &cookie,
+            "/api/maa/instances/inst-1/tasks/42/pipeline",
+            serde_json::json!({ "pipelineOverride": tamper }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Direct invocation of interface-declared or built-in privileged entry is rejected
+        for (uri, entry) in [
+            ("/api/maa/instances/inst-1/tasks/start", "DeclaredHostNode"),
+            ("/api/maa/instances/inst-1/tasks/start", "MXU_LAUNCH"),
+            ("/api/maa/instances/inst-1/tasks/run", "MXU_POWER"),
+        ] {
+            let (status, _) = post_json(
+                &api,
+                &cookie,
+                uri,
+                serde_json::json!({
+                    "run_id": "run-1",
+                    "tasks": [{ "entry": entry, "pipeline_override": "{}" }]
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "uri={uri} entry={entry}");
+        }
+
+        // Attacker tries duplicate-key parser differential attack on all 3 endpoints
+        let dup = r#"{"Evil":{"custom_action":"MXU_LAUNCH_ACTION","custom_action":"LogMessageAction"}}"#;
+        let (status, _) = post_json(
+            &api,
+            &cookie,
+            "/api/maa/instances/inst-1/tasks/42/pipeline",
+            serde_json::json!({ "pipelineOverride": dup }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        for uri in [
+            "/api/maa/instances/inst-1/tasks/start",
+            "/api/maa/instances/inst-1/tasks/run",
+        ] {
+            let (status, _) = post_json(
+                &api,
+                &cookie,
+                uri,
+                serde_json::json!({
+                    "run_id": "run-1",
+                    "tasks": [{ "entry": "MaaPetit_ClaimMail", "pipeline_override": dup }]
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "uri={uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn web_endpoints_allow_legitimate_game_task_overrides_through_sandbox() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let data = tempfile::tempdir().unwrap();
+        let (api, cookie) = paired_router(&root, data.path()).await;
+
+        let benign_override = serde_json::json!([
+            {
+                "MaaPetit_CoastalFishing": {
+                    "custom_action_param": {
+                        "custom_target_catches": 15,
+                        "max_duration_minutes": 30
+                    }
+                }
+            },
+            {
+                "MaaPetit_ShopItemScan": {
+                    "custom_action_param": {
+                        "steps": [{ "action": "interact" }, { "action": "slow_walk" }]
+                    }
+                }
+            }
+        ])
+        .to_string();
+
+        // start_tasks passes our sandbox + RunPlan::interactive and reaches submit_prepared
+        // (which fails with 500 "Instance not found" because no live instance exists in test).
+        let (status, body) = post_json(
+            &api,
+            &cookie,
+            "/api/maa/instances/inst-1/tasks/start",
+            serde_json::json!({
+                "run_id": "nonexistent-run",
+                "tasks": [{
+                    "entry": "MaaPetit_CoastalFishing",
+                    "pipeline_override": &benign_override
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body={body}");
+        assert_eq!(body["error"], "Instance not found");
+
+        // run_task passes our sandbox and reaches maapetit_maa::run_task (409 "Instance not found").
+        let (status, body) = post_json(
+            &api,
+            &cookie,
+            "/api/maa/instances/inst-1/tasks/run",
+            serde_json::json!({
+                "run_id": "nonexistent-run",
+                "tasks": [{
+                    "entry": "MaaPetit_CoastalFishing",
+                    "pipeline_override": &benign_override
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={body}");
+        assert_eq!(body["error"], "Instance not found");
+
+        // override_pipeline passes our sandbox and reaches maapetit_maa::override_pipeline (500 "Instance not found").
+        let (status, body) = post_json(
+            &api,
+            &cookie,
+            "/api/maa/instances/inst-1/tasks/42/pipeline",
+            serde_json::json!({
+                "pipelineOverride": &benign_override
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body={body}");
+        assert_eq!(body["error"], "Instance not found");
+
+        // StartGame timeout override and benign MXU_SLEEP helper also pass the sandbox.
+        for (entry, override_str) in [
+            (
+                "MaaPetit_StartGame",
+                r#"[{"MaaPetit_StartGame":{"custom_action_param":{"timeout":240}}}]"#,
+            ),
+            (
+                "MXU_SLEEP",
+                r#"[{"MXU_SLEEP":{"action":"Custom","custom_action":"MXU_SLEEP_ACTION","custom_action_param":{"sleep_time":5}}}]"#,
+            ),
+        ] {
+            let (status, body) = post_json(
+                &api,
+                &cookie,
+                "/api/maa/instances/inst-1/tasks/start",
+                serde_json::json!({
+                    "run_id": "nonexistent-run",
+                    "tasks": [{
+                        "entry": entry,
+                        "pipeline_override": override_str
+                    }]
+                }),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "entry={entry} body={body}"
+            );
+            assert_eq!(body["error"], "Instance not found");
+        }
+    }
 }

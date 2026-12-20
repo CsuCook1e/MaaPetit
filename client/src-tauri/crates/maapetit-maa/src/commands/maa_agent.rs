@@ -1296,6 +1296,8 @@ pub(super) async fn start_tasks(
         instance.agents.append(&mut agents);
         instance.remaining_segments = remaining_segments;
         instance.segment_task_ids.clear();
+        instance.privileged_task_ids.clear();
+        instance.runtime_privileged_nodes.clear();
         // A stop cannot slip between validating the generation and starting telemetry.
         if let Some(names) = names {
             maapetit_telemetry::on_run_start(&instance_id, &names, controller_info.as_ref());
@@ -1339,6 +1341,7 @@ pub(super) async fn start_tasks(
                     }
                     submitted.accepted(job.id, idx + 1, &task.entry, task.task_name.as_deref());
                     instance.segment_task_ids.push(job.id);
+                    instance.record_submitted_task(job.id, &task.entry, &task.pipeline_override);
                     instance
                         .task_run_state
                         .register(job.id, task.selected_task_id.as_deref());

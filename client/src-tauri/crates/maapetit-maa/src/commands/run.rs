@@ -319,6 +319,8 @@ impl Reservation {
             runtime.task_run_state = Default::default();
             runtime.remaining_segments = 0;
             runtime.segment_task_ids.clear();
+            runtime.privileged_task_ids.clear();
+            runtime.runtime_privileged_nodes.clear();
             runtime.stop = reservation.stop.clone();
             runtime.active_run = Some(run);
             runtime.preparing = true;
@@ -385,6 +387,8 @@ impl Drop for Reservation {
                     runtime.connection = None;
                     runtime.remaining_segments = 0;
                     runtime.segment_task_ids.clear();
+                    runtime.privileged_task_ids.clear();
+                    runtime.runtime_privileged_nodes.clear();
                 }
             }
         }
@@ -425,6 +429,8 @@ impl Reservation {
             runtime.preparing = true;
             runtime.connection = None;
             runtime.segment_task_ids.clear();
+            runtime.privileged_task_ids.clear();
+            runtime.runtime_privileged_nodes.clear();
             runtime.start_generation = runtime.start_generation.wrapping_add(1);
             let old_tasker = runtime.tasker.take();
             let old_ctrl = runtime.controller.take();

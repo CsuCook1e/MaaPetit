@@ -3,7 +3,7 @@
 //! 提供 MaaFramework 初始化、版本检查、设备搜索、控制器、资源和任务管理
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     fs::create_dir_all,
     mem::take,
@@ -934,6 +934,17 @@ pub fn load_resource(
 
     state.library.ensure_loaded()?;
 
+    // 在持有 instances 全局锁之前扫描资源包内的特权节点，避免持锁执行文件 I/O。
+    let scanned_bundles: Vec<(PathBuf, HashSet<String>)> = paths
+        .iter()
+        .map(|path| {
+            let normalized = normalize_path(path);
+            let mut nodes = HashSet::new();
+            crate::pipeline_guard::collect_privileged_nodes_from_bundle(&normalized, &mut nodes);
+            (normalized, nodes)
+        })
+        .collect();
+
     let mut instances = state.instances.lock().map_err(|e| e.to_string())?;
     let instance = instances.get_mut(instance_id).ok_or("Instance not found")?;
 
@@ -970,8 +981,7 @@ pub fn load_resource(
     };
     let mut res_ids = Vec::new();
 
-    for path in paths {
-        let normalized = normalize_path(path);
+    for (normalized, privileged_nodes) in scanned_bundles {
         match resource.post_bundle(&normalized.to_string_lossy()) {
             Ok(job) => {
                 info!(
@@ -980,6 +990,7 @@ pub fn load_resource(
                     job.id
                 );
                 instance.bundles.push((normalized, job.id));
+                instance.resource_privileged_nodes.extend(privileged_nodes);
                 res_ids.push(job.id);
             }
             Err(e) => {
@@ -1071,6 +1082,7 @@ pub fn destroy_resource(
         instance.check_setup(run_id)?;
         // 移出旧 tasker 与资源到锁外析构，避免持锁等待回调线程。
         instance.bundles.clear();
+        instance.resource_privileged_nodes.clear();
         (instance.tasker.take(), instance.resource.take())
     };
     drop(old_tasker);
@@ -1120,6 +1132,7 @@ pub fn run_task(
         }
 
         instance.segment_task_ids.push(task_id);
+        instance.record_submitted_task(task_id, entry, pipeline_override);
         instance.task_run_state.register(task_id, selected_task_id);
         if let Some(mut posting) = begin_posting(instance_id) {
             posting.register(
@@ -1243,13 +1256,36 @@ pub fn override_pipeline(
     pipeline_override: &str,
 ) -> Result<bool, String> {
     reject_sealed_payload(pipeline_override)?;
-    let instances = state.instances.lock().map_err(|e| e.to_string())?;
-    let instance = instances.get(instance_id).ok_or("Instance not found")?;
+    let mut instances = state.instances.lock().map_err(|e| e.to_string())?;
+    let instance = instances.get_mut(instance_id).ok_or("Instance not found")?;
     let tasker = instance.tasker.as_ref().ok_or("Tasker not created")?;
 
-    tasker
+    let ok = tasker
         .override_pipeline(task_id, pipeline_override)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if ok {
+        instance.record_submitted_override(task_id, pipeline_override);
+    }
+    Ok(ok)
+}
+
+/// 获取指定实例当前已知的特权节点集合，以及目标 `task_id` 是否属于特权任务。
+pub fn instance_privileged_snapshot(
+    state: &MaaState,
+    instance_id: &str,
+    task_id: Option<i64>,
+) -> Result<crate::pipeline_guard::InstancePrivilegedSnapshot, String> {
+    let instances = state.instances.lock().map_err(|e| e.to_string())?;
+    let Some(instance) = instances.get(instance_id) else {
+        return Ok(crate::pipeline_guard::InstancePrivilegedSnapshot::default());
+    };
+    let privileged_nodes = instance.known_privileged_nodes();
+    let task_is_privileged =
+        task_id.is_some_and(|id| instance.privileged_task_ids.contains(&id));
+    Ok(crate::pipeline_guard::InstancePrivilegedSnapshot {
+        privileged_nodes,
+        task_is_privileged,
+    })
 }
 
 /// 检查实例是否正在运行的内部实现。
@@ -1482,5 +1518,65 @@ mod radiant_target_tests {
         assert!(!radiant_instance_eligible(false, false, true, false));
         assert!(!radiant_instance_eligible(false, true, false, false));
         assert!(!radiant_instance_eligible(false, true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod privileged_task_tracking_tests {
+    use super::{instance_privileged_snapshot, MaaState};
+
+    #[test]
+    fn tracks_desktop_privileged_tasks_nodes_and_dynamic_overrides() {
+        let state = MaaState::default();
+        let empty = instance_privileged_snapshot(&state, "missing", Some(1)).unwrap();
+        assert!(!empty.task_is_privileged);
+        assert!(empty.privileged_nodes.is_empty());
+
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let runtime = instances.entry("inst-1".to_owned()).or_default();
+            runtime.record_submitted_task(
+                10,
+                "MaaPetit_ClaimMail",
+                r#"[{"MaaPetit_ClaimMail":{"custom_action_param":{}}}]"#,
+            );
+            runtime.record_submitted_task(
+                11,
+                "MyDesktopLauncher",
+                r#"{"MyDesktopLauncher":{"action":"Custom","custom_action":"MXU_LAUNCH_ACTION","custom_action_param":{"program":"notepad.exe"}}}"#,
+            );
+            // A follow-up task reusing MyDesktopLauncher without custom_action is also tracked.
+            runtime.record_submitted_task(
+                12,
+                "MyDesktopLauncher",
+                r#"{"MyDesktopLauncher":{"custom_action_param":{"program":"calc.exe"}}}"#,
+            );
+        }
+
+        let benign = instance_privileged_snapshot(&state, "inst-1", Some(10)).unwrap();
+        assert!(!benign.task_is_privileged);
+        assert!(benign.privileged_nodes.contains("mydesktoplauncher"));
+
+        let direct = instance_privileged_snapshot(&state, "inst-1", Some(11)).unwrap();
+        assert!(direct.task_is_privileged);
+
+        let chained = instance_privileged_snapshot(&state, "inst-1", Some(12)).unwrap();
+        assert!(chained.task_is_privileged);
+
+        // Upgrading benign task 10 via Desktop override marks task 10 as privileged too.
+        {
+            let mut instances = state.instances.lock().unwrap();
+            instances
+                .get_mut("inst-1")
+                .unwrap()
+                .record_submitted_override(
+                    10,
+                    r#"{"UpgradedNode":{"action":"Command","exec":"cmd.exe"}}"#,
+                );
+        }
+
+        let upgraded = instance_privileged_snapshot(&state, "inst-1", Some(10)).unwrap();
+        assert!(upgraded.task_is_privileged);
+        assert!(upgraded.privileged_nodes.contains("upgradednode"));
     }
 }

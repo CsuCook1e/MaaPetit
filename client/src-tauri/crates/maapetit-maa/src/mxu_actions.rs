@@ -193,7 +193,7 @@ fn mxu_waituntil_action_fn(
 // ============================================================================
 
 /// MXU_LAUNCH 动作名称常量
-const MXU_LAUNCH_ACTION: &str = "MXU_LAUNCH_ACTION";
+pub const MXU_LAUNCH_ACTION: &str = "MXU_LAUNCH_ACTION";
 
 /// MXU_LAUNCH custom action 回调函数
 /// 从 custom_action_param 中读取 program, args, wait_for_exit，启动外部程序
@@ -314,7 +314,7 @@ fn mxu_launch_action_fn(
 // ============================================================================
 
 /// MXU_WEBHOOK 动作名称常量
-const MXU_WEBHOOK_ACTION: &str = "MXU_WEBHOOK_ACTION";
+pub const MXU_WEBHOOK_ACTION: &str = "MXU_WEBHOOK_ACTION";
 
 /// MXU_WEBHOOK custom action 回调函数
 /// 从 custom_action_param 中读取 url，执行 HTTP GET 请求
@@ -438,7 +438,7 @@ fn mxu_notify_action_fn(
 // ============================================================================
 
 /// MXU_KILLPROC 动作名称常量
-const MXU_KILLPROC_ACTION: &str = "MXU_KILLPROC_ACTION";
+pub const MXU_KILLPROC_ACTION: &str = "MXU_KILLPROC_ACTION";
 
 fn mxu_killproc_action_impl(
     ctx: &maa_framework::context::Context,
@@ -556,7 +556,7 @@ fn kill_process_by_name(name: &str) -> bool {
 // ============================================================================
 
 /// MXU_POWER 动作名称常量
-const MXU_POWER_ACTION: &str = "MXU_POWER_ACTION";
+pub const MXU_POWER_ACTION: &str = "MXU_POWER_ACTION";
 
 /// MXU_POWER custom action 回调函数
 /// 从 custom_action_param 中读取 power_action，执行关机/重启/息屏/睡眠/静音/取消静音操作
@@ -946,6 +946,26 @@ fn execute_power_set_mute(muted: bool) -> bool {
         false
     }
 }
+
+// ============================================================================
+// 宿主机特权动作清单（与下方注册入口共享同一常量来源）
+// ============================================================================
+
+/// 宿主机级特权 MXU 内置自定义动作名称（Web 端严禁注入、调用或篡改）。
+pub const PRIVILEGED_MXU_ACTIONS: &[&str] = &[
+    MXU_LAUNCH_ACTION,
+    MXU_WEBHOOK_ACTION,
+    MXU_KILLPROC_ACTION,
+    MXU_POWER_ACTION,
+];
+
+/// 绑定到宿主机级特权 MXU 动作的默认任务入口 / 节点名称。
+pub const PRIVILEGED_MXU_ENTRIES: &[&str] = &[
+    "MXU_LAUNCH",
+    "MXU_WEBHOOK",
+    "MXU_KILLPROC",
+    "MXU_POWER",
+];
 
 // ============================================================================
 // 注册入口
