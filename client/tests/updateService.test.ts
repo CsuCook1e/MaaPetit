@@ -1,19 +1,38 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { exists } from '@tauri-apps/plugin-fs';
-const { openPathMock, invokeMock, relaunchMock } = vi.hoisted(() => ({
-  openPathMock: vi.fn(),
-  invokeMock: vi.fn(),
-  relaunchMock: vi.fn(),
-}));
+const { openPathMock, invokeMock, relaunchMock, downloadWithProxyMock, storeState } = vi.hoisted(() => {
+  const state: Record<string, any> = {
+    backendOS: 'windows',
+    backendArch: 'x86_64',
+    downloadSavePath: null as string | null,
+    updateInfo: null as Record<string, any> | null,
+    projectInterface: null as Record<string, any> | null,
+    proxySettings: undefined,
+    mirrorChyanSettings: {},
+    setDownloadSavePath: vi.fn((path: string | null) => { state.downloadSavePath = path; }),
+    setUpdateInfo: vi.fn((info: Record<string, any> | null) => { state.updateInfo = info; }),
+  };
+  return {
+    openPathMock: vi.fn(),
+    invokeMock: vi.fn(),
+    relaunchMock: vi.fn(),
+    downloadWithProxyMock: vi.fn(),
+    storeState: state,
+  };
+});
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+vi.mock('@tauri-apps/api/path', () => ({
+  dirname: async (p: string) => p.replace(/[\\/][^\\/]+$/, ''),
+}));
 vi.mock('@tauri-apps/plugin-fs', () => ({ exists: vi.fn() }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openPath: openPathMock }));
 vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: relaunchMock }));
 vi.mock('@/services/configService', () => ({ backupConfigBeforeUpdate: async () => {} }));
+vi.mock('@/services/proxyService', () => ({ downloadWithProxy: downloadWithProxyMock }));
 vi.mock('@/stores/appStore', () => ({
-  useAppStore: { getState: () => ({ backendOS: 'windows', backendArch: 'x86_64' }) },
+  useAppStore: { getState: () => storeState },
   flushSaveConfigAsync: async () => {},
 }));
 
@@ -148,27 +167,134 @@ describe('installUpdate concurrency', () => {
     openPathMock.mockReset();
     invokeMock.mockReset();
     relaunchMock.mockReset();
+    downloadWithProxyMock.mockReset();
+    storeState.downloadSavePath = null;
+    storeState.updateInfo = null;
+    storeState.projectInterface = null;
+    storeState.setDownloadSavePath.mockClear();
+    storeState.setUpdateInfo.mockClear();
     invokeMock.mockResolvedValue(undefined);
   });
 
-  it('returns the same in-flight install result to duplicate callers instead of false', async () => {
+  it('returns the same in-flight install result and installed path to duplicate callers instead of false', async () => {
     let resolveOpen: (() => void) | undefined;
     openPathMock.mockImplementation(
       () => new Promise<void>((resolve) => { resolveOpen = resolve; }),
     );
 
+    const onInstalledPathFirst = vi.fn();
+    const onInstalledPathSecond = vi.fn();
     const options = {
       zipPath: 'C:\\tmp\\MaaPetit-Setup.exe',
       targetDir: 'C:\\MaaPetit',
       newVersion: '0.2.3',
     };
-    const first = installUpdate(options);
-    const second = installUpdate(options);
+    const first = installUpdate({ ...options, onInstalledPath: onInstalledPathFirst });
+    const second = installUpdate({ ...options, onInstalledPath: onInstalledPathSecond });
 
     // Let both callers reach the shared in-flight promise, then finish the installer.
     await vi.waitFor(() => expect(openPathMock).toHaveBeenCalledTimes(1));
     resolveOpen?.();
     await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
+    expect(onInstalledPathFirst).toHaveBeenCalledWith('C:\\tmp\\MaaPetit-Setup.exe');
+    expect(onInstalledPathSecond).toHaveBeenCalledWith('C:\\tmp\\MaaPetit-Setup.exe');
+  });
+
+  it('reports the fallback exe path via store and onInstalledPath when incremental patch falls back to an exe installer', async () => {
+    const patchPath = 'C:\\MaaPetit\\cache\\MaaPetit-v0.2.3-from-v0.2.2.patch.zip';
+    const exePath = 'C:\\MaaPetit\\cache\\MaaPetit-v0.2.3-win-x86_64-setup.exe';
+    storeState.downloadSavePath = patchPath;
+    storeState.updateInfo = {
+      hasUpdate: true,
+      versionName: 'v0.2.3',
+      releaseNote: 'release notes',
+      channel: 'stable',
+      updateType: 'incremental',
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'check_changes_json') {
+        return { maapetit_patch: 1, added: [], deleted: [], modified: ['app.exe'], deleted_dir: [] };
+      }
+      if (cmd === 'apply_project_patch') {
+        throw new Error('baseline hash mismatch');
+      }
+      return undefined;
+    });
+    downloadWithProxyMock.mockResolvedValueOnce({
+      session_id: 1,
+      actual_save_path: exePath,
+      detected_filename: 'MaaPetit-v0.2.3-win-x86_64-setup.exe',
+    });
+    const onInstalledPath = vi.fn();
+
+    const ok = await installUpdate({
+      zipPath: patchPath,
+      targetDir: 'C:\\MaaPetit',
+      newVersion: 'v0.2.3',
+      updateType: 'incremental',
+      fullPackage: {
+        url: 'https://example.invalid/MaaPetit-v0.2.3-win-x86_64-setup.exe',
+        filename: 'MaaPetit-v0.2.3-win-x86_64-setup.exe',
+        size: 1024,
+      },
+      onInstalledPath,
+    });
+
+    expect(ok).toBe(true);
+    expect(openPathMock).toHaveBeenCalledWith(exePath);
+    expect(storeState.setDownloadSavePath).toHaveBeenCalledWith(exePath);
+    expect(storeState.downloadSavePath).toBe(exePath);
+    expect(onInstalledPath).toHaveBeenCalledWith(exePath);
+  });
+
+  it('reports the fallback zip path when incremental patch falls back to a full zip archive', async () => {
+    const patchPath = 'C:\\MaaPetit\\cache\\MaaPetit-v0.2.3-from-v0.2.2.patch.zip';
+    const fullZipPath = 'C:\\MaaPetit\\cache\\MaaPetit-v0.2.3-win-x86_64.zip';
+    storeState.downloadSavePath = patchPath;
+    let extractCount = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'extract_zip') {
+        extractCount += 1;
+        return undefined;
+      }
+      if (cmd === 'check_changes_json') {
+        if (extractCount === 1) {
+          return { maapetit_patch: 1, added: [], deleted: [], modified: ['app.exe'], deleted_dir: [] };
+        }
+        return null;
+      }
+      if (cmd === 'apply_project_patch') {
+        throw new Error('baseline hash mismatch');
+      }
+      return undefined;
+    });
+    downloadWithProxyMock.mockResolvedValueOnce({
+      session_id: 2,
+      actual_save_path: fullZipPath,
+      detected_filename: 'MaaPetit-v0.2.3-win-x86_64.zip',
+    });
+    const onInstalledPath = vi.fn();
+
+    const ok = await installUpdate({
+      zipPath: patchPath,
+      targetDir: 'C:\\MaaPetit',
+      newVersion: 'v0.2.3',
+      updateType: 'incremental',
+      fullPackage: {
+        url: 'https://example.invalid/MaaPetit-v0.2.3-win-x86_64.zip',
+        filename: 'MaaPetit-v0.2.3-win-x86_64.zip',
+        size: 2048,
+      },
+      onInstalledPath,
+    });
+
+    expect(ok).toBe(true);
+    expect(openPathMock).not.toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith('apply_full_update', expect.objectContaining({
+      targetDir: 'C:\\MaaPetit',
+    }));
+    expect(storeState.downloadSavePath).toBe(fullZipPath);
+    expect(onInstalledPath).toHaveBeenCalledWith(fullZipPath);
   });
 
   it('does not bypass a rejected update restart with an unguarded relaunch', async () => {

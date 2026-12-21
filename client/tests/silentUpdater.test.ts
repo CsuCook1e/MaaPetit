@@ -17,6 +17,7 @@ const fixture = vi.hoisted(() => ({
   clear: vi.fn(),
   warning: vi.fn(),
   error: vi.fn(),
+  info: vi.fn(),
   suspend: vi.fn(),
   resume: vi.fn(),
   download: vi.fn(),
@@ -54,7 +55,7 @@ vi.mock('@/services/explorationService', () => ({
   suspendExplorationForUpdate: fixture.suspend,
   resumeExplorationAfterUpdate: fixture.resume,
 }));
-vi.mock('sonner', () => ({ toast: { warning: fixture.warning, error: fixture.error, info: vi.fn() } }));
+vi.mock('sonner', () => ({ toast: { warning: fixture.warning, error: fixture.error, info: fixture.info } }));
 vi.mock('@/utils/logger', () => ({
   loggers: { app: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } },
 }));
@@ -71,7 +72,7 @@ vi.mock('@/services/updateService', async importOriginal => {
     downloadUpdate: fixture.download,
     getUpdateSavePath: async () => 'cache/update.zip',
     savePendingUpdateInfo: vi.fn(),
-    isExecutableInstaller: () => fixture.external,
+    isExecutableInstaller: (filePath: string) => fixture.external || actual.isExecutableInstaller(filePath),
     isDebugVersion: () => false,
     isActionableGitHubError: actual.isActionableGitHubError,
     MIRRORCHYAN_ERROR_CODES: actual.MIRRORCHYAN_ERROR_CODES,
@@ -160,9 +161,13 @@ beforeEach(() => {
     setUpdateInfo: (value: unknown) => { fixture.state.updateInfo = value; },
     setShowUpdateDialog: vi.fn(),
     setDownloadError: vi.fn(),
-    setDownloadSavePath: vi.fn(),
+    setDownloadSavePath: vi.fn((value: string | null) => {
+      fixture.state = { ...fixture.state, downloadSavePath: value };
+    }),
     setDownloadProgress: vi.fn(),
-    resetDownloadState: vi.fn(() => { fixture.state.downloadStatus = 'idle'; }),
+    resetDownloadState: vi.fn(() => {
+      fixture.state = { ...fixture.state, downloadStatus: 'idle', downloadSavePath: null };
+    }),
     setSettingsTargetSection: vi.fn(),
     setCurrentPage: vi.fn(),
   };
@@ -424,6 +429,93 @@ describe('mandatory auto-update and idle install controller', () => {
 
     await expect(applyUpdateAndRestart()).resolves.toBe(true);
 
+    expect(fixture.save).toHaveBeenCalledWith(expect.objectContaining({
+      requireVersionCheck: true,
+    }));
+    expect(fixture.info).toHaveBeenCalledWith(i18n.t('mirrorChyan.installerOpened'));
+    expect(fixture.state.resetDownloadState).toHaveBeenCalledOnce();
+    expect(fixture.state.installStatus).toBe('idle');
+    expect(fixture.resume).toHaveBeenCalledOnce();
+    expect(fixture.restart).not.toHaveBeenCalled();
+  });
+
+  it('treats an incremental archive falling back to an exe via store update as an external installer', async () => {
+    fixture.busy = true;
+    fixture.state.downloadSavePath = 'cache/MaaPetit-v0.2.2-from-v0.2.1.patch.zip';
+    fixture.state.updateInfo = {
+      ...fixture.state.updateInfo,
+      updateType: 'incremental',
+    };
+    fixture.install.mockImplementationOnce(async () => {
+      // Simulate real Zustand immutable update from updateService fallback
+      fixture.state.setDownloadSavePath('cache/MaaPetit-v0.2.2-win-x86_64-setup.exe');
+      return true;
+    });
+
+    await expect(applyUpdateAndRestart()).resolves.toBe(true);
+
+    expect(fixture.save).toHaveBeenCalledWith(expect.objectContaining({
+      previousVersion: '0.2.1',
+      newVersion: '0.2.2',
+      requireVersionCheck: true,
+    }));
+    expect(fixture.info).toHaveBeenCalledWith(i18n.t('mirrorChyan.installerOpened'));
+    expect(fixture.state.resetDownloadState).toHaveBeenCalledOnce();
+    expect(fixture.state.downloadStatus).toBe('idle');
+    expect(fixture.state.downloadSavePath).toBeNull();
+    expect(fixture.state.installStatus).toBe('idle');
+    expect(fixture.resume).toHaveBeenCalledOnce();
+    expect(fixture.restart).not.toHaveBeenCalled();
+  });
+
+  it('treats an incremental archive falling back to an exe via onInstalledPath as an external installer', async () => {
+    fixture.busy = true;
+    fixture.state.downloadSavePath = 'cache/MaaPetit-v0.2.2-from-v0.2.1.patch.zip';
+    fixture.install.mockImplementationOnce(async (opts: { onInstalledPath?: (p: string) => void }) => {
+      opts.onInstalledPath?.('cache/MaaPetit-v0.2.2-win-x86_64-setup.exe');
+      return true;
+    });
+
+    await expect(applyUpdateAndRestart()).resolves.toBe(true);
+
+    expect(fixture.save).toHaveBeenCalledWith(expect.objectContaining({
+      requireVersionCheck: true,
+    }));
+    expect(fixture.info).toHaveBeenCalledWith(i18n.t('mirrorChyan.installerOpened'));
+    expect(fixture.state.resetDownloadState).toHaveBeenCalledOnce();
+    expect(fixture.state.installStatus).toBe('idle');
+    expect(fixture.resume).toHaveBeenCalledOnce();
+    expect(fixture.restart).not.toHaveBeenCalled();
+  });
+
+  it('keeps archive install restarting with requireVersionCheck=false when no exe fallback occurs', async () => {
+    fixture.state.downloadSavePath = 'cache/MaaPetit-v0.2.2-win-x86_64.zip';
+    fixture.install.mockImplementationOnce(async (opts: { onInstalledPath?: (p: string) => void }) => {
+      opts.onInstalledPath?.('cache/MaaPetit-v0.2.2-win-x86_64.zip');
+      return true;
+    });
+
+    await expect(applyUpdateAndRestart()).resolves.toBe(true);
+
+    expect(fixture.save).toHaveBeenCalledWith(expect.objectContaining({
+      requireVersionCheck: false,
+    }));
+    expect(fixture.info).not.toHaveBeenCalled();
+    expect(fixture.restart).toHaveBeenCalledWith({ afterUpdate: true });
+  });
+
+  it('treats direct exe install as an external installer without restarting', async () => {
+    fixture.busy = true;
+    fixture.state.downloadSavePath = 'cache/MaaPetit-v0.2.2-win-x86_64-setup.exe';
+
+    await expect(applyUpdateAndRestart()).resolves.toBe(true);
+
+    expect(fixture.save).toHaveBeenCalledWith(expect.objectContaining({
+      requireVersionCheck: true,
+    }));
+    expect(fixture.info).toHaveBeenCalledWith(i18n.t('mirrorChyan.installerOpened'));
+    expect(fixture.state.resetDownloadState).toHaveBeenCalledOnce();
+    expect(fixture.state.installStatus).toBe('idle');
     expect(fixture.resume).toHaveBeenCalledOnce();
     expect(fixture.restart).not.toHaveBeenCalled();
   });

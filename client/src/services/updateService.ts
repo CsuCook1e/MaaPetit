@@ -25,9 +25,14 @@ let isDownloading = false;
 // 下载是否被用户主动取消
 let downloadCancelled = false;
 let downloadGeneration = 0;
+interface InstallUpdateOutcome {
+  success: boolean;
+  installedPath: string;
+}
+
 // 安装互斥锁，防止并发 installUpdate 导致目录竞争。
 // 重复调用应等待同一个进行中的安装结果，而不是直接返回 false 让调用方误判为安装失败。
-let installPromise: Promise<boolean> | null = null;
+let installPromise: Promise<InstallUpdateOutcome> | null = null;
 
 /**
  * 当前平台是否存在可由应用内自动下载并安装的更新包。
@@ -1105,6 +1110,8 @@ export interface InstallUpdateOptions {
   fullPackage?: FullUpdatePackage;
   updateType?: 'incremental' | 'full';
   onProgress?: (stage: string, detail?: string) => void;
+  /** 实际完成安装的更新包路径（增量更新回退到完整包后会回传新的完整包路径） */
+  onInstalledPath?: (installedPath: string) => void;
 }
 
 /**
@@ -1128,17 +1135,25 @@ export function isExecutableInstaller(filePath: string): boolean {
 export async function installUpdate(options: InstallUpdateOptions): Promise<boolean> {
   if (installPromise) {
     log.warn('installUpdate: 已有安装正在进行，等待同一安装任务完成');
-    return installPromise;
+    const result = await installPromise;
+    if (result.success) {
+      options.onInstalledPath?.(result.installedPath);
+    }
+    return result.success;
   }
   installPromise = installUpdatePackage(options);
   try {
-    return await installPromise;
+    const result = await installPromise;
+    if (result.success) {
+      options.onInstalledPath?.(result.installedPath);
+    }
+    return result.success;
   } finally {
     installPromise = null;
   }
 }
 
-async function installUpdatePackage(options: InstallUpdateOptions): Promise<boolean> {
+async function installUpdatePackage(options: InstallUpdateOptions): Promise<InstallUpdateOutcome> {
   const { zipPath, targetDir, newVersion, projectName, onProgress } = options;
 
   log.info(`开始安装更新: ${zipPath} -> ${targetDir}`);
@@ -1159,7 +1174,7 @@ async function installUpdatePackage(options: InstallUpdateOptions): Promise<bool
       await openPath(zipPath);
       log.info('已打开安装程序');
       onProgress?.('done');
-      return true;
+      return { success: true, installedPath: zipPath };
     } catch (error) {
       log.error('打开安装程序失败:', error);
       throw error;
@@ -1243,7 +1258,7 @@ async function installUpdatePackage(options: InstallUpdateOptions): Promise<bool
     log.info('更新安装完成');
     onProgress?.('done');
 
-    return true;
+    return { success: true, installedPath: zipPath };
   } catch (error) {
     log.error('更新安装失败:', error);
 
@@ -1276,15 +1291,16 @@ async function installUpdatePackage(options: InstallUpdateOptions): Promise<bool
         proxySettings: state.proxySettings,
       });
       if (!result.success) throw new Error('完整更新包下载失败，请重新检查更新');
-      state.setDownloadSavePath(result.actualSavePath);
-      if (state.updateInfo) state.setUpdateInfo({
-        ...state.updateInfo, updateType: 'full', fileSize: full.size,
-        filename: full.filename, downloadUrl: full.url, fullPackage: undefined,
+      const currentState = useAppStore.getState();
+      currentState.setDownloadSavePath?.(result.actualSavePath);
+      if (currentState.updateInfo) currentState.setUpdateInfo?.({
+        ...currentState.updateInfo, updateType: 'full', fileSize: full.size,
+        filename: result.detectedFilename ?? full.filename, downloadUrl: full.url, fullPackage: undefined,
         downloadSource: 'github', sha256: undefined,
       });
       savePendingUpdateInfo({
-        versionName: newVersion, releaseNote: state.updateInfo?.releaseNote || '',
-        channel: state.updateInfo?.channel, downloadSavePath: result.actualSavePath,
+        versionName: newVersion, releaseNote: currentState.updateInfo?.releaseNote || '',
+        channel: currentState.updateInfo?.channel, downloadSavePath: result.actualSavePath,
         fileSize: full.size, updateType: 'full', downloadSource: 'github', timestamp: Date.now(),
       });
       return installUpdatePackage({

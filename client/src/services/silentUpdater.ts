@@ -439,6 +439,7 @@ export async function applyUpdateAndRestart(
     state.setShowUpdateDialog(false);
     state.setInstallFallbackDir(null);
     const info = state.updateInfo;
+    let installedPath: string | undefined;
     const success = await installUpdate({
       zipPath: state.downloadSavePath,
       targetDir: state.basePath,
@@ -446,23 +447,29 @@ export async function applyUpdateAndRestart(
       projectName: state.projectInterface?.name,
       fullPackage: info.fullPackage,
       updateType: info.updateType,
+      onInstalledPath: path => {
+        installedPath = path;
+      },
     });
     if (!success) throw new Error(i18n.t('mirrorChyan.installFailed'));
-    const external = isExecutableInstaller(state.downloadSavePath);
+    const latestState = useAppStore.getState();
+    const effectivePath = installedPath || latestState.downloadSavePath || state.downloadSavePath;
+    const external = isExecutableInstaller(effectivePath);
+    const latestInfo = latestState.updateInfo ?? info;
     saveUpdateCompleteInfo({
-      previousVersion: state.projectInterface?.version || '',
-      newVersion: info.versionName,
-      releaseNote: info.releaseNote,
-      channel: info.channel,
+      previousVersion: (latestState.projectInterface ?? state.projectInterface)?.version || '',
+      newVersion: latestInfo.versionName,
+      releaseNote: latestInfo.releaseNote,
+      channel: latestInfo.channel,
       timestamp: Date.now(),
       requireVersionCheck: external,
     });
     clearPendingUpdateInfo();
-    state.setInstallStatus('completed');
+    latestState.setInstallStatus('completed');
     if (external) {
       toast.info(i18n.t('mirrorChyan.installerOpened'));
-      state.resetDownloadState();
-      state.setInstallStatus('idle');
+      latestState.resetDownloadState();
+      latestState.setInstallStatus('idle');
       // An external installer takes over without restarting us, so the assist comes back.
       if (suspendedAssist) resumeExplorationAfterUpdate();
     } else {
@@ -471,10 +478,11 @@ export async function applyUpdateAndRestart(
     return true;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    state.setInstallError(message);
-    state.setInstallStatus('failed');
+    const latestState = useAppStore.getState();
+    latestState.setInstallError(message);
+    latestState.setInstallStatus('failed');
     toast.error(message);
-    state.setInstallFallbackDir(error instanceof FallbackUpdateError ? error.fallbackDir : null);
+    latestState.setInstallFallbackDir(error instanceof FallbackUpdateError ? error.fallbackDir : null);
     // The install did not reach the restart, so hand the window back to the assist.
     if (suspendedAssist) resumeExplorationAfterUpdate();
     return false;
