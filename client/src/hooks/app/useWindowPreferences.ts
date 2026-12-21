@@ -52,47 +52,69 @@ export function useWindowPreferences(bindings: AppBindings) {
   useEffect(() => {
     if (!isTauri()) return;
 
-    let unlistenResize: (() => void) | null = null;
-    let unlistenMove: (() => void) | null = null;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
     let resizeTimeout: ReturnType<typeof setTimeout> | null = null;
     let moveTimeout: ReturnType<typeof setTimeout> | null = null;
+
+    const register = (unlisten: () => void) => {
+      if (disposed) {
+        unlisten();
+        return false;
+      }
+      unlisteners.push(unlisten);
+      return true;
+    };
 
     const setupListener = async () => {
       try {
         const { getCurrentWindow } = await import('@tauri-apps/api/window');
-        const currentWindow = getCurrentWindow();
+        if (disposed) return;
 
-        unlistenResize = await currentWindow.onResized(async () => {
+        const currentWindow = getCurrentWindow();
+        const shouldSkipPersistence = async () => {
+          // 最大化或最小化时不保存窗口几何状态（Windows 最小化会上报异常坐标与零尺寸）
+          if (await currentWindow.isMaximized()) return true;
+          if (disposed) return true;
+          if (await currentWindow.isMinimized()) return true;
+          return disposed;
+        };
+
+        const unlistenResize = await currentWindow.onResized(() => {
+          if (disposed) return;
           if (resizeTimeout) {
             clearTimeout(resizeTimeout);
           }
           resizeTimeout = setTimeout(async () => {
-            // 最大化时不保存大小
-            const isMaximized = await currentWindow.isMaximized();
-            if (isMaximized) return;
+            if (disposed) return;
+            if (await shouldSkipPersistence()) return;
 
             const size = await getWindowSize();
+            if (disposed) return;
             if (size && isValidWindowSize(size.width, size.height)) {
               setWindowSizeStore(size);
             }
           }, 500);
         });
+        if (!register(unlistenResize)) return;
 
-        unlistenMove = await currentWindow.onMoved(async () => {
+        const unlistenMove = await currentWindow.onMoved(() => {
+          if (disposed) return;
           if (moveTimeout) {
             clearTimeout(moveTimeout);
           }
           moveTimeout = setTimeout(async () => {
-            // 最大化时不保存位置
-            const isMaximized = await currentWindow.isMaximized();
-            if (isMaximized) return;
+            if (disposed) return;
+            if (await shouldSkipPersistence()) return;
 
             const position = await getWindowPosition();
+            if (disposed) return;
             if (position) {
               setWindowPositionStore(position);
             }
           }, 500);
         });
+        if (!register(unlistenMove)) return;
       } catch (err) {
         log.warn('监听窗口大小/位置变化失败:', err);
       }
@@ -101,17 +123,17 @@ export function useWindowPreferences(bindings: AppBindings) {
     setupListener();
 
     return () => {
-      if (unlistenResize) {
-        unlistenResize();
-      }
-      if (unlistenMove) {
-        unlistenMove();
+      disposed = true;
+      for (const unlisten of unlisteners.splice(0)) {
+        unlisten();
       }
       if (resizeTimeout) {
         clearTimeout(resizeTimeout);
+        resizeTimeout = null;
       }
       if (moveTimeout) {
         clearTimeout(moveTimeout);
+        moveTimeout = null;
       }
     };
   }, [setWindowSizeStore, setWindowPositionStore]);

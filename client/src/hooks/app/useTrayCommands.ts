@@ -10,28 +10,43 @@ export function useTrayCommands() {
   useEffect(() => {
     if (!isTauri()) return;
 
-    let unlistenStart: (() => void) | null = null;
-    let unlistenStop: (() => void) | null = null;
-    let unlistenRestore: (() => void) | null = null;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const register = (unlisten: () => void) => {
+      if (disposed) {
+        unlisten();
+        return false;
+      }
+      unlisteners.push(unlisten);
+      return true;
+    };
+
     const setupTrayListeners = async () => {
       try {
         const { listen } = await import('@tauri-apps/api/event');
+        if (disposed) return;
 
-        unlistenRestore = await listen('tray-restore-clicks', () => {
+        const unlistenRestore = await listen('tray-restore-clicks', () => {
+          if (disposed) return;
           useAppStore.getState().setWindowPin({ clickThrough: false });
         });
+        if (!register(unlistenRestore)) return;
 
-        unlistenStart = await listen('tray-start-tasks', () => {
+        const unlistenStart = await listen('tray-start-tasks', () => {
+          if (disposed) return;
           log.info('收到托盘开始任务事件');
           document.dispatchEvent(
             new CustomEvent('mxu-start-tasks', { detail: { source: 'tray' } }),
           );
         });
+        if (!register(unlistenStart)) return;
 
-        unlistenStop = await listen('tray-stop-tasks', () => {
+        const unlistenStop = await listen('tray-stop-tasks', () => {
+          if (disposed) return;
           log.info('收到托盘停止任务事件');
           document.dispatchEvent(new CustomEvent('mxu-stop-tasks', { detail: { source: 'tray' } }));
         });
+        if (!register(unlistenStop)) return;
 
         log.info('托盘事件监听已注册');
       } catch (err) {
@@ -42,9 +57,10 @@ export function useTrayCommands() {
     setupTrayListeners();
 
     return () => {
-      if (unlistenStart) unlistenStart();
-      unlistenStop?.();
-      unlistenRestore?.();
+      disposed = true;
+      for (const unlisten of unlisteners.splice(0)) {
+        unlisten();
+      }
     };
   }, []);
 }
