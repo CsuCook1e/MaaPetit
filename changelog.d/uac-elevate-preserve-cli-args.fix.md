@@ -1,0 +1,1 @@
+- (启动参数) 修复 Windows 自提权重启时仅保留 `--autostart` 而丢失 `--instance`、`--quit-after-run` 等参数的问题，并按 Windows 规则正确转义含空格、引号或反斜杠的参数。 @CsuCook1e

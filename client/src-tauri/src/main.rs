@@ -80,10 +80,14 @@ fn main() {
             use winsafe::co::{SEE_MASK, SW};
             use winsafe::{ShellExecuteEx, SHELLEXECUTEINFO};
 
-            let params = if cli.autostart { Some("--autostart") } else { None };
+            let params = format_windows_args(
+                std::env::args_os()
+                    .skip(1)
+                    .map(|arg| arg.to_string_lossy().into_owned()),
+            );
             let result = ShellExecuteEx(&SHELLEXECUTEINFO {
                 file: &exe_path.to_string_lossy(),
-                parameters: params,
+                parameters: params.as_deref(),
                 verb: Option::from("runas"),
                 show: SW::SHOWNORMAL,
                 mask: SEE_MASK::NOASYNC | SEE_MASK::FLAG_NO_UI,
@@ -98,4 +102,98 @@ fn main() {
     }
 
     mxu_lib::run()
+}
+
+/// 按 Windows `CommandLineToArgvW` / MSVC CRT 规则转义单个命令行参数。
+#[cfg(any(target_os = "windows", test))]
+fn quote_windows_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return arg.to_string();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                backslashes = 0;
+                out.push('"');
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// 将参数序列拼装为 Windows `ShellExecuteEx` 参数字符串；无参数时返回 `None`。
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    let first = iter.next()?;
+    let mut cmdline = quote_windows_arg(first.as_ref());
+    for arg in iter {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_windows_arg(arg.as_ref()));
+    }
+    Some(cmdline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_windows_args_returns_none_when_empty() {
+        assert_eq!(format_windows_args(std::iter::empty::<&str>()), None);
+    }
+
+    #[test]
+    fn format_windows_args_preserves_simple_flags() {
+        assert_eq!(
+            format_windows_args(["--autostart", "--quit-after-run"]),
+            Some("--autostart --quit-after-run".to_string())
+        );
+    }
+
+    #[test]
+    fn format_windows_args_quotes_values_with_whitespace() {
+        assert_eq!(
+            format_windows_args(["--instance", "日常 刷图", "--quit-after-run"]),
+            Some("--instance \"日常 刷图\" --quit-after-run".to_string())
+        );
+        assert_eq!(
+            format_windows_args(["--instance", ""]),
+            Some("--instance \"\"".to_string())
+        );
+        assert_eq!(quote_windows_arg("a\tb"), "\"a\tb\"");
+        assert_eq!(quote_windows_arg("a\nb"), "\"a\nb\"");
+        assert_eq!(quote_windows_arg("a\x0bb"), "\"a\x0bb\"");
+    }
+
+    #[test]
+    fn quote_windows_arg_escapes_quotes_backslashes_and_empty() {
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_windows_arg(r#""quoted""#), r#""\"quoted\"""#);
+        assert_eq!(quote_windows_arg(r"C:\dir\"), r"C:\dir\");
+        assert_eq!(quote_windows_arg(r"C:\my dir\"), r#""C:\my dir\\""#);
+        assert_eq!(quote_windows_arg(r#"C:\dir\"x"#), r#""C:\dir\\\"x""#);
+        assert_eq!(quote_windows_arg(r#"C:\dir\\"x"#), r#""C:\dir\\\\\"x""#);
+    }
 }
