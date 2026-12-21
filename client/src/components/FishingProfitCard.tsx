@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import clsx from 'clsx';
 import { Coins, PieChart, RotateCcw, SlidersHorizontal, Soup } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -45,6 +45,15 @@ export function FishingProfitCard({
   const num = (val: number) => val.toLocaleString(lang);
   const T = (key: string, vars?: Record<string, unknown>) => t(`stats.fishing.profitCard.${key}`, vars);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [customMultDraft, setCustomMultDraft] = useState(() => String(settings.customSoupMultiplier));
+  const lastCustomMultRef = useRef(settings.customSoupMultiplier);
+
+  useEffect(() => {
+    if (settings.customSoupMultiplier !== lastCustomMultRef.current) {
+      lastCustomMultRef.current = settings.customSoupMultiplier;
+      setCustomMultDraft(String(settings.customSoupMultiplier));
+    }
+  }, [settings.customSoupMultiplier]);
 
   const normalized = normalizeStarWeights(settings.starWeights);
   const pct1 = Math.round(normalized.p1 * 100);
@@ -72,21 +81,48 @@ export function FishingProfitCard({
 
   const handleTierChange = (tier: SoupProficiencyTier) => {
     const preset = SOUP_PROFICIENCY_TIERS.find((item) => item.id === tier);
+    const nextMult = preset ? preset.multiplier : settings.customSoupMultiplier;
+    lastCustomMultRef.current = nextMult;
+    setCustomMultDraft(String(nextMult));
     onChangeSettings({
       ...settings,
       soupTier: tier,
-      customSoupMultiplier: preset ? preset.multiplier : settings.customSoupMultiplier,
+      customSoupMultiplier: nextMult,
     });
   };
 
   const handleCustomMultChange = (raw: string) => {
-    const parsed = Number(raw);
-    const clamped = Number.isFinite(parsed) ? Math.min(5, Math.max(1, parsed)) : 1.2;
+    setCustomMultDraft(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 5) return;
+    if (settings.soupTier === 'custom' && parsed === settings.customSoupMultiplier) return;
+    lastCustomMultRef.current = parsed;
     onChangeSettings({
       ...settings,
       soupTier: 'custom',
-      customSoupMultiplier: clamped,
+      customSoupMultiplier: parsed,
     });
+  };
+
+  const commitCustomMult = () => {
+    const trimmed = customMultDraft.trim();
+    const parsed = Number(trimmed);
+    if (!trimmed || !Number.isFinite(parsed)) {
+      setCustomMultDraft(String(settings.customSoupMultiplier));
+      return;
+    }
+    const clamped = Math.min(5, Math.max(1, parsed));
+    setCustomMultDraft(String(clamped));
+    if (clamped !== settings.customSoupMultiplier) {
+      lastCustomMultRef.current = clamped;
+      onChangeSettings({
+        ...settings,
+        soupTier: 'custom',
+        customSoupMultiplier: clamped,
+      });
+    }
   };
 
   const handleScopeChange = (soupScope: SoupScope) => {
@@ -98,6 +134,9 @@ export function FishingProfitCard({
   };
 
   const handleReset = () => {
+    const nextMult = DEFAULT_FISHING_PROFIT_SETTINGS.customSoupMultiplier;
+    lastCustomMultRef.current = nextMult;
+    setCustomMultDraft(String(nextMult));
     onChangeSettings({
       ...DEFAULT_FISHING_PROFIT_SETTINGS,
       starWeights: { ...DEFAULT_STAR_WEIGHTS },
@@ -237,13 +276,18 @@ export function FishingProfitCard({
                 >
                   <span>{T('customMultiplier')}</span>
                   <input
-                    type="number"
-                    min={1}
-                    max={5}
-                    step={0.05}
+                    type="text"
+                    inputMode="decimal"
                     aria-label={T('customMultiplierAria')}
-                    value={settings.customSoupMultiplier}
+                    value={customMultDraft}
                     onChange={(e) => handleCustomMultChange(e.target.value)}
+                    onBlur={commitCustomMult}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitCustomMult();
+                      }
+                    }}
                     className="w-14 h-6 rounded-xs border border-border-strong bg-bg-canvas px-1.5 text-right text-xs font-normal tabular-nums text-text-primary mp-field"
                   />
                 </label>
