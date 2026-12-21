@@ -1,5 +1,6 @@
 import { toast } from 'sonner';
 import { useAppStore } from '@/stores/appStore';
+import { EXPLORATION_INSTANCE_ID } from '@/types/exploration';
 import { normalizeAgentConfigs, type SelectedTask } from '@/types/interface';
 import {
   connectPreferredController,
@@ -21,10 +22,35 @@ import { maaService } from './maaService';
 import { dailyWindowReserved, reserveDailyWindow } from './explorationService';
 import { stopInstanceTasks, type RunCleanup } from './taskStopService';
 
-const INSTANCE_ID = 'maapetit-minimap-nav';
+export const MINIMAP_NAV_INSTANCE_ID = 'maapetit-minimap-nav';
+const INSTANCE_ID = MINIMAP_NAV_INSTANCE_ID;
+
+type AllStatesSnapshot = Awaited<ReturnType<typeof maaService.getAllStates>>;
 
 let pending: Promise<void> | null = null;
 let cancellation: AbortController | null = null;
+
+function hasRunningStoreInstance(): boolean {
+  return useAppStore
+    .getState()
+    .instances.some((inst) => inst.id !== EXPLORATION_INSTANCE_ID && inst.isRunning);
+}
+
+function hasOtherRunningBackendInstance(backend: AllStatesSnapshot): boolean {
+  return Boolean(
+    backend
+    && Object.entries(backend.instances).some(
+      ([id, inst]) => id !== EXPLORATION_INSTANCE_ID && inst.isRunning,
+    ),
+  );
+}
+
+function isAnotherTaskStarting(): boolean {
+  return (
+    typeof document !== 'undefined'
+    && document.documentElement?.dataset?.maapetitStarting === 'yes'
+  );
+}
 
 export function minimapNavBusy(): boolean {
   return pending !== null;
@@ -60,16 +86,21 @@ async function runMinimapNav(signal: AbortSignal): Promise<void> {
   };
   try {
     if (!isTauri()) return;
-    const state = useAppStore.getState();
-    const backend = await maaService.getAllStates();
+    if (dailyWindowReserved() || hasRunningStoreInstance()) {
+      // 若主界面任务面板中用户已手动启动 `minimap_goto`，其 Python 循环会自动热读取新定点，无需报错。
+      return;
+    }
+    const initialBackend = await maaService.getAllStates();
+    check();
     if (
       dailyWindowReserved()
-      || state.instances.some((inst) => inst.isRunning)
-      || (backend && Object.values(backend.instances).some((inst) => inst.isRunning))
+      || hasRunningStoreInstance()
+      || hasOtherRunningBackendInstance(initialBackend)
     ) {
       // 若主界面任务面板中用户已手动启动 `minimap_goto`，其 Python 循环会自动热读取新定点，无需报错。
       return;
     }
+    const state = useAppStore.getState();
     const pi = state.projectInterface;
     const activeInstance = state.instances.find((item) => item.id === state.activeInstanceId);
     const preferredName = state.activeInstanceId
@@ -85,26 +116,50 @@ async function runMinimapNav(signal: AbortSignal): Promise<void> {
       throw new Error('请解锁桌面后再使用小地图定点寻路。');
     }
     check();
+    if (dailyWindowReserved() || hasRunningStoreInstance()) {
+      return;
+    }
     release = await reserveDailyWindow();
     check();
-    if (!state.maaInitialized) await maaService.init();
+    const backendAfterReserve = await maaService.getAllStates();
+    check();
+    if (
+      isAnotherTaskStarting()
+      || hasRunningStoreInstance()
+      || hasOtherRunningBackendInstance(backendAfterReserve)
+    ) {
+      return;
+    }
+    if (!useAppStore.getState().maaInitialized) await maaService.init();
     await startGlobalCallbackListener();
     check();
     await maaService.createInstance(INSTANCE_ID);
     created = true;
-    const connection = await connectPreferredController(controller, activeInstance?.savedDevice, {
-      mode: state.hdrCaptureMode,
-      brightness: state.hdrBrightness,
-    });
+    const latestAfterCreate = useAppStore.getState();
+    const latestActiveInstance = latestAfterCreate.instances.find(
+      (item) => item.id === latestAfterCreate.activeInstanceId,
+    );
+    const connection = await connectPreferredController(
+      controller,
+      latestActiveInstance?.savedDevice ?? activeInstance?.savedDevice,
+      {
+        mode: latestAfterCreate.hdrCaptureMode,
+        brightness: latestAfterCreate.hdrBrightness,
+      },
+    );
     if (!connection) throw new Error('未找到运行中的游戏窗口，请先启动《星布谷地》。');
+    check();
     runId = await maaService.beginManual(INSTANCE_ID);
+    check();
     const ctrlId = await maaService.connectController(INSTANCE_ID, connection.config, runId);
-    state.registerCtrlIdName(INSTANCE_ID, ctrlId, connection.deviceName, connection.targetType);
+    useAppStore
+      .getState()
+      .registerCtrlIdName(INSTANCE_ID, ctrlId, connection.deviceName, connection.targetType);
     if (await waitForCtrlResult(ctrlId) !== 'succeeded') throw new Error('连接游戏窗口失败。');
     check();
     const resources = await maaService.loadResource(
       INSTANCE_ID,
-      computeResourcePaths(resource, controller, state.basePath),
+      computeResourcePaths(resource, controller, useAppStore.getState().basePath),
       runId,
     );
     const loaded = await Promise.all(resources.map((value) => waitForResResult(value, 60000)));
@@ -112,6 +167,7 @@ async function runMinimapNav(signal: AbortSignal): Promise<void> {
       throw new Error('定点寻路资源加载失败。');
     }
     check();
+    const latest = useAppStore.getState();
     const task: SelectedTask = {
       id: INSTANCE_ID,
       taskName: 'minimap_goto',
@@ -123,17 +179,17 @@ async function runMinimapNav(signal: AbortSignal): Promise<void> {
       projectInterface: pi,
       controllerName: controller.name,
       resourceName: resource.name,
-      language: state.language,
-      maaVersion: state.maaVersion,
-      translations: state.interfaceTranslations[getInterfaceLangKey(state.language)],
+      language: latest.language,
+      maaVersion: latest.maaVersion,
+      translations: latest.interfaceTranslations[getInterfaceLangKey(latest.language)],
     });
-    state.registerEntryTaskName('MaaPetit_MinimapGoto', '小地图定点寻路测试');
+    latest.registerEntryTaskName('MaaPetit_MinimapGoto', '小地图定点寻路测试');
     const baseOverrides = generateTaskPipelineOverride(
       task,
       pi,
       controller.name,
       resource.name,
-      state.globalOptionValues,
+      latest.globalOptionValues,
     );
     const ids = await maaService.startTasks(
       INSTANCE_ID,
@@ -146,15 +202,17 @@ async function runMinimapNav(signal: AbortSignal): Promise<void> {
         },
       ],
       normalizeAgentConfigs(pi.agent),
-      state.basePath,
-      state.tcpCompatMode,
+      latest.basePath,
+      latest.tcpCompatMode,
       envs,
       { name: controller.name, type: controller.type },
-      undefined, runId,
+      undefined,
+      runId,
     );
     cleanup = 'stop';
-    ids.forEach((value) => state.registerTaskIdName(value, '小地图定点寻路测试'));
+    ids.forEach((value) => useAppStore.getState().registerTaskIdName(value, '小地图定点寻路测试'));
     if (ids.length !== 1) throw new Error('定点寻路任务提交失败。');
+    check();
     await waitForTaskResult(ids[0], { signal });
     cleanup = 'collect';
   } catch (error) {
