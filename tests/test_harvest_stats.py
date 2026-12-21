@@ -11,9 +11,11 @@ import cv2
 import numpy as np
 
 from maapetit.agent.creature_catalog import (
+    ALL_KNOWN_CREATURE_NAMES,
     FISH_CREATURE_NAMES,
     INSECT_CREATURE_NAMES,
     SHORE_CREATURE_NAMES,
+    is_known_non_creature_name,
     lookup_creature,
     resolve_creature_rarity,
     resolve_truncated_creature_name,
@@ -182,6 +184,121 @@ class CreatureCatalogTests(unittest.TestCase):
         assert hit is not None
         self.assertEqual(hit.name, "油画海扇蛤")
         self.assertEqual(hit.kind, "shore")
+
+        # Traditional Chinese truncated fragment, no-rarity suffix, and 1-char right-clip prefix.
+        tw_hit = resolve_truncated_creature_name("畫海扇蛤", observed_rarity="purple")
+        self.assertEqual(tw_hit, hit)
+        no_rar_hit = resolve_truncated_creature_name("画海扇蛤", observed_rarity=None)
+        self.assertEqual(no_rar_hit, hit)
+        prefix_hit = resolve_truncated_creature_name("油画海扇", observed_rarity="purple")
+        self.assertEqual(prefix_hit, hit)
+
+        # Genuine 2-char fish suffix keeps working; 2-char rare fish requires confirmed badge rarity.
+        normal_fish = resolve_truncated_creature_name("口鱼", observed_rarity=None)
+        self.assertIsNotNone(normal_fish)
+        assert normal_fish is not None
+        self.assertEqual((normal_fish.kind, normal_fish.name), ("fish", "马口鱼"))
+        self.assertIsNone(resolve_truncated_creature_name("龙鱼", observed_rarity=None))
+        gold_fish = resolve_truncated_creature_name("龙鱼", observed_rarity="gold")
+        self.assertIsNotNone(gold_fish)
+        assert gold_fish is not None
+        self.assertEqual((gold_fish.kind, gold_fish.name), ("fish", "银龙鱼"))
+
+    def test_non_creature_items_never_collide_with_truncated_creatures(self) -> None:
+        # Known colliding crops / plants / zh-TW aliases / dishes must never resolve as creatures.
+        for non_creature in (
+            "草莓",
+            "菠萝",
+            "凤梨",
+            "鳳梨",
+            "仙人掌",
+            "瘦小草莓",
+            "奇异草莓",
+            "丰硕草莓",
+            "梦幻果王草莓",
+            "瘦小菠萝",
+            "丰硕菠萝",
+            "草莓奶蛋糕",
+            "草莓奶油蛋糕",
+            "海胆龙虾汤",
+            "独角仙米面包",
+            "苹果",
+            "碎贝壳",
+        ):
+            self.assertTrue(is_known_non_creature_name(non_creature), non_creature)
+            for rarity in (None, "normal", "purple", "gold"):
+                with self.subTest(name=non_creature, rarity=rarity):
+                    self.assertIsNone(
+                        resolve_truncated_creature_name(non_creature, observed_rarity=rarity)
+                    )
+
+        # Real creatures sharing substrings with crops/plants remain unaffected.
+        for creature_name, expected_name, expected_kind in (
+            ("草莓蟹", "草莓蟹", "shore"),
+            ("海菠萝", "海菠萝", "shore"),
+            ("海鳳梨", "海菠萝", "shore"),
+            ("海仙人掌", "海仙人掌", "shore"),
+            ("海胆", "海胆", "shore"),
+            ("独角仙", "独角仙", "insect"),
+        ):
+            self.assertFalse(is_known_non_creature_name(creature_name), creature_name)
+            entry = resolve_truncated_creature_name(creature_name)
+            self.assertIsNotNone(entry, creature_name)
+            assert entry is not None
+            self.assertEqual((entry.name, entry.kind), (expected_name, expected_kind))
+
+        # Arbitrary 2-char UI/everyday words & overly short prefixes must not falsely hit creatures.
+        for noise in (
+            "地图",
+            "云果",
+            "太阳",
+            "月亮",
+            "糖果",
+            "汉堡",
+            "椰子",
+            "兰花",
+            "咖啡",
+            "花园",
+            "雪人",
+            "猫头鹰",
+            "夹竹桃",
+            "大王花",
+            "暴风雪",
+        ):
+            for rarity in (None, "normal", "purple", "gold"):
+                with self.subTest(noise=noise, rarity=rarity):
+                    self.assertIsNone(
+                        resolve_truncated_creature_name(noise, observed_rarity=rarity)
+                    )
+
+        # Exhaustive regression over every non-creature entry in material_prices.json & cuisine_recipes.json.
+        mp_doc = json.loads((ROOT / "resource" / "data" / "material_prices.json").read_text(encoding="utf-8"))
+        creature_categories = {"aquatic", "coastal", "terrestrial"}
+        non_creature_materials = [
+            str(item["name"]).strip()
+            for item in mp_doc["items"]
+            if item.get("category") not in creature_categories
+            and str(item.get("name") or "").strip()
+            and str(item.get("name") or "").strip() not in ALL_KNOWN_CREATURE_NAMES
+        ]
+        self.assertGreater(len(non_creature_materials), 250)
+
+        recipes_doc = json.loads((ROOT / "resource" / "data" / "cuisine_recipes.json").read_text(encoding="utf-8"))
+        recipe_names = [
+            str(recipe["name"]).strip()
+            for recipe in recipes_doc
+            if str(recipe.get("name") or "").strip()
+            and str(recipe.get("name") or "").strip() not in ALL_KNOWN_CREATURE_NAMES
+        ]
+        self.assertGreater(len(recipe_names), 100)
+
+        for name in (*non_creature_materials, *recipe_names):
+            for rarity in (None, "normal", "purple", "gold"):
+                hit = resolve_truncated_creature_name(name, observed_rarity=rarity)
+                self.assertIsNone(
+                    hit,
+                    f"non-creature {name!r} (rarity={rarity!r}) falsely resolved to {hit!r}",
+                )
 
 
 class ResidentHarvestWatcherTests(unittest.TestCase):
@@ -446,6 +563,111 @@ class ResidentHarvestWatcherTests(unittest.TestCase):
         ])
         obs3 = watcher.observe_toast(rt, friend_upper_frame, 2.2)
         self.assertEqual([(o.kind, o.name) for o in obs3], [("shore", "草莓蟹")])
+
+    def test_crop_and_non_creature_toasts_never_emit_creature_observations(self) -> None:
+        from maapetit.agent.fishing_vision import extract_catch_info
+        from maapetit.agent.harvest_vision import extract_creature_toast_rows
+
+        watcher = ResidentHarvestWatcher()
+        rt = _FakeOcrRuntime()
+        # Green (quality-1 crop -> observed_rarity=None), normal grey, purple, and gold badges.
+        frames = [
+            _make_toast_frame(badge_bgr=(90, 175, 85), text_variant=0),
+            _make_toast_frame(badge_bgr=(198, 203, 203), text_variant=1),
+            _make_toast_frame(badge_bgr=(200, 120, 190), text_variant=2),
+            _make_toast_frame(badge_bgr=(60, 166, 207), text_variant=3),
+        ]
+
+        now = 100.0
+        # 1. Issue #1271 regression: strawberry / pineapple / cactus / dishes / English non-creatures.
+        non_creature_toasts = (
+            "草莓 x1",
+            "草莓×1",
+            "草莓 +1",
+            "草莓",
+            "获得了 草莓 ×1",
+            "菠萝 x1",
+            "菠萝×1",
+            "菠萝 +1",
+            "菠萝",
+            "鳳梨 ×1",
+            "仙人掌 x1",
+            "仙人掌×1",
+            "仙人掌",
+            "瘦小草莓 x1",
+            "奇异草莓 x1",
+            "梦幻果王草莓 x1",
+            "丰硕菠萝 x1",
+            "海胆龙虾汤 x1",
+            "独角仙米面包 x1",
+            "Sea Urchin Lobster Bisque x1",
+            "Firefly Wall Light x1",
+            "Regal Tang Island",
+        )
+        for idx, line in enumerate(non_creature_toasts):
+            frame = frames[idx % len(frames)]
+            rt.set_next([_FakeHit(line, 0.96, (70, 398, 160, 26))])
+            now += 0.5
+            obs = watcher.observe_toast(rt, frame, now)
+            self.assertEqual(obs, [], f"non-creature toast {line!r} emitted {obs!r}")
+
+        # 2. OCR-split non-creature rows must not fall back to matching embedded creature tokens.
+        for parts in (
+            [_FakeHit("海胆", 0.96, (70, 401, 48, 20)), _FakeHit("龙虾汤 x1", 0.95, (122, 401, 84, 20))],
+            [_FakeHit("独角仙", 0.96, (70, 401, 64, 20)), _FakeHit("米面包 x1", 0.95, (138, 401, 84, 20))],
+            [_FakeHit("草莓", 0.96, (70, 401, 48, 20)), _FakeHit("x1", 0.95, (122, 403, 24, 16))],
+        ):
+            obs_rows, _, bot_obs = extract_creature_toast_rows(parts, bottom_rarity="purple")
+            self.assertEqual(obs_rows, [])
+            self.assertIsNone(bot_obs)
+
+        # Dialogue bubbles for first-time dishes containing creature names must not false-hit.
+        self.assertIsNone(extract_creature_dialogue_info(["第一次获得了海胆龙虾汤！"]))
+        self.assertIsNone(extract_creature_dialogue_info(["第一次获得了独角仙米面包！"]))
+
+        # Active fishing toast extractor also rejects known non-creatures while keeping unlisted fish.
+        for bad_line in ("碎贝壳 x1", "海胆龙虾汤 x1", "草莓 x1", "菠萝 x1", "仙人掌 x1"):
+            self.assertIsNone(extract_catch_info([bad_line]).name, bad_line)
+        self.assertEqual(extract_catch_info(["花鳉 ×1"]).name, "花鳉")
+
+        # 3. Exhaustive observe_toast regression over ALL non-creature items in material_prices.json.
+        mp_doc = json.loads((ROOT / "resource" / "data" / "material_prices.json").read_text(encoding="utf-8"))
+        creature_categories = {"aquatic", "coastal", "terrestrial"}
+        non_creature_materials = [
+            str(item["name"]).strip()
+            for item in mp_doc["items"]
+            if item.get("category") not in creature_categories
+            and str(item.get("name") or "").strip()
+            and str(item.get("name") or "").strip() not in ALL_KNOWN_CREATURE_NAMES
+        ]
+        for idx, name in enumerate(non_creature_materials):
+            frame = frames[idx % len(frames)]
+            text = f"{name} x1" if idx % 2 == 0 else name
+            rt.set_next([_FakeHit(text, 0.96, (70, 398, 160, 26))])
+            now += 0.5
+            obs = watcher.observe_toast(rt, frame, now)
+            self.assertEqual(obs, [], f"material_prices non-creature {text!r} emitted {obs!r}")
+
+        # 4. Positive cases: real creatures (including colliding substrings and genuine truncation) work.
+        positive_cases = (
+            ("草莓蟹 x1", frames[2], ("shore", "草莓蟹")),
+            ("海菠萝 x1", frames[1], ("shore", "海菠萝")),
+            ("海仙人掌 x1", frames[2], ("shore", "海仙人掌")),
+            ("画海扇蛤 x1", frames[2], ("shore", "油画海扇蛤")),
+            ("Strawberry Crab x1", frames[2], ("shore", "草莓蟹")),
+            ("Sea Pineapple x1", frames[1], ("shore", "海菠萝")),
+        )
+        blank = _make_blank_frame()
+        for line, frame, expected in positive_cases:
+            # Reset toast presence between positive cases so identical frame signatures never skip OCR.
+            now += 0.5
+            watcher.observe_toast(rt, blank, now)
+            now += 0.5
+            watcher.observe_toast(rt, blank, now)
+            rt.set_next([_FakeHit(line, 0.96, (70, 398, 180, 26))])
+            now += 0.5
+            obs = watcher.observe_toast(rt, frame, now)
+            self.assertEqual([(o.kind, o.name) for o in obs], [expected], line)
 
 
 class HarvestLedgerTests(unittest.TestCase):

@@ -20,6 +20,7 @@ import numpy as np
 from maapetit.agent.creature_catalog import (
     CreatureEntry,
     CreatureKind,
+    is_known_non_creature_name,
     lookup_creature,
     match_english_creature_in_text,
     match_known_creature_at_tail,
@@ -134,6 +135,35 @@ class _RecentCatchRecord:
     account_key: str = field(default="", repr=False)
 
 
+def _clean_toast_line_text(raw_line: str) -> str:
+    """Strip gain verbs, quantity suffixes, and radiant tags from one left-side toast line."""
+    cleaned = _RADIANT_SUFFIX_RE.sub("", to_simplified(raw_line))
+    cleaned = _LEADING_PREFIX_RE.sub("", cleaned)
+    cleaned = _TRAILING_QTY_RE.sub("", cleaned)
+    cleaned = _ENGLISH_RADIANT_LABEL_RE.sub("", cleaned)
+    cleaned = _TRAILING_QTY_RE.sub("", cleaned)
+    return _ENGLISH_GAIN_PREFIX_RE.sub("", cleaned).strip()
+
+
+def _is_known_non_creature_toast_line(raw_line: str) -> bool:
+    """Return True if a left-side gain toast line resolves to a known non-creature item or dish."""
+    text = str(raw_line or "").strip()
+    if not text:
+        return False
+    cleaned = _clean_toast_line_text(text)
+    if not cleaned or lookup_creature(cleaned) is not None:
+        return False
+    if is_known_non_creature_name(cleaned):
+        return True
+    compact = _NON_NAME_CHARS_RE.sub("", cleaned)
+    if compact and _CJK_RE.search(compact):
+        if lookup_creature(compact) is not None:
+            return False
+        if is_known_non_creature_name(compact):
+            return True
+    return False
+
+
 def _match_toast_line_to_creature(
     raw_line: str,
     *,
@@ -144,29 +174,28 @@ def _match_toast_line_to_creature(
     if not text:
         return (None, False)
     is_radiant = is_radiant_catch_text((text,))
-    cleaned = _RADIANT_SUFFIX_RE.sub("", to_simplified(text))
-    cleaned = _LEADING_PREFIX_RE.sub("", cleaned)
-    cleaned = _TRAILING_QTY_RE.sub("", cleaned)
-    cleaned = _ENGLISH_RADIANT_LABEL_RE.sub("", cleaned)
-    cleaned = _ENGLISH_GAIN_PREFIX_RE.sub("", cleaned).strip()
+    cleaned = _clean_toast_line_text(text)
+    if not cleaned:
+        return (None, is_radiant)
 
     entry = lookup_creature(cleaned)
     if entry is not None:
         return (entry, is_radiant)
+    if is_known_non_creature_name(cleaned):
+        return (None, is_radiant)
 
     compact = _NON_NAME_CHARS_RE.sub("", cleaned)
     if compact and _CJK_RE.search(compact):
         entry = lookup_creature(compact)
         if entry is not None:
             return (entry, is_radiant)
+        if is_known_non_creature_name(compact):
+            return (None, is_radiant)
         if "%" not in text and "％" not in text and not any(ch.isdigit() for ch in compact):
             trunc = resolve_truncated_creature_name(compact, observed_rarity=observed_rarity)
             if trunc is not None:
                 return (trunc, is_radiant)
 
-    en_entry = match_english_creature_in_text(cleaned)
-    if en_entry is not None:
-        return (en_entry, is_radiant)
     return (None, is_radiant)
 
 
@@ -265,6 +294,14 @@ def extract_creature_toast_rows(
             if is_bottom:
                 bottom_raw = row_text_compact
 
+            # Reject the whole toast row when its full text is a known non-creature (crop, material,
+            # dish such as `海胆龙虾汤 x1`), preventing OCR-split parts (`海胆`) from false-matching.
+            if _is_known_non_creature_toast_line(row_text_compact) or (
+                row_text_spaced != row_text_compact
+                and _is_known_non_creature_toast_line(row_text_spaced)
+            ):
+                continue
+
             matched_entry: CreatureEntry | None = None
             row_radiant = is_radiant_catch_text(parts)
             for candidate_text in (row_text_compact, row_text_spaced, *parts):
@@ -343,6 +380,13 @@ def extract_creature_dialogue_info(texts: Iterable[str]) -> CreatureCatchObserva
     entry = match_known_creature_at_tail(catch_clause_core)
     if entry is None:
         entry = match_known_creature_in_text(catch_clause_core, prefer_rightmost=True)
+        if entry is not None:
+            body = catch_clause_core.rstrip("。！？!…，,、 \t\r\n\"'”’」』】》）)")
+            max_len = min(12, len(body))
+            for length in range(max_len, 1, -1):
+                tail = body[-length:]
+                if entry.name in tail and is_known_non_creature_name(tail):
+                    return None
     if entry is None:
         return None
 

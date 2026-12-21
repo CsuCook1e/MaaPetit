@@ -25,6 +25,7 @@ from maapetit.agent.time_budget import timed_fn
 from maapetit.agent.daily.runtime import FULL_ROI, OCRHit, RESOURCE, capture_original_frame
 from maapetit.agent import debug_hud
 from maapetit.agent.diagnostics import save_image
+from maapetit.agent.creature_catalog import is_known_non_creature_name
 from maapetit.agent.fish_rarity import (
     ALL_KNOWN_FISH_NAMES,
     CHINESE_FISH_ALIASES,
@@ -470,6 +471,8 @@ def extract_catch_info(
             continue
         if any(bad in cleaned for bad in _HARVEST_IGNORE_SUBSTRINGS):
             continue
+        if is_known_non_creature_name(cleaned):
+            continue
         resolved = resolve_truncated_fish_name(cleaned, observed_rarity=observed_rarity)
         if resolved is not None:
             return CatchOcrResult(name=resolved, is_radiant=is_radiant)
@@ -495,6 +498,8 @@ def extract_catch_info(
         if not any(ch in FISH_SPECIES_CHARS for ch in cleaned):
             continue
         if any(bad in cleaned for bad in _HARVEST_IGNORE_SUBSTRINGS):
+            continue
+        if is_known_non_creature_name(cleaned):
             continue
         return CatchOcrResult(name=normalize_fish_lookup_name(cleaned), is_radiant=is_radiant)
     return CatchOcrResult(name=None, is_radiant=is_radiant)
