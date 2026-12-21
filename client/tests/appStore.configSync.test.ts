@@ -90,6 +90,7 @@ vi.mock('@/services/credentialService', () => ({
   getCredentialStatus: vi.fn(),
 }));
 
+import { invoke } from '@tauri-apps/api/core';
 import { loadWebUILayout } from '../src/services/appearanceStorage';
 import {
   flushPendingConfig,
@@ -1462,5 +1463,51 @@ describe('multi-client config sync stability (WebUI + Desktop)', () => {
     expect(tab1.runFrameSize).toBeUndefined();
     expect(tab2.isRunning).toBe(true);
     expect(tab2.activeRunId).toBe('starting-run-2');
+  });
+
+  it.each([
+    { setting: true, expected: true, preserveLocalState: false },
+    { setting: false, expected: false, preserveLocalState: true },
+    { setting: undefined, expected: false, preserveLocalState: true },
+  ])(
+    'always syncs minimizeToTray to backend on importConfig (setting=$setting, hotSync=$preserveLocalState)',
+    ({ setting, expected, preserveLocalState }) => {
+      setTauriEnv(true);
+      const invokeMock = vi.mocked(invoke);
+      invokeMock.mockClear();
+
+      const config = makeConfig();
+      if (setting === undefined) {
+        delete config.settings.minimizeToTray;
+      } else {
+        config.settings.minimizeToTray = setting;
+      }
+
+      if (preserveLocalState) {
+        useAppStore.getState().importConfig(
+          makeConfig({ settings: { ...makeConfig().settings, minimizeToTray: true } }),
+        );
+        expect(invokeMock).toHaveBeenCalledWith('set_minimize_to_tray', { enabled: true });
+        invokeMock.mockClear();
+      }
+
+      useAppStore.getState().importConfig(config, preserveLocalState ? { preserveLocalState: true } : undefined);
+
+      expect(useAppStore.getState().minimizeToTray).toBe(expected);
+      expect(invokeMock).toHaveBeenCalledWith('set_minimize_to_tray', { enabled: expected });
+    },
+  );
+
+  it('skips set_minimize_to_tray IPC on importConfig outside Tauri', () => {
+    setTauriEnv(false);
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockClear();
+
+    const config = makeConfig();
+    config.settings.minimizeToTray = false;
+    useAppStore.getState().importConfig(config);
+
+    expect(useAppStore.getState().minimizeToTray).toBe(false);
+    expect(invokeMock).not.toHaveBeenCalledWith('set_minimize_to_tray', expect.anything());
   });
 });

@@ -220,11 +220,9 @@ export function createConfigPersistence(getState: AppStore['getState']) {
 
         // 同步托盘设置到后端（仅 Tauri 环境）
         const minimizeToTray = config.settings.minimizeToTray ?? false;
-        if (minimizeToTray) {
-          syncMinimizeToTray(minimizeToTray).catch((err) => {
-            loggers.app.error('同步托盘设置失败:', err);
-          });
-        }
+        syncMinimizeToTray(minimizeToTray).catch((err) => {
+          loggers.app.error('同步托盘设置失败:', err);
+        });
 
         // 同步 Windows HDR 画面兼容设置到后端原子配置（仅 Tauri 环境）
         const loadedHdrMode = normalizeHdrCaptureMode(config.settings.hdrCaptureMode);
