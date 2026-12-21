@@ -713,6 +713,31 @@ class UnlockDataTest(unittest.TestCase):
         self.assertNotIn("cuisine_recipes.json", source)
         self.assertNotIn("import json", source)
 
+    def test_swapped_slot_dishes_accept_normal_melon_and_wheat_in_slot_three(self):
+        """甜瓜珍色花茶与珍蔬麦饮第 2 格为紫色槽、第 3 格为普通槽，不能误要求紫色甜瓜/小麦。"""
+        from maapetit.agent.next.l3.cooking_free import Stack, plan_units
+
+        data = UnlockData.load()
+        recipes = Recipes.load()
+
+        melon_tea, err = data.dish("甜瓜珍色花茶", recipes.tab, 2)
+        self.assertEqual(err, "")
+        assert melon_tea is not None
+        self.assertEqual([(s.label, s.ranks) for s in melon_tea.slots],
+                         [("甜瓜", (0, 1, 2)), ("鲜花", (2,)), ("甜瓜", (0, 1, 2))])
+        units, reason = plan_units(melon_tea, {Stack(1, 0, "甜瓜"): 2, Stack(2, 0, "黑绒百合"): 1})
+        self.assertEqual(reason, "")
+        self.assertEqual(units, [Stack(1, 0, "甜瓜"), Stack(2, 0, "黑绒百合"), Stack(1, 0, "甜瓜")])
+
+        veggie_wheat, err = data.dish("珍蔬麦饮", recipes.tab, 2)
+        self.assertEqual(err, "")
+        assert veggie_wheat is not None
+        self.assertEqual([(s.label, s.ranks) for s in veggie_wheat.slots],
+                         [("小麦", (0, 1, 2)), ("蔬菜类", (2,)), ("小麦", (0, 1, 2))])
+        units, reason = plan_units(veggie_wheat, {Stack(1, 0, "小麦"): 2, Stack(2, 0, "奇异番茄"): 1})
+        self.assertEqual(reason, "")
+        self.assertEqual(units, [Stack(1, 0, "小麦"), Stack(2, 0, "奇异番茄"), Stack(1, 0, "小麦")])
+
 
 class FakeCatalog:
     def __init__(self, listed):

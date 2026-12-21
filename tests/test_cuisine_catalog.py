@@ -15,7 +15,12 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from maapetit.agent.cuisine_catalog import load_catalog, parse_catalog, parse_unlock
+from maapetit.agent.cuisine_catalog import (
+    is_material_allowed_for_appliance,
+    load_catalog,
+    parse_catalog,
+    parse_unlock,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "resource/data"
@@ -197,6 +202,72 @@ class BundledDataTests(unittest.TestCase):
         for fish_id in fish_ids:
             juicer_uses = [r.name for r in self.catalog.recipes_using(fish_id) if r.appliance == "juicer"]
             self.assertEqual(juicer_uses, [], f"Fish {fish_id} must not be linked to juicer recipes")
+
+    def test_slot_definitions_align_with_slot_candidates(self):
+        """每道菜每个槽位的 accepts 与 quality 必须与 cuisine_slot_items.json 同下标候选一致，防止槽位错位。"""
+        all_materials = tuple(self.catalog.materials.values())
+        checked_recipes = 0
+        for recipe in self.catalog.recipes.values():
+            if not recipe.slots or recipe.slots[0].candidates is None:
+                continue
+            checked_recipes += 1
+            for index, slot in enumerate(recipe.slots):
+                with self.subTest(recipe=recipe.name, slot=index, label=slot.label):
+                    assert slot.candidates is not None
+                    self.assertTrue(slot.candidates, f"{recipe.name} slot[{index}] has no known candidates")
+                    mats = [self.catalog.materials[mid] for mid in slot.candidates]
+                    accepts = set(slot.accepts)
+
+                    bad_tag = [m.name for m in mats if not accepts.intersection(m.cooking_tags)]
+                    self.assertEqual(
+                        bad_tag,
+                        [],
+                        f"{recipe.name} slot[{index}] ({slot.label}, accepts={slot.accepts}) has mismatched candidates",
+                    )
+                    for tag in slot.accepts:
+                        self.assertTrue(
+                            any(tag in m.cooking_tags for m in mats),
+                            f"{recipe.name} slot[{index}] ({slot.label}) tag {tag!r} has no matching candidate",
+                        )
+
+                    qualities = {m.quality for m in mats}
+                    if slot.quality == "purple":
+                        self.assertEqual(
+                            qualities,
+                            {2},
+                            f"{recipe.name} slot[{index}] ({slot.label}) expects purple (quality 2) candidates",
+                        )
+                    elif slot.quality == "gold":
+                        self.assertEqual(
+                            qualities,
+                            {3},
+                            f"{recipe.name} slot[{index}] ({slot.label}) expects gold (quality 3) candidates",
+                        )
+                    else:
+                        has_low_quality = any(
+                            m.quality < 2
+                            and is_material_allowed_for_appliance(m, recipe.appliance)
+                            and accepts.intersection(m.cooking_tags)
+                            for m in all_materials
+                        )
+                        if has_low_quality:
+                            self.assertLess(
+                                min(qualities),
+                                2,
+                                f"{recipe.name} slot[{index}] ({slot.label}) is normal but candidates are all >= purple",
+                            )
+        self.assertGreater(checked_recipes, 140)
+
+        melon_tea = self.catalog.recipes["甜瓜珍色花茶"]
+        self.assertEqual(
+            [(s.label, s.accepts, s.quality) for s in melon_tea.slots],
+            [("甜瓜", ("melon",), "normal"), ("鲜花", ("flower",), "purple"), ("甜瓜", ("melon",), "normal")],
+        )
+        veggie_wheat = self.catalog.recipes["珍蔬麦饮"]
+        self.assertEqual(
+            [(s.label, s.accepts, s.quality) for s in veggie_wheat.slots],
+            [("小麦", ("wheat",), "normal"), ("蔬菜类", ("any_veg",), "purple"), ("小麦", ("wheat",), "normal")],
+        )
 
     @unittest.skipUnless(HANDBOOK.is_file(), "client handbook data not in this checkout")
     def test_candidates_match_handbook(self):

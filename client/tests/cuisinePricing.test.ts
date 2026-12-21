@@ -111,22 +111,23 @@ describe('cuisine slot & recipe material pricing', () => {
   });
 
   it('excludes stunted (瘦小) crops from pricing but keeps specific normal crops & purple flowers', () => {
-    // 甜瓜珍色花茶: 甜瓜(普通 24) + 甜瓜(普通 24) + 鲜花(紫 48) = 96
+    // 甜瓜珍色花茶: 甜瓜(普通 24) + 鲜花(紫 48) + 甜瓜(普通 24) = 96
     const melonTea = findRecipe('甜瓜珍色花茶');
     const melonCands = getSlotPricingMaterials(melonTea.ingredients[0]);
     expect(melonCands.map((c) => c.name)).toEqual(['甜瓜']);
     expect(melonCands.some((c) => c.name.startsWith('瘦小'))).toBe(false);
+    expect(getSlotPricingMaterials(melonTea.ingredients[2]).map((c) => c.name)).toEqual(['甜瓜']);
 
     // 但下拉候选包含瘦小/紫/金甜瓜
     const melonAll = getSlotCandidateMaterials(melonTea.ingredients[0]);
     expect(melonAll.some((c) => c.name === '瘦小甜瓜')).toBe(true);
     expect(melonAll.some((c) => c.quality === 3)).toBe(true);
 
-    const purpleFlowerCands = getSlotCandidateMaterials(melonTea.ingredients[2]);
+    const purpleFlowerCands = getSlotCandidateMaterials(melonTea.ingredients[1]);
     // 紫槽 = 最低品质特优，接受 16 种紫花 + 7 种金花
     expect(purpleFlowerCands.length).toBe(23);
     expect(purpleFlowerCands.every((c) => c.quality === 2 || c.quality === 3)).toBe(true);
-    const purpleOnly = getSlotPricingMaterials(melonTea.ingredients[2]);
+    const purpleOnly = getSlotPricingMaterials(melonTea.ingredients[1]);
     expect(purpleOnly.filter((c) => c.quality === 2).every((c) => c.sellPrices[0] === 48)).toBe(
       true,
     );

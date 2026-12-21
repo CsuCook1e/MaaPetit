@@ -1749,19 +1749,19 @@
       },
       {
         "accepts": [
-          "melon"
-        ],
-        "label": "甜瓜",
-        "quality": "normal",
-        "isCategory": false
-      },
-      {
-        "accepts": [
           "flower"
         ],
         "label": "鲜花",
         "quality": "purple",
         "isCategory": true
+      },
+      {
+        "accepts": [
+          "melon"
+        ],
+        "label": "甜瓜",
+        "quality": "normal",
+        "isCategory": false
       }
     ],
     "tags": [
@@ -2723,19 +2723,19 @@
       },
       {
         "accepts": [
-          "wheat"
-        ],
-        "label": "小麦",
-        "quality": "normal",
-        "isCategory": false
-      },
-      {
-        "accepts": [
           "any_veg"
         ],
         "label": "蔬菜类",
         "quality": "purple",
         "isCategory": true
+      },
+      {
+        "accepts": [
+          "wheat"
+        ],
+        "label": "小麦",
+        "quality": "normal",
+        "isCategory": false
       }
     ],
     "tags": [
