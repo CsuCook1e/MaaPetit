@@ -4394,5 +4394,669 @@ class AssistFishingNewCatchTests(unittest.TestCase):
         self.assertTrue(recorded_first_radiant["is_new"])
 
 
+class AssistFishingFrameInvalidationTests(unittest.TestCase):
+    """Regression coverage for stale-frame invalidation after blocking fishing reels."""
+
+    def _make_assist_env(
+        self,
+        *,
+        enabled_nodes: set[str],
+        start_time: float = 10.0,
+    ):
+        import maapetit.agent.daily.exploration as exp_mod
+        from maapetit.agent.game_keys import Binding
+        from maapetit.agent.game_view import DisplayProfile
+
+        clock = [start_time]
+        key_clicks: list[tuple[int, float]] = []
+        mouse_clicks: list[tuple[int, float]] = []
+
+        class _FakeClock:
+            @staticmethod
+            def monotonic() -> float:
+                return clock[0]
+
+            perf_counter = monotonic
+
+            @staticmethod
+            def sleep(sec: float) -> None:
+                clock[0] += max(0.0, float(sec))
+
+        class _FakeJob:
+            succeeded = True
+
+            def wait(self):
+                return self
+
+        class _FakeController:
+            def post_click_key(self, code: int):
+                key_clicks.append((code, round(clock[0], 4)))
+                return _FakeJob()
+
+            def post_click(self, _x: int, _y: int):
+                return _FakeJob()
+
+        exp = object.__new__(exp_mod.Exploration)
+        exp.context = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False),
+            get_node_data=lambda _name: None,
+        )
+        exp.controller = _FakeController()
+        exp.display_profile = DisplayProfile.WINDOWED
+        exp.game_keys = SimpleNamespace(
+            get=lambda name: Binding(
+                "key",
+                {"interact": ord("F"), "skip": ord("F"), "jump": 32, "forward": ord("W")}.get(name, 32),
+            )
+        )
+        exp._input = SimpleNamespace(
+            capture_requires_foreground=False,
+            window_alive=lambda: True,
+            minimized=lambda: False,
+            foreground=lambda: True,
+            capturable=lambda: True,
+            click_mouse=lambda code, seconds=0.05: (
+                mouse_clicks.append((code, round(clock[0], 4))) or True
+            ),
+            release=lambda: None,
+        )
+        exp._detector = SimpleNamespace(
+            ready=False,
+            detect=lambda *_a, **_kw: None,
+            has_overworld_interact_f=lambda _f: False,
+            has_bubble_body=lambda _f: False,
+        )
+        exp._pickup = SimpleNamespace(
+            ready=True,
+            exact_labels=("拾取",),
+            blacklist=(),
+            extra_whitelist=(),
+            configure_filter=lambda **_kw: None,
+            detect=lambda _frame, runtime=None: None,
+        )
+        exp._fishing_vision = None
+        exp._food_vision = None
+        exp._tongs_vision = None
+        exp._bug_vision = None
+        exp._rhythm_vision = None
+        exp._cooking_vision = None
+        exp._crafting_vision = None
+        exp._collection_vision = None
+        exp._tool_tab_tpl = None
+        exp._scaled_tool_tab_tpl = {}
+        exp._last_frame_size_error = None
+        exp.frame_viewport = None
+        exp._viewport_generation = None
+        exp._coastal_reticle_checked = False
+        exp._coastal_reticle_vision = None
+        exp.log = lambda *_a, **_kw: None
+        exp._foreground_input = lambda: exp._input
+        exp._feature_enabled = lambda node, default=True: node in enabled_nodes
+        exp._pickup_mode = lambda: "tap"
+        exp._pickup_filter_config = lambda: (("拾取",), (), ())
+        exp._choice_mode = lambda: "first"
+        exp._choice_blacklist_config = lambda: (True, (), exp_mod.DEFAULT_DIALOGUE_CHOICE_BLACKLIST)
+        exp._input_viewport = lambda: SimpleNamespace(to_capture=lambda x, y: (x, y), frame_size=(1280, 720))
+        return exp, clock, _FakeClock, key_clicks, mouse_clicks
+
+    def test_fishing_acted_invalidates_stale_frame_and_runs_downstream_on_next_fresh_frame(self) -> None:
+        import maapetit.agent.crafting_vision as cv_mod
+        import maapetit.agent.daily.exploration as exp_mod
+        import maapetit.agent.fishing_vision as fv_mod
+        import maapetit.agent.jump_vision as jv_mod
+        import maapetit.agent.resident_harvest as rh_mod
+        import maapetit.agent.tongs_vision as tv_mod
+
+        for reel_outcome in ("caught", "timeout"):
+            with self.subTest(outcome=reel_outcome):
+                enabled = {
+                    "MaaPetit_Assist_Fishing",
+                    "MaaPetit_Assist_HarvestStats",
+                    "MaaPetit_Assist_Pickup",
+                    "MaaPetit_Assist_AutoJump",
+                    "MaaPetit_Assist_AutoCatch",
+                    "MaaPetit_Assist_AutoBug",
+                    "MaaPetit_Assist_Crafting",
+                }
+                exp, clock, fake_clock, key_clicks, mouse_clicks = self._make_assist_env(
+                    enabled_nodes=enabled,
+                    start_time=10.0,
+                )
+
+                stale_frame = np.full((720, 1280, 3), 11, dtype=np.uint8)
+                fresh_frame = np.full((720, 1280, 3), 22, dtype=np.uint8)
+                capture_times: list[float] = []
+                downstream_frames: dict[str, list[tuple[np.ndarray, float]]] = {
+                    "harvest_toast": [],
+                    "pickup": [],
+                    "auto_jump": [],
+                    "auto_catch": [],
+                    "auto_bug": [],
+                    "crafting": [],
+                }
+                reset_dialogue_sig_calls = [0]
+                reels_run = [0]
+
+                def _capture_assist():
+                    capture_times.append(round(clock[0], 4))
+                    if len(capture_times) == 1:
+                        return stale_frame
+                    if clock[0] >= 28.4:
+                        exp.context.tasker.stopping = True
+                    return fresh_frame
+
+                exp._capture_assist = _capture_assist
+
+                def _fake_auto_reel(_adapter, _vision):
+                    reels_run[0] += 1
+                    clock[0] += 18.0  # Simulate an 18-second reel blocking the tick.
+                    return SimpleNamespace(
+                        outcome=reel_outcome,
+                        used_background=False,
+                        catch_toast_frames=(),
+                        dialogue_frame=None,
+                        red_events=1,
+                    )
+
+                exp._run_auto_reel = _fake_auto_reel
+                exp._pickup.detect = lambda frame, runtime=None: (
+                    downstream_frames["pickup"].append((frame, round(clock[0], 4)))
+                    or SimpleNamespace(label="拾取", kind="template")
+                )
+
+                fake_fishing_vision = SimpleNamespace(
+                    ready=True,
+                    bite_ready=True,
+                    tool_tab_ready=True,
+                    is_tool_visible=lambda _frame: False,
+                    detect_assist_bite=lambda frame, tab_visible=None: (
+                        SimpleNamespace(kind="bite") if frame is stale_frame else None
+                    ),
+                )
+                fake_tongs_vision = SimpleNamespace(
+                    ready=True,
+                    detect=lambda frame, candidates=None: (
+                        downstream_frames["auto_catch"].append((frame, round(clock[0], 4))) or None
+                    ),
+                )
+                fake_bug_vision = SimpleNamespace(
+                    ready=True,
+                    detect=lambda frame, candidates=None: (
+                        downstream_frames["auto_bug"].append((frame, round(clock[0], 4)))
+                        or SimpleNamespace(icon_score=0.95)
+                    ),
+                )
+                fake_crafting_vision = SimpleNamespace(ready=True)
+                fake_craft_ctrl = SimpleNamespace(
+                    active=False,
+                    is_menu_armed=lambda _now: False,
+                    step=lambda frame, now, **_kw: (
+                        downstream_frames["crafting"].append((frame, round(now, 4)))
+                        or SimpleNamespace(action="none", kind="idle", click_point=None, cooldown=0.4, primary_score=0.0, secondary_score=0.0)
+                    ),
+                    on_acted=lambda *_a, **_kw: None,
+                    reset=lambda: None,
+                )
+
+                def _fake_observe_toast(self_coord, _rt, frame, now):
+                    downstream_frames["harvest_toast"].append((frame, round(now, 4)))
+                    return False
+
+                def _fake_reset_dialogue_sig(self_coord):
+                    reset_dialogue_sig_calls[0] += 1
+
+                def _fake_has_jump_prompt(frame, **_kw):
+                    downstream_frames["auto_jump"].append((frame, round(clock[0], 4)))
+                    return True
+
+                with (
+                    patch.object(exp_mod, "wall_time", fake_clock),
+                    patch.object(exp_mod, "active_session", lambda: None),
+                    patch.object(fv_mod, "FishingVision", lambda **_kw: fake_fishing_vision),
+                    patch.object(fv_mod, "inspect_catch_toast_rarity", return_value=("normal", None)),
+                    patch.object(
+                        fv_mod,
+                        "recognize_catch_info",
+                        return_value=SimpleNamespace(name="红鲑", is_radiant=False, has_new_cue=False),
+                    ),
+                    patch.object(tv_mod, "TongsVision", lambda **_kw: fake_tongs_vision),
+                    patch.object(tv_mod, "BugNetVision", lambda **_kw: fake_bug_vision),
+                    patch.object(tv_mod, "extract_yellow_catch_candidates", lambda _f: [(100, 100, 20, 20)]),
+                    patch.object(jv_mod, "has_jump_prompt", side_effect=_fake_has_jump_prompt),
+                    patch.object(cv_mod, "CraftingVision", lambda **_kw: fake_crafting_vision),
+                    patch.object(cv_mod, "CraftingSkipController", lambda *_a, **_kw: fake_craft_ctrl),
+                    patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_reel"),
+                    patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_catch"),
+                    patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_uncaught_reel"),
+                    patch.object(rh_mod.ResidentHarvestCoordinator, "observe_toast", _fake_observe_toast),
+                    patch.object(rh_mod.ResidentHarvestCoordinator, "reset_dialogue_sig", _fake_reset_dialogue_sig),
+                    patch.object(rh_mod.ResidentHarvestCoordinator, "finish_all"),
+                ):
+                    exp.run_assist()
+
+                self.assertEqual(reels_run[0], 1)
+                self.assertGreaterEqual(len(capture_times), 2)
+                self.assertGreaterEqual(reset_dialogue_sig_calls[0], 1)
+                # Zero downstream modules may ever see the pre-fishing stale_frame.
+                for mod_name, seen in downstream_frames.items():
+                    self.assertTrue(seen, f"{mod_name} should run on subsequent fresh frames")
+                    self.assertFalse(
+                        any(f is stale_frame for f, _ts in seen),
+                        f"{mod_name} ran on stale pre-fishing frame: {seen}",
+                    )
+                    self.assertTrue(
+                        all(f is fresh_frame and ts > 28.0 for f, ts in seen),
+                        f"{mod_name} must only run on post-fishing fresh frame: {seen}",
+                    )
+                # Input actions (F pickup, Space jump, LMB bug catch) only fire after fresh post-fishing capture.
+                self.assertTrue(any(code == ord("F") and ts > 28.0 for code, ts in key_clicks), key_clicks)
+                self.assertTrue(any(code == 32 and ts > 28.0 for code, ts in key_clicks), key_clicks)
+                self.assertTrue(any(code == 0 and ts > 28.0 for code, ts in mouse_clicks), mouse_clicks)
+                self.assertFalse(any(ts <= 28.0 for _code, ts in key_clicks), key_clicks)
+                self.assertFalse(any(ts <= 28.0 for _code, ts in mouse_clicks), mouse_clicks)
+
+    def test_fishing_not_acted_allows_same_tick_downstream_modules_on_current_frame(self) -> None:
+        import maapetit.agent.crafting_vision as cv_mod
+        import maapetit.agent.daily.exploration as exp_mod
+        import maapetit.agent.fishing_vision as fv_mod
+        import maapetit.agent.jump_vision as jv_mod
+        import maapetit.agent.resident_harvest as rh_mod
+        import maapetit.agent.tongs_vision as tv_mod
+
+        enabled = {
+            "MaaPetit_Assist_Fishing",
+            "MaaPetit_Assist_HarvestStats",
+            "MaaPetit_Assist_Pickup",
+            "MaaPetit_Assist_AutoJump",
+            "MaaPetit_Assist_AutoBug",
+            "MaaPetit_Assist_Crafting",
+        }
+        exp, clock, fake_clock, key_clicks, mouse_clicks = self._make_assist_env(
+            enabled_nodes=enabled,
+            start_time=10.0,
+        )
+
+        current_frame = np.full((720, 1280, 3), 33, dtype=np.uint8)
+        captures = [0]
+        bite_checks = [0]
+        reel_calls = [0]
+        seen_by_module: dict[str, list[np.ndarray]] = {
+            "harvest_toast": [],
+            "pickup": [],
+            "auto_jump": [],
+            "auto_bug": [],
+            "crafting": [],
+        }
+
+        def _capture_assist():
+            captures[0] += 1
+            return current_frame
+
+        exp._capture_assist = _capture_assist
+        exp._assist_pause = lambda _sec: False  # Exit cleanly right after the single tick.
+        exp._run_auto_reel = lambda *_a, **_kw: reel_calls.__setitem__(0, reel_calls[0] + 1)
+        exp._pickup.detect = lambda frame, runtime=None: (
+            seen_by_module["pickup"].append(frame) or SimpleNamespace(label="拾取", kind="template")
+        )
+
+        fake_fishing_vision = SimpleNamespace(
+            ready=True,
+            bite_ready=True,
+            tool_tab_ready=True,
+            is_tool_visible=lambda _frame: True,
+            detect_assist_bite=lambda _frame, tab_visible=None: (
+                bite_checks.__setitem__(0, bite_checks[0] + 1) or None
+            ),
+        )
+        fake_bug_vision = SimpleNamespace(
+            ready=True,
+            detect=lambda frame, candidates=None: (
+                seen_by_module["auto_bug"].append(frame) or SimpleNamespace(icon_score=0.92)
+            ),
+        )
+        fake_craft_ctrl = SimpleNamespace(
+            active=False,
+            is_menu_armed=lambda _now: False,
+            step=lambda frame, _now, **_kw: (
+                seen_by_module["crafting"].append(frame)
+                or SimpleNamespace(action="none", kind="idle", click_point=None, cooldown=0.4, primary_score=0.0, secondary_score=0.0)
+            ),
+            on_acted=lambda *_a, **_kw: None,
+            reset=lambda: None,
+        )
+
+        with (
+            patch.object(exp_mod, "wall_time", fake_clock),
+            patch.object(exp_mod, "active_session", lambda: None),
+            patch.object(fv_mod, "FishingVision", lambda **_kw: fake_fishing_vision),
+            patch.object(tv_mod, "BugNetVision", lambda **_kw: fake_bug_vision),
+            patch.object(tv_mod, "extract_yellow_catch_candidates", lambda _f: [(100, 100, 20, 20)]),
+            patch.object(
+                jv_mod,
+                "has_jump_prompt",
+                side_effect=lambda frame, **_kw: seen_by_module["auto_jump"].append(frame) or True,
+            ),
+            patch.object(cv_mod, "CraftingVision", lambda **_kw: SimpleNamespace(ready=True)),
+            patch.object(cv_mod, "CraftingSkipController", lambda *_a, **_kw: fake_craft_ctrl),
+            patch.object(
+                rh_mod.ResidentHarvestCoordinator,
+                "observe_toast",
+                lambda _self, _rt, frame, _now: seen_by_module["harvest_toast"].append(frame) or False,
+            ),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "finish_all"),
+        ):
+            exp.run_assist()
+
+        self.assertEqual(captures[0], 1)
+        self.assertEqual(bite_checks[0], 1)
+        self.assertEqual(reel_calls[0], 0)
+        for mod_name, frames in seen_by_module.items():
+            self.assertEqual(len(frames), 1, f"{mod_name} should run once in the same tick")
+            self.assertIs(frames[0], current_frame)
+        self.assertEqual([code for code, _ts in key_clicks], [ord("F"), 32])
+        self.assertEqual([code for code, _ts in mouse_clicks], [0])
+
+    def test_fishing_acted_advances_overdue_schedules_and_clears_jump_missing_streak(self) -> None:
+        import maapetit.agent.daily.exploration as exp_mod
+        import maapetit.agent.fishing_vision as fv_mod
+        import maapetit.agent.jump_vision as jv_mod
+        import maapetit.agent.resident_harvest as rh_mod
+
+        enabled = {
+            "MaaPetit_Assist_Fishing",
+            "MaaPetit_Assist_AutoJump",
+            "MaaPetit_Assist_Pickup",
+            "MaaPetit_Assist_HarvestStats",
+            "MaaPetit_Assist_Dialogue",
+        }
+        exp, clock, fake_clock, key_clicks, _mouse_clicks = self._make_assist_env(
+            enabled_nodes=enabled,
+            start_time=10.0,
+        )
+        exp._detector = SimpleNamespace(
+            ready=True,
+            detect=lambda *_a, **_kw: None,
+            has_overworld_interact_f=lambda _f: False,
+            has_bubble_body=lambda _f: False,
+        )
+
+        # Track the exact PeriodicSchedule instance so we can inspect deadlines right after fishing.
+        schedules: list[PeriodicSchedule] = []
+        real_schedule_cls = exp_mod.PeriodicSchedule
+
+        def _capture_schedule(*args, **kwargs):
+            sched = real_schedule_cls(*args, **kwargs)
+            schedules.append(sched)
+            return sched
+
+        frame = np.full((720, 1280, 3), 40, dtype=np.uint8)
+        capture_times: list[float] = []
+        prompt_calls = [0]
+        reels_run = [0]
+
+        def _capture_assist():
+            t = round(clock[0], 4)
+            capture_times.append(t)
+            if clock[0] >= 32.0:
+                exp.context.tasker.stopping = True
+            return frame
+
+        exp._capture_assist = _capture_assist
+
+        def _fake_auto_reel(_adapter, _vision):
+            reels_run[0] += 1
+            # Block for 20s so pickup (0.20s), dialogue (0.20s), harvest_stats (0.25s)
+            # — even though not all of them were due on this tick — all become overdue.
+            clock[0] += 20.0
+            return SimpleNamespace(
+                outcome="caught",
+                used_background=False,
+                catch_toast_frames=(),
+                dialogue_frame=None,
+                red_events=0,
+            )
+
+        exp._run_auto_reel = _fake_auto_reel
+
+        # Auto-jump sequence:
+        # 1 (t=10.0): True -> press #1 (latches; next_check=10.55)
+        # 2 (t=10.55): False -> miss #1 (pre-fishing)
+        # [at t=10.60 fishing acts & blocks 20.0s -> t=30.60, resets miss streak & advances schedules]
+        # 3 (t=30.70): False -> miss #1 (post-fishing; MUST NOT combine with #2)
+        # 4 (t=30.80): True -> must stay latched (still 1 press!)
+        # 5, 6 (t=30.90, 31.00): False, False -> 2 consecutive misses -> unlock
+        # 7+ (t>=31.10): True -> press #2!
+        def _has_jump_prompt(_frame, **_kw) -> bool:
+            prompt_calls[0] += 1
+            return prompt_calls[0] not in (2, 3, 5, 6)
+
+        fake_fishing_vision = SimpleNamespace(
+            ready=True,
+            bite_ready=True,
+            tool_tab_ready=True,
+            is_tool_visible=lambda _frame: False,
+            detect_assist_bite=lambda _frame, tab_visible=None: (
+                SimpleNamespace(kind="bite")
+                if reels_run[0] == 0 and clock[0] >= 10.60 - 1e-6
+                else None
+            ),
+        )
+
+        # Also snapshot next_check immediately inside the first _assist_pause after fishing finishes.
+        real_pause = exp._assist_pause
+        paused_after_fishing: list[tuple[float, dict[str, float]]] = []
+
+        def _tracking_pause(seconds: float) -> bool:
+            if reels_run[0] == 1 and not paused_after_fishing:
+                paused_after_fishing.append((round(clock[0], 4), dict(schedules[0].next_check)))
+            return real_pause(seconds)
+
+        exp._assist_pause = _tracking_pause
+
+        with (
+            patch.object(exp_mod, "wall_time", fake_clock),
+            patch.object(exp_mod, "active_session", lambda: None),
+            patch.object(exp_mod, "PeriodicSchedule", side_effect=_capture_schedule),
+            patch.object(fv_mod, "FishingVision", lambda **_kw: fake_fishing_vision),
+            patch.object(fv_mod, "inspect_catch_toast_rarity", return_value=("normal", None)),
+            patch.object(
+                fv_mod,
+                "recognize_catch_info",
+                return_value=SimpleNamespace(name="红鲑", is_radiant=False, has_new_cue=False),
+            ),
+            patch.object(jv_mod, "has_jump_prompt", side_effect=_has_jump_prompt),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_reel"),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_catch"),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "observe_toast", return_value=False),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "finish_all"),
+        ):
+            exp.run_assist()
+
+        self.assertEqual(reels_run[0], 1)
+        # Immediately after fishing ended at t=30.60, EVERY scheduled deadline must be > 30.60
+        # so the loop pauses to the next harmonic tick instead of firing overdue modules immediately.
+        self.assertTrue(paused_after_fishing, "loop should pause cleanly to next harmonic tick after fishing")
+        finish_t, snap = paused_after_fishing[0]
+        self.assertAlmostEqual(finish_t, 30.6, places=3)
+        self.assertAlmostEqual(snap["fishing"], 31.4, places=3)
+        for name, deadline in snap.items():
+            self.assertGreater(deadline, finish_t, f"overdue deadline left for {name}: {snap}")
+        # Next capture after fishing occurs at the next harmonic grid tick (30.70), never at 30.60.
+        post_captures = [t for t in capture_times if t >= finish_t]
+        self.assertTrue(post_captures)
+        self.assertAlmostEqual(post_captures[0], 30.7, places=3)
+        # Auto-jump missing streak was cleared by fishing: press #1 + press #2 only after 2 post-fishing misses.
+        jump_presses = [ts for code, ts in key_clicks if code == 32]
+        self.assertGreaterEqual(prompt_calls[0], 7)
+        self.assertEqual(len(jump_presses), 2, f"expected exactly 2 jump presses, got {jump_presses}")
+        self.assertGreaterEqual(jump_presses[1], 31.1 - 1e-3)
+
+    def test_fishing_acted_clears_dialogue_exit_latch_and_passive_harvest_sig(self) -> None:
+        import maapetit.agent.daily.exploration as exp_mod
+        from maapetit.agent.daily.exploration import DialogueHit
+        import maapetit.agent.fishing_vision as fv_mod
+        import maapetit.agent.resident_harvest as rh_mod
+
+        # Case 1: dialogue_on=True -> pre-fishing dialogue_exit_latched must be cleared by fishing
+        # so a post-fishing catch dialogue in typing state advances immediately on the next fresh frame.
+        exp, clock, fake_clock, key_clicks, _mouse_clicks = self._make_assist_env(
+            enabled_nodes={"MaaPetit_Assist_Fishing", "MaaPetit_Assist_Dialogue"},
+            start_time=10.0,
+        )
+        d1_frame = _make_dialogue_text_frame(1)
+        d2_frame = _make_dialogue_text_frame(2)
+        reels_run = [0]
+        phase = ["pre_latch"]
+
+        exp._detector = SimpleNamespace(
+            ready=True,
+            detect=lambda frame, include_waiting=True: (
+                DialogueHit("typing", "bubble_quote.png", 0.99, 0.99)
+                if phase[0] == "post_typing"
+                else None
+            ),
+            has_overworld_interact_f=lambda _f: phase[0] == "pre_latch",
+            has_bubble_body=lambda _f: phase[0] == "pre_latch",
+        )
+
+        def _capture_case1():
+            if phase[0] == "pre_latch":
+                return d1_frame
+            if clock[0] >= 25.5:
+                exp.context.tasker.stopping = True
+            return d2_frame
+
+        exp._capture_assist = _capture_case1
+
+        def _reel_case1(_adapter, _vision):
+            reels_run[0] += 1
+            clock[0] += 15.0
+            phase[0] = "post_typing"
+            return SimpleNamespace(
+                outcome="new_catch",
+                used_background=False,
+                catch_toast_frames=(),
+                dialogue_frame=None,
+                red_events=0,
+            )
+
+        exp._run_auto_reel = _reel_case1
+        fake_fv_1 = SimpleNamespace(
+            ready=True,
+            bite_ready=True,
+            tool_tab_ready=True,
+            is_tool_visible=lambda _f: False,
+            detect_assist_bite=lambda _f, tab_visible=None: (
+                SimpleNamespace(kind="bite") if reels_run[0] == 0 else None
+            ),
+        )
+
+        with (
+            patch.object(exp_mod, "wall_time", fake_clock),
+            patch.object(exp_mod, "active_session", lambda: None),
+            patch.object(fv_mod, "FishingVision", lambda **_kw: fake_fv_1),
+            patch.object(fv_mod, "inspect_catch_toast_rarity", return_value=("purple", None)),
+            patch.object(
+                fv_mod,
+                "recognize_catch_info",
+                return_value=SimpleNamespace(name="红鲑", is_radiant=False, has_new_cue=True),
+            ),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_reel"),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_catch"),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "finish_all"),
+        ):
+            exp.run_assist()
+
+        self.assertEqual(reels_run[0], 1)
+        dialogue_advances = [ts for code, ts in key_clicks if code == ord("F")]
+        self.assertTrue(
+            any(ts > 25.0 for ts in dialogue_advances),
+            f"post-fishing typing dialogue should advance after exit latch is cleared: {dialogue_advances}",
+        )
+
+        # Case 2: dialogue_on=False + harvest_stats_on=True -> pre-fishing passive teardrop signature
+        # must be cleared by fishing so the post-fishing fresh teardrop frame is observed cleanly.
+        exp2, clock2, fake_clock2, _keys2, _mouse2 = self._make_assist_env(
+            enabled_nodes={"MaaPetit_Assist_Fishing", "MaaPetit_Assist_HarvestStats"},
+            start_time=10.0,
+        )
+        same_text_frame = _make_dialogue_text_frame(3)
+        reels_run2 = [0]
+        observed_dialogue_times: list[float] = []
+        reset_sig_calls = [0]
+
+        exp2._detector = SimpleNamespace(
+            ready=True,
+            detect=lambda _f, include_waiting=False: DialogueHit("teardrop", "continue_gold.png", 0.99, 0.99),
+        )
+
+        def _capture_case2():
+            if clock2[0] >= 25.6:
+                exp2.context.tasker.stopping = True
+            return same_text_frame
+
+        exp2._capture_assist = _capture_case2
+
+        def _reel_case2(_adapter, _vision):
+            reels_run2[0] += 1
+            clock2[0] += 15.0
+            return SimpleNamespace(
+                outcome="caught",
+                used_background=False,
+                catch_toast_frames=(),
+                dialogue_frame=None,
+                red_events=0,
+            )
+
+        exp2._run_auto_reel = _reel_case2
+        fake_fv_2 = SimpleNamespace(
+            ready=True,
+            bite_ready=True,
+            tool_tab_ready=True,
+            is_tool_visible=lambda _f: False,
+            # Tick 1 (t=10.0): no bite -> harvest_stats records harvest_last_passive_sig for same_text_frame.
+            # Tick 2 (t=10.1): bite -> fishing acts & clears harvest_last_passive_sig + reset_dialogue_sig().
+            # Post-fishing tick: harvest_stats observes same_text_frame again as a fresh dialogue!
+            detect_assist_bite=lambda _f, tab_visible=None: (
+                SimpleNamespace(kind="bite")
+                if reels_run2[0] == 0 and clock2[0] >= 10.1 - 1e-6
+                else None
+            ),
+        )
+
+        with (
+            patch.object(exp_mod, "wall_time", fake_clock2),
+            patch.object(exp_mod, "active_session", lambda: None),
+            patch.object(fv_mod, "FishingVision", lambda **_kw: fake_fv_2),
+            patch.object(fv_mod, "inspect_catch_toast_rarity", return_value=("normal", None)),
+            patch.object(
+                fv_mod,
+                "recognize_catch_info",
+                return_value=SimpleNamespace(name="红鲑", is_radiant=False, has_new_cue=False),
+            ),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_reel"),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_catch"),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "observe_toast", return_value=False),
+            patch.object(
+                rh_mod.ResidentHarvestCoordinator,
+                "observe_dialogue",
+                lambda _self, _rt, _frame, now, **_kw: observed_dialogue_times.append(round(now, 4)),
+            ),
+            patch.object(
+                rh_mod.ResidentHarvestCoordinator,
+                "reset_dialogue_sig",
+                lambda _self: reset_sig_calls.__setitem__(0, reset_sig_calls[0] + 1),
+            ),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "finish_all"),
+        ):
+            exp2.run_assist()
+
+        self.assertEqual(reels_run2[0], 1)
+        self.assertGreaterEqual(reset_sig_calls[0], 1)
+        self.assertEqual(len(observed_dialogue_times), 2, observed_dialogue_times)
+        self.assertAlmostEqual(observed_dialogue_times[0], 10.0, places=3)
+        self.assertGreater(observed_dialogue_times[1], 25.1)
+
+
 if __name__ == "__main__":
     unittest.main()
