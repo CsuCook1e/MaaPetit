@@ -194,7 +194,9 @@ class TestFlatMapBundle(unittest.TestCase):
 
     def test_load_bpp_square_without_flat_meta(self):
         with tempfile.TemporaryDirectory() as td:
-            cv2.imwrite(str(Path(td) / "live_stitched_square.png"), np.zeros((32, 32, 3), np.uint8))
+            ok, buf = cv2.imencode(".png", np.zeros((32, 32, 3), np.uint8))
+            self.assertTrue(ok)
+            (Path(td) / "live_stitched_square.png").write_bytes(buf.tobytes())
             reg = {
                 "chunk_grid": {
                     "chunk_size": 16,
@@ -208,6 +210,49 @@ class TestFlatMapBundle(unittest.TestCase):
             loaded = FlatMapBundle.load(td)
             self.assertEqual(loaded.grid.chunks_x, 2)
             self.assertAlmostEqual(loaded.meters_per_pixel, 0.6, places=6)
+
+    def test_save_load_roundtrip_unicode_path(self):
+        rng = np.random.default_rng(42)
+        img = rng.integers(0, 256, size=(40, 60, 3), dtype=np.uint8)
+        grid = ChunkGrid((0, 30, 60), (0, 20, 40), 30, 20, 16)
+        bundle = FlatMapBundle(img, grid, cell_meters=0.6, registration={"note": "中文备注"})
+        with tempfile.TemporaryDirectory() as td:
+            unicode_dir = Path(td) / "中文路径测试" / "地图"
+            bundle.save(unicode_dir)
+            for target in (unicode_dir, str(unicode_dir)):
+                with self.subTest(target_type=type(target).__name__):
+                    loaded = FlatMapBundle.load(target)
+                    self.assertEqual(loaded.image.shape, img.shape)
+                    self.assertEqual(loaded.image.dtype, img.dtype)
+                    self.assertTrue(np.array_equal(loaded.image, img))
+                    self.assertIsNotNone(loaded.grid)
+                    assert loaded.grid is not None
+                    self.assertEqual(loaded.grid.cells_x, 32)
+                    self.assertEqual(loaded.grid.cells_y, 32)
+                    self.assertAlmostEqual(loaded.meters_per_pixel, bundle.meters_per_pixel, places=6)
+                    self.assertEqual(loaded.registration["note"], "中文备注")
+                    self.assertEqual(loaded.source, str(unicode_dir / "flat_map.png"))
+
+    def test_load_raises_oserror_on_missing_empty_and_corrupted_images(self):
+        with tempfile.TemporaryDirectory() as td:
+            unicode_dir = Path(td) / "中文路径测试" / "异常图片"
+            unicode_dir.mkdir(parents=True, exist_ok=True)
+
+            with self.assertRaises(FileNotFoundError):
+                FlatMapBundle.load(unicode_dir)
+            with self.assertRaises(FileNotFoundError):
+                FlatMapBundle.load(unicode_dir, image_name="缺失地图.png")
+
+            empty_img = unicode_dir / "flat_map.png"
+            empty_img.write_bytes(b"")
+            with self.assertRaisesRegex(OSError, "failed to read flat map image"):
+                FlatMapBundle.load(unicode_dir)
+
+            for payload in (b"not-a-valid-png", b"\x89PNG\r\n\x1a\n"):
+                with self.subTest(payload=payload):
+                    empty_img.write_bytes(payload)
+                    with self.assertRaisesRegex(OSError, "failed to read flat map image"):
+                        FlatMapBundle.load(unicode_dir)
 
 
 class TestRectifyPanoCache(unittest.TestCase):

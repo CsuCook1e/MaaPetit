@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 
 from maapetit.agent.img_types import Frame
+from maapetit.agent.vision import read_image
 
 _DEFAULT_CHUNK_SIZE = 16
 _DEFAULT_CELL_METERS = 0.6
@@ -509,8 +510,8 @@ class FlatMapBundle:
         img_path = next((root / name for name in candidates if name and (root / name).is_file()), None)
         if img_path is None:
             raise FileNotFoundError(f"flat map image not found under {root}")
-        img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
-        if img is None:
+        img = read_image(img_path, cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
             raise OSError(f"failed to read flat map image: {img_path}")
         meta_candidates = [meta_name] if meta_name else ["flat_meta.json", "live_registration.json"]
         meta: dict[str, Any] = {}
