@@ -13,12 +13,13 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import math
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import numpy as np
 
 from maapetit.agent.img_types import Frame
 from maapetit.agent.client_config import node_action_params
+from maapetit.agent.game_view import clamp_hs, horizontal_scale_of, ocr_roi, panel_x
 from maapetit.agent.task_control import task_time
 from maapetit.agent.zh_text import normalize_zh_ocr
 
@@ -342,9 +343,38 @@ def network_reconnect_override_from_mxu_config(config: dict[str, object] | None)
 
 
 def _clamp_vscale(vertical_scale: float) -> float:
-    if vertical_scale > 0:
-        return max(0.65, min(1.35, float(vertical_scale)))
+    if isinstance(vertical_scale, bool):
+        return 1.0
+    try:
+        value = float(vertical_scale)
+    except (TypeError, ValueError):
+        return 1.0
+    if math.isfinite(value) and value > 0:
+        return max(0.65, min(1.35, value))
     return 1.0
+
+
+def _clamp_hscale(horizontal_scale: float) -> float:
+    if isinstance(horizontal_scale, bool):
+        return 1.0
+    try:
+        value = float(horizontal_scale)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(value) or value <= 0:
+        return 1.0
+    return clamp_hs(value)
+
+
+def _runtime_horizontal_scale(runtime: object) -> float:
+    raw = getattr(runtime, "capture_horizontal_scale", None)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return _clamp_hscale(raw)
+    return _clamp_hscale(horizontal_scale_of(runtime))
+
+
+def _scale_x_center(x: float, hscale: float) -> float:
+    return 640.0 + (x - 640.0) * hscale
 
 
 def _scale_y_center(y: float, vscale: float) -> float:
@@ -359,24 +389,31 @@ def _crop_modal_band(
     y2: float,
     *,
     vscale: float = 1.0,
+    hscale: float = 1.0,
     step: int = 2,
 ) -> Frame:
     fh, fw = bgr.shape[:2]
     sx = fw / 1280.0
     sy = fh / 720.0
+    sx1 = _scale_x_center(x1, hscale)
+    sx2 = _scale_x_center(x2, hscale)
     sy1 = _scale_y_center(y1, vscale)
     sy2 = _scale_y_center(y2, vscale)
-    rx1 = max(0, min(fw - 1, int(round(x1 * sx))))
-    rx2 = max(rx1 + 1, min(fw, int(round(x2 * sx))))
+    rx1 = max(0, min(fw - 1, int(round(sx1 * sx))))
+    rx2 = max(rx1 + 1, min(fw, int(round(sx2 * sx))))
     ry1 = max(0, min(fh - 1, int(round(sy1 * sy))))
     ry2 = max(ry1 + 1, min(fh, int(round(sy2 * sy))))
     return bgr[ry1:ry2:step, rx1:rx2:step]
 
 
-def _detect_center_prompt_modal_at_scale(bgr: Frame, vscale: float) -> bool:
+def _detect_center_prompt_modal_at_scale(
+    bgr: Frame,
+    vscale: float,
+    hscale: float = 1.0,
+) -> bool:
     # 1. Two uniform warm-cream body bands above & below the message line.
-    c1 = _crop_modal_band(bgr, 415, 232, 865, 292, vscale=vscale, step=3)
-    c2 = _crop_modal_band(bgr, 415, 376, 865, 412, vscale=vscale, step=3)
+    c1 = _crop_modal_band(bgr, 415, 232, 865, 292, vscale=vscale, hscale=hscale, step=3)
+    c2 = _crop_modal_band(bgr, 415, 376, 865, 412, vscale=vscale, hscale=hscale, step=3)
     if c1.size == 0 or c2.size == 0:
         return False
     cream_pixels = np.concatenate([c1.reshape(-1, 3), c2.reshape(-1, 3)], axis=0)
@@ -395,8 +432,8 @@ def _detect_center_prompt_modal_at_scale(bgr: Frame, vscale: float) -> bool:
     body_med = float(np.median(c_gray))
 
     # 2. Dark charcoal header bar flanks (avoiding centered white title text).
-    h1 = _crop_modal_band(bgr, 420, 178, 565, 208, vscale=vscale, step=2)
-    h2 = _crop_modal_band(bgr, 715, 178, 860, 208, vscale=vscale, step=2)
+    h1 = _crop_modal_band(bgr, 420, 178, 565, 208, vscale=vscale, hscale=hscale, step=2)
+    h2 = _crop_modal_band(bgr, 715, 178, 860, 208, vscale=vscale, hscale=hscale, step=2)
     if h1.size == 0 or h2.size == 0:
         return False
     hdr = np.concatenate([h1.reshape(-1, 3), h2.reshape(-1, 3)], axis=0)
@@ -417,7 +454,7 @@ def _detect_center_prompt_modal_at_scale(bgr: Frame, vscale: float) -> bool:
         return False
 
     # 3. Dark button pill(s) near the bottom of the dialog.
-    btn = _crop_modal_band(bgr, 435, 434, 845, 474, vscale=vscale, step=2)
+    btn = _crop_modal_band(bgr, 435, 434, 845, 474, vscale=vscale, hscale=hscale, step=2)
     if btn.size == 0:
         return False
     b_gray = (
@@ -433,6 +470,7 @@ def detect_center_prompt_modal(
     bgr: Frame,
     *,
     vertical_scale: float | None = None,
+    horizontal_scale: float = 1.0,
 ) -> bool:
     """Fast (<0.3ms) OpenCV detector for the centered dark-header + flat-cream prompt dialog.
 
@@ -444,12 +482,13 @@ def detect_center_prompt_modal(
     fh, fw = bgr.shape[:2]
     if fh < 360 or fw < 640:
         return False
+    hscale = _clamp_hscale(horizontal_scale)
     if vertical_scale is not None:
-        return _detect_center_prompt_modal_at_scale(bgr, _clamp_vscale(vertical_scale))
-    if _detect_center_prompt_modal_at_scale(bgr, 1.0):
+        return _detect_center_prompt_modal_at_scale(bgr, _clamp_vscale(vertical_scale), hscale)
+    if _detect_center_prompt_modal_at_scale(bgr, 1.0, hscale):
         return True
     # Only probe 16:10 vertical scale (0.9) when the shared inner cream band looks flat & bright.
-    probe = _crop_modal_band(bgr, 430, 250, 850, 290, vscale=1.0, step=4)
+    probe = _crop_modal_band(bgr, 430, 250, 850, 290, vscale=1.0, hscale=hscale, step=4)
     if probe.size == 0:
         return False
     p_gray = (
@@ -458,14 +497,28 @@ def detect_center_prompt_modal(
         + probe[:, :, 2].astype(np.int16)
     ) // 4
     if float(np.median(p_gray)) >= 145.0 and float(np.std(p_gray)) <= 14.0:
-        return _detect_center_prompt_modal_at_scale(bgr, 0.9)
+        return _detect_center_prompt_modal_at_scale(bgr, 0.9, hscale)
     return False
 
 
-def _has_dark_right_pill(bgr: Frame, *, vertical_scale: float = 1.0) -> bool:
+def _has_dark_right_pill(
+    bgr: Frame,
+    *,
+    vertical_scale: float = 1.0,
+    horizontal_scale: float = 1.0,
+) -> bool:
     if bgr.ndim != 3 or bgr.size == 0:
         return False
-    pill = _crop_modal_band(bgr, 655, 434, 850, 474, vscale=_clamp_vscale(vertical_scale), step=2)
+    pill = _crop_modal_band(
+        bgr,
+        655,
+        434,
+        850,
+        474,
+        vscale=_clamp_vscale(vertical_scale),
+        hscale=_clamp_hscale(horizontal_scale),
+        step=2,
+    )
     if pill.size == 0:
         return False
     gray = (
@@ -481,17 +534,46 @@ def _valid_hit_center(hit: OCRHit) -> tuple[int, int] | None:
     return hit.center if bw > 0 and bh > 0 else None
 
 
+class _AnchoredFindText(Protocol):
+    def __call__(
+        self,
+        patterns: str | Iterable[str],
+        *,
+        roi: Sequence[int],
+        frame: Frame | None = None,
+        anchor: str = ...,
+    ) -> OCRHit | None: ...
+
+
+def _find_text_roi(
+    runtime: _NetworkRuntime,
+    patterns: str | Iterable[str],
+    *,
+    roi: tuple[int, int, int, int],
+    frame: Frame,
+    anchor: str,
+) -> OCRHit | None:
+    """Call `runtime.find_text` with an explicit ROI anchor, tolerating older stubs."""
+    find_text = cast(_AnchoredFindText, runtime.find_text)
+    try:
+        return find_text(patterns, roi=roi, frame=frame, anchor=anchor)
+    except TypeError:
+        return runtime.find_text(patterns, roi=roi, frame=frame)
+
+
 def classify_network_disconnect_hits(
     hits: Sequence[OCRHit],
     *,
     frame: Frame | None = None,
     vertical_scale: float = 1.0,
+    horizontal_scale: float = 1.0,
 ) -> NetworkModalMatch | None:
     """Classify OCR hits in ``NETWORK_MODAL_ROI`` and return the safe reconnect click point.
 
     Strictly refuses to click ``退出游戏`` / ``退出`` / ``离开`` / ``取消`` or pure exit-game modals.
     """
     vscale = _clamp_vscale(vertical_scale)
+    hscale = _clamp_hscale(horizontal_scale)
     parsed: list[tuple[str, tuple[int, int] | None]] = []
     for hit in hits:
         text = normalize_zh_ocr(hit.text.strip())
@@ -503,6 +585,9 @@ def classify_network_disconnect_hits(
 
     joined = "".join(t for t, _ in parsed)
     button_min_y = int(round(_scale_y_center(390.0, vscale)))
+    button_split_x = panel_x(620, hscale)
+    right_button_min_x = panel_x(635, hscale)
+    forbidden_min_dx = max(1, int(round(100.0 * hscale)))
 
     # Collect ALL forbidden button hits so no candidate or fallback can ever overlap them.
     forbidden_centers: list[tuple[int, int]] = []
@@ -512,13 +597,17 @@ def classify_network_disconnect_hits(
             continue
         if any(bad in text for bad in NETWORK_BUTTON_FORBID_KEYWORDS):
             forbidden_centers.append(center)
-            if left_exit_cx is None and center[0] < 620 and any(bad in text for bad in ("退出游戏", "退出", "离开")):
+            if (
+                left_exit_cx is None
+                and center[0] < button_split_x
+                and any(bad in text for bad in ("退出游戏", "退出", "离开"))
+            ):
                 left_exit_cx = center[0]
 
     def _safe_from_forbidden(center: tuple[int, int]) -> bool:
-        if any(abs(center[0] - fx) < 100 for fx, _ in forbidden_centers):
+        if any(abs(center[0] - fx) < forbidden_min_dx for fx, _ in forbidden_centers):
             return False
-        if left_exit_cx is not None and center[0] < 635:
+        if left_exit_cx is not None and center[0] < right_button_min_x:
             return False
         return True
 
@@ -580,16 +669,16 @@ def classify_network_disconnect_hits(
 
     # Guarded right-pill fallback ONLY when network body text (guaranteed above) + left "退出游戏"
     # are both confirmed, NO forbidden/unrelated button text occupies the right pill, and the right pill is visually dark.
-    right_pill_has_forbidden = any(fx >= 620 for fx, _ in forbidden_centers)
+    right_pill_has_forbidden = any(fx >= button_split_x for fx, _ in forbidden_centers)
     if (
         left_exit_cx is not None
         and not right_pill_has_forbidden
-        and (frame is None or _has_dark_right_pill(frame, vertical_scale=vscale))
+        and (frame is None or _has_dark_right_pill(frame, vertical_scale=vscale, horizontal_scale=hscale))
     ):
         fx, fy = RIGHT_RECONNECT_FALLBACK_XY
         return NetworkModalMatch(
             kind="network_disconnect",
-            click_xy=(fx, int(round(_scale_y_center(float(fy), vscale)))),
+            click_xy=(panel_x(fx, hscale), int(round(_scale_y_center(float(fy), vscale)))),
             text=joined[:120],
         )
 
@@ -604,10 +693,15 @@ def detect_network_disconnect_modal(
 ) -> NetworkModalMatch | None:
     """Detect a network disconnect modal on ``frame`` and locate its safe reconnect button."""
     vscale = _clamp_vscale(runtime.capture_vertical_scale)
-    if require_visual_hint and not detect_center_prompt_modal(frame, vertical_scale=vscale):
+    hscale = _runtime_horizontal_scale(runtime)
+    if require_visual_hint and not detect_center_prompt_modal(
+        frame, vertical_scale=vscale, horizontal_scale=hscale
+    ):
         return None
-    hits = runtime.ocr(roi=NETWORK_MODAL_ROI, frame=frame)
-    return classify_network_disconnect_hits(hits, frame=frame, vertical_scale=vscale)
+    hits = ocr_roi(runtime.ocr, roi=NETWORK_MODAL_ROI, frame=frame, anchor="panel")
+    return classify_network_disconnect_hits(
+        hits, frame=frame, vertical_scale=vscale, horizontal_scale=hscale
+    )
 
 
 def _is_main_world_ready(
@@ -617,11 +711,12 @@ def _is_main_world_ready(
     fishing_vision: FishingVisionProtocol | None = None,
 ) -> bool:
     vscale = _clamp_vscale(runtime.capture_vertical_scale)
-    if detect_center_prompt_modal(frame, vertical_scale=vscale):
+    hscale = _runtime_horizontal_scale(runtime)
+    if detect_center_prompt_modal(frame, vertical_scale=vscale, horizontal_scale=hscale):
         return False
-    if runtime.find_text(MAIN_HUD_KEYWORDS, roi=TOP_RIGHT_HUD_ROI, frame=frame) is not None:
+    if _find_text_roi(runtime, MAIN_HUD_KEYWORDS, roi=TOP_RIGHT_HUD_ROI, frame=frame, anchor="hud") is not None:
         return True
-    if runtime.find_text(("显示鼠标",), roi=BOTTOM_LEFT_HUD_ROI, frame=frame) is not None:
+    if _find_text_roi(runtime, ("显示鼠标",), roi=BOTTOM_LEFT_HUD_ROI, frame=frame, anchor="hud") is not None:
         return True
     if fishing_vision is not None:
         from maapetit.agent.fishing_vision import is_idle_hud
@@ -870,8 +965,14 @@ class NetworkReconnectGuard:
 
             # 2. Manual account login / CAPTCHA cannot be automated -> fail immediately.
             if (
-                runtime.find_text(MANUAL_LOGIN_KEYWORDS, roi=CENTER_DIALOG_ROI, frame=curr) is not None
-                and runtime.find_text(("欢迎进入游戏",), roi=LOGIN_TOAST_ROI, frame=curr) is None
+                _find_text_roi(
+                    runtime, MANUAL_LOGIN_KEYWORDS, roi=CENTER_DIALOG_ROI, frame=curr, anchor="panel"
+                )
+                is not None
+                and _find_text_roi(
+                    runtime, ("欢迎进入游戏",), roi=LOGIN_TOAST_ROI, frame=curr, anchor="panel"
+                )
+                is None
             ):
                 return self._fail(
                     runtime,
@@ -884,14 +985,21 @@ class NetworkReconnectGuard:
 
             # 3. Hand back to StartGameAction if a hot-update / restart prompt appears during launch.
             if handback_on_update and (
-                runtime.find_text(UPDATE_OR_RESTART_KEYWORDS, roi=CENTER_DIALOG_ROI, frame=curr) is not None
+                _find_text_roi(
+                    runtime, UPDATE_OR_RESTART_KEYWORDS, roi=CENTER_DIALOG_ROI, frame=curr, anchor="panel"
+                )
+                is not None
             ):
                 return NetworkHandback(frame=curr)
 
             # 4. Title screen re-entry (`开始游戏` / `进入游戏`).
-            title_hit = runtime.find_text(TITLE_START_KEYWORDS, roi=TITLE_BTN_ROI, frame=curr)
+            title_hit = _find_text_roi(
+                runtime, TITLE_START_KEYWORDS, roi=TITLE_BTN_ROI, frame=curr, anchor="panel"
+            )
             if title_hit is None:
-                title_hit = runtime.find_text(TITLE_ENTER_KEYWORDS, roi=TITLE_BTN_ROI, frame=curr)
+                title_hit = _find_text_roi(
+                    runtime, TITLE_ENTER_KEYWORDS, roi=TITLE_BTN_ROI, frame=curr, anchor="panel"
+                )
             now = self._now()
             if now >= deadline:
                 return _timeout_result(curr)
@@ -946,7 +1054,9 @@ class NetworkReconnectGuard:
                             return _timeout_result(curr)
                         continue
                 else:
-                    cont_hit = runtime.find_text(CONTINUE_POPUP_KEYWORDS, roi=POPUP_DISMISS_ROI, frame=curr)
+                    cont_hit = _find_text_roi(
+                        runtime, CONTINUE_POPUP_KEYWORDS, roi=POPUP_DISMISS_ROI, frame=curr, anchor="panel"
+                    )
                     now = self._now()
                     if now >= deadline:
                         return _timeout_result(curr)

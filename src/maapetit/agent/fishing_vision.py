@@ -2864,7 +2864,7 @@ def run_reel_loop(
             if check_network_disconnect is not None:
                 from maapetit.agent.network_recovery import detect_center_prompt_modal
 
-                if detect_center_prompt_modal(chk):
+                if detect_center_prompt_modal(chk, horizontal_scale=horizontal_scale):
                     net_status = check_network_disconnect(chk)
                     if net_status == "recovered":
                         outcome = "network_recovered"
@@ -2927,7 +2927,7 @@ def run_reel_loop(
                 last_net_check_at = now
                 from maapetit.agent.network_recovery import detect_center_prompt_modal
 
-                center_modal_hint = detect_center_prompt_modal(frame)
+                center_modal_hint = detect_center_prompt_modal(frame, horizontal_scale=horizontal_scale)
                 if center_modal_hint:
                     _hold(False)
                     net_status = check_network_disconnect(frame)
@@ -2949,7 +2949,7 @@ def run_reel_loop(
                     if check_network_disconnect is not None:
                         from maapetit.agent.network_recovery import detect_center_prompt_modal
 
-                        if detect_center_prompt_modal(frame):
+                        if detect_center_prompt_modal(frame, horizontal_scale=horizontal_scale):
                             _hold(False)
                             last_net_check_at = now
                             net_status = check_network_disconnect(frame)

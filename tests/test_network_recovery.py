@@ -13,7 +13,9 @@ import numpy as np
 from maapetit.agent.daily.runtime import OCRHit
 from maapetit.agent.daily.ui import GameUI
 from maapetit.agent import fishing_vision as fv_mod
+from maapetit.agent.game_view import GameViewport, panel_x
 from maapetit.agent.network_recovery import (
+    BOTTOM_LEFT_HUD_ROI,
     NETWORK_MODAL_ROI,
     NETWORK_RECONNECT_NODE,
     NetworkFatal,
@@ -24,11 +26,14 @@ from maapetit.agent.network_recovery import (
     NetworkRecovered,
     NetworkStopped,
     POPUP_DISMISS_ROI,
+    RIGHT_RECONNECT_FALLBACK_XY,
     TITLE_BTN_ROI,
     TOP_RIGHT_HUD_ROI,
     CENTER_DIALOG_ROI,
+    _is_main_world_ready,
     classify_network_disconnect_hits,
     detect_center_prompt_modal,
+    detect_network_disconnect_modal,
     load_network_reconnect_config,
     network_reconnect_override_from_mxu_config,
 )
@@ -49,16 +54,19 @@ def _synth_network_modal_frame(
     *,
     brightness: float = 1.0,
     vertical_scale: float = 1.0,
+    horizontal_scale: float = 1.0,
     single_button: bool = False,
+    modal_x_bounds: tuple[int, int] = (372, 908),
 ) -> np.ndarray:
-    """Synthesize a 1280x720 frame matching the in-game centered network disconnect modal."""
+    """Synthesize a 1280x720 normalized frame matching the in-game centered network disconnect modal."""
     frame = np.full((720, 1280, 3), (120, 145, 195), dtype=np.uint8)
     # Ocean & beach background bands
     frame[:220, :] = (210, 165, 95)
     frame[220:, :420] = (155, 165, 105)
     # Modal rounded box (cream body + dark charcoal header + dark bottom button pills)
-    frame[168:502, 372:908] = (214, 235, 237)
-    frame[168:215, 372:908] = (76, 81, 80)
+    mx1, mx2 = modal_x_bounds
+    frame[168:502, mx1:mx2] = (214, 235, 237)
+    frame[168:215, mx1:mx2] = (76, 81, 80)
     # Simulated centered white title text & dark body text
     frame[186:202, 615:665] = (240, 240, 240)
     frame[322:342, 490:790] = (65, 70, 72)
@@ -69,6 +77,16 @@ def _synth_network_modal_frame(
         frame[429:479, 647:856] = (55, 62, 68)
     if brightness != 1.0:
         frame = np.clip(frame.astype(np.float32) * brightness, 0, 255).astype(np.uint8)
+    if horizontal_scale < 0.999:
+        # Mirror GameViewport.normalize on ultrawide: the 16:9 UI band sits centred inside
+        # a wider scenery canvas, then the full frame is horizontally squeezed into 1280x720.
+        raw_w = max(1280, int(round(1280.0 / horizontal_scale)))
+        band_left = (raw_w - 1280) // 2
+        wide = np.full((720, raw_w, 3), (120, 145, 195), dtype=np.uint8)
+        wide[:220, :] = (210, 165, 95)
+        wide[220:, : band_left + 420] = (155, 165, 105)
+        wide[:, band_left : band_left + 1280] = frame
+        frame = cv2.resize(wide, (1280, 720), interpolation=cv2.INTER_AREA)
     if vertical_scale != 1.0:
         M = np.float32([[1.0, 0.0, 0.0], [0.0, vertical_scale, 360.0 * (1.0 - vertical_scale)]])
         frame = cv2.warpAffine(frame, M, (1280, 720), borderMode=cv2.BORDER_REPLICATE)
@@ -97,6 +115,8 @@ def _make_stub_runtime(
     logs: list[str],
     diagnostics: list[tuple[str, str]],
     vertical_scale: float = 1.0,
+    horizontal_scale: float | None = None,
+    ocr_anchors: list[tuple[tuple[int, int, int, int], str | None]] | None = None,
 ):
     class _StubRuntime:
         stopped = False
@@ -106,13 +126,15 @@ def _make_stub_runtime(
             f = frames_fn()
             return _labeled_frame(f) if isinstance(f, str) else f
 
-        def ocr(self, *, roi=(0, 0, 1280, 720), frame=None, **_kwargs):
+        def ocr(self, *, roi=(0, 0, 1280, 720), frame=None, **kwargs):
+            if ocr_anchors is not None:
+                ocr_anchors.append((tuple(roi), kwargs.get("anchor")))
             key = str(frame) if isinstance(frame, _LabeledFrame) else (frame if isinstance(frame, str) else getattr(frame, "_tag", "array"))
             return list(ocr_map.get(key, {}).get(tuple(roi), []))
 
-        def find_text(self, patterns, *, roi=(0, 0, 1280, 720), frame=None, **_kwargs):
+        def find_text(self, patterns, *, roi=(0, 0, 1280, 720), frame=None, **kwargs):
             pats = [patterns] if isinstance(patterns, str) else list(patterns)
-            for hit in self.ocr(roi=roi, frame=frame):
+            for hit in self.ocr(roi=roi, frame=frame, **kwargs):
                 if any(p in hit.text for p in pats):
                     return hit
             return None
@@ -131,7 +153,10 @@ def _make_stub_runtime(
         def diagnostic(self, category: str, reason: str, **_kwargs) -> None:
             diagnostics.append((category, reason))
 
-    return _StubRuntime()
+    rt = _StubRuntime()
+    if horizontal_scale is not None:
+        rt.capture_horizontal_scale = horizontal_scale
+    return rt
 
 
 class TestNetworkReconnectConfigAndVisual(unittest.TestCase):
@@ -215,6 +240,134 @@ class TestNetworkReconnectConfigAndVisual(unittest.TestCase):
         beach[:220, :] = (220, 175, 100)
         beach[520:685, 350:938] = (214, 235, 237)
         self.assertFalse(detect_center_prompt_modal(beach))
+
+    def test_detect_center_prompt_modal_ultrawide_scales_and_negatives(self) -> None:
+        rng = np.random.default_rng(2026)
+        noisy_bright = rng.integers(180, 255, size=(720, 1280, 3), dtype=np.uint8)
+        uniform_bright = np.full((720, 1280, 3), (214, 235, 237), dtype=np.uint8)
+        uniform_dark = np.zeros((720, 1280, 3), dtype=np.uint8)
+        beach = np.full((720, 1280, 3), (120, 145, 195), dtype=np.uint8)
+        beach[:220, :] = (220, 175, 100)
+        beach[520:685, 350:938] = (214, 235, 237)
+
+        for hs in (1.0, 0.744, 0.50):
+            with self.subTest(horizontal_scale=hs):
+                modal = _synth_network_modal_frame(horizontal_scale=hs)
+                modal_dim = _synth_network_modal_frame(horizontal_scale=hs, brightness=0.75)
+                modal_single = _synth_network_modal_frame(horizontal_scale=hs, single_button=True)
+                modal_narrow = _synth_network_modal_frame(
+                    horizontal_scale=hs, modal_x_bounds=(410, 870)
+                )
+                self.assertTrue(detect_center_prompt_modal(modal, horizontal_scale=hs))
+                self.assertTrue(detect_center_prompt_modal(modal_dim, horizontal_scale=hs))
+                self.assertTrue(detect_center_prompt_modal(modal_single, horizontal_scale=hs))
+                self.assertTrue(detect_center_prompt_modal(modal_narrow, horizontal_scale=hs))
+
+                if hs < 0.999:
+                    # Without passing horizontal_scale (hs=1.0), compressed ultrawide modals
+                    # do not satisfy the wider 16:9 bands (preserving exact 16:9 behavior).
+                    self.assertFalse(detect_center_prompt_modal(modal, horizontal_scale=1.0))
+
+                # Reject non-modal bright, noisy, dark, beach, headerless, and buttonless frames.
+                self.assertFalse(detect_center_prompt_modal(uniform_dark, horizontal_scale=hs))
+                self.assertFalse(detect_center_prompt_modal(uniform_bright, horizontal_scale=hs))
+                self.assertFalse(detect_center_prompt_modal(noisy_bright, horizontal_scale=hs))
+                self.assertFalse(detect_center_prompt_modal(beach, horizontal_scale=hs))
+
+                no_header = modal.copy()
+                no_header[168:215, :] = (214, 235, 237)
+                self.assertFalse(detect_center_prompt_modal(no_header, horizontal_scale=hs))
+
+                no_buttons = modal.copy()
+                no_buttons[429:479, :] = (214, 235, 237)
+                self.assertFalse(detect_center_prompt_modal(no_buttons, horizontal_scale=hs))
+
+        # Invalid horizontal_scale values fall back safely to 1.0 without crashing.
+        modal_169 = _synth_network_modal_frame()
+        for bad_hs in (0.0, -0.5, float("nan"), float("inf")):
+            self.assertTrue(detect_center_prompt_modal(modal_169, horizontal_scale=bad_hs))
+
+    def test_classifier_ultrawide_fallback_click_and_button_spacing(self) -> None:
+        for hs in (1.0, 0.744, 0.50):
+            with self.subTest(horizontal_scale=hs):
+                modal = _synth_network_modal_frame(horizontal_scale=hs)
+                # Compress left exit button box to match normalized ultrawide OCR output.
+                exit_x0 = panel_x(485, hs)
+                exit_x1 = panel_x(595, hs)
+                garbled_hits = [
+                    OCRHit("提示", (panel_x(610, hs), 180, max(1, panel_x(670, hs) - panel_x(610, hs)), 28)),
+                    OCRHit(
+                        "网络异常，请重新登录(2001/4)",
+                        (panel_x(470, hs), 318, max(1, panel_x(810, hs) - panel_x(470, hs)), 32),
+                    ),
+                    OCRHit("退出游戏", (exit_x0, 440, max(1, exit_x1 - exit_x0), 28)),
+                ]
+                matched = classify_network_disconnect_hits(
+                    garbled_hits, frame=modal, horizontal_scale=hs
+                )
+                self.assertIsNotNone(matched)
+                assert matched is not None
+                expected_x = panel_x(RIGHT_RECONNECT_FALLBACK_XY[0], hs)
+                self.assertEqual(matched.click_xy, (expected_x, RIGHT_RECONNECT_FALLBACK_XY[1]))
+                # Verify fallback click lands strictly inside the compressed right button pill!
+                btn_left = panel_x(647, hs)
+                btn_right = panel_x(856, hs)
+                self.assertGreater(matched.click_xy[0], btn_left)
+                self.assertLess(matched.click_xy[0], btn_right)
+
+                # If the right pill is NOT dark (e.g. single-button / missing right pill),
+                # the fallback must be refused.
+                no_right_pill = modal.copy()
+                no_right_pill[429:479, 640:] = (214, 235, 237)
+                self.assertIsNone(
+                    classify_network_disconnect_hits(
+                        garbled_hits, frame=no_right_pill, horizontal_scale=hs
+                    )
+                )
+
+                # Right-pill forbidden label ("离开") must still veto fallback under ultrawide.
+                right_x0 = panel_x(700, hs)
+                right_x1 = panel_x(810, hs)
+                dual_exit = [
+                    *garbled_hits,
+                    OCRHit("离开", (right_x0, 440, max(1, right_x1 - right_x0), 28)),
+                ]
+                self.assertIsNone(
+                    classify_network_disconnect_hits(dual_exit, frame=modal, horizontal_scale=hs)
+                )
+
+        # On 32:9 (hs=0.50), left "退出游戏" and right "重新连接" centers are ~95px apart (<100px
+        # in 16:9 pixels). Scaling forbidden_min_dx keeps the valid right button clickable while
+        # still rejecting hits overlapping the left button.
+        hits_329 = [
+            OCRHit("网络异常，请重新登录(2001/4)", (555, 318, 170, 32)),
+            OCRHit("退出游戏", (568, 440, 54, 28)),  # center x=595
+            OCRHit("重新连接", (663, 440, 54, 28)),  # center x=690 (dx=95 < 100, >= 50)
+        ]
+        matched_329 = classify_network_disconnect_hits(hits_329, horizontal_scale=0.50)
+        self.assertIsNotNone(matched_329)
+        assert matched_329 is not None
+        self.assertEqual(matched_329.click_xy, (690, 454))
+
+        # Same-side overlap on 32:9 (dx=20 < 50) must still reject the overlapping candidate:
+        # with "取消" (no left-exit right-pill fallback) -> None; with left "退出游戏" -> skips
+        # the overlapping hit at x=615 and clicks the safe scaled right pill at x=696.
+        overlap_cancel_329 = [
+            OCRHit("网络异常，请重新登录(2001/4)", (555, 318, 170, 32)),
+            OCRHit("取消", (568, 440, 54, 28)),      # center x=595
+            OCRHit("重新连接", (588, 440, 54, 28)),  # center x=615 (dx=20 < 50)
+        ]
+        self.assertIsNone(classify_network_disconnect_hits(overlap_cancel_329, horizontal_scale=0.50))
+
+        overlap_exit_329 = [
+            OCRHit("网络异常，请重新登录(2001/4)", (555, 318, 170, 32)),
+            OCRHit("退出游戏", (568, 440, 54, 28)),
+            OCRHit("重新连接", (588, 440, 54, 28)),
+        ]
+        fallback_329 = classify_network_disconnect_hits(overlap_exit_329, horizontal_scale=0.50)
+        self.assertIsNotNone(fallback_329)
+        assert fallback_329 is not None
+        self.assertEqual(fallback_329.click_xy, (panel_x(RIGHT_RECONNECT_FALLBACK_XY[0], 0.50), 454))
 
     def test_classifier_clicks_only_reconnect_and_rejects_exit_modal(self) -> None:
         hits = [
@@ -649,6 +802,128 @@ class TestNetworkReconnectStateMachine(unittest.TestCase):
         self.assertEqual(res.reason, "manual_login_required")
         self.assertEqual(diags[-1][0], "network_reconnect_manual_login")
 
+    def test_ultrawide_runtime_end_to_end_detection_recovery_and_world_ready_guard(self) -> None:
+        hs = 0.744
+        modal_219 = _synth_network_modal_frame(horizontal_scale=hs)
+        world_frame = np.full((720, 1280, 3), (120, 145, 195), dtype=np.uint8)
+
+        # Tag arrays so stub OCR can distinguish frames while passing real image pixels.
+        class _TaggedArray(np.ndarray):
+            _tag: str
+
+        def _tag(arr: np.ndarray, name: str) -> np.ndarray:
+            out = arr.view(_TaggedArray)
+            out._tag = name
+            return out
+
+        modal_tagged = _tag(modal_219, "modal_219")
+        world_tagged = _tag(world_frame, "world")
+
+        # 1. detect_network_disconnect_modal works with capture_horizontal_scale AND frame_viewport
+        #    and passes anchor="panel" to runtime.ocr, falling back cleanly when a stub lacks anchor.
+        exit_x0, exit_x1 = panel_x(485, hs), panel_x(595, hs)
+        garbled_219_hits = [
+            OCRHit("提示", (panel_x(610, hs), 180, 44, 28)),
+            OCRHit("网络异常，请重新登录(2001/4)", (panel_x(470, hs), 318, 252, 32)),
+            OCRHit("退出游戏", (exit_x0, 440, exit_x1 - exit_x0, 28)),
+        ]
+        seen_anchors: list[tuple[tuple[int, int, int, int], str | None]] = []
+        clock = {"t": 0.0}
+        clicks: list[tuple[int, int, bool]] = []
+        logs: list[str] = []
+        diags: list[tuple[str, str]] = []
+        seq: list[np.ndarray] = [
+            modal_tagged,   # still showing modal right after click -> must not report ready!
+            world_tagged,
+            world_tagged,
+            world_tagged,
+        ]
+        ocr_map = {
+            "modal_219": {
+                NETWORK_MODAL_ROI: garbled_219_hits,
+                # Even if blurred HUD text were present behind the modal, visual guard blocks ready.
+                TOP_RIGHT_HUD_ROI: [OCRHit("活动中心", (1020, 25, 60, 26))],
+            },
+            "world": {
+                TOP_RIGHT_HUD_ROI: [OCRHit("活动中心", (1020, 25, 60, 26))],
+            },
+        }
+        rt = _make_stub_runtime(
+            frames_fn=lambda: seq.pop(0) if seq else world_tagged,
+            ocr_map=ocr_map,
+            clock=clock,
+            clicks=clicks,
+            logs=logs,
+            diagnostics=diags,
+            horizontal_scale=hs,
+            ocr_anchors=seen_anchors,
+        )
+        matched = detect_network_disconnect_modal(rt, modal_tagged, require_visual_hint=True)
+        self.assertIsNotNone(matched)
+        assert matched is not None
+        expected_click_x = panel_x(RIGHT_RECONNECT_FALLBACK_XY[0], hs)
+        self.assertEqual(matched.click_xy, (expected_click_x, RIGHT_RECONNECT_FALLBACK_XY[1]))
+        self.assertEqual(seen_anchors[-1], (NETWORK_MODAL_ROI, "panel"))
+
+        # Stub exposing only frame_viewport (no capture_horizontal_scale attr) and legacy ocr()
+        # without an `anchor` keyword still resolves ultrawide scale and detects cleanly.
+        legacy_vp = GameViewport((3440, 1440), 0, 1440)
+        legacy_rt = SimpleNamespace(
+            stopped=False,
+            capture_vertical_scale=1.0,
+            frame_viewport=legacy_vp,
+            ocr=lambda *, roi, frame=None: garbled_219_hits if tuple(roi) == NETWORK_MODAL_ROI else [],
+        )
+        legacy_match = detect_network_disconnect_modal(
+            legacy_rt, modal_219, require_visual_hint=True
+        )
+        self.assertIsNotNone(legacy_match)
+        assert legacy_match is not None
+        self.assertEqual(
+            legacy_match.click_xy,
+            (panel_x(RIGHT_RECONNECT_FALLBACK_XY[0], legacy_vp.horizontal_scale), 454),
+        )
+
+        # 2. _is_main_world_ready blocks false ready when a 21:9 modal is visible even if
+        #    blurred HUD text or Tab icon matches behind it, and passes anchor="hud" on clean frames.
+        blurred_vision = SimpleNamespace(
+            tool_tab_ready=True,
+            rod_action_ready=False,
+            is_tool_visible=lambda _fr: True,
+            is_fishing_rod_equipped=lambda _fr: False,
+        )
+        self.assertFalse(_is_main_world_ready(rt, modal_tagged, fishing_vision=blurred_vision))
+        seen_anchors.clear()
+        ocr_map_bl = {
+            "world_bl": {BOTTOM_LEFT_HUD_ROI: [OCRHit("显示鼠标", (40, 660, 70, 24))]},
+        }
+        rt_bl = _make_stub_runtime(
+            frames_fn=lambda: _tag(world_frame, "world_bl"),
+            ocr_map=ocr_map_bl,
+            clock=clock,
+            clicks=clicks,
+            logs=logs,
+            diagnostics=diags,
+            horizontal_scale=hs,
+            ocr_anchors=seen_anchors,
+        )
+        self.assertTrue(_is_main_world_ready(rt_bl, _tag(world_frame, "world_bl")))
+        self.assertIn((TOP_RIGHT_HUD_ROI, "hud"), seen_anchors)
+        self.assertIn((BOTTOM_LEFT_HUD_ROI, "hud"), seen_anchors)
+
+        # 3. Full NetworkReconnectGuard.check_and_recover with require_visual_hint=True on 21:9.
+        seen_anchors.clear()
+        guard = NetworkReconnectGuard(
+            NetworkReconnectConfig(enabled=True, max_retries=3, max_wait_seconds=60.0),
+            now_fn=lambda: clock["t"],
+        )
+        res = guard.check_and_recover(rt, modal_tagged, require_visual_hint=True)
+        self.assertIsInstance(res, NetworkRecovered)
+        self.assertEqual(clicks[0], (expected_click_x, RIGHT_RECONNECT_FALLBACK_XY[1], True))
+        self.assertIn((NETWORK_MODAL_ROI, "panel"), seen_anchors)
+        self.assertIn((TOP_RIGHT_HUD_ROI, "hud"), seen_anchors)
+        self.assertEqual(diags, [])
+
 
 class TestFishingAndStartGameNetworkIntegration(unittest.TestCase):
     def test_reel_loop_does_not_misreport_caught_when_blurred_tab_behind_network_modal(self) -> None:
@@ -741,6 +1016,95 @@ class TestFishingAndStartGameNetworkIntegration(unittest.TestCase):
             initial_lift_s=0.1,
             hdr_guard=False,
             check_network_disconnect=_check_net,
+        )
+        self.assertEqual(net_calls["n"], 1)
+        self.assertEqual(res.outcome, "network_failed")
+
+    def test_reel_loop_detects_ultrawide_network_modal_when_horizontal_scale_passed(self) -> None:
+        hs = 0.744
+        modal_frame = _synth_network_modal_frame(horizontal_scale=hs)
+        normal_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        clock = {"t": 0.0}
+        frames = [normal_frame, normal_frame, modal_frame, modal_frame]
+        net_calls = {"n": 0}
+
+        class _FakeAdapter:
+            def __init__(self):
+                self.buttons = set()
+                ok_job = SimpleNamespace(wait=lambda: SimpleNamespace(succeeded=True))
+                self.controller = SimpleNamespace(
+                    post_mouse_down=lambda _b: ok_job,
+                    post_mouse_up=lambda _b: ok_job,
+                )
+
+            def window_alive(self) -> bool:
+                return True
+
+            def foreground(self) -> bool:
+                return True
+
+            def capturable(self) -> bool:
+                return True
+
+            def bg_left_down(self) -> bool:
+                return True
+
+            def bg_left_up(self) -> bool:
+                return True
+
+            def mouse_down(self, btn):
+                self.buttons.add(btn)
+                return True
+
+            def mouse_up(self, btn):
+                self.buttons.discard(btn)
+                return True
+
+            def release_mouse(self, btn):
+                self.buttons.discard(btn)
+                return True
+
+            def release(self):
+                self.buttons.clear()
+
+        class _BlurredTabVision:
+            tool_tab_ready = True
+            rod_action_ready = True
+
+            def is_tool_visible(self, fr) -> bool:
+                return fr is modal_frame
+
+            def is_fishing_rod_equipped(self, _fr) -> bool:
+                return False
+
+            def is_fishing_rod_active(self, _fr) -> bool:
+                return False
+
+            def detect_red_line(self, _fr, **_kwargs):
+                return None
+
+        def _capture():
+            return frames.pop(0) if frames else modal_frame
+
+        def _sleep(dt: float):
+            clock["t"] += max(0.05, float(dt))
+
+        def _check_net(_fr):
+            net_calls["n"] += 1
+            return "failed"
+
+        res = fv_mod.run_reel_loop(
+            _FakeAdapter(),
+            _BlurredTabVision(),
+            capture_frame=_capture,
+            sleep_fn=_sleep,
+            is_stopped=lambda: False,
+            now_fn=lambda: clock["t"],
+            reel_timeout=10.0,
+            initial_lift_s=0.1,
+            hdr_guard=False,
+            check_network_disconnect=_check_net,
+            horizontal_scale=hs,
         )
         self.assertEqual(net_calls["n"], 1)
         self.assertEqual(res.outcome, "network_failed")
