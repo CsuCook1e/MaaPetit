@@ -39,3 +39,6 @@ MaaPetit 是《星布谷地》（Petit Planet）PC 端的桌面辅助工具，�
 | [设置、主题与更新](settings.md) | 语言与 8 套强调色、游戏键位、局域网 Web 服务、在线增量更新与匿名诊断采样 |
 | [AI 助手与 MCP 接入](ai-assistant.md) | 使用自有 Codex 或 Claude Code 通过本地 stdio MCP 读取手册与修改配置 |
 | [常见问题与排障](faq.md) | 框架加载失败、黑屏、模拟按键无响应、钓鱼漏抛、HDR 偏色与日志打包反馈 |
+| [MaaPetit 用户协议](user-agreement.md) | 官方客户端使用条件、AGPL-3.0-only 许可边界、功能授权、自动更新与社区秩序 |
+| [MaaPetit 风险声明与免责协议](risk-disclaimer.md) | 账号封禁风险、自动操作不可逆后果、快捷键停止说明、第三方工具警示与责任边界 |
+| [MaaPetit 隐私与遥测信息采集政策](privacy-policy.md) | 本机处理边界、三项可选遥测实际范围与上限、联网接收方清单及撤回删除途径 |

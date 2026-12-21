@@ -1,0 +1,124 @@
+# MaaPetit Privacy and Telemetry Policy
+
+Version 1.0 | Revised December 22, 2026
+
+The MaaPetit Project Team ("the Team") is responsible for the personal information processing activities described in this Policy and operates the MaaPetit telemetry service. You may submit privacy requests by sending a private message to a group administrator via the latest official user groups listed under [Community & Feedback](https://github.com/architect9331/MaaPetit#交流与反馈) in the repository (who will forward the request to the Team), or through any private contact channel published in the repository or on the project website. Do not submit personal information in public chats or public GitHub Issues.
+
+> [!IMPORTANT]
+> **You may decline all optional telemetry.** Error & Crash Diagnostics, Anonymous Usage & Performance Telemetry, and Visual Scene Sampling each require separate explicit consent. Declining or revoking consent does not affect local automation, offline handbooks, or other features that do not depend on telemetry.
+>
+> **Two options may upload game screenshots.** Error & Crash Diagnostics may sample and attach failure screenshots when a task fails. Visual Scene Sampling may upload game frames for human labeling and vision model training. If you do not want any game screenshots uploaded automatically, keep both options turned off.
+>
+> **Telemetry data and backups are stored on cloud servers in mainland China, and raw telemetry records are retained for one month from receipt.** You may disable any item at any time under Settings -> Data & Privacy -> Help Improve the Software to stop further uploads, or contact the Team with your local anonymous telemetry identifier to request early deletion of linkable records within the retention window.
+
+## 1. Scope and Legal Basis
+
+This Policy applies to official MaaPetit clients published by the Team and to telemetry and companion services actually operated by the Team. Third-party modified builds, third-party community services not operated by the Team, and external services you connect yourself follow their own data policies. The Team bears statutory responsibility for processing activities it determines or participates in.
+
+The Team processes information only as necessary to provide features you actively invoke, fulfill legal obligations, or rely on another lawful basis. All three optional telemetry channels rely on your informed, voluntary, explicit consent. Matters requiring separate consent are prompted separately. **Confirming that you have read this Policy does not automatically enable telemetry, remote control, or public posting.**
+
+## 2. Information Processed Locally
+
+The following processing occurs primarily on your device. Allowing local use does not authorize uploading data to the Team. Cases where data may leave your device are described in Sections 3 through 5.
+
+| Feature & Trigger | Information Processed & Purpose | Storage & User Control |
+| --- | --- | --- |
+| Connecting to the game, running tasks, or Resident Assist | Captures game window frames, OCR text, window position, resolution, HDR status, and keybinds to recognize UI and simulate input. Frames may contain UID, nicknames, island names, and chat text | Capture may run continuously while connected. Processed mainly in memory; error screenshots, debug frames, task records, and user-saved images may be written locally. Stop tasks/assist and disconnect anytime |
+| Enabling audio recognition | Analyzes game audio for fishing bite cues, rhythm-challenge beats, and similar signals | Analyzed locally in memory only. None of the three telemetry channels upload raw audio. Disable in task or assist options |
+| Account separation, handbooks, and task statistics | Recognizes or stores the visible 9-digit UID, server region, collection progress, cooking inventory, run history, and fishing/harvest stats to separate records per account | Stored in the local data directory until cleared or reset. Disable "Multi-account statistics" in Settings to skip UID recognition |
+| Task settings, credentials, and device pairing | Stores task parameters, paths, hotkeys, and schedules; optionally stores update credentials, notification secrets, or Web pairing data | Settings stay local. GitHub Tokens and MirrorChyan CDKs are stored in each platform's native OS credential store (Windows Credential Manager, macOS Keychain, or Linux secret service), and external notification secrets are encrypted at rest using keys held in the OS credential store. Remove credentials, unpair devices, and revoke tokens on the remote service when stopping use |
+| Local logs, cache, and troubleshooting | Records task steps, timestamps, errors, and partial settings; certain error or debug modes save screenshots; caches UI and update files | Runtime logs default to 7-day retention; startup automatically clears rebuildable cache and orphaned update packages. Adjust retention or clear manually under Settings -> Data & Privacy. Manage manually exported archives separately |
+| Consent records, preferences, and local telemetry IDs | Stores policy version, confirmation timestamp, the three telemetry switches, local daily quota counters, and random sampling ID (`client_id`) | Stored in the local data directory until updated or cleared. Missing valid consent records are never treated as telemetry consent |
+
+**Recognizing visible in-game UIDs does not require game login sessions.** The Team never asks for game passwords, verification codes, login tokens, or session cookies, and never extracts them from game process memory. Safeguard any update tokens, bot credentials, or Web pairing credentials you configure.
+
+## 3. Three Optional Telemetry Channels
+
+All three switches start disabled by default. Data is uploaded only for channels you explicitly select and confirm. Prior version defaults, inaction, closing a dialog, or updating the client never constitute consent. Development and debug builds (including local dev mode and non-release/non-`beta`/`rc` builds) hard-block all uploads to production telemetry endpoints.
+
+### 1. Error & Crash Diagnostics
+
+- **When and what is sent.** When enabled, data is sent via the Team-operated Sentry diagnostics pipeline:
+  1. **Session health and task tracing**: Sends process start/exit session health (Session) and sampled task/step traces (Transaction / Span, currently 25% sample rate) containing client and framework versions, controller type, task names, outcomes, package integrity status (official unmodified, modified, or unofficial build), and redacted task option summaries. Free-text inputs such as launcher paths, custom redeem codes, filter keywords, passwords, or webhook URLs are collapsed strictly to "filled" or "empty" without transmitting raw text.
+  2. **Host hardware summary**: Includes OS version, CPU model and core count, total RAM, and primary GPU name on Windows to diagnose rendering, HDR, and inference compatibility issues.
+  3. **Crash and task-failure diagnostics**: On crashes, exceptions, or terminal task failures, sends timestamps, exception types, stack traces, relevant log excerpts (Sentry Logs), and sampled failure screenshot bundles (currently 50% sample rate) with the lower-right UID region masked black, uploaded to `diagnostics.maanikki.cn`.
+- **Purpose.** Measure release stability, diagnose defects and compatibility issues, and verify fixes. Authorized developers may inspect failure logs and diagnostic screenshots manually. This consent does not cover using failure diagnostic screenshots for vision model training.
+- **Important note.** Even with Visual Scene Sampling turned off, keeping this option enabled may still upload sampled failure screenshots when a task fails. If you do not want automatic trace or failure screenshot uploads, disable this option and inspect exported feedback bundles manually when needed.
+
+### 2. Anonymous Usage & Performance Telemetry
+
+- **When and what is sent.** During tasks, navigation, or Resident Assist runs, sends lightweight structured JSON events to `diagnostics.maanikki.cn`, including client version, major OS version, CPU core count, monitor count and DPI scaling, captured frame resolution and aspect ratio, HDR and tone-mapping status, game graphics/display settings parameters, ONNX inference backend (such as DirectML, CoreML, or CPU), capture and OCR latency percentiles, task or assist category, outcome, duration, error category, and efficiency metrics for fishing, tree chopping, or rhythm challenges.
+- **Frequency cap.** Under normal operation, capped at **40 events** per device per local calendar day per client version (at most 1 environment profile per day per version; upgrading to a new version on the same day resets the local counter for the new version).
+- **Purpose and exclusions.** Analyze feature usage, task success rates, and recognition performance to guide quality improvements. This channel never uploads game screenshots, raw audio, game UIDs, chat text, account names, or full local file paths (detected path strings are redacted locally to `<redacted>`).
+
+### 3. Visual Scene Sampling
+
+- **When and what is sent.** During coastal fishing, Bazaar bridge fishing, pond/inland white-line fishing, and white-line tree chopping tasks, low-frequency JPEG game frames with the lower-right UID region masked black are uploaded to `diagnostics.maanikki.cn` along with scene event names, lighting metrics, capture resolution, HDR/tone-mapping status, graphics settings parameters, client version, and recognition metadata.
+- **Triggers and frequency cap.** Under normal operation, capped at **8 frames** per device per local calendar day per client version. Routine startup, turnaround, or normal hit frames are capped at **2 per day**, reserving the remaining slots for dark lighting, rare weather, reticle misses, line/navigation loss, or low-confidence cases (upgrading to a new version on the same day resets the local counter for the new version).
+- **Purpose and scope.** Authorized Team members may review and label samples to train, test, and improve MaaPetit vision models for fish shadows, white lines, and scenes. This consent does not authorize publishing raw screenshots publicly, creating public datasets, or training unrelated models. The 8-frame daily cap applies only to Visual Scene Sampling and does not include Item 1 failure diagnostic screenshots or manually exported feedback bundles. Disabling this option does not affect use of bundled recognition models.
+
+### 4. Common Processing Rules
+
+The client uses two distinct anonymous device identifiers across these channels for deduplication, rate limiting, and correlating issues on the same device:
+
+- **Error & Crash Diagnostics (Item 1)**: Uses a salted one-way SHA-256 hash of the machine identifier (`machine_id`, logged in local runtime logs).
+- **Usage Telemetry & Visual Scene Sampling (Items 2 and 3)**: Uses a randomly generated 12-hex-character identifier (`client_id`, stored locally in `telemetry_quota.json` or `coastal_sample_quota.json` and regenerated if deleted).
+
+**Both hashed and random identifiers can still link multiple records from the same device or configuration lifecycle. Even where the UI uses the word "anonymous", the Team protects these identifiers as potentially linkable data.** The client never transmits raw hardware IDs, OS usernames, hostnames, or game login credentials as telemetry fields (Sentry sets `send_default_pii(false)` and replaces server hostname with an anonymous constant).
+
+Before upload, diagnostic screenshots and visual samples mask the standard lower-right player UID region black. Masking may fail under non-standard resolutions or window layouts, and nicknames, island names, chat messages, or other window contents elsewhere on screen may remain visible; failure log excerpts may also contain unexpected text. **Do not enable screenshot-capable options if private messages, third-party information, or sensitive content may appear on screen.** Any inadvertently received information lacking a lawful basis will be deleted or anonymized upon discovery or notice.
+
+All telemetry is sent over HTTPS. The client does not report IP addresses as telemetry payload fields, though servers necessarily observe source IP addresses and request timestamps during network transport. Transport security logs and telemetry business records are managed separately. The Team never sells telemetry data and never uses it for advertising or commercial profiling.
+
+## 4. Network Features and Data Recipients
+
+**Disabling telemetry does not disable all network requests.** The table below summarizes updates, third-party community services, remote access, and notifications. Network recipients typically observe source IP addresses and timestamps upon connection. Availability varies by platform and version.
+
+| Use Case | Recipients & Domains | Data Transmitted, Purpose & Controls |
+| --- | --- | --- |
+| Error diagnostics, usage telemetry, visual sampling | Telemetry services operated by the MaaPetit Project Team: `sentry.maanikki.cn`, `diagnostics.maanikki.cn` | Processes diagnostics, failure bundles, structured JSON stats, or visual samples per Section 3. Each can be disabled separately in Settings |
+| Update checks, verification, and downloads | GitHub (`api.github.com`, `github.com`), SourceForge mirror (`downloads.sourceforge.net`), optional MirrorChyan (`mirrorchyan.com`, `mirrorchyan.net`), or user-configured custom mirrors | Automatically or manually requests release metadata, checksums, and packages per platform and channel. Any GitHub Token or MirrorChyan CDK is used solely to authenticate with that provider. Switch channels or remove credentials anytime; official builds do not allow disabling auto-updates |
+| Community aggregator & online redeem code directory | Third-party community sites not operated by the Team: CN aggregator `xbgd.sanha2333.cn`, global aggregator `gameta.gg`, icon host `patchwiki.biligame.com`, redeem code directory `petiti-planet.holyfox.net` | Queries may send server region, items, or filters. Public listings you submit may include star codes, listing IDs, items, prices, and notes, and **become publicly visible to other visitors**. Check visibility before posting and manage removal via the respective site |
+| Notifications & bots | User-configured QQ bot (OpenClaw QR-bound private chat), WeChat ClawBot, ServerChan Max, custom webhooks, and designated recipients | Sends test messages, progress alerts, fishing stats, and results, handling target IDs, credentials, and remote commands. Delete channels, disable remote control, and revoke bindings anytime; check per-task custom webhook actions separately |
+| Web control, headless daemon, and pairing | Local browser or LAN devices you authorize | Transmits pairing credentials, settings, logs, screen views, and control commands. The built-in desktop Web server uses plain HTTP; the headless daemon (`maapetitd`) supports configured LAN TLS certificates. Pairing sessions persist across restarts until revoked under Settings -> Remote & External Access |
+| AI Assistant & MCP | External AI clients you connect and their cloud model providers | The local MCP process returns handbook, task, or setting data only when called by your external AI client, which may send conversation context to its cloud service. Review that provider's policy and control "Allow AI to edit config" or disconnect as needed |
+| Manual feedback, reports, and privacy requests | Official group administrators, Team handlers, or platforms such as GitHub Issues | Receives the contact handle, issue details, attachments, and verification cues you choose to provide. Public GitHub Issues are visible to everyone; submit privacy requests through private channels only |
+
+Local "Export Logs" or "Export Feedback Bundle" never uploads automatically. Exporting logs creates a local `.zip` archive capped at `24.5 MB` containing recent logs, excerpts from other tasks, redacted configuration summaries, and up to **3** error or debug screenshots with the lower-right UID region masked. Inspect every screenshot and text file before sharing and manually redact nicknames, island names, or chat content. **The 3-screenshot local export cap, 8-frame daily visual sample cap, and sampled failure diagnostic attachments are three separate scopes.**
+
+When engaging cloud infrastructure or other entrusted processors, the Team restricts purpose, scope, retention, and security obligations and supervises compliance. Before providing personal information to any independent third-party controller, the Team will notify you of the recipient's identity, contact details, purpose, method, and data categories and obtain separate consent where required by law. Public disclosure requires separate notice and consent. This Policy does not replace those separate confirmations.
+
+## 5. Storage Location, Retention, and Security
+
+1. **Telemetry data and backups.** Telemetry services are operated by the MaaPetit Project Team, and telemetry data and backups are stored on cloud servers in mainland China. Device-linkable raw telemetry records (including error events, failure diagnostic screenshots, device hashes and `client_id`, structured stats, raw visual samples, and raw labeling records linked to device IDs) are retained for **one month** from receipt, then deleted or irreversibly anonymized. Data is deleted or anonymized earlier when the purpose is fulfilled, retention is no longer necessary, or deletion is required by law. Disaster-recovery backups rotate and overwrite automatically on a fixed schedule, are not used for routine analysis or model training outside disaster recovery, and restored backups will not reactivate expired or deleted records for operational use.
+2. **Anonymized aggregates and trained models.** Aggregated metrics and trained model weights that have been thoroughly stripped of device identifiers and can no longer identify any individual or be reversed are not personal information and may continue to be used for quality evaluation and model iteration.
+3. **Other records.** Local records follow Section 2. Feedback, appeal, and privacy-request materials handled by the Team are retained only as long as needed for verification, response, and necessary review, then deleted or anonymized. Records on third-party sites, chat apps, GitHub public pages, or files you saved separately must be cleared on those respective platforms or devices.
+4. **Statutory retention.** Network security logs and processing records required by law are managed separately for their statutory periods. Where statutory retention has not expired or deletion is technically impractical, all processing ceases except storage and necessary security safeguards.
+5. **Cross-border requests.** The mainland China storage commitment above covers Team-operated telemetry and its backups only. Requests to GitHub, SourceForge, `gameta.gg`, external AI services, or user-configured overseas webhooks/mirrors go directly to those third-party services. Before actively transferring personal information outside mainland China, the Team will complete applicable cross-border procedures, disclose the overseas recipient's identity, contact details, purpose, method, data categories, and rights process, and obtain separate consent where required by law.
+6. **Security measures.** The Team applies access controls, least-privilege authorization, transport encryption, and redaction to restrict access to diagnostic attachments and visual samples. Desktop LAN Web services use plain HTTP and must not be exposed to the public internet. In the event of an actual or potential personal-data breach, the Team will take immediate remedial action and fulfill statutory notice and reporting obligations.
+
+## 6. Managing Consent and Exercising Rights
+
+**Revoking consent and stopping uploads.** Open Settings -> Data & Privacy -> Help Improve the Software to turn off individual items or disable all three at once. The client immediately stops collection and uploads for disabled items, cancels in-flight or queued failure attachments, and does not re-enable them after restart. Revocation does not affect the lawfulness of prior processing based on valid consent. Because toggling a switch offline or locally does not automatically send a remote purge command, if you wish to **delete linkable server records early** within the 1-month retention window, please submit a deletion request using the process below; upon verification, the Team will delete data held solely on the basis of consent without another lawful retention basis.
+
+**Clearing local data.** Manage local logs, cache, and settings under Settings -> Data & Privacy. Check exported archives, OS credential-store entries, bot authorizations, and Web pairings separately. Deleting local files does not delete server records within their retention window, and deleting the app folder may not remove OS credential-store entries or exported copies.
+
+**Access, copy, and deletion requests.** You have the statutory right to access, copy, correct, supplement, or delete personal information, restrict or refuse processing, request explanations of processing rules, or request data portability where legally applicable. Where a service uses a separate account, you may request account deletion; game accounts are managed by the game operator.
+
+1. Send a private message marked "MaaPetit Privacy Request" to a group administrator via the latest official user groups listed under [Community & Feedback](https://github.com/architect9331/MaaPetit#交流与反馈) in the repository, or use any private contact channel published in the repository or on the project website. Do not post request materials in public chats or public Issues. Administrators only relay requests; the Team handles verification and response.
+2. Because telemetry records do not contain game account details, please specify your request type, approximate date/time, client version, and relevant features. **For early deletion or lookup of telemetry data, please include the anonymous `machine_id` from your local runtime logs (for Item 1) or the 12-character random `client_id` from your local quota files (for Items 2 and 3).** Never send game passwords, verification codes, login tokens, raw hardware serials, or unrelated identity documents.
+3. The Team verifies linkage only to the minimum extent necessary and responds promptly. If records cannot be matched due to missing anonymous identifiers or prior expiration, the Team will explain why and specify the minimum additional detail needed. Any refusal will state reasons. You may request review, lodge a regulatory complaint, or bring an action in a People's Court.
+
+## 7. Minors and Sensitive Personal Information
+
+Users under 18 should read this Policy with a parent or guardian. The Team does not ask for identity documents, financial accounts, private correspondence, or other sensitive personal information in feedback. If processing sensitive personal information is ever required, the Team will separately disclose the specific purpose, necessity, impact on rights, and safeguards, and obtain separate consent as required by law.
+
+**Users under 14 years of age must not independently enable optional telemetry, upload screenshots, or submit personally identifiable information.** Because MaaPetit has no real-name account system and all three telemetry switches default to off, do not enable data-uploading telemetry for a child under 14 before obtaining verifiable parent/guardian consent and applying dedicated child-protection rules. If personal information of a child under 14 is discovered to have been collected without lawful guardian consent, the Team will immediately stop processing and delete it. Guardians may submit requests via the private channels in Section 6.
+
+## 8. Policy Updates and Confirmation
+
+This Policy takes effect upon release of the corresponding client version. Updates will be published via the client, project repository, or project website. If processing purposes, methods, data categories, or cap rules for consent-based features change, the Team will obtain renewed consent before changes take effect. Declining new purposes does not affect unrelated features.
+
+**Reading Confirmation Statement**: I have read the MaaPetit Privacy and Telemetry Policy, understand the scope of local processing, network services, and the three optional telemetry channels, and know how to manage consent and request data deletion.
+
+**MaaPetit Development and Maintenance Team**

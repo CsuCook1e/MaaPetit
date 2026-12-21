@@ -25,6 +25,9 @@
 - [设置、主题与更新](manual/settings.md)：语言与 8 套配色主题、游戏键位、局域网 Web 服务、在线增量更新与匿名诊断采样。
 - [AI 助手与 MCP 接入](manual/ai-assistant.md)：连接你自己的 Codex 或 Claude Code，通过本地 stdio MCP 读取手册或修改配置。
 - [常见问题与排障](manual/faq.md)：运行库报错、截图黑屏、按键无响应、HDR 偏色、钓鱼漏抛与日志导出反馈。
+- [MaaPetit 用户协议](manual/user-agreement.md)：官方客户端使用条件、开源许可边界、自动更新与社区规则。
+- [MaaPetit 风险声明与免责协议](manual/risk-disclaimer.md)：游戏账号处罚风险、不可逆误操作、紧急停止快捷键、第三方工具警示与责任边界。
+- [MaaPetit 隐私与遥测信息采集政策](manual/privacy-policy.md)：本机处理信息、三项可选遥测范围与上限、联网接收方清单与撤回删除途径。
 
 ## 协议规范
 

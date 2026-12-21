@@ -25,6 +25,9 @@ Practical setup and feature guides for *Petit Planet* PC players.
 - [Settings, Themes & Updates](manual/settings.md): UI languages, 8 accent palettes, game keybinds, local web server, incremental updates, and optional diagnostics.
 - [AI Assistant & MCP Setup](manual/ai-assistant.md): Connect your own Claude Code or Codex client over local stdio MCP for guided setup and backed-up config edits.
 - [FAQ & Troubleshooting](manual/faq.md): Fixes for runtime load errors, black captures, blocked input, HDR washout, missed casts, antivirus false positives, and log export.
+- [MaaPetit User Agreement](manual/user-agreement.md): Terms for official builds, `AGPL-3.0-only` boundaries, automatic updates, and community conduct.
+- [MaaPetit Risk Disclaimer](manual/risk-disclaimer.md): Game account penalty risks, irreversible automated actions, emergency stop hotkeys, third-party tool warnings, and liability limits.
+- [MaaPetit Privacy and Telemetry Policy](manual/privacy-policy.md): Local processing, scope and caps for the three optional telemetry channels, network recipients, retention, and deletion rights.
 
 ## Protocols
 

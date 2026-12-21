@@ -39,7 +39,10 @@ docs/
 │   │   ├── notifications.md               # 消息通知与排障
 │   │   ├── settings.md                    # 设置、主题与更新
 │   │   ├── ai-assistant.md                # AI 助手与 MCP 接入
-│   │   └── faq.md                         # 常见问题与排障
+│   │   ├── faq.md                         # 常见问题与排障
+│   │   ├── user-agreement.md              # MaaPetit 用户协议
+│   │   ├── risk-disclaimer.md             # MaaPetit 风险声明与免责协议
+│   │   └── privacy-policy.md              # MaaPetit 隐私与遥测信息采集政策
 │   ├── protocol/                          # 协议规范
 │   │   ├── README.md                      # 协议规范总览
 │   │   ├── interface-schema.md            # Interface 与任务配置

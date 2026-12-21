@@ -176,6 +176,33 @@
             "zh-cn": "框架加载、黑屏连接、模拟输入、钓鱼识别、HDR、杀软误报与日志反馈。",
             "en-us": "Fixes for runtime errors, black capture, blocked input, fishing accuracy, HDR, antivirus alerts, and bug reports."
           }
+        },
+        {
+          "slug": "manual/user-agreement",
+          "file": "manual/user-agreement.md",
+          "title": { "zh-cn": "MaaPetit 用户协议", "en-us": "MaaPetit User Agreement" },
+          "description": {
+            "zh-cn": "官方客户端使用条件、开源许可边界、功能授权、自动更新与社区规则。",
+            "en-us": "Terms for official builds, AGPL-3.0-only license boundaries, local operation scope, automatic updates, and community conduct."
+          }
+        },
+        {
+          "slug": "manual/risk-disclaimer",
+          "file": "manual/risk-disclaimer.md",
+          "title": { "zh-cn": "MaaPetit 风险声明与免责协议", "en-us": "MaaPetit Risk Disclaimer" },
+          "description": {
+            "zh-cn": "游戏账号处罚风险、自动操作不可逆后果、紧急停止说明、第三方工具警示与责任边界。",
+            "en-us": "Game account penalty risks, irreversible automated actions, emergency stop shortcuts, third-party tool warnings, and liability boundaries."
+          }
+        },
+        {
+          "slug": "manual/privacy-policy",
+          "file": "manual/privacy-policy.md",
+          "title": { "zh-cn": "MaaPetit 隐私与遥测信息采集政策", "en-us": "MaaPetit Privacy and Telemetry Policy" },
+          "description": {
+            "zh-cn": "本机数据处理、三项可选遥测的实际范围与上限、联网接收方清单、境内留存期限及撤回删除途径。",
+            "en-us": "Local data processing, scope and caps for the three optional telemetry channels, network recipient list, retention in mainland China, and deletion rights."
+          }
         }
       ]
     },
