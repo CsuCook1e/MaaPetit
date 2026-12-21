@@ -546,6 +546,7 @@ class Runtime:
                     contact=contact,
                     duration_ms=max(80, int(duration_ms)),
                     end_hold_ms=max(0, int(end_hold_ms)),
+                    frame_size=viewport.frame_size,
                     stopped=lambda: self.stopped,
                     ready=(adapter.poll_input_focus if adapter is not None else None),
                     release_fallback=(lambda: adapter.force_release_mouse(contact)) if adapter is not None else None,
@@ -618,6 +619,7 @@ class Runtime:
                     int(dy),
                     steps=max(1, int(steps)),
                     step_interval=float(step_interval),
+                    frame_size=viewport.frame_size,
                     stopped=lambda: self.stopped,
                     ready=(adapter.poll_input_focus if adapter is not None else None),
                 )

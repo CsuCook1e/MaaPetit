@@ -174,14 +174,16 @@ class MacForegroundInput(ForegroundInput):
         begin = self._point(*begin, ref_size)
         end = self._point(*end, ref_size)
         return swipe_controller(self.controller, begin, end, duration_ms=duration_ms,
-                                end_hold_ms=end_hold_ms, stopped=self.stopped,
-                                ready=self.foreground, release_fallback=self.release_mouse)
+                                end_hold_ms=end_hold_ms, frame_size=self._mac.frame_size,
+                                stopped=self.stopped, ready=self.foreground,
+                                release_fallback=self.release_mouse)
 
     def scroll_window_pos(self, x, y, dx, dy, *, steps=1, step_interval=.025, ref_size=(1280, 720)):
         self.check()
         x, y = self._point(x, y, ref_size)
         return scroll_controller(self.controller, x, y, dx, dy, steps=steps,
-                                 step_interval=step_interval, stopped=self.stopped, ready=self.foreground)
+                                 step_interval=step_interval, frame_size=self._mac.frame_size,
+                                 stopped=self.stopped, ready=self.foreground)
 
     def bg_left_down(self) -> bool:
         return False

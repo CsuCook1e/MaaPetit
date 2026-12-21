@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import logging
+import numbers
 import os
 import random
 import re
@@ -572,6 +573,7 @@ class LinuxForegroundInput(ForegroundInput):
             end,
             duration_ms=duration_ms,
             end_hold_ms=end_hold_ms,
+            frame_size=ref_size,
             stopped=self.stopped,
             ready=self.capturable,
         )
@@ -597,6 +599,7 @@ class LinuxForegroundInput(ForegroundInput):
             dy,
             steps=steps,
             step_interval=step_interval,
+            frame_size=ref_size,
             stopped=self.stopped,
             ready=self.capturable,
         )
@@ -1217,6 +1220,8 @@ class Win32ForegroundInput(ForegroundInput):
             if width <= 0 or height <= 0:
                 return None
             ref_w, ref_h = ref_size
+            if ref_w <= 0 or ref_h <= 0:
+                return None
             cx = max(0, min(width - 1, int(round(float(x) * width / ref_w))))
             cy = max(0, min(height - 1, int(round(float(y) * height / ref_h))))
             pt = wintypes.POINT(cx, cy)
@@ -1896,6 +1901,61 @@ def relative_camera(controller: ControllerProtocol, dx: int, dy: int, *, humaniz
     return True
 
 
+_DEFAULT_CAPTURE_BOUNDS = (1279, 719)
+
+
+def _positive_int_dim(value: object) -> int | None:
+    if type(value) is int:
+        return value if value > 0 else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, numbers.Integral):
+        iv = int(value)
+        return iv if iv > 0 else None
+    return None
+
+
+def _bounds_from_size(size: object) -> tuple[int, int] | None:
+    if not isinstance(size, (tuple, list)) or len(size) != 2:
+        return None
+    fw = _positive_int_dim(size[0])
+    fh = _positive_int_dim(size[1])
+    if fw is None or fh is None:
+        return None
+    return (max(1, fw) - 1, max(1, fh) - 1)
+
+
+def _resolve_capture_bounds(
+    controller: ControllerProtocol,
+    frame_size: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    """Return inclusive `(max_x, max_y)` bounds in the controller's capture coordinate space."""
+    bounds = _bounds_from_size(frame_size)
+    if bounds is not None:
+        return bounds
+
+    try:
+        ctrl_size = getattr(controller, "frame_size", None)
+    except Exception:
+        ctrl_size = None
+    bounds = _bounds_from_size(ctrl_size)
+    if bounds is not None:
+        return bounds
+
+    try:
+        cached = getattr(controller, "cached_image", None)
+    except Exception:
+        cached = None
+    shape = getattr(cached, "shape", None)
+    if isinstance(shape, tuple) and len(shape) >= 2:
+        fh = _positive_int_dim(shape[0])
+        fw = _positive_int_dim(shape[1])
+        if fw is not None and fh is not None:
+            return (max(1, fw) - 1, max(1, fh) - 1)
+
+    return _DEFAULT_CAPTURE_BOUNDS
+
+
 def swipe_controller(
     controller: ControllerProtocol,
     begin: tuple[int, int],
@@ -1904,6 +1964,7 @@ def swipe_controller(
     duration_ms: int = 160,
     end_hold_ms: int = 0,
     contact: int = 0,
+    frame_size: tuple[int, int] | None = None,
     stopped: Callable[[], bool] | None = None,
     ready: Callable[[], bool] | None = None,
     now_fn: Callable[[], float] | None = None,
@@ -1919,10 +1980,11 @@ def swipe_controller(
     if is_stopped() or not is_ready():
         return False
 
-    sx1 = max(0, min(1279, int(begin[0])))
-    sy1 = max(0, min(719, int(begin[1])))
-    sx2 = max(0, min(1279, int(end[0])))
-    sy2 = max(0, min(719, int(end[1])))
+    max_x, max_y = _resolve_capture_bounds(controller, frame_size)
+    sx1 = max(0, min(max_x, int(begin[0])))
+    sy1 = max(0, min(max_y, int(begin[1])))
+    sx2 = max(0, min(max_x, int(end[0])))
+    sy2 = max(0, min(max_y, int(end[1])))
     dur_ms = max(80, min(1500, int(duration_ms or 160)))
     hold_ms = max(0, min(1000, int(end_hold_ms or 0)))
 
@@ -2030,6 +2092,7 @@ def scroll_controller(
     *,
     steps: int = 1,
     step_interval: float = 0.025,
+    frame_size: tuple[int, int] | None = None,
     stopped: Callable[[], bool] | None = None,
     ready: Callable[[], bool] | None = None,
     sleep_fn: Callable[[float], object] | None = None,
@@ -2042,8 +2105,9 @@ def scroll_controller(
     if is_stopped() or not is_ready():
         return False
 
-    sx = max(0, min(1279, int(x)))
-    sy = max(0, min(719, int(y)))
+    max_x, max_y = _resolve_capture_bounds(controller, frame_size)
+    sx = max(0, min(max_x, int(x)))
+    sy = max(0, min(max_y, int(y)))
     if not controller.post_touch_move(sx, sy).wait().succeeded:
         return False
     # Give Unity EventSystem ~2 frames to update pointer hover over the scrollable viewport.

@@ -671,6 +671,7 @@ class Exploration(Runtime):
             viewport.to_capture(x2, y2),
             duration_ms=max(80, int(duration_ms)),
             end_hold_ms=max(0, int(end_hold_ms)),
+            frame_size=viewport.frame_size,
             stopped=lambda: self.stopped,
             ready=adapter.foreground,
             sleep_fn=self._assist_pause,
@@ -691,7 +692,8 @@ class Exploration(Runtime):
     ) -> bool:
         if self.stopped or not adapter.foreground():
             return False
-        sx, sy = self._input_viewport().to_capture(x, y)
+        viewport = self._input_viewport()
+        sx, sy = viewport.to_capture(x, y)
         ok = scroll_controller(
             self.controller,
             sx,
@@ -699,6 +701,7 @@ class Exploration(Runtime):
             0,
             int(dy),
             steps=max(1, int(steps)),
+            frame_size=viewport.frame_size,
             stopped=lambda: self.stopped,
             ready=adapter.foreground,
             sleep_fn=self._assist_pause,
