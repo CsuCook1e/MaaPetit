@@ -31,6 +31,7 @@ from maapetit.agent.next.l3 import (
     Reserve,
     Rival,
     SlotChoice,
+    Stack,
     StoveMacros,
 )
 from maapetit.agent.task_control import TaskStopped
@@ -144,11 +145,13 @@ class UnlockData:
 @dataclass(frozen=True)
 class UnlockOutcome:
     """``unlocked``: learned by this cook. ``already``: the game knew it. ``skipped``: not
-    unlocked (said why). ``stop``: the plan cannot go on."""
+    unlocked (said why). ``stop``: the plan cannot go on. ``used`` holds the ingredients a
+    free-cooking attempt actually spent (empty when nothing was cooked)."""
 
     status: Literal["unlocked", "already", "skipped", "stop"]
     text: str
     stop_reason: str = ""
+    used: tuple[Stack, ...] = ()
 
 
 class Unlocker:
@@ -196,11 +199,12 @@ class Unlocker:
         result = self._free.unlock(dish, max_stars=max_stars, allow_hq=max_rank >= 2)
         used = "、".join(unit.describe() for unit in result.used)
         if result.outcome == "unlocked":
-            return UnlockOutcome("unlocked", f"已解锁（自由烹饪用了{used}）" + self._mark(name))
+            return UnlockOutcome("unlocked", f"已解锁（自由烹饪用了{used}）" + self._mark(name), used=result.used)
         if result.outcome == "skipped":
             return UnlockOutcome("skipped", f"没有解锁：{result.reason}")
         # One cook went through without a page naming the dish: the recipe list has the last word.
         catalog.enter_catalog()
         if catalog.select_dish(name, category, names) and stove.dish_status() in LEARNED:
-            return UnlockOutcome("unlocked", f"已解锁（{result.reason}，菜谱列表里已经能做）" + self._mark(name))
-        return UnlockOutcome("skipped", f"用{used}做了一次自由烹饪，但没有确认解锁：{result.reason}")
+            return UnlockOutcome("unlocked", f"已解锁（{result.reason}，菜谱列表里已经能做）" + self._mark(name),
+                                 used=result.used)
+        return UnlockOutcome("skipped", f"用{used}做了一次自由烹饪，但没有确认解锁：{result.reason}", used=result.used)

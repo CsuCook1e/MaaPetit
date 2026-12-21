@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -673,6 +673,7 @@ class UnlockerTest(unittest.TestCase):
         unlocker, _, _, free, recorded = self.unlocker({"甲"}, {"甲": ["unlearned"]})
         outcome = self.run_one(unlocker)
         self.assertEqual(outcome.status, "unlocked")
+        self.assertEqual(outcome.used, UNLOCKED.used)
         self.assertIn("香菇（白色 1★）", outcome.text)
         self.assertEqual(recorded, ["甲"])
         self.assertEqual([slot.candidates for slot in free.dishes[0].slots], [("香菇", "杏鲍菇"), ("鲑鱼",)])
@@ -685,19 +686,25 @@ class UnlockerTest(unittest.TestCase):
     def test_an_unclear_cook_is_settled_by_the_recipe_list(self):
         unclear = FreeCookResult("unclear", "回到了烹饪界面，但没有看到解锁这道菜的提示", UNLOCKED.used)
         unlocker, catalog, _, _, recorded = self.unlocker({"甲"}, {"甲": ["unlearned", "cookable"]}, unclear)
-        self.assertEqual(self.run_one(unlocker).status, "unlocked")
+        outcome = self.run_one(unlocker)
+        self.assertEqual((outcome.status, outcome.used), ("unlocked", UNLOCKED.used))
         self.assertEqual((recorded, catalog.entered), (["甲"], 2))
         unlocker, _, _, _, recorded = self.unlocker({"甲"}, {"甲": ["unlearned", "unlearned"]}, unclear)
         outcome = self.run_one(unlocker)
-        self.assertEqual((outcome.status, recorded), ("skipped", []))
+        self.assertEqual((outcome.status, outcome.used, recorded), ("skipped", UNLOCKED.used, []))
         self.assertIn("没有确认解锁", outcome.text)
 
     def test_nothing_cooked_is_skipped_without_a_record(self):
         skipped = FreeCookResult("skipped", "第 2 格（鱼类）在品质和星级范围内没有可用的食材")
         unlocker, _, _, _, recorded = self.unlocker({"甲"}, {"甲": ["unlearned"]}, skipped)
         outcome = self.run_one(unlocker)
-        self.assertEqual((outcome.status, recorded), ("skipped", []))
+        self.assertEqual((outcome.status, outcome.used, recorded), ("skipped", (), []))
         self.assertIn("没有可用的食材", outcome.text)
+        # _back_out fills result.used even though nothing was cooked; Unlocker must not report it as spent.
+        backed_out = FreeCookResult("skipped", "托盘里有一份没看到「−」", UNLOCKED.used)
+        unlocker, _, _, _, recorded = self.unlocker({"甲"}, {"甲": ["unlearned"]}, backed_out)
+        outcome = self.run_one(unlocker)
+        self.assertEqual((outcome.status, outcome.used, recorded), ("skipped", (), []))
 
     def test_the_plan_unlocks_first_and_cooks_the_portions_after(self):
         unlocker, catalog, stove, _, recorded = self.unlocker(
@@ -724,6 +731,94 @@ class UnlockerTest(unittest.TestCase):
                      max_stars=3, choices=(SlotChoice(1, "鲑鱼", ("鲑鱼",), reserve=Reserve(total=4)),),
                      keep={"香菇": Reserve(total=2)})
         self.assertEqual(dict(free.dishes[0].reserves), {"香菇": Reserve(total=2), "鲑鱼": Reserve(total=4)})
+
+
+class UnlockInventoryTest(unittest.TestCase):
+    """Ingredients spent by free-cooking unlocks come off the account's inventory record."""
+
+    KEY = "CN:123456789"
+    # 香菇 (50130): unstarred; 鲑鱼 (41270): 3 star levels; 苹果 (30161): unstarred; 小麦 (30215): unstarred.
+    INITIAL = {"50130": [3], "41270": [2, 4, 1], "30161": [10], "30215": [10]}
+    RECIPES = Recipes({"甲": "simple", "乙": "simple"},
+                      {"甲": [["香菇", "杏鲍菇"], ["鲑鱼"]], "乙": [["香菇", "苹果"], ["小麦"]]})
+
+    def setUp(self):
+        from maapetit.agent.cuisine_record import replace_inventory
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        replace_inventory(self.KEY, self.INITIAL, root=self.root)
+
+    def items(self):
+        return read_record(self.KEY, self.root)["inventory"]["items"]
+
+    def make_env(self, statuses, free_result, shown=("香菇", "小麦")):
+        from maapetit.agent.next.l3 import SlotShown
+        from maapetit.agent.next.l4.cooking_auto_cook import Account
+
+        catalog = FakeCatalog({"甲", "乙"})
+        stove = FakeStove(catalog, statuses)
+        stove.shown_slots = lambda names: [  # type: ignore[attr-defined]
+            SlotShown(index, SlotIcon(name, 0.9, 0.3), 0) for index, name in enumerate(shown)]
+        free = FakeFree(free_result)
+        recorded: list[str] = []
+        unlocker = Unlocker(catalog, free, stove, DATA, recorded.append)
+        account = Account(SimpleNamespace(account_key=lambda: self.KEY))  # type: ignore[arg-type]
+        return unlocker, catalog, stove, account, recorded
+
+    def test_unlocked_cook_decrements_exact_ingredients_and_stars(self):
+        used = (Stack(0, 0, "香菇"), Stack(0, 0, "香菇"), Stack(0, 2, "鲑鱼"))
+        unlocker, catalog, stove, account, recorded = self.make_env(
+            {"甲": ["unlearned"]}, FreeCookResult("unlocked", used=used))
+        with patch("maapetit.agent.cuisine_record._root", lambda root=None: self.root):
+            run_plan(catalog, stove, lambda *args: None, Settings(0, "blue", True, False, None, True),
+                     [PlanEntry("甲", 0, unlock=True)], self.RECIPES, unlocker=unlocker, account=account)
+        self.assertEqual(recorded, ["甲"])
+        self.assertEqual(self.items(), {"50130": [1], "41270": [2, 3, 1], "30161": [10], "30215": [10]})
+        self.assertTrue(any("库存记录已扣掉解锁用掉的：香菇 2 个、鲑鱼 1 个。" in line for line in stove.logs))
+
+    def test_unclear_cook_decrements_inventory_whether_confirmed_or_not(self):
+        used = (Stack(0, 0, "香菇"), Stack(0, 2, "鲑鱼"))
+        unclear = FreeCookResult("unclear", "回到了烹饪界面，但没有看到解锁这道菜的提示", used)
+        for final_status, expected_recorded in (("cookable", ["甲"]), ("unlearned", [])):
+            with self.subTest(final_status=final_status):
+                from maapetit.agent.cuisine_record import replace_inventory
+
+                replace_inventory(self.KEY, self.INITIAL, root=self.root)
+                unlocker, catalog, stove, account, recorded = self.make_env(
+                    {"甲": ["unlearned", final_status]}, unclear)
+                with patch("maapetit.agent.cuisine_record._root", lambda root=None: self.root):
+                    run_plan(catalog, stove, lambda *args: None, Settings(0, "blue", True, False, None, True),
+                             [PlanEntry("甲", 0, unlock=True)], self.RECIPES, unlocker=unlocker, account=account)
+                self.assertEqual(recorded, expected_recorded)
+                self.assertEqual(self.items(), {"50130": [2], "41270": [2, 3, 1], "30161": [10], "30215": [10]})
+
+    def test_already_and_skipped_do_not_decrement_inventory(self):
+        used = (Stack(0, 0, "香菇"), Stack(0, 2, "鲑鱼"))
+        cases = (
+            ({"甲": ["no_ingredients"]}, FreeCookResult("unlocked", used=used)),
+            ({"甲": ["unlearned"]}, FreeCookResult("skipped", "没能确认制作条件", used=used)),
+        )
+        for statuses, free_result in cases:
+            with self.subTest(statuses=statuses, outcome=free_result.outcome):
+                unlocker, catalog, stove, account, _ = self.make_env(statuses, free_result)
+                with patch("maapetit.agent.cuisine_record._root", lambda root=None: self.root):
+                    run_plan(catalog, stove, lambda *args: None, Settings(0, "blue", True, False, None, True),
+                             [PlanEntry("甲", 0, unlock=True)], self.RECIPES, unlocker=unlocker, account=account)
+                self.assertEqual(self.items(), self.INITIAL)
+
+    def test_subsequent_dish_sees_reduced_stock_and_respects_reserve(self):
+        used = (Stack(0, 0, "香菇"), Stack(0, 2, "鲑鱼"))
+        unlocker, catalog, stove, account, _ = self.make_env(
+            {"甲": ["unlearned"], "乙": ["cookable"]}, FreeCookResult("unlocked", used=used))
+        plan = [PlanEntry("甲", 0, unlock=True), PlanEntry("乙", 5)]
+        with patch("maapetit.agent.cuisine_record._root", lambda root=None: self.root):
+            run_plan(catalog, stove, lambda *args: None, Settings(0, "blue", True, False, None, True),
+                     plan, self.RECIPES, unlocker=unlocker, keep={"苹果": Reserve(total=5)}, account=account)
+        # 香菇 started at 3, unlocking 甲 spent 1, so 乙 is capped at 2 portions to keep the 苹果 reserve safe.
+        self.assertEqual(stove.cooked, [("乙", 2)])
+        self.assertEqual(self.items(), {"50130": [2], "41270": [2, 3, 1], "30161": [10], "30215": [10]})
 
 
 class PlanTargetTest(unittest.TestCase):

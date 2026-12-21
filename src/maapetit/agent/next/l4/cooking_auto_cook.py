@@ -669,6 +669,14 @@ def run_plan(catalog: RecipeCatalogMacros, stove: StoveMacros, show: Callable[..
             lines.append(f"{entry.recipe}：{unlocked.text}")
             unlocked_now = unlocked.status == "unlocked"
             result.unlocked += unlocked_now
+            if unlocked.used and account is not None:
+                used = [Used(unit.name, unit.rank, unit.stars, 1) for unit in unlocked.used]
+                account.consume(used, stove.log)
+                total: dict[str, int] = {}
+                for use in used:
+                    total[use.name] = total.get(use.name, 0) + use.units
+                stove.log("库存记录已扣掉解锁用掉的：" + "、".join(f"{name} {units} 个" for name, units in total.items())
+                          + "。")
             if unlocked.status == "stop":
                 result.stop_reason = unlocked.stop_reason
                 result.endings.append(unlocked.stop_reason)
