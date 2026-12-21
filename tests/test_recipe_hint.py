@@ -822,6 +822,13 @@ class RecipeHintTests(unittest.TestCase):
                 tabs = inventory_tabs(ingredient["accepts"])
                 self.assertTrue(tabs, ingredient)
                 self.assertNotIn(0, tabs)
+                app_tabs = inventory_tabs(ingredient["accepts"], recipe["appliance"])
+                self.assertTrue(app_tabs, ingredient)
+                self.assertNotIn(0, app_tabs)
+                if recipe["appliance"] == "juicer":
+                    self.assertNotIn(3, app_tabs, recipe["name"])
+        self.assertEqual(inventory_tabs(["veg_dish", "meat_dish"], "juicer"), (1, 5, 6, 2, 7, 4))
+        self.assertEqual(inventory_tabs(["veg_dish", "meat_dish"], "pot"), (1, 5, 6, 2, 7, 4, 3))
         self.assertEqual(inventory_tabs(["rice"]), (5,))
         self.assertEqual(inventory_tabs(["milk"]), (7,))
         self.assertEqual(inventory_tabs(["any_fruit", "flower"]), (1, 2))

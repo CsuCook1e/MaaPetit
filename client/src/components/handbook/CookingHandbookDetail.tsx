@@ -51,8 +51,8 @@ export function CookingHandbookDetail({
   const detail = cookingDetails[recipe.name];
   const similar = useMemo(() => relatedRecipes(recipe), [recipe]);
   const slotCandidates = useMemo(
-    () => recipe.ingredients.map((slot) => getSlotCandidateMaterials(slot)),
-    [recipe.ingredients],
+    () => recipe.ingredients.map((slot) => getSlotCandidateMaterials(slot, recipe.appliance)),
+    [recipe.ingredients, recipe.appliance],
   );
   const [slotSelections, setSlotSelections] = useState<SlotSelections>({});
   const selectMaterial = (index: number, id: number | null) => {

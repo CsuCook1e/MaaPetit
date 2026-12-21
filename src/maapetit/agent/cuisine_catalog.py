@@ -31,6 +31,7 @@ type UnlockKind = Literal["level", "free_cooking", "neighbor_or_quest"]
 _LEVEL = re.compile(r"烹饪等级 (\d+)")
 _FREE_COOKING = "通过自由烹饪探索"
 _NEIGHBOR_OR_QUEST = "邻友或任务食谱"
+_FISH_COOKING_TAGS = frozenset({"any_fish", "freshwater_fish", "sea_fish"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +131,16 @@ def _material(item: Mapping[str, Any]) -> Material:
     )
 
 
+def is_material_allowed_for_appliance(material: Material, appliance: str) -> bool:
+    """Fish (aquatic creatures / fish cooking tags) cannot enter a juicer; shellfish and other tools are allowed."""
+    if appliance == "juicer":
+        if material.category == "aquatic":
+            return False
+        if any(tag in _FISH_COOKING_TAGS for tag in material.cooking_tags):
+            return False
+    return True
+
+
 def _resolve(name: str, by_name: Mapping[str, list[Material]]) -> int | None:
     """The one material a candidate name stands for; None when the table lacks it."""
     found = by_name.get(name, [])
@@ -162,6 +173,7 @@ def parse_catalog(
             raise ValueError(f"Duplicate recipe: {name!r}")
         if str(entry.get("id", name)) != name:
             raise ValueError(f"Recipe {name!r} has id {entry['id']!r}; the catalog keys recipes by name")
+        appliance = str(entry["appliance"])
         lists = slot_items.get(name)
         definitions = entry["ingredients"]
         if lists is not None and len(lists) != len(definitions):
@@ -172,14 +184,19 @@ def parse_catalog(
             candidates: tuple[int, ...] | None = None
             unknown: list[str] = []
             if lists is not None:
-                names = tuple(dict.fromkeys(str(candidate) for candidate in lists[index]))
-                ids = []
-                for candidate in names:
+                raw_names = tuple(dict.fromkeys(str(candidate) for candidate in lists[index]))
+                kept_names: list[str] = []
+                ids: list[int] = []
+                for candidate in raw_names:
                     material_id = _resolve(candidate, by_name)
                     if material_id is None:
+                        kept_names.append(candidate)
                         unknown.append(candidate)
-                    elif material_id not in ids:
-                        ids.append(material_id)
+                    elif is_material_allowed_for_appliance(materials[material_id], appliance):
+                        kept_names.append(candidate)
+                        if material_id not in ids:
+                            ids.append(material_id)
+                names = tuple(kept_names)
                 candidates = tuple(ids)
             slots.append(Slot(
                 label=str(definition["label"]),
@@ -193,7 +210,7 @@ def parse_catalog(
         built[name] = Recipe(
             name=name,
             category=str(entry["category"]),
-            appliance=str(entry["appliance"]),
+            appliance=appliance,
             quality=str(entry["quality"]),
             stamina=int(entry["stamina"]),
             tags=tuple(entry["tags"]),

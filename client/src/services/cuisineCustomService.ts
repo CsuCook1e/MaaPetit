@@ -51,7 +51,7 @@ function slotCandidateIds(recipeId: string, slotIndex: number): Set<number> | nu
     const recipe = RECIPE_BY_ID.get(recipeId);
     const slot = recipe?.ingredients[slotIndex];
     if (!recipe || !slot) return null;
-    cached = new Set(getSlotCandidateMaterials(slot).map((m) => m.id));
+    cached = new Set(getSlotCandidateMaterials(slot, recipe.appliance).map((m) => m.id));
     SLOT_CANDIDATE_IDS.set(key, cached);
   }
   return cached;

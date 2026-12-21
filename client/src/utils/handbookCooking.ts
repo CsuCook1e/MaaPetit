@@ -1,7 +1,8 @@
 import details from '@/data/handbook/cookingDetails.json';
 import cropData from '@/data/handbook/cropDetails.json';
 import {
-  CUISINE_RECIPES, PANTRY_OPTIONS, expandPantrySelection, type CuisineRecipe, type IngredientId,
+  CUISINE_RECIPES, PANTRY_OPTIONS, expandPantrySelection,
+  type CookingApplianceId, type CuisineRecipe, type IngredientId,
 } from './cuisineRecipes';
 import { creatureById } from './handbookCreatures';
 import type { HandbookNames } from './handbook';
@@ -36,25 +37,26 @@ const shellfishIds = new Set(cookingDetails['拾贝粥'].slotItems.flat()
   .filter((id) => creatureById.get(id)?.kind === 'shore'));
 const minimumQuality = { normal: 0, purple: 2, gold: 3 };
 
-function pantryForItem(itemId: string, name: string) {
+function pantryForItem(itemId: string, name: string, appliance?: CookingApplianceId) {
   const ingredient = ingredientByCropItem.get(itemId) ?? ingredientByName.get(name);
-  if (ingredient === 'corn') return expandPantrySelection(['corn', 'any_grain']);
-  if (ingredient) return expandPantrySelection([ingredient]);
-  if (creatureById.get(itemId)?.kind === 'fish') return expandPantrySelection(['any_fish']);
-  if (shellfishIds.has(itemId)) return expandPantrySelection(['shellfish']);
-  if (creatureById.get(itemId)?.kind === 'shore') return expandPantrySelection(['any_seafood']);
-  return expandPantrySelection([]);
+  if (ingredient === 'corn') return expandPantrySelection(['corn', 'any_grain'], appliance);
+  if (ingredient) return expandPantrySelection([ingredient], appliance);
+  if (creatureById.get(itemId)?.kind === 'fish') return expandPantrySelection(['any_fish'], appliance);
+  if (shellfishIds.has(itemId)) return expandPantrySelection(['shellfish'], appliance);
+  if (creatureById.get(itemId)?.kind === 'shore') return expandPantrySelection(['any_seafood'], appliance);
+  return expandPantrySelection([], appliance);
 }
 
 export function recipeUsesItem(recipe: CuisineRecipe, itemId: string) {
   if (!Object.prototype.hasOwnProperty.call(cookingItems, itemId)) return false;
+  if (recipe.appliance === 'juicer' && creatureById.get(itemId)?.kind === 'fish') return false;
 
   const detail = cookingDetails[recipe.name];
   if (detail) return detail.slotItems.some((slot) => slot.includes(itemId));
   if (!recipe.ingredients.length) return false;
 
   const item = cookingItems[itemId];
-  const pantry = pantryForItem(itemId, item.name);
+  const pantry = pantryForItem(itemId, item.name, recipe.appliance);
   return recipe.ingredients.some((slot) =>
     item.quality >= minimumQuality[slot.quality] && slot.accepts.some((accepted) => pantry.has(accepted)));
 }

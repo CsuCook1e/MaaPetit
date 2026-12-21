@@ -107,6 +107,37 @@ class ParseTests(unittest.TestCase):
         self.assertIsNone(parse_unlock("邻友或任务食谱").source)
         self.assertEqual(parse_unlock("邻友或任务食谱 · 蛮蛮").source, "蛮蛮")
 
+    def test_filters_fish_from_juicer_slots_but_keeps_shellfish_and_other_tools(self):
+        materials = {"items": [
+            {"id": 1, "name": "苹果", "category": "forage", "quality": 0, "sellPrices": [2], "cookingTags": ["apple", "veg_dish"]},
+            {"id": 2, "name": "红鲑", "category": "aquatic", "quality": 3, "sellPrices": [130, 143, 169], "cookingTags": ["any_fish", "meat_dish"]},
+            {"id": 3, "name": "珠贝", "category": "coastal", "quality": 0, "sellPrices": [25, 28, 33], "cookingTags": ["shellfish", "meat_dish"]},
+        ]}
+        juicer_recipe = {
+            **RECIPE, "id": "梦幻什锦饮", "name": "梦幻什锦饮", "appliance": "juicer",
+            "ingredients": [
+                {"accepts": ["veg_dish", "meat_dish"], "label": "素菜/荤菜", "quality": "gold", "isCategory": True},
+                {"accepts": ["veg_dish", "meat_dish"], "label": "素菜/荤菜", "quality": "normal", "isCategory": True},
+            ],
+        }
+        pot_recipe = {
+            **juicer_recipe, "id": "梦幻什锦砂锅", "name": "梦幻什锦砂锅", "appliance": "pot",
+        }
+        catalog = parse_catalog(
+            materials,
+            [juicer_recipe, pot_recipe],
+            {
+                "梦幻什锦饮": [["红鲑", "珠贝", "苹果"], ["红鲑", "苹果"]],
+                "梦幻什锦砂锅": [["红鲑", "珠贝", "苹果"], ["红鲑", "苹果"]],
+            },
+            {},
+        )
+        self.assertEqual(catalog.recipes["梦幻什锦饮"].slots[0].names, ("珠贝", "苹果"))
+        self.assertEqual(catalog.recipes["梦幻什锦饮"].slots[0].candidates, (3, 1))
+        self.assertEqual(catalog.recipes["梦幻什锦砂锅"].slots[0].names, ("红鲑", "珠贝", "苹果"))
+        self.assertEqual([r.name for r in catalog.recipes_using(2)], ["梦幻什锦砂锅"])
+        self.assertEqual([r.name for r in catalog.recipes_using(3)], ["梦幻什锦饮", "梦幻什锦砂锅"])
+
     def test_module_stays_pure(self):
         """目录是领域库：不碰画面、输入和账号记录，也不导入任何智能体模块。"""
         tree = ast.parse((ROOT / "src/maapetit/agent/cuisine_catalog.py").read_text(encoding="utf-8"))
@@ -135,6 +166,19 @@ class BundledDataTests(unittest.TestCase):
         missing = {name for recipe in self.catalog.recipes.values() for slot in recipe.slots for name in slot.unknown}
         self.assertEqual(missing, KNOWN_MISSING)
 
+    def test_juicer_recipes_have_no_fish_candidates(self):
+        fish_ids = {m.id for m in self.catalog.materials.values() if m.category == "aquatic"}
+        fish_names = {m.name for m in self.catalog.materials.values() if m.category == "aquatic"}
+        for recipe in self.catalog.recipes.values():
+            if recipe.appliance != "juicer":
+                continue
+            for slot in recipe.slots:
+                self.assertTrue(fish_ids.isdisjoint(slot.candidates or ()), recipe.name)
+                self.assertTrue(fish_names.isdisjoint(slot.names or ()), recipe.name)
+        for fish_id in fish_ids:
+            juicer_uses = [r.name for r in self.catalog.recipes_using(fish_id) if r.appliance == "juicer"]
+            self.assertEqual(juicer_uses, [], f"Fish {fish_id} must not be linked to juicer recipes")
+
     @unittest.skipUnless(HANDBOOK.is_file(), "client handbook data not in this checkout")
     def test_candidates_match_handbook(self):
         handbook = _read(HANDBOOK)
@@ -150,6 +194,19 @@ class BundledDataTests(unittest.TestCase):
                     self.assertEqual(set(slot.names or ()), {names[i] for i in ids})
                     self.assertEqual(set(slot.candidates or ()), {i for i in ids if i in self.catalog.materials})
                     self.assertEqual(set(slot.unknown), {names[i] for i in ids if i not in self.catalog.materials})
+
+    def test_juicer_recipes_have_no_fish_candidates(self):
+        fish_ids = {m.id for m in self.catalog.materials.values() if m.category == "aquatic"}
+        fish_names = {m.name for m in self.catalog.materials.values() if m.category == "aquatic"}
+        for recipe in self.catalog.recipes.values():
+            if recipe.appliance != "juicer":
+                continue
+            for slot in recipe.slots:
+                self.assertTrue(fish_ids.isdisjoint(slot.candidates or ()), recipe.name)
+                self.assertTrue(fish_names.isdisjoint(slot.names or ()), recipe.name)
+        for fish_id in fish_ids:
+            juicer_uses = [r.name for r in self.catalog.recipes_using(fish_id) if r.appliance == "juicer"]
+            self.assertEqual(juicer_uses, [], f"Fish {fish_id} must not be linked to juicer recipes")
 
     @unittest.skipUnless(HANDBOOK.is_file(), "client handbook data not in this checkout")
     def test_unlocks_match_handbook(self):

@@ -14,7 +14,7 @@
 
 import rawMaterialPrices from '@resource-data/material_prices.json';
 import rawCookingIngredients from '@resource-data/cooking_ingredients.json';
-import type { IngredientId, IngredientSlot } from './cuisineRecipes';
+import type { CookingApplianceId, IngredientId, IngredientSlot } from './cuisineRecipes';
 import { matchesPinyinText } from './pinyinSearch';
 
 export type MaterialCategory =
@@ -153,6 +153,28 @@ const COOKING_SLOT_MATERIALS = new Map<IngredientId, readonly MaterialPriceEntry
   }),
 );
 
+const FISH_INGREDIENT_TAGS: ReadonlySet<IngredientId> = new Set([
+  'any_fish',
+  'freshwater_fish',
+  'sea_fish',
+]);
+
+/**
+ * 判断材料是否允许放入指定厨具：
+ * 游戏内鱼类（水生生物 `aquatic` 或鱼类标签 `any_fish` / `freshwater_fish` / `sea_fish`）不可放入榨汁机；
+ * 贝类/海岸生物（如潮汐优格所需 `shellfish`）及其他厨具不受此限制。
+ */
+export function isMaterialAllowedForAppliance(
+  entry: MaterialPriceEntry,
+  appliance?: CookingApplianceId,
+): boolean {
+  if (appliance === 'juicer') {
+    if (entry.category === 'aquatic') return false;
+    if (entry.cookingTags?.some((tag) => FISH_INGREDIENT_TAGS.has(tag))) return false;
+  }
+  return true;
+}
+
 function minQualityOf(slot: IngredientSlot): MaterialQuality {
   if (slot.quality === 'gold') return 3;
   if (slot.quality === 'purple') return 2;
@@ -160,11 +182,15 @@ function minQualityOf(slot: IngredientSlot): MaterialQuality {
 }
 
 /** 按槽位**最低**品质要求筛选（紫槽接受特优与顶级，金槽仅顶级） */
-function filterByMinQuality(slot: IngredientSlot): readonly MaterialPriceEntry[] {
+function filterByMinQuality(
+  slot: IngredientSlot,
+  appliance?: CookingApplianceId,
+): readonly MaterialPriceEntry[] {
   const minQuality = minQualityOf(slot);
   const matched: MaterialPriceEntry[] = [];
   for (const { entry, tags } of COOKABLE_MATERIALS) {
     if (entry.quality < minQuality) continue;
+    if (!isMaterialAllowedForAppliance(entry, appliance)) continue;
     if (slot.accepts.some((id) => tags.has(id))) {
       matched.push(entry);
     }
@@ -172,29 +198,57 @@ function filterByMinQuality(slot: IngredientSlot): readonly MaterialPriceEntry[]
   return matched;
 }
 
-// 槽位对象在菜谱数据中是稳定的模块常量，用 WeakMap 缓存计算结果，
+// 槽位对象在菜谱数据中是稳定的模块常量，用 WeakMap 按厨具缓存计算结果，
 // 避免每张卡片每次渲染重复扫描可烹饪材料表。
-const SLOT_PRICING_CACHE = new WeakMap<IngredientSlot, readonly MaterialPriceEntry[]>();
-const SLOT_CANDIDATE_CACHE = new WeakMap<IngredientSlot, readonly MaterialPriceEntry[]>();
+type SlotCache = WeakMap<IngredientSlot, Map<string, readonly MaterialPriceEntry[]>>;
+const SLOT_PRICING_CACHE: SlotCache = new WeakMap();
+const SLOT_CANDIDATE_CACHE: SlotCache = new WeakMap();
+
+function readSlotCache(
+  cache: SlotCache,
+  slot: IngredientSlot,
+  appliance?: CookingApplianceId,
+): readonly MaterialPriceEntry[] | undefined {
+  return cache.get(slot)?.get(appliance ?? '');
+}
+
+function writeSlotCache(
+  cache: SlotCache,
+  slot: IngredientSlot,
+  appliance: CookingApplianceId | undefined,
+  value: readonly MaterialPriceEntry[],
+): void {
+  let byAppliance = cache.get(slot);
+  if (!byAppliance) {
+    byAppliance = new Map();
+    cache.set(slot, byAppliance);
+  }
+  byAppliance.set(appliance ?? '', value);
+}
 
 /**
  * 槽位的默认计价候选（决定「不指定」时的最低价）：
  * - 普通档槽位取做菜可用食材表（多标签槽位取并集，采摘优先口径）；
- * - 紫/金槽位按材料目录取达到最低品质要求的成员（最低价仍落在紫档）。
+ * - 紫/金槽位按材料目录取达到最低品质要求的成员（最低价仍落在紫档）；
+ * - 传入 appliance 时额外按厨具规则过滤（如榨汁机排除鱼类）。
  */
-export function getSlotPricingMaterials(slot: IngredientSlot): readonly MaterialPriceEntry[] {
-  const cached = SLOT_PRICING_CACHE.get(slot);
+export function getSlotPricingMaterials(
+  slot: IngredientSlot,
+  appliance?: CookingApplianceId,
+): readonly MaterialPriceEntry[] {
+  const cached = readSlotCache(SLOT_PRICING_CACHE, slot, appliance);
   if (cached) return cached;
 
   let result: readonly MaterialPriceEntry[];
   if (slot.quality !== 'normal') {
     // 紫/金槽的计价候选与下拉候选是同一集合
-    result = getSlotCandidateMaterials(slot);
+    result = getSlotCandidateMaterials(slot, appliance);
   } else {
     const merged: MaterialPriceEntry[] = [];
     const seen = new Set<number>();
     for (const id of slot.accepts) {
       for (const entry of COOKING_SLOT_MATERIALS.get(id) ?? []) {
+        if (!isMaterialAllowedForAppliance(entry, appliance)) continue;
         if (!seen.has(entry.id)) {
           seen.add(entry.id);
           merged.push(entry);
@@ -203,31 +257,36 @@ export function getSlotPricingMaterials(slot: IngredientSlot): readonly Material
     }
     result = merged;
   }
-  SLOT_PRICING_CACHE.set(slot, result);
+  writeSlotCache(SLOT_PRICING_CACHE, slot, appliance, result);
   return result;
 }
 
 /**
  * 槽位按游戏规则可放入的全部材料（用于选择下拉与自定义校验）：
- * 普通档槽位含所有品质档（含瘦小作物）；紫槽=特优及以上；金槽=顶级。
+ * 普通档槽位含所有品质档（含瘦小作物）；紫槽=特优及以上；金槽=顶级；
+ * 传入 appliance 时额外按厨具规则过滤（如榨汁机排除鱼类）。
  */
-export function getSlotCandidateMaterials(slot: IngredientSlot): readonly MaterialPriceEntry[] {
-  const cached = SLOT_CANDIDATE_CACHE.get(slot);
+export function getSlotCandidateMaterials(
+  slot: IngredientSlot,
+  appliance?: CookingApplianceId,
+): readonly MaterialPriceEntry[] {
+  const cached = readSlotCache(SLOT_CANDIDATE_CACHE, slot, appliance);
   if (cached) return cached;
 
   let result: readonly MaterialPriceEntry[];
   if (slot.quality !== 'normal') {
-    result = filterByMinQuality(slot);
+    result = filterByMinQuality(slot, appliance);
   } else {
     const matched: MaterialPriceEntry[] = [];
     for (const { entry, tags } of COOKABLE_MATERIALS) {
+      if (!isMaterialAllowedForAppliance(entry, appliance)) continue;
       if (slot.accepts.some((id) => tags.has(id))) {
         matched.push(entry);
       }
     }
     result = matched;
   }
-  SLOT_CANDIDATE_CACHE.set(slot, result);
+  writeSlotCache(SLOT_CANDIDATE_CACHE, slot, appliance, result);
   return result;
 }
 
@@ -256,9 +315,10 @@ export function searchMaterials(
 export function getSlotMaterialPrice(
   slot: IngredientSlot,
   selectedId?: number | null,
+  appliance?: CookingApplianceId,
 ): SlotPriceDetail {
   if (selectedId != null) {
-    const entry = getSlotCandidateMaterials(slot).find((m) => m.id === selectedId);
+    const entry = getSlotCandidateMaterials(slot, appliance).find((m) => m.id === selectedId);
     if (entry) {
       const value = getMaterialCookingCost(entry);
       return {
@@ -270,7 +330,7 @@ export function getSlotMaterialPrice(
       };
     }
   }
-  const candidates = getSlotPricingMaterials(slot);
+  const candidates = getSlotPricingMaterials(slot, appliance);
   if (candidates.length === 0) {
     return { slot, candidates, price: null, minPrice: null, maxPrice: null };
   }
@@ -292,13 +352,14 @@ export function getSlotMaterialPrice(
 export function calculateRecipeMaterialCost(
   ingredients: readonly IngredientSlot[],
   selections?: SlotSelections,
+  appliance?: CookingApplianceId,
 ): RecipeMaterialCostResult {
   if (ingredients.length === 0) {
     return { total: null, slots: [] };
   }
   const slots = ingredients.map((slot, index) => {
     const selectedId = selections ? selections[index] : undefined;
-    return getSlotMaterialPrice(slot, selectedId != null ? selectedId : null);
+    return getSlotMaterialPrice(slot, selectedId != null ? selectedId : null, appliance);
   });
   let total = 0;
   for (const detail of slots) {

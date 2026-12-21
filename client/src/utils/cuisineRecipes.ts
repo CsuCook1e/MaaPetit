@@ -522,10 +522,10 @@ function selectionCacheKey(selections?: SlotSelections): string {
 }
 
 function getRecipeMaterialCostResult(recipe: CuisineRecipe, selections?: SlotSelections) {
-  const cacheKey = `${recipe.id}|${selectionCacheKey(selections)}`;
+  const cacheKey = `${recipe.id}|${recipe.appliance}|${selectionCacheKey(selections)}`;
   let cached = recipeCostCache.get(cacheKey);
   if (!cached) {
-    cached = calculateRecipeMaterialCost(recipe.ingredients, selections);
+    cached = calculateRecipeMaterialCost(recipe.ingredients, selections, recipe.appliance);
     // 简单的 FIFO 上限：正常使用组合数远小于该值，防止极端交互下无限增长
     if (recipeCostCache.size >= RECIPE_COST_CACHE_LIMIT) {
       const oldestKey = recipeCostCache.keys().next().value;
@@ -578,15 +578,38 @@ export function formatStaminaPerCoin(ratio: number): string {
   return ratio.toFixed(2);
 }
 
-/** 展开用户勾选的手头食材集合，包含所有隐含父类标签（如海鱼 -> 鱼类 + 荤菜） */
-export function expandPantrySelection(selected: Iterable<IngredientId>): Set<IngredientId> {
+const FISH_INGREDIENT_IDS: ReadonlySet<IngredientId> = new Set([
+  'any_fish',
+  'freshwater_fish',
+  'sea_fish',
+]);
+
+/** 判断某食材标签是否允许放入指定厨具（榨汁机排除鱼类，贝类/海鲜及其他厨具不受限） */
+export function isIngredientAllowedForAppliance(
+  id: IngredientId,
+  appliance?: CookingApplianceId,
+): boolean {
+  if (appliance === 'juicer' && FISH_INGREDIENT_IDS.has(id)) {
+    return false;
+  }
+  return true;
+}
+
+/** 展开用户勾选的手头食材集合，包含所有隐含父类标签（如海鱼 -> 鱼类 + 荤菜）；传入厨具时跳过不合规食材 */
+export function expandPantrySelection(
+  selected: Iterable<IngredientId>,
+  appliance?: CookingApplianceId,
+): Set<IngredientId> {
   const expanded = new Set<IngredientId>();
   for (const id of selected) {
+    if (!isIngredientAllowedForAppliance(id, appliance)) continue;
     expanded.add(id);
     const opt = PANTRY_OPTION_MAP.get(id);
     if (opt) {
       for (const parent of opt.implies) {
-        expanded.add(parent);
+        if (isIngredientAllowedForAppliance(parent, appliance)) {
+          expanded.add(parent);
+        }
       }
     }
   }
@@ -683,10 +706,12 @@ export function findCraftableRecipes(
   appliance: CookingApplianceId | 'all' = 'all',
   slotSelections?: RecipeSlotSelections,
 ): PantryMatchResult {
-  const expanded = expandPantrySelection(selected);
-  if (expanded.size === 0) {
+  const selectedList = [...selected];
+  const expandedDefault = expandPantrySelection(selectedList);
+  if (expandedDefault.size === 0) {
     return { craftable: [], almostReady: [] };
   }
+  const expandedJuicer = expandPantrySelection(selectedList, 'juicer');
 
   const craftable: CuisineRecipe[] = [];
   const almostReady: Array<{ recipe: CuisineRecipe; missingSlots: IngredientSlot[] }> = [];
@@ -695,6 +720,9 @@ export function findCraftableRecipes(
     if (appliance !== 'all' && recipe.appliance !== appliance) continue;
     if (!matchesQualityMode(recipe, qualityMode)) continue;
     if (recipe.ingredients.length === 0) continue;
+
+    const expanded = recipe.appliance === 'juicer' ? expandedJuicer : expandedDefault;
+    if (expanded.size === 0) continue;
 
     const missingSlots: IngredientSlot[] = [];
     for (const slot of recipe.ingredients) {

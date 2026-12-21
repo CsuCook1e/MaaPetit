@@ -44,13 +44,19 @@ def category_index(text):
                 TAB_ALIASES.get(text))
 
 
-def inventory_tabs(accepts):
+def inventory_tabs(accepts, appliance=None):
     """A slot can allow multiple categories. Never include the unfiltered list."""
     tags = set(accepts)
     if tags & {"veg_dish", "meat_dish"}:
-        # Mixed dishes accept ingredients from all groups. Try short lists first.
+        # Mixed dishes accept ingredients from all groups, except fish cannot enter a juicer.
+        # Try short lists first.
+        if appliance == "juicer":
+            return (1, 5, 6, 2, 7, 4)
         return (1, 5, 6, 2, 7, 4, 3)
-    return tuple(i for i, (_, group) in enumerate(INVENTORY_TABS) if tags & group)
+    tabs = tuple(i for i, (_, group) in enumerate(INVENTORY_TABS) if tags & group)
+    if appliance == "juicer":
+        return tuple(i for i in tabs if i != 3)
+    return tabs
 
 
 def matches_combination(chosen, groups):
@@ -146,7 +152,7 @@ def drink_ingredients(recipes, slots):
         if recipe["appliance"] != "juicer":
             continue
         for slot, group in zip(recipe["ingredients"], slots.get(name, [])):
-            tabs = inventory_tabs(slot["accepts"])
+            tabs = inventory_tabs(slot["accepts"], "juicer")
             if tabs and set(tabs) <= {1, 2, 5, 6, 7}:
                 allowed.update(group)
     return allowed

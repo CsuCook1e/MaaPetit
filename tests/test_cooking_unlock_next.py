@@ -561,6 +561,13 @@ class UnlockDataTest(unittest.TestCase):
         self.assertIn("紫色", why)
         four = next(name for name, groups in recipes.slots.items() if len(groups) == 4 and name in data.recipes)
         self.assertIn("探索菜肴", data.dish(four, recipes.tab, 3)[1])
+        # Juicer mixed drinks never offer fish candidates or tab 3 (水生生物)
+        for drink_name in ("家常什锦饮", "珍稀什锦饮", "梦幻什锦饮"):
+            drink, err = data.dish(drink_name, recipes.tab, 3)
+            self.assertEqual(err, "")
+            assert drink is not None
+            self.assertNotIn("红鲑", {c for slot in drink.slots for c in slot.candidates})
+            self.assertNotIn(3, {t for _, t in drink.tabs})
 
     def test_the_data_come_from_the_catalog(self):
         """Tool, slot quality, labels and candidates are the catalog's; nothing reads the recipe file again."""

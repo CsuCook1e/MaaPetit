@@ -10,7 +10,7 @@ export function perfectSale(total: number) {
 
 export function saleIngredients(recipe: CuisineRecipe, selections: SlotSelections = {}) {
   return recipe.ingredients.map((slot, index) => {
-    const candidates = getSlotCandidateMaterials(slot);
+    const candidates = getSlotCandidateMaterials(slot, recipe.appliance);
     const id = selections[index];
     return id == null && candidates.length === 1
       ? candidates[0]

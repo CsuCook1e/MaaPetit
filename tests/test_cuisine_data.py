@@ -99,7 +99,17 @@ class CuisineDataTests(unittest.TestCase):
             if item.get("cookingTags") and len(item["cookingTags"]) > 0
         ]
 
-        def dropdown_ids(slot: dict) -> set[int]:
+        fish_tags = {"any_fish", "freshwater_fish", "sea_fish"}
+
+        def allowed_for_appliance(item: dict, appliance: str) -> bool:
+            if appliance == "juicer":
+                if item["category"] == "aquatic":
+                    return False
+                if any(tag in fish_tags for tag in (item.get("cookingTags") or [])):
+                    return False
+            return True
+
+        def dropdown_ids(slot: dict, appliance: str) -> set[int]:
             min_quality = 0
             if slot["quality"] == "purple":
                 min_quality = 2
@@ -109,21 +119,26 @@ class CuisineDataTests(unittest.TestCase):
                 item["id"]
                 for item in tagged
                 if item["quality"] >= min_quality
+                and allowed_for_appliance(item, appliance)
                 and any(tag in item["cookingTags"] for tag in slot["accepts"])
             }
 
-        def pricing_ids(slot: dict) -> set[int]:
+        def pricing_ids(slot: dict, appliance: str) -> set[int]:
             if slot["quality"] != "normal":
                 # 紫/金槽：计价候选与下拉候选一致（按最低品质要求过滤）
-                return dropdown_ids(slot)
+                return dropdown_ids(slot, appliance)
             return {
-                mid for tag in slot["accepts"] for mid in self.slots[tag]["materialIds"]
+                mid
+                for tag in slot["accepts"]
+                for mid in self.slots[tag]["materialIds"]
+                if allowed_for_appliance(self.by_id[mid], appliance)
             }
 
         for recipe in recipes:
+            appliance = recipe["appliance"]
             for slot in recipe["ingredients"]:
-                pricing = pricing_ids(slot)
-                dropdown = dropdown_ids(slot)
+                pricing = pricing_ids(slot, appliance)
+                dropdown = dropdown_ids(slot, appliance)
                 if slot["quality"] == "normal":
                     self.assertLessEqual(
                         pricing,
@@ -137,6 +152,49 @@ class CuisineDataTests(unittest.TestCase):
                         f"{recipe['name']}: purple/gold slot pricing must equal dropdown candidates",
                     )
                 self.assertGreater(len(pricing), 0, f"{recipe['name']}: empty pricing candidates")
+                if appliance == "juicer":
+                    self.assertFalse(
+                        {mid for mid in dropdown if self.by_id[mid]["category"] == "aquatic"},
+                        f"{recipe['name']}: juicer recipe must not include aquatic fish candidates",
+                    )
+
+    def test_juicer_recipes_exclude_fish_in_slot_files_and_keep_shellfish(self):
+        recipes = _load_recipes()
+        slot_items = _read_json(ROOT / "resource/data/cuisine_slot_items.json")
+        handbook_path = ROOT / "client/src/data/handbook/cookingDetails.json"
+        creatures_path = ROOT / "client/src/data/handbook/creatures.json"
+
+        fish_ids = {item["id"] for item in self.items if item["category"] == "aquatic"}
+        fish_names = {item["name"] for item in self.items if item["category"] == "aquatic"}
+        if creatures_path.is_file():
+            creature_fish_ids = {
+                int(c["id"]) for c in _read_json(creatures_path)["creatures"] if c.get("kind") == "fish"
+            }
+            self.assertEqual(fish_ids, creature_fish_ids)
+
+        handbook = _read_json(handbook_path) if handbook_path.is_file() else None
+        for recipe in recipes:
+            if recipe["appliance"] != "juicer":
+                continue
+            name = recipe["name"]
+            if name in slot_items:
+                for group in slot_items[name]:
+                    self.assertTrue(
+                        fish_names.isdisjoint(group),
+                        f"{name} in cuisine_slot_items.json still contains fish",
+                    )
+            if handbook and name in handbook["recipes"]:
+                for group in handbook["recipes"][name]["slotItems"]:
+                    self.assertTrue(
+                        fish_ids.isdisjoint(int(i) for i in group),
+                        f"{name} in cookingDetails.json still contains fish",
+                    )
+
+        # Pot/oven mixed dishes still keep fish; juicer mixed drinks keep shellfish (e.g. 珠贝)
+        self.assertIn("红鲑", slot_items["梦幻什锦砂锅"][0])
+        self.assertIn("红鲑", slot_items["梦幻什锦烧烤"][0])
+        self.assertNotIn("红鲑", slot_items["梦幻什锦饮"][0])
+        self.assertIn("珠贝", slot_items["家常什锦饮"][0])
 
     def test_crop_prices_match_planting_data(self):
         crop_ts = (ROOT / "client/src/utils/cropPlantingData.ts").read_text(encoding="utf-8")

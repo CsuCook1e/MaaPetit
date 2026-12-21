@@ -1356,7 +1356,7 @@ class _ExploreSession:
             if len(vision.inspect_slots(frame).slots) != i:
                 return self.stop("食材槽数量与本次选择不符。", halt=True)
             ingredient = recipe["ingredients"][i]
-            tabs = inventory_tabs(ingredient["accepts"])
+            tabs = inventory_tabs(ingredient["accepts"], tool)
             ordinary_fish = tabs == (3,) and ingredient["quality"] == "normal"
             unknown_fish = {key for key in self.unconfirmed_fish if key[1] in group} if plan else set()
             if plan:
@@ -1585,7 +1585,7 @@ class _ExploreSession:
             if dish not in self.recipes:
                 continue
             for slot, group in zip(self.recipes[dish]["ingredients"], groups):
-                tabs = inventory_tabs(slot["accepts"])
+                tabs = inventory_tabs(slot["accepts"], self.recipes[dish]["appliance"])
                 if len(tabs) == 1:
                     for item in group:
                         self.item_tabs[item] = tabs
