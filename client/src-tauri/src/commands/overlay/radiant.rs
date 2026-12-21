@@ -56,7 +56,7 @@ pub async fn show_radiant_catch(
         let finished = Arc::new(Notify::new());
         let completed = finished.clone();
         let data = serde_json::to_string(&(fish, detail, whale)).map_err(|e| e.to_string())?;
-        let effect = tauri::WebviewWindowBuilder::new(
+        let mut builder = tauri::WebviewWindowBuilder::new(
             app,
             LABEL,
             tauri::WebviewUrl::App("radiant.html".into()),
@@ -80,9 +80,11 @@ pub async fn show_radiant_catch(
         .visible(false)
         .focused(false)
         .focusable(false)
-        .always_on_top(true)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .always_on_top(true);
+        if let Ok(data_dir) = maapetit_storage::get_app_data_dir() {
+            builder = builder.data_directory(data_dir.join("cache").join("webview_data"));
+        }
+        let effect = builder.build().map_err(|e| e.to_string())?;
         let result = native::play(&effect, rect, &ready, &finished, || {
             maapetit_maa::radiant_target(&state, &instance_id) == Some(target)
                 && native::foreground_rect(target.0) == Some(rect)
