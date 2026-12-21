@@ -72,7 +72,6 @@ import {
   type FishingStatsResponse,
   type FishingTotals,
 } from '@/utils/fishingStats';
-import { findFishCreatureId } from '@/utils/handbookCreatures';
 import {
   buildDailyTrendSeries,
   buildFishingScopeSnapshot,
@@ -98,6 +97,7 @@ import {
   getFishHabitatInfo,
   isFishLocationFiltered,
   matchesFishLocation,
+  resolveFishCreatureId,
   type FishLocationFilter,
 } from '@/utils/fishingSpeciesHabitat';
 import { formatAppVersionTag } from '@/utils/fishingComparison';
@@ -387,7 +387,7 @@ export function FishingReportPanel({
       fallbackToggles = true,
     ) => {
       clearSpeciesClickTimer();
-      const creatureId = findFishCreatureId(name);
+      const creatureId = resolveFishCreatureId(name);
       // 手册未收录的鱼名（例如新版本新增鱼种）继续沿用原来的单击筛选；
       // 第二次 click 交给双击事件前的去重判断，避免与 onDoubleClick 重复切换。
       if (!creatureId) {
@@ -408,7 +408,7 @@ export function FishingReportPanel({
     (name: string, active = false) => {
       clearSpeciesClickTimer();
       // 未收录鱼名只保留单击筛选，双击不再重复切换。
-      if (!findFishCreatureId(name)) return;
+      if (!resolveFishCreatureId(name)) return;
       applyFishFilter(name, active);
     },
     [applyFishFilter, clearSpeciesClickTimer],
@@ -522,6 +522,13 @@ export function FishingReportPanel({
     [detailSpeciesNames],
   );
 
+  const detailHasUnidentified = useMemo(
+    () =>
+      (selectedDoc?.summary?.unidentified_catches ?? 0) > 0 ||
+      (selectedDoc?.sessions ?? []).some((session) => (session.unidentified_catches ?? 0) > 0),
+    [selectedDoc?.sessions, selectedDoc?.summary?.unidentified_catches],
+  );
+
   const detailLocationActive = isFishLocationFiltered(detailLocationFilter);
   const detailAllowsUnidentified =
     !detailLocationActive ||
@@ -538,30 +545,34 @@ export function FishingReportPanel({
     return filterAndRecalculateRanking(items, detailLocationFilter);
   }, [detailLocationFilter, selectedDayFish, selectedDayRarityMap, selectedDoc?.radiant_fish]);
 
-  const filteredSessions = useMemo(() => {
+  /** 仅受模式/单鱼种筛选影响的场次列表（供当日收益估算使用，不受明细水域筛选联动影响）。 */
+  const baseFilteredSessions = useMemo(() => {
     const raw = [...(selectedDoc?.sessions ?? [])].reverse();
     return raw.filter((session) => {
       if (modeFilter !== 'all' && session.mode !== modeFilter) return false;
       if (fishFilter !== 'all' && !(session.fish && (session.fish[fishFilter] ?? 0) > 0)) {
         return false;
       }
-      if (detailLocationActive) {
-        const hasMatchingFish = Object.entries(session.fish ?? {}).some(
-          ([name, qty]) => qty > 0 && matchesFishLocation(name, detailLocationFilter),
-        );
-        const hasMatchingUnidentified =
-          detailAllowsUnidentified && (session.unidentified_catches ?? 0) > 0;
-        if (!hasMatchingFish && !hasMatchingUnidentified) return false;
-      }
       return true;
     });
+  }, [fishFilter, modeFilter, selectedDoc?.sessions]);
+
+  /** 供单次钓鱼流水展示的场次列表（在模式/单鱼种基础上叠加明细出没地/地区筛选）。 */
+  const filteredSessions = useMemo(() => {
+    if (!detailLocationActive) return baseFilteredSessions;
+    return baseFilteredSessions.filter((session) => {
+      const hasMatchingFish = Object.entries(session.fish ?? {}).some(
+        ([name, qty]) => qty > 0 && matchesFishLocation(name, detailLocationFilter),
+      );
+      const hasMatchingUnidentified =
+        detailAllowsUnidentified && (session.unidentified_catches ?? 0) > 0;
+      return hasMatchingFish || hasMatchingUnidentified;
+    });
   }, [
+    baseFilteredSessions,
     detailAllowsUnidentified,
     detailLocationActive,
     detailLocationFilter,
-    fishFilter,
-    modeFilter,
-    selectedDoc?.sessions,
   ]);
 
   const monthProfitEstimate = useMemo(() => {
@@ -621,7 +632,7 @@ export function FishingReportPanel({
     let unidentified = 0;
     let durationSecs = 0;
 
-    for (const session of filteredSessions) {
+    for (const session of baseFilteredSessions) {
       durationSecs += session.duration_secs ?? 0;
       if (fishFilter === 'all') {
         unidentified += session.unidentified_catches ?? 0;
@@ -650,7 +661,7 @@ export function FishingReportPanel({
       profitSettings,
     );
   }, [
-    filteredSessions,
+    baseFilteredSessions,
     fishFilter,
     modeFilter,
     profitSettings,
@@ -1530,12 +1541,13 @@ export function FishingReportPanel({
               )}
 
               {/* 出没地 / 地区筛选与水域稀有度概况（联动当日汇总与单次流水鱼种列表） */}
-              {(detailSpeciesNames.size > 0 || detailLocationActive) && (
+              {(detailSpeciesNames.size > 0 || detailHasUnidentified || detailLocationActive) && (
                 <FishingLocationFilterBar
                   value={detailLocationFilter}
                   onChange={setDetailLocationFilter}
                   summary={filteredDaySpecies.summary}
                   unclassifiedCount={detailUnclassifiedCount}
+                  hasUnidentified={detailHasUnidentified}
                   compact
                 />
               )}
@@ -1605,7 +1617,7 @@ export function FishingReportPanel({
                                 total: formatDough(unitWeighted * qty),
                               })
                             : undefined;
-                          const chipHint = findFishCreatureId(name)
+                          const chipHint = resolveFishCreatureId(name)
                             ? T('detail.chipHintMapped')
                             : T('detail.chipHintUnmapped');
                           return (
@@ -1851,7 +1863,7 @@ export function FishingReportPanel({
                                   const locationTip = t('stats.fishing.locationFilter.locationTooltip', {
                                     location: locationTag,
                                   });
-                                  const chipHint = findFishCreatureId(name)
+                                  const chipHint = resolveFishCreatureId(name)
                                     ? T('detail.chipHintMapped')
                                     : T('detail.chipHintUnmapped');
                                   return (

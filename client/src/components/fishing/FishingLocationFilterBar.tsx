@@ -108,6 +108,8 @@ export interface FishingLocationFilterBarProps {
   onChange: (next: FishLocationFilter) => void;
   summary: WaterSpeciesRaritySummary;
   unclassifiedCount: number;
+  /** Whether unidentified catches exist in the current view (shows the Unclassified pill even when unclassifiedCount is 0). */
+  hasUnidentified?: boolean;
   compact?: boolean;
   showSummary?: boolean;
   className?: string;
@@ -121,6 +123,7 @@ export function FishingLocationFilterBar({
   onChange,
   summary,
   unclassifiedCount,
+  hasUnidentified = false,
   compact = false,
   showSummary = true,
   className,
@@ -128,16 +131,14 @@ export function FishingLocationFilterBar({
   const { t, i18n } = useTranslation();
   const lang = uiLanguage(i18n.language);
   const filtered = isFishLocationFiltered(value);
-  const showUnclassifiedHabitat = unclassifiedCount > 0 || value.habitat === 'unclassified';
-  const showUnclassifiedArea = unclassifiedCount > 0 || value.area === 'unclassified';
+  const showUnclassifiedHabitat =
+    unclassifiedCount > 0 || hasUnidentified || value.habitat === 'unclassified';
 
   const habitatOptions: FishHabitatFilter[] = showUnclassifiedHabitat
     ? [...FISH_HABITAT_FILTERS, 'unclassified']
     : [...FISH_HABITAT_FILTERS];
 
-  const areaOptions: FishAreaFilter[] = showUnclassifiedArea
-    ? [...FISH_AREA_FILTERS, 'unclassified']
-    : [...FISH_AREA_FILTERS];
+  const areaOptions: FishAreaFilter[] = [...FISH_AREA_FILTERS];
 
   const pillSize = compact ? 'h-6 px-2 text-caption' : 'h-7 px-2.5 text-xs';
 
@@ -203,12 +204,7 @@ export function FishingLocationFilterBar({
           </span>
           {areaOptions.map((option) => {
             const active = value.area === option;
-            const label =
-              option === 'unclassified' && unclassifiedCount > 0
-                ? t('stats.fishing.locationFilter.unclassifiedCount', {
-                    n: unclassifiedCount.toLocaleString(lang),
-                  })
-                : formatFishAreaLabel(option, t);
+            const label = formatFishAreaLabel(option, t);
             return (
               <button
                 key={option}

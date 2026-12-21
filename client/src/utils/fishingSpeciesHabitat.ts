@@ -1,6 +1,13 @@
 import type { TFunction } from 'i18next';
 import { getHandbookPackNames, type HandbookPackLocale } from './handbook';
-import { creatureAreas, creatureInArea, creatures, type Creature, type CreatureArea } from './handbookCreatures';
+import {
+  creatureAreas,
+  creatureInArea,
+  creatures,
+  findFishCreatureId,
+  type Creature,
+  type CreatureArea,
+} from './handbookCreatures';
 import { normalizeFishLookupName, type FishRarity } from './fishRarity';
 
 export type FishHabitatKey = 'river' | 'sea' | 'lowlake' | 'highlake' | 'waterfall';
@@ -218,6 +225,14 @@ export function getFishHabitatInfo(rawName: string): FishSpeciesHabitatInfo {
   const creature = lookupFishCreature(rawName);
   if (!creature) return UNCLASSIFIED_INFO;
   return fishHabitatById.get(creature.id) ?? UNCLASSIFIED_INFO;
+}
+
+/**
+ * Resolve a recorded fish name to its handbook fish creature id, supporting Traditional Chinese
+ * variants, OCR/catalog aliases, localized names, and optional radiant prefixes.
+ */
+export function resolveFishCreatureId(rawName: string): string | undefined {
+  return getFishHabitatInfo(rawName).creatureId ?? findFishCreatureId(rawName);
 }
 
 export function isFishLocationFiltered(filter: FishLocationFilter): boolean {

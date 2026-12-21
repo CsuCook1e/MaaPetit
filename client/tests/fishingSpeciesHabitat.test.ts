@@ -9,6 +9,7 @@ import {
   matchesFishArea,
   matchesFishHabitat,
   matchesFishLocation,
+  resolveFishCreatureId,
   summarizeWaterSpeciesRarity,
   updateFishLocationFilter,
 } from '@/utils/fishingSpeciesHabitat';
@@ -90,9 +91,14 @@ describe('fishingSpeciesHabitat lookup and normalization', () => {
     expect(lookupFishCreature('taimen')?.names['zh-CN']).toBe('哲罗鲑');
     expect(lookupFishCreature('Cá Chạch Lửa')?.names['zh-CN']).toBe('红纹刺鳅');
 
-    // Radiant-prefixed variants
+    // Radiant-prefixed variants & resolveFishCreatureId handbook linking
     expect(lookupFishCreature('焕彩红月雷龙')?.names['zh-CN']).toBe('红月雷龙');
     expect(lookupFishCreature('煥彩·虹鱒')?.names['zh-CN']).toBe('虹鳟');
+    expect(resolveFishCreatureId('玫瑰斑馬魚')).toBe(resolveFishCreatureId('玫瑰鿕'));
+    expect(resolveFishCreatureId('玫瑰斑馬魚')).toBeTruthy();
+    expect(resolveFishCreatureId('焕彩红纹刺鳅')).toBe(resolveFishCreatureId('红纹刺鳅'));
+    expect(resolveFishCreatureId('焕彩红纹刺鳅')).toBeTruthy();
+    expect(resolveFishCreatureId('神秘新鱼种')).toBeUndefined();
 
     // Multi-area fish (home + starsea regions)
     expect(getFishHabitatInfo('太阳鱼')).toMatchObject({
@@ -278,14 +284,26 @@ describe('fishing habitat/area interactive UI', () => {
     await React.act(async () => funnelBtn.click());
     expect(onFilterSpecies).toHaveBeenCalledWith('鳇鱼', false);
 
-    // Switch to unclassified cleanly reveals the unknown fish
-    const unclassifiedBtn = container
+    // Unclassified button appears ONLY once (at the end of the Habitat row, never duplicated in Area row)
+    const habitatUnclassifiedBtns = container
       .elements('button')
-      .find((b) => b.getAttribute('data-habitat-option') === 'unclassified')!;
-    await React.act(async () => unclassifiedBtn.click());
+      .filter((b) => b.getAttribute('data-habitat-option') === 'unclassified');
+    const areaUnclassifiedBtns = container
+      .elements('button')
+      .filter((b) => b.getAttribute('data-area-option') === 'unclassified');
+    expect(habitatUnclassifiedBtns).toHaveLength(1);
+    expect(habitatUnclassifiedBtns[0].textContent.trim()).toBe('未分类 (1)');
+    expect(areaUnclassifiedBtns).toHaveLength(0);
+
+    // Switch to unclassified cleanly reveals the unknown fish, then picking a concrete area switches smoothly
+    await React.act(async () => habitatUnclassifiedBtns[0].click());
     expect(container.textContent).toContain('神秘新鱼种');
     expect(container.textContent).toContain('100%');
     expect(container.textContent).not.toContain('鳇鱼');
+
+    await React.act(async () => hexiaBtn.click());
+    expect(container.textContent).toContain('鳇鱼');
+    expect(container.textContent).not.toContain('神秘新鱼种');
   });
 
   it('filters Daily Detail species chips and Single Session stream by habitat while recalculating shares', async () => {
@@ -401,5 +419,239 @@ describe('fishing habitat/area interactive UI', () => {
     expect(sessionChips.some((c) => c.textContent.includes('金翅雀鲷'))).toBe(false);
     expect(sessionChips.some((c) => c.textContent.includes('鳇鱼') && c.textContent.includes('20%'))).toBe(true);
     expect(sessionChips.some((c) => c.textContent.includes('红纹刺鳅') && c.textContent.includes('80%'))).toBe(true);
+  });
+
+  it('keeps selected-day profit estimate unchanged when toggling detail habitat filter under an active modeFilter', async () => {
+    const day = '2026-12-10';
+    const response: FishingStatsResponse = {
+      selected_key: 'uid-1',
+      accounts: [],
+      stats: {
+        schema_version: 1,
+        scope: 'account',
+        account_key: 'uid-1',
+        days: {
+          [day]: {
+            summary: {
+              sessions: 3,
+              casts: 60,
+              catches: 40,
+              gold_catches: 0,
+              purple_catches: 20,
+              new_catches: 0,
+              unidentified_catches: 0,
+              eats: 0,
+              escaped: 0,
+              timeouts: 0,
+              duration_secs: 5400,
+            },
+            fish: { 金翅雀鲷: 20, 红纹刺鳅: 10, 虹鳟: 10 },
+            sessions: [
+              {
+                id: 'sea-sess',
+                session_id: 'sea-sess',
+                mode: 'coastal',
+                started_at: `${day}T08:00:00+08:00`,
+                ended_at: `${day}T08:30:00+08:00`,
+                duration_secs: 1800,
+                status: 'completed',
+                casts: 20,
+                catches: 20,
+                gold_catches: 0,
+                new_catches: 0,
+                eats: 0,
+                escaped: 0,
+                timeouts: 0,
+                fish: { 金翅雀鲷: 20 },
+              },
+              {
+                id: 'pond-lowlake',
+                session_id: 'pond-lowlake',
+                mode: 'inland_lake',
+                started_at: `${day}T10:00:00+08:00`,
+                ended_at: `${day}T10:30:00+08:00`,
+                duration_secs: 1800,
+                status: 'completed',
+                casts: 20,
+                catches: 10,
+                gold_catches: 0,
+                purple_catches: 10,
+                new_catches: 0,
+                eats: 0,
+                escaped: 0,
+                timeouts: 0,
+                fish: { 红纹刺鳅: 10 },
+              },
+              {
+                id: 'pond-highlake',
+                session_id: 'pond-highlake',
+                mode: 'inland_lake',
+                started_at: `${day}T11:00:00+08:00`,
+                ended_at: `${day}T11:30:00+08:00`,
+                duration_secs: 1800,
+                status: 'completed',
+                casts: 20,
+                catches: 10,
+                gold_catches: 0,
+                purple_catches: 10,
+                new_catches: 0,
+                eats: 0,
+                escaped: 0,
+                timeouts: 0,
+                fish: { 虹鳟: 10 },
+              },
+            ],
+          },
+        },
+      },
+    };
+
+    const container = await mount(
+      React.createElement(FishingReportPanel, {
+        data: response,
+        expectedAccountKey: 'uid-1',
+        loading: false,
+        error: '',
+        clearing: false,
+        monthKey: '2026-12',
+        selectedDay: day,
+        onRefresh: vi.fn(),
+        onClear: vi.fn(),
+      }),
+    );
+
+    const profitSection = () =>
+      container.elements('section').find((s) => s.textContent.includes(`${day} · 收益估算`))!;
+
+    // Activate modeFilter = 'inland_lake' (2 pond sessions = 20 fish total)
+    const inlandBtn = container.elements('button').find((b) => b.textContent.trim() === '鱼塘钓鱼')!;
+    await React.act(async () => inlandBtn.click());
+    expect(container.textContent).toContain('2 场');
+    const profitBefore = profitSection().textContent;
+    expect(profitBefore).toContain('共 20 条');
+
+    // Toggle detail habitat filter to lowlake -> session list narrows to 1 场, profit stays identical!
+    const detailLowlakeBtn = container
+      .elements('button')
+      .find((b) => b.getAttribute('data-habitat-option') === 'lowlake')!;
+    await React.act(async () => detailLowlakeBtn.click());
+
+    expect(container.textContent).toContain('1 场');
+    expect(profitSection().textContent).toBe(profitBefore);
+  });
+
+  it('shows plain Unclassified button when only unidentified_catches exist and resolves variant chips to handbook tooltips', async () => {
+    const day = '2026-12-10';
+    const response: FishingStatsResponse = {
+      selected_key: 'uid-1',
+      accounts: [],
+      stats: {
+        schema_version: 1,
+        scope: 'account',
+        account_key: 'uid-1',
+        days: {
+          [day]: {
+            summary: {
+              sessions: 2,
+              casts: 20,
+              catches: 15,
+              gold_catches: 0,
+              new_catches: 0,
+              unidentified_catches: 3,
+              eats: 0,
+              escaped: 0,
+              timeouts: 0,
+              duration_secs: 1800,
+            },
+            // All named fish exist in the handbook (including zh-TW variant & radiant-prefixed form)
+            fish: { 玫瑰斑馬魚: 6, 焕彩红纹刺鳅: 6 },
+            sessions: [
+              {
+                id: 'named-only',
+                session_id: 'named-only',
+                mode: 'inland_lake',
+                started_at: `${day}T08:00:00+08:00`,
+                ended_at: `${day}T08:15:00+08:00`,
+                duration_secs: 900,
+                status: 'completed',
+                casts: 10,
+                catches: 12,
+                gold_catches: 0,
+                new_catches: 0,
+                unidentified_catches: 0,
+                eats: 0,
+                escaped: 0,
+                timeouts: 0,
+                fish: { 玫瑰斑馬魚: 6, 焕彩红纹刺鳅: 6 },
+              },
+              {
+                id: 'with-unidentified',
+                session_id: 'with-unidentified',
+                mode: 'coastal',
+                started_at: `${day}T09:00:00+08:00`,
+                ended_at: `${day}T09:15:00+08:00`,
+                duration_secs: 900,
+                status: 'completed',
+                casts: 10,
+                catches: 3,
+                gold_catches: 0,
+                new_catches: 0,
+                unidentified_catches: 3,
+                eats: 0,
+                escaped: 0,
+                timeouts: 0,
+                fish: {},
+              },
+            ],
+          },
+        },
+      },
+    };
+
+    const container = await mount(
+      React.createElement(FishingReportPanel, {
+        data: response,
+        expectedAccountKey: 'uid-1',
+        loading: false,
+        error: '',
+        clearing: false,
+        monthKey: '2026-12',
+        selectedDay: day,
+        onRefresh: vi.fn(),
+        onClear: vi.fn(),
+      }),
+    );
+
+    // Traditional variant & radiant-prefixed chips resolve to handbook preview tooltips (mapped)
+    const dayChips = container
+      .elements('button')
+      .filter((b) => b.className.includes('mp-fish-chip') && b.className.includes('h-9'));
+    expect(dayChips).toHaveLength(2);
+    for (const chip of dayChips) {
+      expect(chip.getAttribute('data-mp-tooltip')).toContain('单击查看生物手册详情');
+    }
+
+    // Even though all named fish are classified (unclassifiedCount === 0), unidentified_catches > 0 surfaces plain "未分类"
+    const detailSection = container
+      .elements('section')
+      .find((s) => s.textContent.includes(`${day} · 渔获明细`))!;
+    const unclassifiedBtns = detailSection
+      .elements('button')
+      .filter((b) => b.getAttribute('data-habitat-option') === 'unclassified');
+    expect(unclassifiedBtns).toHaveLength(1);
+    expect(unclassifiedBtns[0].textContent.trim()).toBe('未分类');
+    expect(
+      detailSection.elements('button').filter((b) => b.getAttribute('data-area-option') === 'unclassified'),
+    ).toHaveLength(0);
+
+    // Clicking "未分类" filters out known fish and isolates unidentified catches & their session
+    await React.act(async () => unclassifiedBtns[0].click());
+    const filteredDayChips = detailSection
+      .elements('button')
+      .filter((b) => b.className.includes('mp-fish-chip') && b.className.includes('h-9'));
+    expect(filteredDayChips).toHaveLength(0);
+    expect(detailSection.textContent).toContain('未识别名称');
+    expect(detailSection.textContent).toContain('1 场');
+    expect(detailSection.textContent).toContain('未识别 ×3');
   });
 });

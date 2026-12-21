@@ -515,4 +515,20 @@ describe('TaskStatsPage localization', () => {
     expect(rows()[0]).toContain(UNKNOWN_FISH);
     expect(rows()[0]).toContain('100%');
   });
+
+  it('links Traditional Chinese variants and radiant-prefixed fish names to clickable handbook previews in overview', async () => {
+    fixture.fish = {
+      玫瑰斑馬魚: { count: 4, rarity: 'purple', last_caught_at: '2026-12-10T12:00:00+08:00' },
+      焕彩红纹刺鳅: { count: 3, radiant_count: 1, rarity: 'purple', last_caught_at: '2026-12-10T11:00:00+08:00' },
+      [UNKNOWN_FISH]: { count: 2, last_caught_at: '2026-12-09T12:00:00+08:00' },
+    };
+
+    const dom = await renderPage('zh-CN');
+    await React.act(async () => buttonByName(dom, '总览')!.click());
+
+    const tableButtons = dom.document.body.elements('tbody')[0].elements('button').map((b) => b.textContent);
+    expect(tableButtons.some((text) => text.includes('玫瑰斑馬魚'))).toBe(true);
+    expect(tableButtons.some((text) => text.includes('焕彩红纹刺鳅'))).toBe(true);
+    expect(tableButtons.some((text) => text.includes(UNKNOWN_FISH))).toBe(false);
+  });
 });

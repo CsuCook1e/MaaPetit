@@ -42,7 +42,7 @@ import { isTauri } from '@/utils/paths';
 import { calculateCatchRatePct } from '@/utils/fishingStats';
 import { matchesPinyinText } from '@/utils/pinyinSearch';
 import { matchesHandbookQuery } from '@/utils/handbook';
-import { findFishCreatureId, localizedCreatureName } from '@/utils/handbookCreatures';
+import { localizedCreatureName } from '@/utils/handbookCreatures';
 import { aggregateHourlyFromDays, buildHourlySeries } from '@/utils/fishingDashboard';
 import { FishAvatar } from './fishing/FishAvatar';
 import { FishingEmptyIllustration, RarityStarPill } from './fishing/FishingCuteDecor';
@@ -56,6 +56,7 @@ import {
   getFishHabitatInfo,
   isFishLocationFiltered,
   matchesFishLocation,
+  resolveFishCreatureId,
   summarizeWaterSpeciesRarity,
   type FishLocationFilter,
 } from '@/utils/fishingSpeciesHabitat';
@@ -1333,7 +1334,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                               ? calcWeightedUnitPrice(priceInfo.sellPrices, profitSettings.starWeights)
                               : null;
                             const displayName = localizedCreatureName(row.name, lang);
-                            const creatureId = findFishCreatureId(row.name);
+                            const creatureId = resolveFishCreatureId(row.name);
                             const rowPriceTitle = priceInfo && unitWeighted !== null
                               ? `${t('stats.page.ranking.priceTitle', {
                                   name: displayName,
