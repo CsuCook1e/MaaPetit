@@ -96,6 +96,79 @@ fn mxu_sleep_action_fn(
 /// MXU_WAITUNTIL 动作名称常量
 const MXU_WAITUNTIL_ACTION: &str = "MXU_WAITUNTIL_ACTION";
 
+/// 夏令时向前跳变（gap）时，向后搜索首个有效本地时间的最大分钟数（现实中夏令时跳变均 <= 2 小时）
+const MAX_DST_GAP_ADVANCE_MINUTES: i64 = 180;
+
+fn pick_future_instant<Tz: chrono::TimeZone>(
+    resolved: chrono::LocalResult<chrono::DateTime<Tz>>,
+    now_utc: chrono::NaiveDateTime,
+) -> Option<chrono::DateTime<Tz>> {
+    match resolved {
+        chrono::LocalResult::Single(dt) if dt.naive_utc() > now_utc => Some(dt),
+        chrono::LocalResult::Ambiguous(earliest, latest) => {
+            if earliest.naive_utc() > now_utc {
+                Some(earliest)
+            } else if latest.naive_utc() > now_utc {
+                Some(latest)
+            } else {
+                None
+            }
+        }
+        chrono::LocalResult::Single(_) | chrono::LocalResult::None => None,
+    }
+}
+
+/// 计算距离下一个本地挂钟时刻 `target_hour:target_minute:00`（严格晚于 `now`）的等待时长。
+///
+/// 正确处理夏令时切换日：
+/// - 拨慢重叠加时（`Ambiguous`）：优先选择尚未到来的最早时刻（先 `earliest`，否则 `latest`），均已过则顺延次日。
+/// - 拨快跳过空洞（`None`）：若当日挂钟时间已过该区间则顺延次日；否则按分钟步进至跳变后的首个有效时刻。
+/// - 跨日顺延：按次日挂钟日期重新解析本地时间，而非固定加 86,400 秒，避免 23/25 小时切换日产生 1 小时偏差。
+fn compute_wait_until_duration<Tz, F>(
+    now: chrono::DateTime<Tz>,
+    target_hour: u32,
+    target_minute: u32,
+    resolve_local: F,
+) -> Option<chrono::Duration>
+where
+    Tz: chrono::TimeZone,
+    F: Fn(chrono::NaiveDateTime) -> chrono::LocalResult<chrono::DateTime<Tz>>,
+{
+    let now_utc = now.naive_utc();
+    let now_local = now.naive_local();
+    let today = now_local.date();
+
+    for date in [Some(today), today.succ_opt()].into_iter().flatten() {
+        let target_naive = date.and_hms_opt(target_hour, target_minute, 0)?;
+        match resolve_local(target_naive) {
+            chrono::LocalResult::None => {
+                // 当日挂钟时间已越过该不存在区间（例如夏令时跳过 02:30 且当前已是 15:00），直接顺延次日
+                if target_naive <= now_local {
+                    continue;
+                }
+                // 目标落在未来的夏令时向前跳变区间内：按分钟步进至跳变后的首个有效时刻
+                for offset_minutes in 1..=MAX_DST_GAP_ADVANCE_MINUTES {
+                    let Some(shifted) =
+                        target_naive.checked_add_signed(chrono::Duration::minutes(offset_minutes))
+                    else {
+                        break;
+                    };
+                    if let Some(dt) = pick_future_instant(resolve_local(shifted), now_utc) {
+                        return Some(dt.naive_utc().signed_duration_since(now_utc));
+                    }
+                }
+            }
+            resolved => {
+                if let Some(dt) = pick_future_instant(resolved, now_utc) {
+                    return Some(dt.naive_utc().signed_duration_since(now_utc));
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// MXU_WAITUNTIL custom action 回调函数
 /// 从 custom_action_param 中读取 target_time（HH:MM 格式），等待到该时间点
 /// 仅支持 24 小时内：若目标时间已过则等待到次日该时间
@@ -144,33 +217,18 @@ fn mxu_waituntil_action_fn(
         }
     };
 
-    // 计算当前时间与目标时间的差值
+    // 计算当前时间与目标时间的差值（兼容夏令时跳变与跨日偏移变化）
     let now = chrono::Local::now();
-    let Some(today_target) = now.date_naive().and_hms_opt(target_hour, target_minute, 0) else {
+    let Some(wait_duration) =
+        compute_wait_until_duration(now, target_hour, target_minute, |dt| {
+            chrono::Local.from_local_datetime(&dt)
+        })
+    else {
         warn!(
-            "[MXU_WAITUNTIL] Invalid target time {:02}:{:02}",
+            "[MXU_WAITUNTIL] Failed to resolve target local time {:02}:{:02}",
             target_hour, target_minute
         );
         return false;
-    };
-
-    let today_target = match chrono::Local.from_local_datetime(&today_target).single() {
-        Some(dt) => dt,
-        None => {
-            warn!(
-                "[MXU_WAITUNTIL] Ambiguous or invalid local time for target {:02}:{:02} (e.g. due to DST transition)",
-                target_hour, target_minute
-            );
-            return false;
-        }
-    };
-
-    let wait_duration = if today_target > now {
-        today_target - now
-    } else {
-        // 目标时间已过，等到明天
-        let tomorrow_target = today_target + chrono::Duration::days(1);
-        tomorrow_target - now
     };
 
     let wait_secs = wait_duration.num_seconds().max(0) as u64;
@@ -1126,4 +1184,170 @@ pub fn register_all_mxu_actions(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_wait_until_duration;
+    use chrono::{DateTime, Duration, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
+
+    fn naive(date: (i32, u32, u32), time: (u32, u32, u32)) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(date.0, date.1, date.2)
+            .unwrap()
+            .and_hms_opt(time.0, time.1, time.2)
+            .unwrap()
+    }
+
+    fn fixed_dt(
+        offset_hours: i32,
+        date: (i32, u32, u32),
+        time: (u32, u32, u32),
+    ) -> DateTime<FixedOffset> {
+        let offset = FixedOffset::east_opt(offset_hours * 3600).unwrap();
+        offset
+            .from_local_datetime(&naive(date, time))
+            .single()
+            .unwrap()
+    }
+
+    /// 模拟 2026 年美国东部时区（EST = UTC-5，EDT = UTC-4）：
+    /// - 2026-03-08 02:00 -> 03:00 春季拨快（[02:00, 03:00) 不存在）
+    /// - 2026-11-01 02:00 -> 01:00 秋季拨慢（[01:00, 02:00) 重复两次：先 EDT 后 EST）
+    fn resolve_us_eastern_2026(local: NaiveDateTime) -> LocalResult<DateTime<FixedOffset>> {
+        let est = FixedOffset::east_opt(-5 * 3600).unwrap();
+        let edt = FixedOffset::east_opt(-4 * 3600).unwrap();
+        let spring_start = naive((2026, 3, 8), (2, 0, 0));
+        let spring_end = naive((2026, 3, 8), (3, 0, 0));
+        let fall_start = naive((2026, 11, 1), (1, 0, 0));
+        let fall_end = naive((2026, 11, 1), (2, 0, 0));
+
+        if local < spring_start {
+            est.from_local_datetime(&local)
+        } else if local < spring_end {
+            LocalResult::None
+        } else if local < fall_start {
+            edt.from_local_datetime(&local)
+        } else if local < fall_end {
+            let earliest = edt.from_local_datetime(&local).single().unwrap();
+            let latest = est.from_local_datetime(&local).single().unwrap();
+            LocalResult::Ambiguous(earliest, latest)
+        } else {
+            est.from_local_datetime(&local)
+        }
+    }
+
+    #[test]
+    fn waituntil_normal_day_same_day_and_next_day() {
+        let utc8 = FixedOffset::east_opt(8 * 3600).unwrap();
+        let resolve = |local: NaiveDateTime| utc8.from_local_datetime(&local);
+
+        // 当日尚未到达的目标时间
+        let now = fixed_dt(8, (2026, 6, 15), (10, 0, 0));
+        assert_eq!(
+            compute_wait_until_duration(now, 14, 30, resolve),
+            Some(Duration::minutes(4 * 60 + 30))
+        );
+
+        // 当日已过目标时间，顺延至次日同一挂钟时间
+        let now = fixed_dt(8, (2026, 6, 15), (15, 0, 0));
+        assert_eq!(
+            compute_wait_until_duration(now, 8, 0, resolve),
+            Some(Duration::hours(17))
+        );
+
+        // 恰好等于目标时刻，视为已过并顺延至次日
+        let now = fixed_dt(8, (2026, 6, 15), (8, 0, 0));
+        assert_eq!(
+            compute_wait_until_duration(now, 8, 0, resolve),
+            Some(Duration::hours(24))
+        );
+    }
+
+    #[test]
+    fn waituntil_spring_forward_night_uses_tomorrow_wall_clock() {
+        // 2026-03-07 22:00 EST -> 2026-03-08 08:00 EDT（23 小时日，实际仅间隔 9 小时而非 10 小时）
+        let now = fixed_dt(-5, (2026, 3, 7), (22, 0, 0));
+        assert_eq!(
+            compute_wait_until_duration(now, 8, 0, resolve_us_eastern_2026),
+            Some(Duration::hours(9))
+        );
+    }
+
+    #[test]
+    fn waituntil_fall_back_night_uses_tomorrow_wall_clock() {
+        // 2026-10-31 22:00 EDT -> 2026-11-01 08:00 EST（25 小时日，实际间隔 11 小时而非 10 小时）
+        let now = fixed_dt(-4, (2026, 10, 31), (22, 0, 0));
+        assert_eq!(
+            compute_wait_until_duration(now, 8, 0, resolve_us_eastern_2026),
+            Some(Duration::hours(11))
+        );
+    }
+
+    #[test]
+    fn waituntil_fall_back_ambiguous_target() {
+        // 第一次 01:30（EDT）之前 -> 命中 earliest（01:30 EDT）
+        let before_first = fixed_dt(-4, (2026, 11, 1), (0, 30, 0));
+        assert_eq!(
+            compute_wait_until_duration(before_first, 1, 30, resolve_us_eastern_2026),
+            Some(Duration::hours(1))
+        );
+
+        // 介于第一次与第二次 01:30 之间（仍在 EDT） -> 命中 latest（01:30 EST）
+        let between_edt = fixed_dt(-4, (2026, 11, 1), (1, 45, 0));
+        assert_eq!(
+            compute_wait_until_duration(between_edt, 1, 30, resolve_us_eastern_2026),
+            Some(Duration::minutes(45))
+        );
+
+        // 介于第一次与第二次 01:30 之间（已切至 EST） -> 命中 latest（01:30 EST）
+        let between_est = fixed_dt(-5, (2026, 11, 1), (1, 15, 0));
+        assert_eq!(
+            compute_wait_until_duration(between_est, 1, 30, resolve_us_eastern_2026),
+            Some(Duration::minutes(15))
+        );
+
+        // 两次 01:30 均已过去 -> 顺延至次日 01:30 EST，不报错
+        let after_both = fixed_dt(-5, (2026, 11, 1), (15, 0, 0));
+        assert_eq!(
+            compute_wait_until_duration(after_both, 1, 30, resolve_us_eastern_2026),
+            Some(Duration::minutes(10 * 60 + 30))
+        );
+    }
+
+    #[test]
+    fn waituntil_spring_forward_gap_target() {
+        // 跳变前（01:00 EST）等待被跳过的 02:30 -> 顺延至跳变后的首个有效时刻 03:00 EDT（1 小时）
+        let before_gap = fixed_dt(-5, (2026, 3, 8), (1, 0, 0));
+        assert_eq!(
+            compute_wait_until_duration(before_gap, 2, 30, resolve_us_eastern_2026),
+            Some(Duration::hours(1))
+        );
+
+        // 跳变后（15:00 EDT）等待 02:30 -> 当日挂钟已过，顺延至次日 02:30 EDT（11 小时 30 分）
+        let after_gap = fixed_dt(-4, (2026, 3, 8), (15, 0, 0));
+        assert_eq!(
+            compute_wait_until_duration(after_gap, 2, 30, resolve_us_eastern_2026),
+            Some(Duration::minutes(11 * 60 + 30))
+        );
+
+        // 前一晚（22:00 EST）等待次日被跳过的 02:30 -> 次日跳变后首个有效时刻 03:00 EDT（4 小时）
+        let prev_night = fixed_dt(-5, (2026, 3, 7), (22, 0, 0));
+        assert_eq!(
+            compute_wait_until_duration(prev_night, 2, 30, resolve_us_eastern_2026),
+            Some(Duration::hours(4))
+        );
+    }
+
+    #[test]
+    fn waituntil_rejects_invalid_target_time() {
+        let now = fixed_dt(-5, (2026, 3, 7), (12, 0, 0));
+        assert_eq!(
+            compute_wait_until_duration(now, 24, 0, resolve_us_eastern_2026),
+            None
+        );
+        assert_eq!(
+            compute_wait_until_duration(now, 12, 60, resolve_us_eastern_2026),
+            None
+        );
+    }
 }
