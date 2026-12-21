@@ -84,11 +84,22 @@ import {
 } from '@/utils/fishingDashboard';
 import { FishAvatar } from './fishing/FishAvatar';
 import { FishingEmptyIllustration, FishingHeaderBackdrop, RarityStarPill } from './fishing/FishingCuteDecor';
+import { FishingLocationFilterBar, WaterRaritySummaryBar } from './fishing/FishingLocationFilterBar';
 import { RadiantBadge } from './fishing/RadiantBadge';
 import { FishingComparisonCard } from './fishing/FishingComparisonCard';
 import { FishingQualityDonutCard } from './fishing/FishingQualityDonutCard';
 import { FishingSpeciesRankingCard } from './fishing/FishingSpeciesRankingCard';
 import { FishingTrendChart } from './fishing/FishingTrendChartCard';
+import {
+  countUnclassifiedSpecies,
+  DEFAULT_FISH_LOCATION_FILTER,
+  filterAndRecalculateRanking,
+  formatFishLocationTag,
+  getFishHabitatInfo,
+  isFishLocationFiltered,
+  matchesFishLocation,
+  type FishLocationFilter,
+} from '@/utils/fishingSpeciesHabitat';
 import { formatAppVersionTag } from '@/utils/fishingComparison';
 import { ConfirmDialog } from './ConfirmDialog';
 import { FishingProfitCard } from './FishingProfitCard';
@@ -336,6 +347,12 @@ export function FishingReportPanel({
   const [hourlyMetric, setHourlyMetric] = useState<'catches' | 'rate'>('catches');
   const [fishFilter, setFishFilter] = useState<string>('all');
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
+  const [rankingLocationFilter, setRankingLocationFilter] = useState<FishLocationFilter>(
+    DEFAULT_FISH_LOCATION_FILTER,
+  );
+  const [detailLocationFilter, setDetailLocationFilter] = useState<FishLocationFilter>(
+    DEFAULT_FISH_LOCATION_FILTER,
+  );
   const [profitScope, setProfitScope] = useState<'day' | 'month'>('day');
   const [hoverDay, setHoverDay] = useState<string | null>(null);
   const [pendingClearTarget, setPendingClearTarget] = useState<FishingClearTarget | null>(null);
@@ -489,6 +506,38 @@ export function FishingReportPanel({
     });
   }, [selectedDoc?.fish, selectedDayRarityMap, lang]);
 
+  const detailSpeciesNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const [name] of selectedDayFish) names.add(name);
+    for (const session of selectedDoc?.sessions ?? []) {
+      for (const [name, qty] of Object.entries(session.fish ?? {})) {
+        if (qty > 0) names.add(name);
+      }
+    }
+    return names;
+  }, [selectedDayFish, selectedDoc?.sessions]);
+
+  const detailUnclassifiedCount = useMemo(
+    () => countUnclassifiedSpecies(detailSpeciesNames),
+    [detailSpeciesNames],
+  );
+
+  const detailLocationActive = isFishLocationFiltered(detailLocationFilter);
+  const detailAllowsUnidentified =
+    !detailLocationActive ||
+    detailLocationFilter.habitat === 'unclassified' ||
+    detailLocationFilter.area === 'unclassified';
+
+  const filteredDaySpecies = useMemo(() => {
+    const items = selectedDayFish.map(([name, count]) => ({
+      name,
+      count,
+      rarity: getFishRarity(name, selectedDayRarityMap[name]),
+      radiantCount: selectedDoc?.radiant_fish?.[name] ?? 0,
+    }));
+    return filterAndRecalculateRanking(items, detailLocationFilter);
+  }, [detailLocationFilter, selectedDayFish, selectedDayRarityMap, selectedDoc?.radiant_fish]);
+
   const filteredSessions = useMemo(() => {
     const raw = [...(selectedDoc?.sessions ?? [])].reverse();
     return raw.filter((session) => {
@@ -496,9 +545,24 @@ export function FishingReportPanel({
       if (fishFilter !== 'all' && !(session.fish && (session.fish[fishFilter] ?? 0) > 0)) {
         return false;
       }
+      if (detailLocationActive) {
+        const hasMatchingFish = Object.entries(session.fish ?? {}).some(
+          ([name, qty]) => qty > 0 && matchesFishLocation(name, detailLocationFilter),
+        );
+        const hasMatchingUnidentified =
+          detailAllowsUnidentified && (session.unidentified_catches ?? 0) > 0;
+        if (!hasMatchingFish && !hasMatchingUnidentified) return false;
+      }
       return true;
     });
-  }, [fishFilter, modeFilter, selectedDoc?.sessions]);
+  }, [
+    detailAllowsUnidentified,
+    detailLocationActive,
+    detailLocationFilter,
+    fishFilter,
+    modeFilter,
+    selectedDoc?.sessions,
+  ]);
 
   const monthProfitEstimate = useMemo(() => {
     const fishMap: Record<string, number> = {};
@@ -1330,6 +1394,8 @@ export function FishingReportPanel({
             items={scopeSnapshot.ranking}
             fishFilter={fishFilter}
             profitSettings={profitSettings}
+            locationFilter={rankingLocationFilter}
+            onLocationFilterChange={setRankingLocationFilter}
             onSelectSpecies={(name, active, event) => handleSpeciesChipClick(name, active, event)}
             onFilterSpecies={(name, active) => applyFishFilter(name, active)}
           />
@@ -1463,90 +1529,127 @@ export function FishingReportPanel({
                 </div>
               )}
 
+              {/* 出没地 / 地区筛选与水域稀有度概况（联动当日汇总与单次流水鱼种列表） */}
+              {(detailSpeciesNames.size > 0 || detailLocationActive) && (
+                <FishingLocationFilterBar
+                  value={detailLocationFilter}
+                  onChange={setDetailLocationFilter}
+                  summary={filteredDaySpecies.summary}
+                  unclassifiedCount={detailUnclassifiedCount}
+                  compact
+                />
+              )}
+
               {/* 当日鱼种图文标签墙 */}
-              {(selectedDayFish.length > 0 || (selectedDoc?.summary?.unidentified_catches ?? 0) > 0) && (
-                <div className="space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-text-secondary">
-                    <span>{T('detail.daySpecies')}</span>
-                    {(selectedDayRarityCounts.gold > 0 ||
-                      selectedDayRarityCounts.purple > 0 ||
-                      (selectedDoc?.summary?.radiant_catches ?? 0) > 0) && (
-                      <div className="flex items-center gap-1.5 tabular-nums">
-                        {(selectedDoc?.summary?.radiant_catches ?? 0) > 0 && (
-                          <span className="mp-pill mp-pill-radiant">
-                            {T('counts.radiant', { n: num(selectedDoc!.summary!.radiant_catches!) })}
-                          </span>
-                        )}
-                        {selectedDayRarityCounts.gold > 0 && (
-                          <span className="mp-pill mp-pill-gold">
-                            {T('counts.gold', { n: num(selectedDayRarityCounts.gold) })}
-                          </span>
-                        )}
-                        {selectedDayRarityCounts.purple > 0 && (
-                          <span className="mp-pill mp-pill-purple">
-                            {T('counts.purple', { n: num(selectedDayRarityCounts.purple) })}
+              {(selectedDayFish.length > 0 || (selectedDoc?.summary?.unidentified_catches ?? 0) > 0) && (() => {
+                const dayRadiantCount = detailLocationActive
+                  ? filteredDaySpecies.summary.radiantCatches
+                  : (selectedDoc?.summary?.radiant_catches ?? 0);
+                const dayGoldCount = detailLocationActive
+                  ? filteredDaySpecies.summary.goldCatches
+                  : selectedDayRarityCounts.gold;
+                const dayPurpleCount = detailLocationActive
+                  ? filteredDaySpecies.summary.purpleCatches
+                  : selectedDayRarityCounts.purple;
+                const showUnidentifiedChip =
+                  detailAllowsUnidentified && (selectedDoc?.summary?.unidentified_catches ?? 0) > 0;
+                return (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-text-secondary">
+                      <span>{T('detail.daySpecies')}</span>
+                      {(dayGoldCount > 0 || dayPurpleCount > 0 || dayRadiantCount > 0) && (
+                        <div className="flex items-center gap-1.5 tabular-nums">
+                          {dayRadiantCount > 0 && (
+                            <span className="mp-pill mp-pill-radiant">
+                              {T('counts.radiant', { n: num(dayRadiantCount) })}
+                            </span>
+                          )}
+                          {dayGoldCount > 0 && (
+                            <span className="mp-pill mp-pill-gold">
+                              {T('counts.gold', { n: num(dayGoldCount) })}
+                            </span>
+                          )}
+                          {dayPurpleCount > 0 && (
+                            <span className="mp-pill mp-pill-purple">
+                              {T('counts.purple', { n: num(dayPurpleCount) })}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {filteredDaySpecies.items.length === 0 && !showUnidentifiedChip ? (
+                      <div className="rounded-xl border border-dashed border-border bg-bg-canvas/70 px-3 py-4 text-center text-xs text-text-muted">
+                        {t('stats.fishing.locationFilter.emptyDayMatch')}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {filteredDaySpecies.items.map((item) => {
+                          const { name, count: qty, rarity, radiantCount, sharePct } = item;
+                          const active = fishFilter === name;
+                          const locationTag = formatFishLocationTag(getFishHabitatInfo(name), t);
+                          const locationTip = t('stats.fishing.locationFilter.locationTooltip', {
+                            location: locationTag,
+                          });
+                          const priceInfo = lookupFishPriceInfo(name, selectedDayRarityMap[name]);
+                          const unitWeighted = priceInfo
+                            ? calcWeightedUnitPrice(priceInfo.sellPrices, profitSettings.starWeights)
+                            : null;
+                          const chipTitle = priceInfo && unitWeighted !== null
+                            ? T('detail.chipTitle', {
+                                name: fishName(name),
+                                unit: formatUnitDough(unitWeighted),
+                                p1: priceInfo.sellPrices[0],
+                                p2: priceInfo.sellPrices[1],
+                                p3: priceInfo.sellPrices[2],
+                                qty,
+                                total: formatDough(unitWeighted * qty),
+                              })
+                            : undefined;
+                          const chipHint = findFishCreatureId(name)
+                            ? T('detail.chipHintMapped')
+                            : T('detail.chipHintUnmapped');
+                          return (
+                            <button
+                              key={name}
+                              type="button"
+                              data-mp-tooltip={
+                                chipTitle
+                                  ? `${chipTitle}\n${locationTip}\n${chipHint}`
+                                  : `${locationTip}\n${chipHint}`
+                              }
+                              aria-pressed={active}
+                              onClick={(event) => handleSpeciesChipClick(name, active, event)}
+                              onDoubleClick={() => handleSpeciesChipDoubleClick(name, active)}
+                              className={clsx(
+                                'mp-fish-chip inline-flex h-9 items-center gap-1.5 rounded-xl border pl-1.5 pr-2.5 text-xs font-medium tabular-nums transition-[border-color,background-color,transform] duration-150',
+                                active
+                                  ? 'mp-btn-selected'
+                                  : rarity === 'gold'
+                                    ? 'mp-chip-gold'
+                                    : rarity === 'purple'
+                                      ? 'mp-chip-purple'
+                                      : 'border-border bg-bg-canvas/85 text-text-primary hover:bg-bg-hover',
+                              )}
+                            >
+                              <FishAvatar name={name} rarity={rarity} size={24} rounded />
+                              <span>{fishName(name)}</span>
+                              <RadiantBadge count={radiantCount} />
+                              <strong className="font-bold">×{num(qty)}</strong>
+                              <span className="text-caption text-text-muted">{sharePct}%</span>
+                            </button>
+                          );
+                        })}
+                        {showUnidentifiedChip && (
+                          <span className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-dashed border-border bg-bg-canvas px-2.5 text-xs tabular-nums text-text-muted">
+                            <span>{T('detail.unidentifiedName')}</span>
+                            <span>×{selectedDoc!.summary!.unidentified_catches}</span>
                           </span>
                         )}
                       </div>
                     )}
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {selectedDayFish.map(([name, qty]) => {
-                      const active = fishFilter === name;
-                      const rarity = getFishRarity(name, selectedDayRarityMap[name]);
-                      const priceInfo = lookupFishPriceInfo(name, selectedDayRarityMap[name]);
-                      const unitWeighted = priceInfo
-                        ? calcWeightedUnitPrice(priceInfo.sellPrices, profitSettings.starWeights)
-                        : null;
-                      const chipTitle = priceInfo && unitWeighted !== null
-                        ? T('detail.chipTitle', {
-                            name: fishName(name),
-                            unit: formatUnitDough(unitWeighted),
-                            p1: priceInfo.sellPrices[0],
-                            p2: priceInfo.sellPrices[1],
-                            p3: priceInfo.sellPrices[2],
-                            qty,
-                            total: formatDough(unitWeighted * qty),
-                          })
-                        : undefined;
-                      const chipHint = findFishCreatureId(name)
-                        ? T('detail.chipHintMapped')
-                        : T('detail.chipHintUnmapped');
-                      return (
-                        <button
-                          key={name}
-                          type="button"
-                          data-mp-tooltip={chipTitle ? `${chipTitle}\n${chipHint}` : chipHint}
-                          aria-pressed={active}
-                          onClick={(event) => handleSpeciesChipClick(name, active, event)}
-                          onDoubleClick={() => handleSpeciesChipDoubleClick(name, active)}
-                          className={clsx(
-                            'mp-fish-chip inline-flex h-9 items-center gap-1.5 rounded-xl border pl-1.5 pr-2.5 text-xs font-medium tabular-nums transition-[border-color,background-color,transform] duration-150',
-                            active
-                              ? 'mp-btn-selected'
-                              : rarity === 'gold'
-                                ? 'mp-chip-gold'
-                                : rarity === 'purple'
-                                  ? 'mp-chip-purple'
-                                  : 'border-border bg-bg-canvas/85 text-text-primary hover:bg-bg-hover',
-                          )}
-                        >
-                          <FishAvatar name={name} rarity={rarity} size={24} rounded />
-                          <span>{fishName(name)}</span>
-                          <RadiantBadge count={selectedDoc?.radiant_fish?.[name] ?? 0} />
-                          <strong className="font-bold">×{num(qty)}</strong>
-                        </button>
-                      );
-                    })}
-                    {(selectedDoc?.summary?.unidentified_catches ?? 0) > 0 && (
-                      <span className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-dashed border-border bg-bg-canvas px-2.5 text-xs tabular-nums text-text-muted">
-                        <span>{T('detail.unidentifiedName')}</span>
-                        <span>×{selectedDoc!.summary!.unidentified_catches}</span>
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* 当日单次钓鱼会话流水 */}
               <div className="space-y-2.5">
@@ -1587,14 +1690,26 @@ export function FishingReportPanel({
                         sessionRarityCounts.purple,
                         session.purple_catches ?? 0,
                       );
-                      const sessionFish = Object.entries(session.fish ?? {})
+                      const sessionFishEntries = Object.entries(session.fish ?? {})
                         .filter(([, qty]) => qty > 0)
                         .sort((a, b) => {
                           const ra = raritySortRank(getFishRarity(a[0], sessionRarityMap[a[0]]));
                           const rb = raritySortRank(getFishRarity(b[0], sessionRarityMap[b[0]]));
                           if (ra !== rb) return ra - rb;
                           return b[1] - a[1] || fishName(a[0]).localeCompare(fishName(b[0]), lang);
-                        });
+                        })
+                        .map(([name, count]) => ({
+                          name,
+                          count,
+                          rarity: getFishRarity(name, sessionRarityMap[name]),
+                          radiantCount: session.radiant_fish?.[name] ?? 0,
+                        }));
+                      const filteredSessionFish = filterAndRecalculateRanking(
+                        sessionFishEntries,
+                        detailLocationFilter,
+                      );
+                      const showSessionUnidentified =
+                        detailAllowsUnidentified && (session.unidentified_catches ?? 0) > 0;
                       const cph = calcCatchesPerHour(session.catches, session.duration_secs);
                       const sessionProfit = estimateFishingProfit(
                         {
@@ -1720,50 +1835,64 @@ export function FishingReportPanel({
                               <span className="text-text-muted">{T('sessions.noOcr')}</span>
                             )}
                           </div>
-                          {(sessionFish.length > 0 || (session.unidentified_catches ?? 0) > 0) && (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {sessionFish.map(([name, qty]) => {
-                                const rarity = getFishRarity(name, sessionRarityMap[name]);
-                                const chipHint = findFishCreatureId(name)
-                                  ? T('detail.chipHintMapped')
-                                  : T('detail.chipHintUnmapped');
-                                return (
-                                  <button
-                                    key={name}
-                                    type="button"
-                                    data-mp-tooltip={chipHint}
-                                    onClick={(event) =>
-                                      handleSpeciesChipClick(
-                                        name,
-                                        fishFilter === name,
-                                        event,
-                                        false,
-                                      )
-                                    }
-                                    onDoubleClick={() =>
-                                      handleSpeciesChipDoubleClick(name, fishFilter === name)
-                                    }
-                                    className={clsx(
-                                      'mp-fish-chip inline-flex h-7 items-center gap-1.5 rounded-lg border pl-1 pr-2 text-xs font-medium tabular-nums transition-[border-color,background-color,transform] duration-150',
-                                      rarity === 'gold'
-                                        ? 'mp-chip-gold'
-                                        : rarity === 'purple'
-                                          ? 'mp-chip-purple'
-                                          : 'border-border bg-bg-elevated text-text-secondary hover:border-accent/50 hover:text-text-primary',
-                                    )}
-                                  >
-                                    <FishAvatar name={name} rarity={rarity} size={18} rounded />
-                                    <span>{fishName(name)}</span>
-                                    <RadiantBadge count={session.radiant_fish?.[name] ?? 0} />
-                                    <strong className="font-semibold">×{num(qty)}</strong>
-                                  </button>
-                                );
-                              })}
-                              {(session.unidentified_catches ?? 0) > 0 && (
-                                <span className="inline-flex h-7 items-center rounded-lg border border-dashed border-border bg-bg-elevated px-2 text-xs tabular-nums text-text-muted">
-                                  {T('sessions.unidentified', { n: session.unidentified_catches })}
-                                </span>
+                          {(filteredSessionFish.items.length > 0 || showSessionUnidentified) && (
+                            <div className="space-y-2">
+                              {detailLocationActive && filteredSessionFish.items.length > 0 && (
+                                <WaterRaritySummaryBar
+                                  filter={detailLocationFilter}
+                                  summary={filteredSessionFish.summary}
+                                  compact
+                                />
                               )}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {filteredSessionFish.items.map((item) => {
+                                  const { name, count: qty, rarity, radiantCount, sharePct } = item;
+                                  const locationTag = formatFishLocationTag(getFishHabitatInfo(name), t);
+                                  const locationTip = t('stats.fishing.locationFilter.locationTooltip', {
+                                    location: locationTag,
+                                  });
+                                  const chipHint = findFishCreatureId(name)
+                                    ? T('detail.chipHintMapped')
+                                    : T('detail.chipHintUnmapped');
+                                  return (
+                                    <button
+                                      key={name}
+                                      type="button"
+                                      data-mp-tooltip={`${locationTip}\n${chipHint}`}
+                                      onClick={(event) =>
+                                        handleSpeciesChipClick(
+                                          name,
+                                          fishFilter === name,
+                                          event,
+                                          false,
+                                        )
+                                      }
+                                      onDoubleClick={() =>
+                                        handleSpeciesChipDoubleClick(name, fishFilter === name)
+                                      }
+                                      className={clsx(
+                                        'mp-fish-chip inline-flex h-7 items-center gap-1.5 rounded-lg border pl-1 pr-2 text-xs font-medium tabular-nums transition-[border-color,background-color,transform] duration-150',
+                                        rarity === 'gold'
+                                          ? 'mp-chip-gold'
+                                          : rarity === 'purple'
+                                            ? 'mp-chip-purple'
+                                            : 'border-border bg-bg-elevated text-text-secondary hover:border-accent/50 hover:text-text-primary',
+                                      )}
+                                    >
+                                      <FishAvatar name={name} rarity={rarity} size={18} rounded />
+                                      <span>{fishName(name)}</span>
+                                      <RadiantBadge count={radiantCount} />
+                                      <strong className="font-semibold">×{num(qty)}</strong>
+                                      <span className="text-caption text-text-muted">{sharePct}%</span>
+                                    </button>
+                                  );
+                                })}
+                                {showSessionUnidentified && (
+                                  <span className="inline-flex h-7 items-center rounded-lg border border-dashed border-border bg-bg-elevated px-2 text-xs tabular-nums text-text-muted">
+                                    {T('sessions.unidentified', { n: session.unidentified_catches })}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           )}
                         </div>

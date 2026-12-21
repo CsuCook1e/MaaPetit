@@ -475,4 +475,44 @@ describe('TaskStatsPage localization', () => {
       expect(commands).not.toContain(command);
     }
   });
+
+  it('filters overview all-time species ranking by habitat/area, recalculates shares, and isolates unclassified fish', async () => {
+    fixture.fish = {
+      金翅雀鲷: { count: 70, last_caught_at: '2026-12-10T12:00:00+08:00' },
+      鳇鱼: { count: 2, radiant_count: 1, rarity: 'gold', last_caught_at: '2026-12-10T11:00:00+08:00' },
+      红纹刺鳅: { count: 8, rarity: 'purple', last_caught_at: '2026-12-10T10:00:00+08:00' },
+      [UNKNOWN_FISH]: { count: 20, last_caught_at: '2026-12-09T12:00:00+08:00' },
+    };
+
+    const dom = await renderPage('zh-CN');
+    await React.act(async () => buttonByName(dom, '总览')!.click());
+
+    const lowlakeBtn = dom.document.body
+      .elements('button')
+      .find((b) => b.getAttribute('data-habitat-option') === 'lowlake')!;
+    expect(lowlakeBtn).toBeDefined();
+    await React.act(async () => lowlakeBtn.click());
+
+    const summary = dom.document.body
+      .elements('div')
+      .find((el) => el.getAttribute('data-water-rarity-summary') === 'true')!;
+    expect(summary.textContent).toContain('低处湖泊已钓 2 种');
+    expect(summary.textContent).toContain('普通 0');
+    expect(summary.textContent).toContain('紫 1');
+    expect(summary.textContent).toContain('金 1');
+
+    const rows = () => dom.document.body.elements('tbody')[0].elements('tr').map((tr) => tr.textContent);
+    expect(rows()).toHaveLength(2);
+    expect(rows().some((row) => row.includes('红纹刺鳅') && row.includes('80%'))).toBe(true);
+    expect(rows().some((row) => row.includes('鳇鱼') && row.includes('20%'))).toBe(true);
+    expect(rows().some((row) => row.includes('金翅雀鲷'))).toBe(false);
+
+    const unclassifiedBtn = dom.document.body
+      .elements('button')
+      .find((b) => b.getAttribute('data-habitat-option') === 'unclassified')!;
+    await React.act(async () => unclassifiedBtn.click());
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toContain(UNKNOWN_FISH);
+    expect(rows()[0]).toContain('100%');
+  });
 });

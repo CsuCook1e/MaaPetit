@@ -25,6 +25,7 @@ import {
   Fish,
   Gauge,
   RefreshCw,
+  RotateCcw,
   Shell,
   Sparkles,
   Trash2,
@@ -45,8 +46,19 @@ import { findFishCreatureId, localizedCreatureName } from '@/utils/handbookCreat
 import { aggregateHourlyFromDays, buildHourlySeries } from '@/utils/fishingDashboard';
 import { FishAvatar } from './fishing/FishAvatar';
 import { FishingEmptyIllustration, RarityStarPill } from './fishing/FishingCuteDecor';
+import { FishingLocationFilterBar } from './fishing/FishingLocationFilterBar';
 import { FishingQualityDonutCard } from './fishing/FishingQualityDonutCard';
 import { FishingTrendChart } from './fishing/FishingTrendChartCard';
+import {
+  countUnclassifiedSpecies,
+  DEFAULT_FISH_LOCATION_FILTER,
+  formatFishLocationTag,
+  getFishHabitatInfo,
+  isFishLocationFiltered,
+  matchesFishLocation,
+  summarizeWaterSpeciesRarity,
+  type FishLocationFilter,
+} from '@/utils/fishingSpeciesHabitat';
 import {
   calcCatchesPerHour,
   FishingReportPanel,
@@ -108,9 +120,15 @@ interface SpeciesFilters {
   query: string;
   sort: 'count' | 'rarity' | 'recent';
   rarity: SpeciesRarityFilter;
+  location: FishLocationFilter;
 }
 
-const defaultFilters: SpeciesFilters = { query: '', sort: 'count', rarity: 'all' };
+const defaultFilters: SpeciesFilters = {
+  query: '',
+  sort: 'count',
+  rarity: 'all',
+  location: DEFAULT_FISH_LOCATION_FILTER,
+};
 
 const CreatureWorkbenchModal = lazy(async () => {
   const module = await import('./CreatureWorkbenchModal');
@@ -168,13 +186,19 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const [filters, setFilters] = useState<Record<StatsReportKind, SpeciesFilters>>({
     fish: defaultFilters, shore: defaultFilters, insect: defaultFilters,
   });
-  const { query: speciesQuery, sort: speciesSort, rarity: speciesRarityFilter } = filters[reportKind];
+  const {
+    query: speciesQuery,
+    sort: speciesSort,
+    rarity: speciesRarityFilter,
+    location: fishLocationFilter,
+  } = filters[reportKind];
   const updateFilters = (patch: Partial<SpeciesFilters>) => {
     setFilters(prev => ({ ...prev, [reportKind]: { ...prev[reportKind], ...patch } }));
   };
   const setSpeciesQuery = (query: string) => updateFilters({ query });
   const setSpeciesSort = (sort: SpeciesFilters['sort']) => updateFilters({ sort });
   const setSpeciesRarityFilter = (rarity: SpeciesRarityFilter) => updateFilters({ rarity });
+  const setFishLocationFilter = (location: FishLocationFilter) => updateFilters({ location });
   const [overviewHourlyMetric, setOverviewHourlyMetric] = useState<'catches' | 'rate'>('catches');
   const [previewCreatureId, setPreviewCreatureId] = useState<string | null>(null);
   const { t, i18n } = useTranslation();
@@ -476,9 +500,27 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     };
   }, [allSpeciesRows, totals?.total_gold_rarity_catches, totals?.total_purple_catches]);
 
+  const unclassifiedOverviewCount = useMemo(
+    () => countUnclassifiedSpecies(allSpeciesRows.map((item) => item.name)),
+    [allSpeciesRows],
+  );
+
+  const waterScopedSpeciesRows = useMemo(
+    () =>
+      isFishLocationFiltered(fishLocationFilter)
+        ? allSpeciesRows.filter((item) => matchesFishLocation(item.name, fishLocationFilter))
+        : allSpeciesRows,
+    [allSpeciesRows, fishLocationFilter],
+  );
+
+  const waterRaritySummary = useMemo(
+    () => summarizeWaterSpeciesRarity(waterScopedSpeciesRows),
+    [waterScopedSpeciesRows],
+  );
+
   const speciesRows = useMemo(() => {
     const query = speciesQuery.trim().toLowerCase();
-    const filtered = allSpeciesRows.filter((item) => {
+    const filtered = waterScopedSpeciesRows.filter((item) => {
       if (speciesRarityFilter === 'rare' && item.rarity === 'normal') return false;
       if (speciesRarityFilter === 'gold' && item.rarity !== 'gold') return false;
       if (speciesRarityFilter === 'purple' && item.rarity !== 'purple') return false;
@@ -504,12 +546,14 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
       }
       return b.count - a.count || a.name.localeCompare(b.name, lang);
     });
-  }, [allSpeciesRows, lang, speciesQuery, speciesRarityFilter, speciesSort]);
+  }, [lang, speciesQuery, speciesRarityFilter, speciesSort, waterScopedSpeciesRows]);
 
   const namedTotal = useMemo(
     () => Object.values(totals?.fish ?? {}).reduce((sum, item) => sum + (item.count ?? 0), 0),
     [totals?.fish],
   );
+
+  const overviewShareDenominator = waterRaritySummary.totalCatches;
 
   const overviewNormalQuality = Math.max(
     0,
@@ -1218,13 +1262,40 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                     </div>
                   </div>
 
+                  {(allSpeciesRows.length > 0 || isFishLocationFiltered(fishLocationFilter)) && (
+                    <div className="border-b border-border bg-bg-canvas/45 px-4 py-3">
+                      <FishingLocationFilterBar
+                        value={fishLocationFilter}
+                        onChange={setFishLocationFilter}
+                        summary={waterRaritySummary}
+                        unclassifiedCount={unclassifiedOverviewCount}
+                      />
+                    </div>
+                  )}
+
                   {loading && !data ? (
                     <div className="py-10 text-center text-sm text-text-muted">{t('stats.page.ranking.loading')}</div>
                   ) : speciesRows.length === 0 ? (
-                    <div className="p-8 text-center text-xs text-text-muted">
-                      {speciesQuery || speciesRarityFilter !== 'all'
-                        ? t('stats.page.ranking.noMatch')
-                        : t('stats.page.ranking.noData')}
+                    <div className="flex flex-col items-center justify-center gap-2 p-8 text-center text-xs text-text-muted">
+                      <span>
+                        {isFishLocationFiltered(fishLocationFilter) &&
+                        !speciesQuery &&
+                        speciesRarityFilter === 'all'
+                          ? t('stats.fishing.locationFilter.emptyMatch')
+                          : speciesQuery || speciesRarityFilter !== 'all' || isFishLocationFiltered(fishLocationFilter)
+                            ? t('stats.page.ranking.noMatch')
+                            : t('stats.page.ranking.noData')}
+                      </span>
+                      {isFishLocationFiltered(fishLocationFilter) && (
+                        <button
+                          type="button"
+                          onClick={() => setFishLocationFilter(DEFAULT_FISH_LOCATION_FILTER)}
+                          className="mp-btn mp-btn-sm mp-btn-ghost"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{t('stats.fishing.locationFilter.reset')}</span>
+                        </button>
+                      )}
                     </div>
                   ) : (
                     <div className="overflow-x-auto">
@@ -1246,11 +1317,17 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                         <tbody>
                           {speciesRows.map((row) => {
                             const sharePct =
-                              namedTotal > 0 ? Math.round((row.count / namedTotal) * 1000) / 10 : 0;
+                              overviewShareDenominator > 0
+                                ? Math.round((row.count / overviewShareDenominator) * 1000) / 10
+                                : 0;
                             const barPct = Math.max(
                               5,
                               Math.round((row.count / Math.max(1, overviewMaxSpeciesCount)) * 100),
                             );
+                            const locationTag = formatFishLocationTag(getFishHabitatInfo(row.name), t);
+                            const locationTip = t('stats.fishing.locationFilter.locationTooltip', {
+                              location: locationTag,
+                            });
                             const priceInfo = lookupFishPriceInfo(row.name, row.rarity);
                             const unitWeighted = priceInfo
                               ? calcWeightedUnitPrice(priceInfo.sellPrices, profitSettings.starWeights)
@@ -1258,15 +1335,15 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                             const displayName = localizedCreatureName(row.name, lang);
                             const creatureId = findFishCreatureId(row.name);
                             const rowPriceTitle = priceInfo && unitWeighted !== null
-                              ? t('stats.page.ranking.priceTitle', {
+                              ? `${t('stats.page.ranking.priceTitle', {
                                   name: displayName,
                                   unit: formatUnitDough(unitWeighted),
                                   p1: priceInfo.sellPrices[0],
                                   p2: priceInfo.sellPrices[1],
                                   p3: priceInfo.sellPrices[2],
                                   total: formatDough(unitWeighted * row.count),
-                                })
-                              : undefined;
+                                })}\n${locationTip}`
+                              : locationTip;
                             const barTone =
                               row.rarity === 'gold'
                                 ? 'bg-amber-400'
@@ -1280,17 +1357,31 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                                     <button
                                       type="button"
                                       onClick={() => setPreviewCreatureId(creatureId)}
-                                      className="inline-flex items-center gap-2.5 font-medium text-text-primary hover:text-accent text-left transition-colors"
+                                      className="inline-flex max-w-full items-center gap-2.5 font-medium text-text-primary hover:text-accent text-left transition-colors"
                                     >
                                       <FishAvatar name={row.name} rarity={row.rarity} size={28} />
-                                      <span className="truncate">{displayName}</span>
-                                      <RadiantBadge count={row.radiantCount} />
+                                      <span className="min-w-0 flex flex-col">
+                                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                                          <span className="truncate">{displayName}</span>
+                                          <RadiantBadge count={row.radiantCount} />
+                                        </span>
+                                        <span className="truncate text-caption font-normal text-text-muted">
+                                          {locationTag}
+                                        </span>
+                                      </span>
                                     </button>
                                   ) : (
-                                    <span className="inline-flex items-center gap-2.5 font-medium text-text-primary">
+                                    <span className="inline-flex max-w-full items-center gap-2.5 font-medium text-text-primary">
                                       <FishAvatar name={row.name} rarity={row.rarity} size={28} />
-                                      <span className="truncate">{displayName}</span>
-                                      <RadiantBadge count={row.radiantCount} />
+                                      <span className="min-w-0 flex flex-col">
+                                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                                          <span className="truncate">{displayName}</span>
+                                          <RadiantBadge count={row.radiantCount} />
+                                        </span>
+                                        <span className="truncate text-caption font-normal text-text-muted">
+                                          {locationTag}
+                                        </span>
+                                      </span>
                                     </span>
                                   )}
                                 </td>
