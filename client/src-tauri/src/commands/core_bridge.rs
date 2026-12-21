@@ -981,29 +981,48 @@ pub fn end_update_install(state: State<'_, Arc<MaaState>>) -> Result<(), String>
     maapetit_maa::end_update_install(&state)
 }
 
-#[tauri::command]
-pub fn extract_zip(zip_path: String, dest_dir: String) -> Result<(), String> {
-    maapetit_update::extract_zip(zip_path, dest_dir)
+/// 将更新安装期的磁盘 I/O（解压、文件替换、目录清理等）卸载到阻塞线程池，避免阻塞桌面主线程。
+async fn run_blocking_update<T, F>(task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|e| format!("更新任务执行失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn check_changes_json(extract_dir: String) -> Result<Option<ChangesJson>, String> {
-    maapetit_update::check_changes_json(extract_dir)
+pub async fn extract_zip(zip_path: String, dest_dir: String) -> Result<(), String> {
+    run_blocking_update(move || maapetit_update::extract_zip(zip_path, dest_dir)).await
 }
 
 #[tauri::command]
-pub fn move_file_to_old(file_path: String) -> Result<(), String> {
-    maapetit_update::move_file_to_old(file_path)
+pub async fn check_changes_json(extract_dir: String) -> Result<Option<ChangesJson>, String> {
+    run_blocking_update(move || maapetit_update::check_changes_json(extract_dir)).await
 }
 
 #[tauri::command]
-pub fn apply_incremental_update(
+pub async fn move_file_to_old(file_path: String) -> Result<(), String> {
+    run_blocking_update(move || maapetit_update::move_file_to_old(file_path)).await
+}
+
+#[tauri::command]
+pub async fn apply_incremental_update(
     extract_dir: String,
     target_dir: String,
     deleted_files: Vec<String>,
     deleted_dirs: Option<Vec<String>>,
 ) -> Result<(), String> {
-    maapetit_update::apply_incremental_update(extract_dir, target_dir, deleted_files, deleted_dirs)
+    run_blocking_update(move || {
+        maapetit_update::apply_incremental_update(
+            extract_dir,
+            target_dir,
+            deleted_files,
+            deleted_dirs,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1016,27 +1035,31 @@ pub async fn apply_project_patch(
 }
 
 #[tauri::command]
-pub fn apply_full_update(extract_dir: String, target_dir: String) -> Result<(), String> {
-    maapetit_update::apply_full_update(extract_dir, target_dir)
+pub async fn apply_full_update(extract_dir: String, target_dir: String) -> Result<(), String> {
+    run_blocking_update(move || maapetit_update::apply_full_update(extract_dir, target_dir)).await
 }
 
 #[tauri::command]
-pub fn cleanup_extract_dir(extract_dir: String) -> Result<(), String> {
-    maapetit_update::cleanup_extract_dir(extract_dir)
+pub async fn cleanup_extract_dir(extract_dir: String) -> Result<(), String> {
+    run_blocking_update(move || maapetit_update::cleanup_extract_dir(extract_dir)).await
 }
 
 #[tauri::command]
-pub fn fallback_update(
+pub async fn fallback_update(
     extract_dir: String,
     target_dir: String,
     new_version: String,
 ) -> Result<String, String> {
-    maapetit_update::fallback_update(extract_dir, target_dir, new_version)
+    run_blocking_update(move || {
+        maapetit_update::fallback_update(extract_dir, target_dir, new_version)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn cleanup_update_artifacts(target_dir: String, cache_dir: String) -> Result<(), String> {
-    maapetit_update::cleanup_update_artifacts(target_dir, cache_dir)
+pub async fn cleanup_update_artifacts(target_dir: String, cache_dir: String) -> Result<(), String> {
+    run_blocking_update(move || maapetit_update::cleanup_update_artifacts(target_dir, cache_dir))
+        .await
 }
 
 // ============================================================================
