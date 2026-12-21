@@ -309,7 +309,7 @@ async function runOneClickStarVisit(
       throw new Error(i18n.t('aggregator.starVisit.unavailableTaskRunning'));
     }
 
-    if (!state.maaInitialized) {
+    if (!useAppStore.getState().maaInitialized) {
       await maaService.init();
     }
     await startGlobalCallbackListener();
@@ -320,9 +320,10 @@ async function runOneClickStarVisit(
     releaseWindowHold = await maaService.holdWindow(STAR_VISIT_INSTANCE_ID).catch(() => undefined);
     checkAborted();
 
+    const preConnectState = useAppStore.getState();
     const connection = await connectPreferredController(controller, activeInstance?.savedDevice, {
-      mode: state.hdrCaptureMode,
-      brightness: state.hdrBrightness,
+      mode: preConnectState.hdrCaptureMode,
+      brightness: preConnectState.hdrBrightness,
     });
     if (!connection) {
       const filters = getDesktopWindowFilters(controller);
@@ -339,7 +340,7 @@ async function runOneClickStarVisit(
 
     runId = await maaService.beginManual(STAR_VISIT_INSTANCE_ID);
     const ctrlId = await maaService.connectController(STAR_VISIT_INSTANCE_ID, connection.config, runId);
-    state.registerCtrlIdName(
+    useAppStore.getState().registerCtrlIdName(
       STAR_VISIT_INSTANCE_ID,
       ctrlId,
       connection.deviceName,
@@ -351,7 +352,10 @@ async function runOneClickStarVisit(
     await syncDisplayProfile(STAR_VISIT_INSTANCE_ID);
     checkAborted();
 
-    const resourcePaths = computeResourcePaths(resource, controller, state.basePath);
+    // Re-read store after init() and syncDisplayProfile() so updated display profile
+    // globalOptionValues, maaVersion, and basePath are never lost to an earlier snapshot.
+    const postSyncState = useAppStore.getState();
+    const resourcePaths = computeResourcePaths(resource, controller, postSyncState.basePath);
     const resIds = await maaService.loadResource(STAR_VISIT_INSTANCE_ID, resourcePaths, runId);
     const loaded = await Promise.all(resIds.map((id) => waitForResResult(id, 60_000)));
     if (!resIds.length || loaded.some((res) => res !== 'succeeded')) {
@@ -391,20 +395,22 @@ async function runOneClickStarVisit(
         },
       },
     };
+    const latest = useAppStore.getState();
+    const latestPi = latest.projectInterface ?? pi;
     const pipelineOverride = generateTaskPipelineOverride(
       tempTask,
-      pi,
+      latestPi,
       controller.name,
       resource.name,
-      state.globalOptionValues,
+      latest.globalOptionValues,
     );
     const envs = buildPiEnvVars({
-      projectInterface: pi,
+      projectInterface: latestPi,
       controllerName: controller.name,
       resourceName: resource.name,
-      language: state.language,
-      maaVersion: state.maaVersion,
-      translations: state.interfaceTranslations[getInterfaceLangKey(state.language)],
+      language: latest.language,
+      maaVersion: latest.maaVersion,
+      translations: latest.interfaceTranslations[getInterfaceLangKey(latest.language)],
     });
 
     const taskLabel = i18n.t('aggregator.starVisit.taskName');
@@ -423,16 +429,16 @@ async function runOneClickStarVisit(
           pipeline_override: pipelineOverride,
         },
       ],
-      normalizeAgentConfigs(pi.agent),
-      state.basePath,
-      state.tcpCompatMode,
+      normalizeAgentConfigs(latestPi.agent),
+      latest.basePath,
+      latest.tcpCompatMode,
       envs,
       { name: controller.name, type: controller.type },
       [code],
       runId,
     );
     cleanup = 'stop';
-    ids.forEach((id) => state.registerTaskIdName(id, taskLabel));
+    ids.forEach((id) => latest.registerTaskIdName(id, taskLabel));
     if (ids.length !== 1) {
       throw new Error(i18n.t('aggregator.starVisit.submitFailed'));
     }

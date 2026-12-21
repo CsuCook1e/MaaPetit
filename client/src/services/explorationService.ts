@@ -101,6 +101,29 @@ function isReminderOnly(settings = useAppStore.getState().explorationSettings) {
   return settings.AssistStarOrder && !hasAgentExploration(settings);
 }
 
+function buildExplorationSignature(
+  settings: ReturnType<typeof useAppStore.getState>['explorationSettings'],
+  globalOptionValues: ReturnType<typeof useAppStore.getState>['globalOptionValues'],
+  controllerKey: string,
+  savedDevice: unknown,
+): string {
+  // 切换控制器/GameScope 实例/Portal 时必须重连，不能只比较辅助开关。
+  // 由宿主管理的选项无需重启常驻辅助。
+  const {
+    TaskKeepAwake: _keepAwake,
+    TaskUidMask: _uidMask,
+    TaskUidMaskStyle: _uidMaskStyle,
+    TaskUidMaskColor: _uidMaskColor,
+    ...assistOptions
+  } = globalOptionValues;
+  return JSON.stringify([
+    agentExplorationFeatures.map(({ key }) => settings[key]),
+    assistOptions,
+    controllerKey,
+    savedDevice ?? null,
+  ]);
+}
+
 async function reconcile() {
   const desired = useExplorationStore.getState();
   // 用户关掉辅助优先于「更新暂停」：暂停期间关开关也要真的 stop(true) 并落到 off。
@@ -138,7 +161,7 @@ async function reconcile() {
     useExplorationStore.setState({ status: 'waiting', error: '' });
     return;
   }
-  if (Object.entries(backend.instances).some(([id, state]) => id !== instanceId && state.isRunning)) {
+  if (Object.entries(backend.instances).some(([id, instState]) => id !== instanceId && instState.isRunning)) {
     await stop();
     useExplorationStore.setState({ status: 'paused' });
     return;
@@ -147,21 +170,14 @@ async function reconcile() {
   const preferredName = state.activeInstanceId
     ? state.selectedController[state.activeInstanceId]
     : undefined;
-  // 切换控制器/GameScope 实例/Portal 时必须重连，不能只比较辅助开关。
-  // 由宿主管理的选项无需重启常驻辅助。
-  const {
-    TaskKeepAwake: _keepAwake,
-    TaskUidMask: _uidMask,
-    TaskUidMaskStyle: _uidMaskStyle,
-    TaskUidMaskColor: _uidMaskColor,
-    ...assistOptions
-  } = state.globalOptionValues;
-  const signature = JSON.stringify([
-    agentExplorationFeatures.map(({ key }) => settings[key]),
-    assistOptions,
-    preferredName || activeInstance?.controllerName || '',
-    activeInstance?.savedDevice ?? null,
-  ]);
+  const controllerKey = preferredName || activeInstance?.controllerName || '';
+  const savedDevice = activeInstance?.savedDevice ?? null;
+  const signature = buildExplorationSignature(
+    settings,
+    state.globalOptionValues,
+    controllerKey,
+    savedDevice,
+  );
   if (active && !backend.instances[instanceId]?.isRunning) {
     const result = backend.instances[instanceId]?.taskRunState;
     if (result?.overallStatus === 'Succeeded' || result?.statuses[instanceId] === 'succeeded') {
@@ -187,7 +203,7 @@ async function reconcile() {
   };
   check();
   if (!hasAgentExploration(settings)) throw new Error(i18n.t('residentAssist.error.noFeatureEnabled'));
-  const pi = state.projectInterface;
+  const pi = useAppStore.getState().projectInterface;
   const controller = resolvePreferredController(
     pi?.controller ?? [],
     preferredName || activeInstance?.controllerName,
@@ -199,13 +215,14 @@ async function reconcile() {
     useExplorationStore.setState({ status: 'waiting', error: '' });
     return;
   }
-  if (!state.maaInitialized) await maaService.init();
+  if (!useAppStore.getState().maaInitialized) await maaService.init();
   check();
   // This runs every second while waiting, so nothing visible or costly happens before a window exists.
+  const preConnect = useAppStore.getState();
   const connection = await connectPreferredController(
     controller,
     activeInstance?.savedDevice,
-    { mode: state.hdrCaptureMode, brightness: state.hdrBrightness },
+    { mode: preConnect.hdrCaptureMode, brightness: preConnect.hdrBrightness },
     { quiet: true },
   );
   if (!connection) {
@@ -229,11 +246,14 @@ async function reconcile() {
   pendingRun = await maaService.beginManual(instanceId);
   check();
   const ctrlId = await maaService.connectController(instanceId, connection.config, pendingRun);
-  state.registerCtrlIdName(instanceId, ctrlId, connection.deviceName, connection.targetType);
+  useAppStore.getState().registerCtrlIdName(instanceId, ctrlId, connection.deviceName, connection.targetType);
   if (await waitForCtrlResult(ctrlId) !== 'succeeded') throw new Error(i18n.t('residentAssist.error.connectFailed'));
   await syncDisplayProfile(instanceId);
   check();
-  const paths = computeResourcePaths(resource, controller, state.basePath);
+  // Re-read store after init() and syncDisplayProfile() so updated display profile
+  // globalOptionValues, maaVersion, and basePath are never lost to an earlier snapshot.
+  const postSyncState = useAppStore.getState();
+  const paths = computeResourcePaths(resource, controller, postSyncState.basePath);
   const nextResourceKey = JSON.stringify(paths);
   if (resourceKey !== nextResourceKey) {
     const ids = await maaService.loadResource(instanceId, paths, pendingRun);
@@ -242,37 +262,45 @@ async function reconcile() {
     resourceKey = nextResourceKey;
   }
   check();
+  const latest = useAppStore.getState();
+  const latestPi = latest.projectInterface ?? pi;
   const assistTaskLabel = i18n.t('residentAssist.taskName');
   const task: SelectedTask = {
     id: instanceId, taskName: 'exploration', enabled: true, expanded: false,
     optionValues: Object.fromEntries(agentExplorationFeatures.map(({ key }) => [key, { type: 'switch', value: settings[key] }])),
   };
-  const runtimeInterface = { ...pi, task: [...pi.task, {
+  const runtimeInterface = { ...latestPi, task: [...latestPi.task, {
     name: 'exploration', label: assistTaskLabel, entry: 'MaaPetit_Exploration', option: agentExplorationFeatures.map(({ key }) => key),
   }] };
   const envs = buildPiEnvVars({
-    projectInterface: pi, controllerName: controller.name, resourceName: resource.name,
-    language: state.language, maaVersion: state.maaVersion,
-    translations: state.interfaceTranslations[getInterfaceLangKey(state.language)],
+    projectInterface: latestPi, controllerName: controller.name, resourceName: resource.name,
+    language: latest.language, maaVersion: latest.maaVersion,
+    translations: latest.interfaceTranslations[getInterfaceLangKey(latest.language)],
   });
   const lockedBlocker = findLockedRunBlocker(
     { id: instanceId },
     [task],
     [],
-    state.lockedSecrets,
+    latest.lockedSecrets,
     runtimeInterface,
   );
   if (lockedBlocker) {
     throw new Error(i18n.t('config.lockedRunBlocked', { label: lockedBlocker.label }));
   }
-  state.registerEntryTaskName('MaaPetit_Exploration', assistTaskLabel);
+  const appliedSignature = buildExplorationSignature(
+    settings,
+    latest.globalOptionValues,
+    controllerKey,
+    savedDevice,
+  );
+  latest.registerEntryTaskName('MaaPetit_Exploration', assistTaskLabel);
   const ids = await maaService.startTasks(instanceId, [{
     entry: 'MaaPetit_Exploration', task_name: 'exploration', selected_task_id: instanceId,
-    pipeline_override: generateTaskPipelineOverride(task, runtimeInterface, controller.name, resource.name, state.globalOptionValues),
-  }], normalizeAgentConfigs(pi.agent), state.basePath, state.tcpCompatMode, envs, { name: controller.name, type: controller.type }, undefined, pendingRun);
-  ids.forEach((id) => state.registerTaskIdName(id, assistTaskLabel));
+    pipeline_override: generateTaskPipelineOverride(task, runtimeInterface, controller.name, resource.name, latest.globalOptionValues),
+  }], normalizeAgentConfigs(latestPi.agent), latest.basePath, latest.tcpCompatMode, envs, { name: controller.name, type: controller.type }, undefined, pendingRun);
+  ids.forEach((id) => latest.registerTaskIdName(id, assistTaskLabel));
   active = true;
-  appliedSettings = signature;
+  appliedSettings = appliedSignature;
   // A toggle or daily reservation can arrive while the Agent is starting.
   check();
   useExplorationStore.setState({ status: 'running', runId: pendingRun });

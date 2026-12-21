@@ -124,7 +124,36 @@ function makeInterface(includeStarVisit = true): ProjectInterface {
     ],
     resource: [{ name: 'default', label: 'Default', path: ['./resource'] }],
     agent: { child_exec: './python/python.exe', child_args: ['-u', './agent/main.py'] },
+    global_option: ['GameDisplayProfile'],
     option: {
+      GameDisplayProfile: {
+        type: 'select',
+        label: '画面比例',
+        default_case: 'Windowed16x9',
+        cases: [
+          {
+            name: 'Windowed16x9',
+            label: '16:9 窗口',
+            pipeline_override: {
+              MaaPetit_DisplayProfile: { custom_action_param: { profile: 'Windowed16x9' } },
+            },
+          },
+          {
+            name: 'Fullscreen16x10',
+            label: '16:10 全屏',
+            pipeline_override: {
+              MaaPetit_DisplayProfile: { custom_action_param: { profile: 'Fullscreen16x10' } },
+            },
+          },
+          {
+            name: 'Ultrawide',
+            label: '21:9 超宽屏',
+            pipeline_override: {
+              MaaPetit_DisplayProfile: { custom_action_param: { profile: 'Ultrawide' } },
+            },
+          },
+        ],
+      },
       StarVisit_Code: {
         type: 'input',
         label: '星空码',
@@ -491,4 +520,41 @@ describe('startOneClickStarVisit orchestration', () => {
     expect(mocks.maa.destroyInstance).toHaveBeenCalledWith(STAR_VISIT_INSTANCE_ID);
     expect(mocks.toastInfo).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['Ultrawide', 'Fullscreen16x10'] as const)(
+    'uses post-sync %s display profile and post-init maaVersion instead of stale store snapshot',
+    async (detectedProfile) => {
+      useAppStore.setState({
+        maaInitialized: false,
+        maaVersion: null,
+        globalOptionValues: {
+          GameDisplayProfile: { type: 'select', caseName: 'Windowed16x9' },
+        },
+      });
+      mocks.maa.init.mockImplementationOnce(async () => {
+        useAppStore.getState().setMaaInitialized(true, '5.2.0');
+        return '5.2.0';
+      });
+      mocks.syncDisplayProfile.mockImplementationOnce(async () => {
+        useAppStore.getState().setGlobalOptionValue('GameDisplayProfile', {
+          type: 'select',
+          caseName: detectedProfile,
+        });
+        return detectedProfile;
+      });
+
+      const ok = await startOneClickStarVisit('AB12CD34', '星谷旅人');
+      expect(ok).toBe(true);
+      expect(mocks.maa.startTasks).toHaveBeenCalledTimes(1);
+
+      const [, tasks, , , , envs] = mocks.maa.startTasks.mock.calls[0];
+      const overrides = JSON.parse(tasks[0].pipeline_override) as Record<string, unknown>[];
+      expect(overrides).toContainEqual({
+        MaaPetit_DisplayProfile: { custom_action_param: { profile: detectedProfile } },
+      });
+      expect(tasks[0].pipeline_override).not.toContain('Windowed16x9');
+      expect(tasks[0].pipeline_override).toContain('"star_code":"AB12CD34"');
+      expect(envs.PI_CLIENT_MAAFW_VERSION).toBe('v5.2.0');
+    },
+  );
 });
