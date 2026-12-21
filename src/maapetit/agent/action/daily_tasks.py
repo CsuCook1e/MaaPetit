@@ -20,7 +20,9 @@ from maapetit.agent.daily.modules import DEFAULT_MODULE_ORDER, MODULE_REGISTRY
 from maapetit.agent.daily.runtime import Executors
 from maapetit.agent.diagnostics import save_image
 from maapetit.agent.file_io import write_json
+from maapetit.agent.navigation.models import GameWindowClosed, NavigationError
 from maapetit.agent.registration import agent_action
+from maapetit.agent.task_control import TaskStopped
 from maapetit.agent.telemetry import record_task_metrics
 from maapetit.agent.zh_text import normalize_zh_ocr
 from maapetit.paths import app_root
@@ -56,22 +58,29 @@ class DailyRoutineAction(CustomAction):
             runtime.log("未勾选任何日常子模块，已结束。")
             return True
 
-        if check_main_ui:
-            if runtime.ui.ensure_main_hud():
-                runtime.log("已确认游戏处于主界面 HUD。")
-            else:
-                runtime.log("未完全匹配主界面关键词，继续按 OCR 模式执行已勾选模块。")
-
         done_count = 0
         skipped_count = 0
         warn_count = 0
         module_statuses: dict[str, str] = {}
 
         try:
+            if runtime.stopped:
+                runtime.log("检测到停止请求，日常一条龙提前结束。")
+                raise TaskStopped("检测到停止请求，日常一条龙提前结束。")
+
+            if check_main_ui:
+                if runtime.ui.ensure_main_hud():
+                    runtime.log("已确认游戏处于主界面 HUD。")
+                elif runtime.stopped:
+                    runtime.log("检测到停止请求，日常一条龙提前结束。")
+                    raise TaskStopped("检测到停止请求，日常一条龙提前结束。")
+                else:
+                    runtime.log("未完全匹配主界面关键词，继续按 OCR 模式执行已勾选模块。")
+
             for module_id in modules:
                 if runtime.stopped:
                     runtime.log("检测到停止请求，日常一条龙提前结束。")
-                    return False
+                    raise TaskStopped("检测到停止请求，日常一条龙提前结束。")
                 label, runner = MODULE_REGISTRY[module_id]
                 if skip_completed and is_module_completed_today(module_id, day_key):
                     runtime.log(f"【{label}】今日（{day_key} 06:00 后）已完成，自动跳过。")
@@ -80,13 +89,27 @@ class DailyRoutineAction(CustomAction):
                     continue
                 try:
                     result = runner(runtime, params)
+                except TaskStopped:
+                    runtime.log("检测到停止请求，日常一条龙提前结束。")
+                    raise
+                except GameWindowClosed:
+                    runtime.log("检测到游戏窗口已关闭，日常一条龙提前结束。")
+                    raise
                 except Exception as error:
+                    if isinstance(error, NavigationError) and runtime.stopped:
+                        runtime.log("检测到停止请求，日常一条龙提前结束。")
+                        raise TaskStopped(str(error)) from error
                     runtime.diagnostic(f"daily_{module_id}", str(error))
                     runtime.log(f"【{label}】执行异常：{error}，将继续下一项。")
                     record_module_result(module_id, "failed", str(error), day_key=day_key)
                     warn_count += 1
                     module_statuses[module_id] = "failed"
                     continue
+
+                if runtime.stopped or result.status == "stopped":
+                    module_statuses[module_id] = "stopped"
+                    runtime.log("检测到停止请求，日常一条龙提前结束。")
+                    raise TaskStopped("检测到停止请求，日常一条龙提前结束。")
 
                 module_statuses[module_id] = str(result.status)
                 if result.status == "done":
@@ -117,10 +140,16 @@ class DailyModuleAction(CustomAction):
         if module_id not in MODULE_REGISTRY:
             runtime.log(f"未知的日常子模块：{module_id}")
             return False
+        if runtime.stopped:
+            runtime.log("检测到停止请求，日常模块提前结束。")
+            raise TaskStopped("检测到停止请求，日常模块提前结束。")
         label, runner = MODULE_REGISTRY[module_id]
         day_key = server_day_key()
         runtime.log(f"开始单独执行日常模块：【{label}】（游戏日 {day_key}）……")
         result = runner(runtime, params)
+        if runtime.stopped or result.status == "stopped":
+            runtime.log(f"【{label}】检测到停止请求，已提前结束。")
+            raise TaskStopped("检测到停止请求，日常模块提前结束。")
         if result.status == "done":
             record_module_result(module_id, "done", result.summary, day_key=day_key)
         runtime.log(f"【{result.label}】{result.summary}")

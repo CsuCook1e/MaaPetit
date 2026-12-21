@@ -12,8 +12,13 @@ from maapetit.agent.zh_text import normalize_zh_ocr
 @dataclass(frozen=True)
 class ModuleResult:
     label: str
-    status: str  # "done" | "skipped" | "not_found" | "failed"
+    status: str  # "done" | "skipped" | "not_found" | "failed" | "stopped"
     summary: str
+
+
+def stopped_module_result(label: str) -> ModuleResult:
+    """Build a consistent non-completed result when a module exits early on stop."""
+    return ModuleResult(label, "stopped", "检测到停止请求，已提前结束")
 
 
 # Daily limits & price reset clocks (BStoreGoodsPriceCfg, BCropTradingLimitCfg, etc.)
