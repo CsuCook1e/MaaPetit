@@ -841,10 +841,14 @@ def settle_catch_outcome(
             mask_screenshot_uid=mask_screenshot_uid,
         )
         caught_name, caught_radiant = catch_info.name, catch_info.is_radiant
+        # Radiant individuals of already-collected species also use the cream catch dialogue;
+        # require an explicit first-time cue before counting a radiant catch as a new encyclopedia entry.
+        caught_is_new = (not caught_radiant) or bool(catch_info.has_new_cue)
         name_tag = f"「{caught_name}」" if caught_name else ""
         radiant_tag = "【焕彩】" if caught_radiant else ""
+        kind_label = "新图鉴/渔获气泡" if caught_is_new else "焕彩渔获气泡"
         runtime.log(
-            f"第 {cast_idx} 竿触发新图鉴/渔获气泡{name_tag}{radiant_tag}（红线控线 {red_pauses} 次）{new_catch_log_suffix}。",
+            f"第 {cast_idx} 竿触发{kind_label}{name_tag}{radiant_tag}（红线控线 {red_pauses} 次）{new_catch_log_suffix}。",
             detail=True,
         )
         return CastCaught(
@@ -852,7 +856,7 @@ def settle_catch_outcome(
             rarity=catch_rarity,
             badge_bgr=catch_badge_bgr,
             is_radiant=caught_radiant,
-            is_new=True,
+            is_new=caught_is_new,
             stopped=bool(runtime.stopped),
         )
 

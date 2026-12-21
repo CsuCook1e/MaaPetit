@@ -53,13 +53,15 @@ class EnglishCatchTests(unittest.TestCase):
 
     def test_dialogue_matches_caught_species_and_radiant_flag(self) -> None:
         for lines, expected in (
-            (["What a catch! My first Calico Koi!"], vision.CatchOcrResult(name="三色锦鲤")),
+            (["What a catch! My first Calico Koi!"], vision.CatchOcrResult(name="三色锦鲤", has_new_cue=True)),
             (["Phew... What a catch! It’s a rare Golden", "Rainbow Trout!"],
              vision.CatchOcrResult(name="金鳟")),
             (["A catch! It's... the 20th Grass Carp caught today!"],
              vision.CatchOcrResult(name="草鱼")),
             (["Caught a Radiant variant of the rare Golden Rainbow Trout",
               "with colors unlike the Rainbow Trout."], vision.CatchOcrResult("金鳟", True)),
+            (["My first time! Caught a Radiant variant of the rare Golden Rainbow Trout."],
+             vision.CatchOcrResult("金鳟", True, has_new_cue=True)),
             (["A new radiant glow!"], vision.CatchOcrResult(is_radiant=True)),
         ):
             with self.subTest(lines=lines):

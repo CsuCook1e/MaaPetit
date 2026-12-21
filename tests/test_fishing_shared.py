@@ -577,7 +577,7 @@ class FishingSharedTests(unittest.TestCase):
 
         def _fake_finish_dialogue(*_a, recognize_name=False, **_kw):
             seen_recognize_name.append(recognize_name)
-            return SimpleNamespace(name="蓝鳍鱼", is_radiant=True)
+            return SimpleNamespace(name="蓝鳍鱼", is_radiant=True, has_new_cue=True)
 
         with (
             patch.object(fv, "inspect_catch_toast_rarity", return_value=("rare", (10, 20, 30))),
@@ -637,7 +637,7 @@ class FishingSharedTests(unittest.TestCase):
 
         def _finish_dialogue_and_stop(*_a, **_kw):
             rt_new.stopped = True
-            return SimpleNamespace(name="蓝鳍鱼", is_radiant=True)
+            return SimpleNamespace(name="蓝鳍鱼", is_radiant=True, has_new_cue=True)
 
         with (
             patch.object(fv, "inspect_catch_toast_rarity", return_value=("rare", (10, 20, 30))),
@@ -658,6 +658,29 @@ class FishingSharedTests(unittest.TestCase):
                 stopped=True,
             ),
         )
+
+    def test_settle_catch_outcome_radiant_requires_new_cue_for_is_new(self) -> None:
+        vision = FakeFishingVision()
+        detector = FakeDialogueDetector()
+        cases = (
+            ("radiant_existing", fv.CatchOcrResult(name="红鲑", is_radiant=True, has_new_cue=False), False, "焕彩渔获气泡"),
+            ("non_radiant_ocr_miss", fv.CatchOcrResult(), True, "新图鉴/渔获气泡"),
+            ("radiant_first_time", fv.CatchOcrResult(name="红鲑", is_radiant=True, has_new_cue=True), True, "新图鉴/渔获气泡"),
+        )
+        for label, ocr_res, expected_is_new, expected_log in cases:
+            with self.subTest(case=label):
+                rt = _FakeRuntime()
+                with (
+                    patch.object(fv, "inspect_catch_toast_rarity", return_value=("purple", (1, 2, 3))),
+                    patch.object(fv, "finish_catch_dialogue", return_value=ocr_res),
+                ):
+                    res = fs.settle_catch_outcome(
+                        rt, vision, detector, reel_outcome="new_catch", cast_idx=1, red_pauses=0,
+                        record_harvest=True, detect_radiant=True,
+                    )
+                self.assertEqual(res.is_new, expected_is_new)
+                self.assertEqual(res.is_radiant, ocr_res.is_radiant)
+                self.assertTrue(any(expected_log in msg for msg in rt.logs))
 
     def test_actions_inherit_directly_from_custom_action_without_side_channels_or_shims(self) -> None:
         self.assertFalse(hasattr(fs, "BaseFishingAction"))

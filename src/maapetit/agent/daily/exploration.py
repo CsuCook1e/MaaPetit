@@ -1744,6 +1744,7 @@ class Exploration(Runtime):
                             caught_name = None
                             catch_rarity = None
                             caught_radiant = False
+                            caught_has_new_cue = False
                             if result.outcome in ("caught", "new_catch"):
                                 try:
                                     from maapetit.agent.fishing_vision import (
@@ -1775,12 +1776,19 @@ class Exploration(Runtime):
                                     )
                                     caught_name = catch_info.name
                                     caught_radiant = catch_info.is_radiant
+                                    caught_has_new_cue = bool(catch_info.has_new_cue)
                                 except Exception:
                                     caught_name = None
+                                    caught_radiant = False
+                                    caught_has_new_cue = False
                                 uid_probe_frame = (
                                     result.catch_toast_frames[0]
                                     if result.catch_toast_frames
                                     else (result.dialogue_frame if result.dialogue_frame is not None else frame)
+                                )
+                                caught_is_new = (
+                                    result.outcome == "new_catch"
+                                    and ((not caught_radiant) or caught_has_new_cue)
                                 )
                                 harvest_coord.record_assist_fishing_catch(
                                     self,
@@ -1788,7 +1796,7 @@ class Exploration(Runtime):
                                     caught_name=caught_name,
                                     rarity=catch_rarity,
                                     is_radiant=caught_radiant,
-                                    is_new=(result.outcome == "new_catch"),
+                                    is_new=caught_is_new,
                                     red_events=result.red_events,
                                     used_background=bool(result.used_background),
                                     now=wall_time.monotonic(),

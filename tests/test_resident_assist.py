@@ -4270,5 +4270,129 @@ class TestHudFootprintsPeriodicClaim(_HudFootprintsCase):
                 mcp_server.checked_value(f"{prefix}_AutoClaimFootprintsInterval", interval_def, "15m")
 
 
+class AssistFishingNewCatchTests(unittest.TestCase):
+    def _run_one_bite(self, outcome: str, catch_info: object) -> dict[str, object]:
+        import maapetit.agent.daily.exploration as exp_mod
+        import maapetit.agent.fishing_vision as fv_mod
+        import maapetit.agent.resident_harvest as rh_mod
+        from maapetit.agent.game_keys import Binding
+
+        clock = [0.0]
+
+        class _FakeClock:
+            @staticmethod
+            def monotonic() -> float:
+                return clock[0]
+
+            perf_counter = monotonic
+
+            @staticmethod
+            def sleep(sec: float) -> None:
+                clock[0] += max(0.0, float(sec))
+
+        exp = object.__new__(exp_mod.Exploration)
+        exp.context = SimpleNamespace(
+            tasker=SimpleNamespace(stopping=False),
+            get_node_data=lambda _name: None,
+        )
+        exp.controller = SimpleNamespace()
+        exp.game_keys = SimpleNamespace(get=lambda name: Binding("key", ord("F") if name == "skip" else 32))
+        exp._input = SimpleNamespace(
+            capture_requires_foreground=False,
+            window_alive=lambda: True,
+            minimized=lambda: False,
+            foreground=lambda: True,
+            capturable=lambda: True,
+            release=lambda: None,
+        )
+        exp._detector = SimpleNamespace(ready=False, detect=lambda *_a, **_kw: None)
+        exp._pickup = SimpleNamespace(ready=False)
+        fake_fishing_vision = SimpleNamespace(
+            ready=True,
+            bite_ready=True,
+            tool_tab_ready=False,
+            is_tool_visible=lambda _frame: False,
+            detect_assist_bite=lambda _frame, tab_visible=None: SimpleNamespace(kind="bite"),
+        )
+        exp._fishing_vision = fake_fishing_vision
+        exp._food_vision = None
+        exp._tongs_vision = None
+        exp._bug_vision = None
+        exp._rhythm_vision = None
+        exp._cooking_vision = None
+        exp._collection_vision = None
+        exp._tool_tab_tpl = None
+        exp._last_frame_size_error = None
+        exp.frame_viewport = None
+        exp._viewport_generation = None
+        exp.log = lambda *_a, **_kw: None
+        exp._foreground_input = lambda: exp._input
+        exp._feature_enabled = lambda node, default=True: node == "MaaPetit_Assist_Fishing"
+        exp._input_viewport = lambda: SimpleNamespace(to_capture=lambda x, y: (x, y), frame_size=(1280, 720))
+
+        dummy_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        def _capture_assist():
+            clock[0] += 0.1
+            return dummy_frame
+
+        exp._capture_assist = _capture_assist
+
+        def _fake_auto_reel(_adapter, _vision):
+            exp.context.tasker.stopping = True
+            return SimpleNamespace(
+                outcome=outcome,
+                used_background=False,
+                catch_toast_frames=(),
+                dialogue_frame=dummy_frame,
+                red_events=0,
+            )
+
+        exp._run_auto_reel = _fake_auto_reel
+
+        recorded: dict[str, object] = {}
+
+        def _fake_record(self, _rt, **kwargs):
+            recorded.update(kwargs)
+
+        with (
+            patch.object(exp_mod, "wall_time", _FakeClock),
+            patch.object(exp_mod, "active_session", lambda: None),
+            patch.object(fv_mod, "FishingVision", lambda **_kw: fake_fishing_vision),
+            patch.object(fv_mod, "inspect_catch_toast_rarity", return_value=("purple", None)),
+            patch.object(fv_mod, "recognize_catch_info", return_value=catch_info),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_reel"),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "record_assist_fishing_catch", _fake_record),
+            patch.object(rh_mod.ResidentHarvestCoordinator, "finish_all"),
+        ):
+            exp.run_assist()
+        return recorded
+
+    def test_radiant_existing_species_is_not_counted_as_new_catch(self) -> None:
+        from maapetit.agent.fishing_vision import CatchOcrResult
+
+        recorded_radiant = self._run_one_bite(
+            "new_catch",
+            CatchOcrResult(name="红鲑", is_radiant=True, has_new_cue=False),
+        )
+        self.assertEqual(recorded_radiant["caught_name"], "红鲑")
+        self.assertTrue(recorded_radiant["is_radiant"])
+        self.assertFalse(recorded_radiant["is_new"])
+
+        recorded_non_radiant = self._run_one_bite(
+            "new_catch",
+            CatchOcrResult(name="红鲑", is_radiant=False, has_new_cue=False),
+        )
+        self.assertFalse(recorded_non_radiant["is_radiant"])
+        self.assertTrue(recorded_non_radiant["is_new"])
+
+        recorded_first_radiant = self._run_one_bite(
+            "new_catch",
+            CatchOcrResult(name="红鲑", is_radiant=True, has_new_cue=True),
+        )
+        self.assertTrue(recorded_first_radiant["is_radiant"])
+        self.assertTrue(recorded_first_radiant["is_new"])
+
+
 if __name__ == "__main__":
     unittest.main()

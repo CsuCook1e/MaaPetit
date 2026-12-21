@@ -223,6 +223,8 @@ _ENGLISH_CATCH_NAME_RE = re.compile(
     rf"(?P<name>{_ENGLISH_NAMES_PATTERN})\b"
 )
 _ENGLISH_RADIANT_CATCH_RE = re.compile(r"\b(?:radiant variant|new radiant glow)\b")
+_NEW_CATCH_CUE_RE = re.compile(r"(?:第一次|首次|初次|新图鉴)")
+_ENGLISH_NEW_CUE_RE = re.compile(r"\b(?:my first|first time)\b")
 _ENGLISH_GAIN_PREFIX_RE = re.compile(r"^(?:obtained|received)\s*:?\s+", re.IGNORECASE)
 _ENGLISH_RADIANT_LABEL_RE = re.compile(r"\s*[\[(（]\s*radiant\s*[\])）]\s*$", re.IGNORECASE)
 _HARVEST_IGNORE_SUBSTRINGS = (
@@ -270,10 +272,22 @@ _HARVEST_IGNORE_SUBSTRINGS = (
 
 @dataclass(frozen=True)
 class CatchOcrResult:
-    """Structured result of fish-catch OCR (species name + radiant `焕彩` flag)."""
+    """Structured result of fish-catch OCR (species name + radiant `焕彩` + new-species cue flags)."""
 
     name: str | None = None
     is_radiant: bool = False
+    has_new_cue: bool = False
+
+
+def has_new_catch_cue_text(texts: Iterable[str]) -> bool:
+    """Return True when catch dialogue OCR lines explicitly indicate a first-time/new-species catch."""
+    lines = list(texts)
+    if not lines:
+        return False
+    joined_compact = to_simplified("".join("".join(lines).split()))
+    if _NEW_CATCH_CUE_RE.search(joined_compact):
+        return True
+    return bool(_ENGLISH_NEW_CUE_RE.search(normalize_english_ocr_text(" ".join(lines))))
 
 
 def is_radiant_catch_text(texts: Iterable[str]) -> bool:
@@ -364,9 +378,14 @@ def extract_catch_info(
     joined_spaced = " ".join(lines)
 
     if dialogue_only:
+        has_new_cue = has_new_catch_cue_text(lines)
         english_match = _ENGLISH_CATCH_NAME_RE.search(normalize_english_ocr_text(joined_spaced))
         if english_match:
-            return CatchOcrResult(ENGLISH_FISH_ALIASES[english_match["name"]], is_radiant)
+            return CatchOcrResult(
+                ENGLISH_FISH_ALIASES[english_match["name"]],
+                is_radiant,
+                has_new_cue=has_new_cue,
+            )
 
         compact_joined = to_simplified("".join(joined.split()))
         has_radiant_suffix = _RADIANT_SUFFIX_RE.search(compact_joined) is not None
@@ -384,13 +403,17 @@ def extract_catch_info(
             candidate = _NON_NAME_CHARS_RE.sub("", bracket_match.group(1))
             if 2 <= len(candidate) <= 10 and _CJK_RE.search(candidate):
                 if not any(bad in candidate for bad in _HARVEST_IGNORE_SUBSTRINGS):
-                    return CatchOcrResult(name=normalize_fish_lookup_name(candidate), is_radiant=is_radiant)
+                    return CatchOcrResult(
+                        name=normalize_fish_lookup_name(candidate),
+                        is_radiant=is_radiant,
+                        has_new_cue=has_new_cue,
+                    )
 
         # Mid-typing radiant dialogues already show line 1 ("焕发了新光彩！") while line 2 is still
         # revealing descriptive modifiers ("钓到了难得一见的" / "钓到了会发生" / "钓到了尾巴亮黄色的蓝唐").
         # Wait until the radiant suffix or terminal punctuation appears rather than misreading the prefix.
         if is_radiant and not clause_complete:
-            return CatchOcrResult(name=None, is_radiant=True)
+            return CatchOcrResult(name=None, is_radiant=True, has_new_cue=has_new_cue)
 
         # 2. Exact catalog match on real 《星布谷地》 catch dialogues (handles descriptive modifiers
         #    like "第一次钓到了和海里的鲷鱼有点像的罗非鱼" and "……草鱼的焕彩个体").
@@ -398,14 +421,14 @@ def extract_catch_info(
         if has_catch_cue:
             tail_known = _match_known_fish_at_tail(catch_clause_core)
             if tail_known:
-                return CatchOcrResult(name=tail_known, is_radiant=is_radiant)
+                return CatchOcrResult(name=tail_known, is_radiant=is_radiant, has_new_cue=has_new_cue)
             if clause_complete:
                 known = _match_known_fish_in_text(catch_clause_core, prefer_rightmost=True)
                 if known:
-                    return CatchOcrResult(name=known, is_radiant=is_radiant)
+                    return CatchOcrResult(name=known, is_radiant=is_radiant, has_new_cue=has_new_cue)
 
         if not clause_complete:
-            return CatchOcrResult(name=None, is_radiant=is_radiant)
+            return CatchOcrResult(name=None, is_radiant=is_radiant, has_new_cue=has_new_cue)
 
         # 3. Future-species clause-tail fallback for complete descriptive sentences not yet in catalog.
         tail_pattern = _DIALOGUE_TAIL_NAME_RADIANT_RE if has_radiant_suffix else _DIALOGUE_TAIL_NAME_RE
@@ -420,7 +443,11 @@ def extract_catch_info(
                 and "是" not in candidate
                 and not any(bad in candidate for bad in _HARVEST_IGNORE_SUBSTRINGS)
             ):
-                return CatchOcrResult(name=normalize_fish_lookup_name(candidate), is_radiant=is_radiant)
+                return CatchOcrResult(
+                    name=normalize_fish_lookup_name(candidate),
+                    is_radiant=is_radiant,
+                    has_new_cue=has_new_cue,
+                )
 
         # 4. Short prefix-stripped fallback for complete bare catch sentences without "的/是".
         for raw in lines:
@@ -441,8 +468,12 @@ def extract_catch_info(
                 and "是" not in cleaned
                 and not any(bad in cleaned for bad in _HARVEST_IGNORE_SUBSTRINGS)
             ):
-                return CatchOcrResult(name=normalize_fish_lookup_name(cleaned), is_radiant=is_radiant)
-        return CatchOcrResult(name=None, is_radiant=is_radiant)
+                return CatchOcrResult(
+                    name=normalize_fish_lookup_name(cleaned),
+                    is_radiant=is_radiant,
+                    has_new_cue=has_new_cue,
+                )
+        return CatchOcrResult(name=None, is_radiant=is_radiant, has_new_cue=has_new_cue)
 
     # Non-dialogue (left-side gain toast):
     # 1. Exact catalog & alias match across all toast lines (Chinese, zh-TW, English, OCR/wiki aliases).
@@ -1029,9 +1060,10 @@ def recognize_catch_info(
 
     dialogue_info = _read_catch_dialogue(runtime, dialogue_frame) if dialogue_frame is not None else CatchOcrResult()
     best_name = dialogue_info.name
+    has_new_cue = dialogue_info.has_new_cue
     note_radiant(dialogue_info, dialogue_frame)
     if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
-        return CatchOcrResult(name=best_name, is_radiant=is_radiant)
+        return CatchOcrResult(name=best_name, is_radiant=is_radiant, has_new_cue=has_new_cue)
 
     for frame in toast_frames:
         if is_friend_catch_toast(frame, horizontal_scale=h_scale):
@@ -1061,7 +1093,7 @@ def recognize_catch_info(
         note_radiant(info, frame, toast=True)
         best_name = _pick_better_catch_name(best_name, info.name)
         if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
-            return CatchOcrResult(name=best_name, is_radiant=is_radiant)
+            return CatchOcrResult(name=best_name, is_radiant=is_radiant, has_new_cue=has_new_cue)
 
     # Secondary check on wider stacked-toast ROI (top buffered frame only) in case a 2nd item
     # (or co-op friend toast) shifted the host's fish toast upward.
@@ -1087,7 +1119,7 @@ def recognize_catch_info(
         note_radiant(info, stack_frame, toast=True)
         best_name = _pick_better_catch_name(best_name, info.name)
         if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
-            return CatchOcrResult(name=best_name, is_radiant=is_radiant)
+            return CatchOcrResult(name=best_name, is_radiant=is_radiant, has_new_cue=has_new_cue)
 
     if live_fallback and best_name is None:
         live = runtime.capture()
@@ -1110,8 +1142,8 @@ def recognize_catch_info(
                 info = extract_catch_info(l_texts)
                 note_radiant(info, live, toast=True)
                 if _is_known_fish_name(info.name):
-                    return CatchOcrResult(name=info.name, is_radiant=is_radiant)
-    return CatchOcrResult(name=best_name, is_radiant=is_radiant)
+                    return CatchOcrResult(name=info.name, is_radiant=is_radiant, has_new_cue=has_new_cue)
+    return CatchOcrResult(name=best_name, is_radiant=is_radiant, has_new_cue=has_new_cue)
 
 
 def _dialogue_text_changed(
@@ -1195,6 +1227,7 @@ def finish_catch_dialogue(
     hit = detect_dialogue(frame)
     name = None
     radiant = False
+    has_new_cue = False
     for _ in range(8):
         if runtime.stopped:
             break
@@ -1204,6 +1237,7 @@ def finish_catch_dialogue(
             break
         info = _read_catch_dialogue(runtime, frame)
         name = _pick_better_catch_name(name, info.name)
+        has_new_cue |= info.has_new_cue
         if info.is_radiant and not radiant:
             radiant = True
             if screenshot_dir is not None:
@@ -1234,8 +1268,8 @@ def finish_catch_dialogue(
         name = _pick_better_catch_name(name, fallback.name)
         radiant |= fallback.is_radiant
     if not recognize_name:
-        return CatchOcrResult(is_radiant=radiant)
-    return CatchOcrResult(name=name, is_radiant=radiant)
+        return CatchOcrResult(is_radiant=radiant, has_new_cue=has_new_cue)
+    return CatchOcrResult(name=name, is_radiant=radiant, has_new_cue=has_new_cue)
 
 
 def format_harvest_summary(
