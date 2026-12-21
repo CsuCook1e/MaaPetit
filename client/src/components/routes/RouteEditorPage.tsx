@@ -27,6 +27,63 @@ import { RouteMapCanvas, type MapCanvasHandle, type MapInfo } from './RouteMapCa
 
 const field = 'w-full rounded-lg border border-border bg-bg-primary px-2.5 py-1.5 text-xs mp-field';
 const HISTORY_LIMIT = 100;
+const BLOCKING_MODAL_SELECTOR =
+  '[role="dialog"], [aria-modal="true"], [data-mp-blocking-modal="true"], dialog[open]';
+const EDITABLE_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA']);
+
+/** True when a dialog/modal other than an enclosing container around `editorRoot` is open. */
+export function hasOpenBlockingModal(editorRoot?: Element | null): boolean {
+  if (typeof document === 'undefined') return false;
+  for (const modal of document.querySelectorAll(BLOCKING_MODAL_SELECTOR)) {
+    if (!editorRoot || !modal.contains(editorRoot)) return true;
+  }
+  return false;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false;
+  return EDITABLE_TAGS.has(target.tagName.toUpperCase()) || target.isContentEditable;
+}
+
+export type RouteEditorShortcut = 'undo' | 'redo' | 'delete' | 'escape' | 'toggleAdd';
+
+export function resolveRouteEditorShortcut(
+  event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' | 'defaultPrevented' | 'isComposing' | 'target'>,
+  options: {
+    hasBlockingModal: boolean;
+    selected: number | null;
+    readOnly: boolean;
+  },
+): RouteEditorShortcut | null {
+  if (event.defaultPrevented || event.isComposing) return null;
+  if (options.hasBlockingModal) return null;
+  if (isEditableTarget(event.target)) return null;
+
+  const key = event.key.toLowerCase();
+  const mod = event.ctrlKey || event.metaKey;
+  if (mod && !event.altKey && key === 'z') {
+    return event.shiftKey ? 'redo' : 'undo';
+  }
+  if (mod && !event.altKey && key === 'y') {
+    return 'redo';
+  }
+  if (
+    (event.key === 'Delete' || event.key === 'Backspace') &&
+    !mod &&
+    !event.altKey &&
+    options.selected !== null &&
+    !options.readOnly
+  ) {
+    return 'delete';
+  }
+  if (event.key === 'Escape') {
+    return 'escape';
+  }
+  if (key === 'a' && !mod && !event.altKey) {
+    return 'toggleAdd';
+  }
+  return null;
+}
 
 /** Key points name their key, so a recorded run of attacks or bell presses reads at a glance. */
 function pointLabel(point: RoutePoint) {
@@ -186,6 +243,7 @@ export function RouteEditorPage({ onClose }: { onClose: () => void }) {
   const [showChests, setShowChests] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<RouteSummary | null>(null);
   const [history, setHistory] = useState<{ past: RouteDocument[]; future: RouteDocument[] }>({ past: [], future: [] });
+  const rootRef = useRef<HTMLDivElement>(null);
   const canvas = useRef<MapCanvasHandle>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const dragStart = useRef<RouteDocument | null>(null);
@@ -295,22 +353,25 @@ export function RouteEditorPage({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      if (pendingDelete) return;
-      const target = event.target as HTMLElement;
-      if (['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName)) return;
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
+      const action = resolveRouteEditorShortcut(event, {
+        hasBlockingModal: pendingDelete !== null || hasOpenBlockingModal(rootRef.current),
+        selected,
+        readOnly,
+      });
+      if (!action) return;
+      if (action === 'undo') {
         event.preventDefault();
-        if (event.shiftKey) redo(); else undo();
-      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y') {
+        undo();
+      } else if (action === 'redo') {
         event.preventDefault();
         redo();
-      } else if ((event.key === 'Delete' || event.key === 'Backspace') && selected !== null && !readOnly) {
+      } else if (action === 'delete' && selected !== null) {
         event.preventDefault();
         removePoint(selected);
-      } else if (event.key === 'Escape') {
+      } else if (action === 'escape') {
         setSelected(null);
         setTool('select');
-      } else if (event.key.toLowerCase() === 'a' && !event.ctrlKey) {
+      } else if (action === 'toggleAdd') {
         setTool((value) => value === 'add' ? 'select' : 'add');
       }
     };
@@ -439,7 +500,7 @@ export function RouteEditorPage({ onClose }: { onClose: () => void }) {
   const rows = route ? route.points.map((item, index) => ({ item, index })).filter(({ item }) => filter === 'all' || item.action || item.jump) : [];
   const length = route ? routeLength(route.points) : 0;
 
-  return <div className="flex min-h-0 flex-1 flex-col bg-bg-primary text-text-primary">
+  return <div ref={rootRef} className="flex min-h-0 flex-1 flex-col bg-bg-primary text-text-primary">
     <header className="flex items-center gap-2 border-b border-border bg-bg-secondary px-4 py-2">
       <button onClick={onClose} data-mp-tooltip={t('chrome.shell.backToTasks')} aria-label={t('chrome.shell.backToTasks')} className="rounded-lg p-2 hover:bg-bg-hover"><ArrowLeft className="h-4 w-4" /></button>
       <Route className="h-5 w-5 text-accent-secondary" />
