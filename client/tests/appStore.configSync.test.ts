@@ -640,6 +640,64 @@ describe('multi-client config sync stability (WebUI + Desktop)', () => {
     expect(copy.runFrameSize).toBeUndefined();
   });
 
+  it('deep-clones schedulePolicies with fresh ids and disabled state when duplicating a flow', () => {
+    const store = useAppStore.getState();
+    const config = makeConfig();
+    config.instances[0].schedulePolicies = [
+      { id: 'policy-1', name: 'Morning', enabled: true, weekdays: [1, 3, 5], times: ['08:00', '09:30'] },
+      { id: 'policy-2', name: 'Evening', enabled: true, weekdays: [0, 6], times: ['20:00'] },
+    ];
+    store.importConfig(config);
+
+    const copyId = store.duplicateInstance('tab-1');
+    const source = useAppStore.getState().instances.find((inst) => inst.id === 'tab-1')!;
+    const copy = useAppStore.getState().instances.find((inst) => inst.id === copyId)!;
+
+    expect(copy.schedulePolicies).toHaveLength(2);
+    expect(copy.schedulePolicies).not.toBe(source.schedulePolicies);
+    const sourceIds = new Set(source.schedulePolicies!.map((p) => p.id));
+    const copyIds = new Set(copy.schedulePolicies!.map((p) => p.id));
+    expect(copyIds.size).toBe(2);
+
+    copy.schedulePolicies!.forEach((copiedPolicy, index) => {
+      const sourcePolicy = source.schedulePolicies![index];
+      expect(copiedPolicy).not.toBe(sourcePolicy);
+      expect(sourceIds.has(copiedPolicy.id)).toBe(false);
+      expect(copiedPolicy.enabled).toBe(false);
+      expect(sourcePolicy.enabled).toBe(true);
+      expect(copiedPolicy.name).toBe(sourcePolicy.name);
+      expect(copiedPolicy.weekdays).toEqual(sourcePolicy.weekdays);
+      expect(copiedPolicy.weekdays).not.toBe(sourcePolicy.weekdays);
+      expect(copiedPolicy.times).toEqual(sourcePolicy.times);
+      expect(copiedPolicy.times).not.toBe(sourcePolicy.times);
+    });
+
+    copy.schedulePolicies![0].name = 'Changed';
+    copy.schedulePolicies![0].weekdays.push(2);
+    copy.schedulePolicies![0].times.push('12:00');
+    expect(source.schedulePolicies![0]).toEqual({
+      id: 'policy-1',
+      name: 'Morning',
+      enabled: true,
+      weekdays: [1, 3, 5],
+      times: ['08:00', '09:30'],
+    });
+  });
+
+  it('keeps schedulePolicies undefined when duplicating a flow without schedule policies', () => {
+    const store = useAppStore.getState();
+    const config = makeConfig();
+    delete config.instances[0].schedulePolicies;
+    store.importConfig(config);
+
+    const copyId = store.duplicateInstance('tab-1');
+    const source = useAppStore.getState().instances.find((inst) => inst.id === 'tab-1')!;
+    const copy = useAppStore.getState().instances.find((inst) => inst.id === copyId)!;
+
+    expect(source.schedulePolicies).toBeUndefined();
+    expect(copy.schedulePolicies).toBeUndefined();
+  });
+
   it('restores a scheduled run on reconnect without echoing runtime state to config', async () => {
     setTauriEnv(true);
     useAppStore.getState().importConfig(makeConfig());

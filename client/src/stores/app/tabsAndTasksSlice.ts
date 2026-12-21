@@ -683,6 +683,13 @@ export function createTabsAndTasksSlice(set: AppStore['setState'], get: AppStore
         activeRunId: undefined,
         activeRunStartedAt: undefined,
         runFrameSize: undefined,
+        schedulePolicies: sanitizedSource.schedulePolicies?.map((policy) => ({
+          ...policy,
+          id: generateId(),
+          enabled: false,
+          weekdays: [...policy.weekdays],
+          times: [...policy.times],
+        })),
         preActions: sanitizedSource.preActions?.map((a) => ({ ...a, id: generateId() })),
       };
 
