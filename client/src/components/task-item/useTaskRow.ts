@@ -477,7 +477,7 @@ export function useTaskRow({
               const summary = movementStepsSummary(inputValue);
               previewValue = summary
                 ? t('movementSteps.summary', summary)
-                : t('optionEditor.inputFormatError');
+                : t('taskRuntime.inputFormatError');
             }
             previews.push({
               key: optionKey,
