@@ -5,9 +5,17 @@ const backend = vi.hoisted(() => ({
   records: new Map<string, CuisineRecord>(),
   active: 'CN:100001' as string,
   patches: [] as { key: string | null; patch: CuisineRecordPatch }[],
+  onJournal: null as (() => void) | null,
 }));
 
-vi.mock('@/services/hostClient', () => ({ watchJournal: () => () => {} }));
+vi.mock('@/services/hostClient', () => ({
+  watchJournal: (_event: string, listener: () => void) => {
+    backend.onJournal = listener;
+    return () => {
+      if (backend.onJournal === listener) backend.onJournal = null;
+    };
+  },
+}));
 vi.mock('@/services/cuisineRecordService', async () => {
   const { applyPatch } = await import('@/stores/cuisineRecordStore');
   const empty = (): CuisineRecord => ({ schema_version: 1, cooking_level: null, recipes: {}, inventory: null, updated_at: null });
@@ -316,6 +324,405 @@ describe('saving while other saves or account switches are in flight', () => {
       expect(backend.records.get('CN:100001')!.inventory!.items).toEqual({ 41001: [1, 0, 0] });
     } finally {
       replies.restore();
+    }
+  });
+});
+
+/** 延迟后端写盘本身：commit() 之前磁盘里仍是写前旧快照，模拟真实异步落盘窗口 */
+function deferWrites() {
+  const pending: { key: string | null; patch: CuisineRecordPatch; commit: () => void; fail: (error: Error) => void }[] = [];
+  const update = vi.mocked(updateCuisineRecord);
+  const real = update.getMockImplementation()!;
+  update.mockImplementation(
+    (key, patch) =>
+      new Promise((resolve, reject) => {
+        pending.push({
+          key,
+          patch,
+          commit: () => {
+            void real(key, patch).then(resolve, reject);
+          },
+          fail: reject,
+        });
+      }),
+  );
+  return {
+    pending,
+    restore: () => update.mockImplementation(real),
+  };
+}
+
+describe('save and load serialization race conditions', () => {
+  afterEach(() => {
+    vi.mocked(updateCuisineRecord).mockClear();
+    vi.mocked(fetchCuisineRecord).mockClear();
+  });
+
+  it('defers load() until an in-flight save() finishes writing so pre-save disk data cannot clobber it', async () => {
+    await useCuisineRecordStore.getState().load();
+    vi.mocked(fetchCuisineRecord).mockClear();
+    const writes = deferWrites();
+    try {
+      const saving = useCuisineRecordStore.getState().setInventoryItem('30161', [5]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+
+      // 写盘尚未落盘时触发 load()（如焦点回归、弹窗重开或外部事件）
+      const loading = useCuisineRecordStore.getState().load();
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fetchCuisineRecord).not.toHaveBeenCalled();
+
+      // 写盘落盘后再放行，load() 读到的应当是落盘后的新快照
+      writes.pending.shift()!.commit();
+      await Promise.all([saving, loading]);
+
+      expect(fetchCuisineRecord).toHaveBeenCalledTimes(1);
+      expect(useCuisineRecordStore.getState().view!.record.inventory!.items).toEqual({ 30161: [5] });
+      expect(backend.records.get('CN:100001')!.inventory!.items).toEqual({ 30161: [5] });
+    } finally {
+      writes.restore();
+    }
+  });
+
+  it('defers cuisine-record-changed reload triggered while a queued second save is still in flight', async () => {
+    await useCuisineRecordStore.getState().load();
+    vi.mocked(fetchCuisineRecord).mockClear();
+    const writes = deferWrites();
+    try {
+      const first = useCuisineRecordStore.getState().setInventoryItem('30161', [5]);
+      const second = useCuisineRecordStore.getState().setInventoryItem('30161', [6]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+
+      // 第一次保存刚写完就发出 cuisine-record-changed 事件，此时第二次保存还在排队
+      writes.pending.shift()!.commit();
+      backend.onJournal?.();
+      await first;
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+      expect(fetchCuisineRecord).not.toHaveBeenCalled();
+
+      writes.pending.shift()!.commit();
+      await second;
+      await vi.waitFor(() => expect(fetchCuisineRecord).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(useCuisineRecordStore.getState().loading).toBe(false));
+
+      expect(useCuisineRecordStore.getState().view!.record.inventory!.items).toEqual({ 30161: [6] });
+      expect(backend.records.get('CN:100001')!.inventory!.items).toEqual({ 30161: [6] });
+    } finally {
+      writes.restore();
+    }
+  });
+
+  it('keeps a newer save intact when an older in-flight load resolves either during or after the save', async () => {
+    await useCuisineRecordStore.getState().load();
+    const fetch = vi.mocked(fetchCuisineRecord);
+    const realFetch = fetch.getMockImplementation()!;
+    let releaseFirstLoad!: () => void;
+    fetch.mockImplementationOnce(async (key) => {
+      const stale = await realFetch(key);
+      await new Promise<void>((resolve) => (releaseFirstLoad = resolve));
+      return stale;
+    });
+    const writes = deferWrites();
+    try {
+      // 场景 1：旧 load 先返回，此时新 save 仍在写盘中，随后 save 落盘
+      const loading = useCuisineRecordStore.getState().load();
+      await vi.waitFor(() => expect(releaseFirstLoad).toBeDefined());
+
+      const saving = useCuisineRecordStore.getState().setInventoryItem('30161', [5]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+
+      releaseFirstLoad();
+      await loading;
+      // 旧快照返回时，尚未确认的乐观修改仍在视图上，不会被覆盖
+      expect(useCuisineRecordStore.getState().view!.record.inventory!.items).toEqual({ 30161: [5] });
+
+      writes.pending.shift()!.commit();
+      await saving;
+      expect(useCuisineRecordStore.getState().view!.record.inventory!.items).toEqual({ 30161: [5] });
+      expect(backend.records.get('CN:100001')!.inventory!.items).toEqual({ 30161: [5] });
+
+      // 场景 2：旧 load 在新 save 已经落盘后才返回，不得覆盖新保存，也不得发起多余读取
+      let releaseSecondLoad!: () => void;
+      fetch.mockClear();
+      fetch.mockImplementationOnce(async (key) => {
+        const stale = await realFetch(key);
+        await new Promise<void>((resolve) => (releaseSecondLoad = resolve));
+        return stale;
+      });
+      const slowLoad = useCuisineRecordStore.getState().load();
+      await vi.waitFor(() => expect(releaseSecondLoad).toBeDefined());
+
+      const newerSave = useCuisineRecordStore.getState().setInventoryItem('30161', [9]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+      writes.pending.shift()!.commit();
+      await newerSave;
+
+      releaseSecondLoad();
+      await slowLoad;
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(useCuisineRecordStore.getState().view!.record.inventory!.items).toEqual({ 30161: [9] });
+    } finally {
+      writes.restore();
+      fetch.mockImplementation(realFetch);
+    }
+  });
+
+  it('does not let a stale in-flight load clear an error recorded by a newer failed save', async () => {
+    await useCuisineRecordStore.getState().load();
+    const fetch = vi.mocked(fetchCuisineRecord);
+    const realFetch = fetch.getMockImplementation()!;
+    let releaseSlowLoad!: () => void;
+    fetch.mockImplementationOnce(async (key) => {
+      const stale = await realFetch(key);
+      await new Promise<void>((resolve) => (releaseSlowLoad = resolve));
+      return stale;
+    });
+    const writes = deferWrites();
+    try {
+      const slowLoad = useCuisineRecordStore.getState().load();
+      await vi.waitFor(() => expect(releaseSlowLoad).toBeDefined());
+
+      const failingSave = useCuisineRecordStore.getState().setInventoryItem('30161', [5]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+      writes.pending.shift()!.fail(new Error('disk full'));
+      await failingSave;
+      expect(useCuisineRecordStore.getState().error).toContain('disk full');
+
+      releaseSlowLoad();
+      await slowLoad;
+      expect(useCuisineRecordStore.getState().error).toContain('disk full');
+      expect(useCuisineRecordStore.getState().view!.record.inventory).toBeNull();
+    } finally {
+      writes.restore();
+      fetch.mockImplementation(realFetch);
+    }
+  });
+
+  it('drains multiple sequential queued saves (including one queued while load waits) before load reads disk', async () => {
+    await useCuisineRecordStore.getState().load();
+    vi.mocked(fetchCuisineRecord).mockClear();
+    const writes = deferWrites();
+    try {
+      const first = useCuisineRecordStore.getState().setInventoryItem('30161', [5]);
+      const second = useCuisineRecordStore.getState().setInventoryItem('30161', [6]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+
+      // load() 在前两次保存排队时触发；等待期间又追加第三次保存
+      const loading = useCuisineRecordStore.getState().load();
+      const third = useCuisineRecordStore.getState().setInventoryItem('41001', [1, 0, 0]);
+
+      writes.pending.shift()!.commit();
+      await first;
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+      expect(fetchCuisineRecord).not.toHaveBeenCalled();
+
+      writes.pending.shift()!.commit();
+      await second;
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+      expect(fetchCuisineRecord).not.toHaveBeenCalled();
+
+      writes.pending.shift()!.commit();
+      await Promise.all([third, loading]);
+
+      expect(fetchCuisineRecord).toHaveBeenCalledTimes(1);
+      expect(backend.patches.map((entry) => entry.patch.inventory_items)).toEqual([
+        { 30161: [5] },
+        { 30161: [6] },
+        { 41001: [1, 0, 0] },
+      ]);
+      expect(useCuisineRecordStore.getState().view!.record.inventory!.items).toEqual({
+        30161: [6],
+        41001: [1, 0, 0],
+      });
+      expect(backend.records.get('CN:100001')!.inventory!.items).toEqual({
+        30161: [6],
+        41001: [1, 0, 0],
+      });
+    } finally {
+      writes.restore();
+    }
+  });
+
+  it('recovers cleanly when a save rejects so subsequent saves and loads are never poisoned', async () => {
+    await useCuisineRecordStore.getState().load();
+    const writes = deferWrites();
+    try {
+      const failing = useCuisineRecordStore.getState().saveRecipesCollected({ [dishA.id]: true });
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+
+      // 失败的保存还在途时发起 load()，写盘失败后 load() 和后续 save() 都能正常恢复
+      const pendingLoad = useCuisineRecordStore.getState().load();
+      writes.pending.shift()!.fail(new Error('permission denied'));
+      await expect(failing).rejects.toThrow('permission denied');
+      await pendingLoad;
+
+      expect(useCuisineRecordStore.getState().error).toBeNull();
+      expect(ownedRecipeIds(useCuisineRecordStore.getState().view!.record).size).toBe(0);
+
+      const followUpSave = useCuisineRecordStore.getState().setInventoryItem('41001', [2, 0, 0]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+      writes.pending.shift()!.commit();
+      await followUpSave;
+
+      await useCuisineRecordStore.getState().load();
+      expect(useCuisineRecordStore.getState().error).toBeNull();
+      expect(useCuisineRecordStore.getState().view!.record.inventory!.items).toEqual({ 41001: [2, 0, 0] });
+      expect(backend.records.get('CN:100001')!.inventory!.items).toEqual({ 41001: [2, 0, 0] });
+    } finally {
+      writes.restore();
+    }
+  });
+
+  it('does not block switching to accountB when accountA has an in-flight save, and keeps accountB intact when accountA finishes', async () => {
+    await useCuisineRecordStore.getState().load();
+    const writes = deferWrites();
+    try {
+      const savingA = useCuisineRecordStore.getState().setInventoryItem('30161', [5]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+
+      // 切到账号 B 不应被账号 A 的写盘卡住
+      await useCuisineRecordStore.getState().selectAccount('CN:100002');
+      expect(useCuisineRecordStore.getState().view!.selected_key).toBe('CN:100002');
+      expect(useCuisineRecordStore.getState().view!.record.inventory).toBeNull();
+
+      // 账号 A 在后台落盘完成时，当前展示的账号 B 保持不变，不被账号 A 的回复串号覆盖
+      writes.pending.shift()!.commit();
+      await savingA;
+
+      expect(useCuisineRecordStore.getState().view!.selected_key).toBe('CN:100002');
+      expect(useCuisineRecordStore.getState().view!.record.inventory).toBeNull();
+      expect(backend.records.get('CN:100001')!.inventory!.items).toEqual({ 30161: [5] });
+      expect(backend.records.get('CN:100002')).toBeUndefined();
+    } finally {
+      writes.restore();
+    }
+  });
+
+  it('awaits accountA in-flight save when switching away to accountB and then switching back to accountA', async () => {
+    await useCuisineRecordStore.getState().load();
+    const writes = deferWrites();
+    try {
+      const savingA = useCuisineRecordStore.getState().setInventoryItem('30161', [5]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+
+      await useCuisineRecordStore.getState().selectAccount('CN:100002');
+      expect(useCuisineRecordStore.getState().view!.selected_key).toBe('CN:100002');
+
+      // 账号 A 的保存仍在途时切回账号 A，应当等账号 A 落盘后再读
+      vi.mocked(fetchCuisineRecord).mockClear();
+      const switchBackToA = useCuisineRecordStore.getState().selectAccount('CN:100001');
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fetchCuisineRecord).not.toHaveBeenCalled();
+
+      writes.pending.shift()!.commit();
+      await Promise.all([savingA, switchBackToA]);
+
+      expect(fetchCuisineRecord).toHaveBeenCalledTimes(1);
+      expect(useCuisineRecordStore.getState().view!.selected_key).toBe('CN:100001');
+      expect(useCuisineRecordStore.getState().view!.record.inventory!.items).toEqual({ 30161: [5] });
+      expect(backend.records.get('CN:100002')).toBeUndefined();
+    } finally {
+      writes.restore();
+    }
+  });
+
+  it('re-fetches if a follow-game load unexpectedly resolves to an account whose save was in flight', async () => {
+    await useCuisineRecordStore.getState().load();
+    const writes = deferWrites();
+    try {
+      // 账号 A 上有一笔慢写盘在途
+      const savingA = useCuisineRecordStore.getState().setInventoryItem('30161', [5]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+
+      // 用户先切到账号 B，此时客户端记录的 active_key 是 B（假设游戏切到了 B）
+      backend.active = 'CN:100002';
+      await useCuisineRecordStore.getState().selectAccount('CN:100002');
+      expect(useCuisineRecordStore.getState().view!.active_key).toBe('CN:100002');
+
+      // 后端游戏账号悄然切回 A，客户端尚未得知，prepare() 跟随游戏账号重新加载
+      backend.active = 'CN:100001';
+      vi.mocked(fetchCuisineRecord).mockClear();
+      const preparing = cuisineDishProgressStorage.prepare!();
+      await vi.waitFor(() => expect(fetchCuisineRecord).toHaveBeenCalledTimes(1));
+
+      // 释放 A 的写盘后，load 应检测到 A 当时有写盘在途并重读落盘后的最新数据
+      writes.pending.shift()!.commit();
+      const aligned = await preparing;
+      await savingA;
+
+      expect(aligned).toBe('CN:100001');
+      expect(fetchCuisineRecord).toHaveBeenCalledTimes(2);
+      expect(useCuisineRecordStore.getState().view!.selected_key).toBe('CN:100001');
+      expect(useCuisineRecordStore.getState().view!.record.inventory!.items).toEqual({ 30161: [5] });
+    } finally {
+      writes.restore();
+    }
+  });
+
+  it('rolls back a failed edit on accountA and records the error after an earlier selectAccount(accountB) failed', async () => {
+    await useCuisineRecordStore.getState().load();
+    vi.mocked(fetchCuisineRecord).mockRejectedValueOnce(new Error('offline'));
+    await useCuisineRecordStore.getState().selectAccount('CN:100002');
+    // 切换账号 B 失败：chosenKey 已是 B，但当前视图仍停留在 A 且 loading 已结束
+    expect(useCuisineRecordStore.getState().chosenKey).toBe('CN:100002');
+    expect(useCuisineRecordStore.getState().view!.selected_key).toBe('CN:100001');
+    expect(useCuisineRecordStore.getState().loading).toBe(false);
+
+    vi.mocked(fetchCuisineRecord).mockClear();
+    const writes = deferWrites();
+    try {
+      const failingEdit = useCuisineRecordStore.getState().setInventoryItem('30161', [5]);
+      expect(useCuisineRecordStore.getState().view!.record.inventory!.items).toEqual({ 30161: [5] });
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+
+      writes.pending.shift()!.fail(new Error('disk full'));
+      await failingEdit;
+
+      // 失败的乐观修改应当按账号 A 的磁盘状态回滚，并记录本次保存错误
+      expect(fetchCuisineRecord).toHaveBeenCalledWith('CN:100001');
+      expect(useCuisineRecordStore.getState().view!.selected_key).toBe('CN:100001');
+      expect(useCuisineRecordStore.getState().view!.record.inventory).toBeNull();
+      expect(useCuisineRecordStore.getState().error).toContain('disk full');
+    } finally {
+      writes.restore();
+    }
+  });
+
+  it('suppresses accountA rollback fetch and error while switching to accountB is still in flight', async () => {
+    await useCuisineRecordStore.getState().load();
+    const fetch = vi.mocked(fetchCuisineRecord);
+    const realFetch = fetch.getMockImplementation()!;
+    let releaseSwitchB!: () => void;
+    const writes = deferWrites();
+    try {
+      const failingSaveA = useCuisineRecordStore.getState().setInventoryItem('30161', [5]);
+      await vi.waitFor(() => expect(writes.pending).toHaveLength(1));
+
+      fetch.mockClear();
+      fetch.mockImplementationOnce(async (key) => {
+        await new Promise<void>((resolve) => (releaseSwitchB = resolve));
+        return realFetch(key);
+      });
+      const switchingToB = useCuisineRecordStore.getState().selectAccount('CN:100002');
+      await vi.waitFor(() => expect(releaseSwitchB).toBeDefined());
+      expect(useCuisineRecordStore.getState().loading).toBe(true);
+
+      // 切往账号 B 正在加载中，账号 A 保存失败不应触发账号 A 的回滚读取或闪现错误
+      writes.pending.shift()!.fail(new Error('disk full'));
+      await failingSaveA;
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledWith('CN:100002');
+      expect(useCuisineRecordStore.getState().error).toBeNull();
+
+      releaseSwitchB();
+      await switchingToB;
+      expect(useCuisineRecordStore.getState().view!.selected_key).toBe('CN:100002');
+      expect(useCuisineRecordStore.getState().view!.record.inventory).toBeNull();
+      expect(useCuisineRecordStore.getState().error).toBeNull();
+    } finally {
+      writes.restore();
+      fetch.mockImplementation(realFetch);
     }
   });
 });
