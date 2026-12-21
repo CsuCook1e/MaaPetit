@@ -2158,6 +2158,80 @@ class TestIngredientSlotsOnUltrawide(unittest.TestCase):
         self.assertEqual(CookingVision().inspect_slots(self._make_frame([normal, blue])).blocked_reason, "no_slots")
 
 
+class TestQuantityPlusOnUltrawide(unittest.TestCase):
+    """Quantity `+` detection across 16:9, 21:9, 32:9, and 16:10 display scales."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        tpl_path = ROOT / "resource" / "image" / "cooking" / "cook_start_btn.png"
+        cls.start_btn_bgr = cv2.imdecode(np.fromfile(str(tpl_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+
+    def _make_scaled_frame(
+        self,
+        *,
+        sx: float,
+        sy: float,
+        plus_enabled: bool = True,
+        blank_white_disc: bool = False,
+    ) -> tuple[np.ndarray, tuple[int, int]]:
+        from maapetit.agent.game_view import hud_x
+
+        base = np.full((720, 1280, 3), (120, 130, 140), dtype=np.uint8)
+        bh, bw = self.start_btn_bgr.shape[:2]
+        base[647 : 647 + bh, 1052 : 1052 + bw] = self.start_btn_bgr
+        cx_ref, cy_ref = _draw_quantity_bar(base, plus_enabled=plus_enabled, knob_offset=187)
+        if blank_white_disc:
+            cv2.circle(base, (cx_ref, cy_ref), 17, (245, 245, 245), -1)
+
+        if sx == 1.0 and sy == 1.0:
+            return base, (cx_ref, cy_ref)
+
+        # Right-bottom edge-anchored HUD transform matching `GameViewport.normalize()`.
+        matrix = np.array(
+            [[sx, 0.0, 1280.0 * (1.0 - sx)], [0.0, sy, 720.0 * (1.0 - sy)]],
+            dtype=np.float32,
+        )
+        warped = cv2.warpAffine(
+            base,
+            matrix,
+            (1280, 720),
+            flags=cv2.INTER_AREA,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        expected = (hud_x(cx_ref, sx), round(720.0 - (720.0 - cy_ref) * sy))
+        return warped, expected
+
+    def test_quantity_plus_detected_across_aspect_ratios_and_rejects_noise(self) -> None:
+        cases = (
+            ("16:9", 1.0, 1.0),
+            ("21:9", 0.744, 1.0),
+            ("32:9", 0.50, 1.0),
+            ("16:10", 1.0, 0.90),
+        )
+        for label, sx, sy in cases:
+            with self.subTest(aspect=label, sx=sx, sy=sy):
+                vision = CookingVision(
+                    horizontal_scale_fn=lambda s=sx: s,
+                    vertical_scale_fn=lambda s=sy: s,
+                )
+                active, expected = self._make_scaled_frame(sx=sx, sy=sy, plus_enabled=True)
+                plus = vision.detect_quantity_plus_button(active)
+                self.assertIsNotNone(plus, f"expected active `+` hit for {label}")
+                assert plus is not None
+                self.assertLessEqual(abs(plus.click_point[0] - expected[0]), 2)
+                self.assertLessEqual(abs(plus.click_point[1] - expected[1]), 2)
+                bx, by, bw, bh = plus.box
+                self.assertTrue(bx <= plus.click_point[0] <= bx + bw)
+                self.assertTrue(by <= plus.click_point[1] <= by + bh)
+                self.assertGreaterEqual(plus.contrast, 45.0)
+
+                dimmed, _ = self._make_scaled_frame(sx=sx, sy=sy, plus_enabled=False)
+                self.assertIsNone(vision.detect_quantity_plus_button(dimmed))
+
+                noise, _ = self._make_scaled_frame(sx=sx, sy=sy, plus_enabled=True, blank_white_disc=True)
+                self.assertIsNone(vision.detect_quantity_plus_button(noise))
+
+
 class TestAutoCookStallAnd16x10(unittest.TestCase):
     """Regressions for 16:10 vertical squeeze and AutoCook stalling after 8s menu gate expiry."""
 

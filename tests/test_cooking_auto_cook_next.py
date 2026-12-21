@@ -2269,6 +2269,57 @@ class PickerDetectorsTest(unittest.TestCase):
         self.assertEqual((bar.plus, bar.minus, bar.count), ((645, 430), (424, 430), 2))
         self.assertIsNone(self.picker().popup(Observation(np.full((720, 1280, 3), (120, 150, 170), np.uint8))))
 
+    def test_popup_bar_across_aspect_ratios_and_rejects_noise(self):
+        from maapetit.agent.next.l2.cooking_picker import POPUP_SPAN
+
+        def make_frame(
+            sx: float,
+            sy: float,
+            *,
+            dark_disc: bool = True,
+            solid_block: bool = False,
+            vertical_bar: bool = False,
+        ) -> np.ndarray:
+            base = np.full((720, 1280, 3), (120, 150, 170), np.uint8)
+            if dark_disc:
+                cv2.circle(base, (645, 430), 18, (50, 50, 60), -1)
+            if solid_block:
+                cv2.rectangle(base, (636, 421), (654, 439), (255, 255, 255), -1)
+            elif vertical_bar:
+                cv2.rectangle(base, (643, 421), (647, 439), (255, 255, 255), -1)
+            else:
+                cv2.line(base, (636, 430), (654, 430), (255, 255, 255), 4)
+                cv2.line(base, (645, 421), (645, 439), (255, 255, 255), 4)
+            cv2.rectangle(base, (440, 400), (472, 424), (95, 200, 234), -1)
+            if sx == 1.0 and sy == 1.0:
+                return base
+            matrix = np.array([[sx, 0.0, 0.0], [0.0, sy, 360.0 * (1.0 - sy)]], dtype=np.float32)
+            return cv2.warpAffine(base, matrix, (1280, 720), flags=cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE)
+
+        cases = (
+            ("16:9", 1.0, 1.0),
+            ("21:9", 0.744, 1.0),
+            ("32:9", 0.50, 1.0),
+            ("16:10", 1.0, 0.90),
+        )
+        for label, sx, sy in cases:
+            with self.subTest(aspect=label, sx=sx, sy=sy):
+                picker = self.picker("②")
+                bar = picker.popup(Observation(make_frame(sx, sy), scales=(sx, sy)))
+                self.assertIsNotNone(bar, f"expected popup hit for {label}")
+                assert bar is not None
+                exp_px = round(645 * sx)
+                exp_py = round(360 + (430 - 360) * sy)
+                self.assertLessEqual(abs(bar.plus[0] - exp_px), 2)
+                self.assertLessEqual(abs(bar.plus[1] - exp_py), 2)
+                self.assertEqual(bar.minus, (bar.plus[0] - round(POPUP_SPAN * sx), bar.plus[1]))
+                self.assertEqual(bar.count, 2)
+
+                # Non-plus shapes and crosses without a dark disc must be rejected.
+                self.assertIsNone(picker.popup(Observation(make_frame(sx, sy, dark_disc=False), scales=(sx, sy))))
+                self.assertIsNone(picker.popup(Observation(make_frame(sx, sy, solid_block=True), scales=(sx, sy))))
+                self.assertIsNone(picker.popup(Observation(make_frame(sx, sy, vertical_bar=True), scales=(sx, sy))))
+
 
 class PickerPagingTest(unittest.TestCase):
     """The slot list pages the way the stable edition's 菜谱探索 does (foreground wheel first), and

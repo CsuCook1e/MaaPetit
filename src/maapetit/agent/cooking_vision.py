@@ -36,6 +36,7 @@ import numpy as np
 from maapetit.agent import video_annotations
 from maapetit.agent.daily.runtime import RESOURCE
 from maapetit.agent.game_view import (
+    desquash_frame,
     hud_roi,
     hud_x,
     panel_roi,
@@ -861,17 +862,29 @@ class CookingVision:
             return None
 
         frame_h, frame_w = frame.shape[:2]
+        h_scale = self.horizontal_scale()
         # Localized templates crop different amounts of the Cook button.
-        expected_cx = hud_x(QUANTITY_PLUS_HUD_X, self.horizontal_scale())
+        expected_cx = hud_x(QUANTITY_PLUS_HUD_X, h_scale)
         bcy = btn.click_point[1]
-        x0 = max(0, expected_cx - QUANTITY_PLUS_ROI_HALF_W)
-        x1 = min(frame_w, expected_cx + QUANTITY_PLUS_ROI_HALF_W)
+        roi_half_w = (
+            QUANTITY_PLUS_ROI_HALF_W
+            if h_scale >= 0.999
+            else max(1, int(np.ceil(QUANTITY_PLUS_ROI_HALF_W * h_scale)))
+        )
+        x0 = max(0, expected_cx - roi_half_w)
+        x1 = min(frame_w, expected_cx + roi_half_w)
         y0 = max(0, bcy - QUANTITY_PLUS_ROI_HALF_H)
         y1 = min(frame_h, bcy + QUANTITY_PLUS_ROI_HALF_H)
-        if x1 - x0 < QUANTITY_PLUS_MIN_W or y1 - y0 < QUANTITY_PLUS_MIN_H:
+        if x1 <= x0 or y1 <= y0:
             return None
 
-        roi_hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        raw_w = x1 - x0
+        roi_bgr = desquash_frame(frame[y0:y1, x0:x1], h_scale)
+        roi_h, roi_w = roi_bgr.shape[:2]
+        if roi_w < QUANTITY_PLUS_MIN_W or roi_h < QUANTITY_PLUS_MIN_H:
+            return None
+
+        roi_hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
         white = (
             (roi_hsv[:, :, 1] <= QUANTITY_PLUS_WHITE_MAX_SAT)
             & (roi_hsv[:, :, 2] >= QUANTITY_PLUS_WHITE_MIN_VAL)
@@ -881,6 +894,8 @@ class CookingVision:
             return None
 
         rad = QUANTITY_PLUS_PATCH_RADIUS
+        x_ratio = raw_w / float(roi_w)
+        expected_local_cx = (expected_cx - x0 + 0.5) / x_ratio - 0.5
         expected_cy = float(bcy + QUANTITY_PLUS_EXPECTED_DY)
         best: tuple[float, float, QuantityPlusButton] | None = None
 
@@ -901,15 +916,39 @@ class CookingVision:
             if not (0.65 <= aspect <= 1.45) or not (QUANTITY_PLUS_MIN_FILL <= fill <= QUANTITY_PLUS_MAX_FILL):
                 continue
 
-            abs_cx = int(round(x0 + float(centroids[label_idx, 0])))
-            abs_cy = int(round(y0 + float(centroids[label_idx, 1])))
-            if abs_cx - rad < 0 or abs_cx + rad >= frame_w or abs_cy - rad < 0 or abs_cy + rad >= frame_h:
-                continue
+            local_cx = float(centroids[label_idx, 0])
+            local_cy = float(centroids[label_idx, 1])
+            patch_cx = int(round(local_cx))
+            patch_cy = int(round(local_cy))
+            abs_cx = int(round(x0 + (local_cx + 0.5) * x_ratio - 0.5))
+            abs_cy = int(round(y0 + local_cy))
 
-            patch_v = cv2.cvtColor(
-                frame[abs_cy - rad : abs_cy + rad + 1, abs_cx - rad : abs_cx + rad + 1],
-                cv2.COLOR_BGR2HSV,
-            )[:, :, 2]
+            if rad <= patch_cx < roi_w - rad and rad <= patch_cy < roi_h - rad:
+                patch_v = roi_hsv[
+                    patch_cy - rad : patch_cy + rad + 1,
+                    patch_cx - rad : patch_cx + rad + 1,
+                    2,
+                ]
+            elif h_scale >= 0.999:
+                if abs_cx - rad < 0 or abs_cx + rad >= frame_w or abs_cy - rad < 0 or abs_cy + rad >= frame_h:
+                    continue
+                patch_v = cv2.cvtColor(
+                    frame[abs_cy - rad : abs_cy + rad + 1, abs_cx - rad : abs_cx + rad + 1],
+                    cv2.COLOR_BGR2HSV,
+                )[:, :, 2]
+            else:
+                raw_rad = max(1, int(np.ceil(rad * h_scale)))
+                if abs_cx - raw_rad < 0 or abs_cx + raw_rad >= frame_w or abs_cy - rad < 0 or abs_cy + rad >= frame_h:
+                    continue
+                raw_patch = frame[
+                    abs_cy - rad : abs_cy + rad + 1,
+                    abs_cx - raw_rad : abs_cx + raw_rad + 1,
+                ]
+                patch_bgr = cv2.resize(
+                    raw_patch, (2 * rad + 1, 2 * rad + 1), interpolation=cv2.INTER_LINEAR,
+                )
+                patch_v = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)[:, :, 2]
+
             diag_v = float(patch_v[_PLUS_DIAG_MASK].mean())
             cross_v = float(patch_v[_PLUS_CROSS_MASK].mean())
             contrast = diag_v - cross_v
@@ -920,10 +959,19 @@ class CookingVision:
             ):
                 continue
 
-            dist = float(np.hypot(abs_cx - expected_cx, abs_cy - expected_cy))
+            if h_scale >= 0.999:
+                box_x, box_w = x0 + lx, ww
+                dist = float(np.hypot(abs_cx - expected_cx, abs_cy - expected_cy))
+            else:
+                raw_left = max(0, min(raw_w - 1, int(round(lx * x_ratio))))
+                raw_right = max(raw_left + 1, min(raw_w, int(round((lx + ww) * x_ratio))))
+                box_x = x0 + raw_left
+                box_w = raw_right - raw_left
+                dist = float(np.hypot(local_cx - expected_local_cx, abs_cy - expected_cy))
+
             candidate = QuantityPlusButton(
                 click_point=(abs_cx, abs_cy),
-                box=(x0 + lx, y0 + ly, ww, hh),
+                box=(box_x, y0 + ly, box_w, hh),
                 contrast=contrast,
             )
             if best is None or dist < best[0] or (abs(dist - best[0]) < 1.0 and contrast > best[1]):
