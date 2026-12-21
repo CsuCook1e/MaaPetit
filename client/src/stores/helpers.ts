@@ -260,11 +260,9 @@ export const initializeNestedOptionsForChange = (
 
   if (!selectedCase?.option || selectedCase.option.length === 0) return;
 
-  for (const nestedKey of selectedCase.option) {
-    if (!targetValues[nestedKey] && allOptions[nestedKey]) {
-      Object.assign(targetValues, initializeAllOptionValues([nestedKey], allOptions));
-    }
-  }
+  // 原地补全缺失的嵌套子选项（含已有子项下缺失的孙级选项），并保留已有值；
+  // 预置当前 optionKey 到 visited，防止循环引用回跳到父级。
+  initializeAllOptionValues(selectedCase.option, allOptions, targetValues, new Set([optionKey]));
 };
 
 /**
