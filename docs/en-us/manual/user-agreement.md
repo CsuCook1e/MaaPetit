@@ -57,7 +57,7 @@ Under published community rules, the Team may remove content, restrict posting, 
 
 The Team will publish revised versions with updated version numbers and revision dates via the client, project repository, or project website. Material changes to rights or obligations will be highlighted for renewed confirmation. Changes affecting optional personal-data processing follow the Privacy Policy.
 
-For questions about this Agreement, services, or community actions, please contact a group administrator via the latest official user groups listed under [Community & Feedback](https://github.com/architect9331/MaaPetit#交流与反馈) in the repository (who will forward requests to the Team), or use any private contact channel published in the repository or on the project website. Do not post private account or personal information in public chats or public GitHub Issues.
+For questions about this Agreement, services, or community actions, please contact a group administrator via the latest official user groups listed under [Community & Feedback](https://github.com/architect9331/MaaPetit/blob/main/README.en.md#community--feedback) in the repository (who will forward requests to the Team), or use any private contact channel published in the repository or on the project website. Do not post private account or personal information in public chats or public GitHub Issues.
 
 This Agreement is governed by the laws of the People's Republic of China, without prejudice to mandatory statutory protections applicable by law. Disputes may be resolved through negotiation, regulatory complaint, or litigation before a competent People's Court. If any clause is held invalid or unenforceable, the remaining independent provisions remain in effect.
 

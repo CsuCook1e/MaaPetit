@@ -38,7 +38,7 @@ Unofficial modified builds, patches, repacks, and remote piloting services may i
 
 ## 4. Device Control and Information Exposure Risks
 
-1. **Remote Control.** Paired devices can view screens, inspect logs, change settings, and run tasks with the client's existing permissions. The desktop built-in Web server and unencrypted LAN headless daemon use plain HTTP; use them only on trusted local networks and never expose ports to the public internet. If unexpected connections occur, unpair devices under Settings -> Remote & External Access, stop the Web server, and restart as prompted.
+1. **Remote Control.** Paired devices can view screens, inspect logs, change settings, and run tasks with the client's existing permissions. Both the built-in desktop Web server and the headless daemon (`maapetitd`) serve plain HTTP only without built-in LAN TLS certificate support; use them only on trusted local networks, never expose ports directly to the public internet, and place a reverse proxy in front if HTTPS is needed. If unexpected connections occur, unpair devices under Settings -> Remote Access, stop the Web server, and restart as prompted.
 2. **Notifications and External Integrations.** QQ bots, WeChat ClawBot, ServerChan Max, custom webhooks, and other receivers may retain notification content, task results, and remote commands; misconfiguration can send messages to unintended recipients. Enabling MCP write access for external AI tools can also change subsequent task selections and parameters.
 3. **Screenshots and Logs.** Automatic UID masking only covers the standard lower-right region and may miss UIDs under unusual layouts, resolutions, or cropping; nicknames, island names, chat messages, or other window contents may still appear in screenshots or logs. Review files carefully before exporting or sharing. Enabling Error & Crash Diagnostics or Visual Scene Sampling may automatically upload screenshots as detailed in the [Privacy and Telemetry Policy](privacy-policy.md).
 
@@ -54,7 +54,7 @@ The Team cannot overturn or appeal penalties independently imposed by the game o
 
 - To contest game account penalties, appeal through official game customer support. For third-party commercial disputes, retain order and chat records and contact the seller or marketplace platform.
 - For MaaPetit bugs, submit redacted reports via [GitHub Issues](https://github.com/architect9331/MaaPetit/issues). Do not publish full logs, credentials, or unreviewed screenshots publicly.
-- For impersonation, privacy incidents, or questions about this Disclaimer, contact a group administrator via the latest official user groups listed under [Community & Feedback](https://github.com/architect9331/MaaPetit#交流与反馈) in the repository, or use any private contact channel published in the repository or on the project website.
+- For impersonation, privacy incidents, or questions about this Disclaimer, contact a group administrator via the latest official user groups listed under [Community & Feedback](https://github.com/architect9331/MaaPetit/blob/main/README.en.md#community--feedback) in the repository, or use any private contact channel published in the repository or on the project website.
 
 This Disclaimer takes effect once you actively check and confirm acceptance. Material changes to liability scope will be highlighted for renewed confirmation. Governing law and dispute resolution follow the [User Agreement](user-agreement.md).
 
