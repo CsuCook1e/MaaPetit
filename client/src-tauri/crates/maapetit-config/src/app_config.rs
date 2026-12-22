@@ -121,10 +121,6 @@ impl Snapshot {
     pub fn bot_control_revision(&self) -> u64 {
         self.notification.control()
     }
-
-    pub fn bot_authorization_revision(&self) -> u64 {
-        self.notification.bot_authorization()
-    }
 }
 
 /// 备份目录（位于 `{data_path}/cache/` 下）
