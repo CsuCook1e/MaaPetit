@@ -3616,39 +3616,6 @@ export function solveMultiRecipeFlowerLayout(
   };
 }
 
-/** 兼容旧调用：在封闭矩形内不限数量生成高判定最优阵型 */
-export function generateOptimalLayout(
-  rows: number,
-  cols: number,
-  family: FlowerFamilyId,
-  parentA: FlowerColorId,
-  parentB: FlowerColorId,
-): Array<FlowerPlantCell | null> {
-  const matched = FLOWER_RECIPES.find(
-    (r) =>
-      r.family === family &&
-      ((r.parentA === parentA && r.parentB === parentB) ||
-        (r.parentA === parentB && r.parentB === parentA)),
-  );
-  return solveOptimalFlowerLayout({
-    family,
-    parentA,
-    parentB,
-    targetColor: matched?.result ?? parentA,
-    spaceMode: 'custom',
-    rows,
-    cols,
-    boundaryMode: 'walled',
-    quantityMode: 'unlimited',
-    countA: rows * cols,
-    countB: rows * cols,
-    totalCount: rows * cols,
-    strictNoByproduct: false,
-    objective: 'max_judgments',
-    effectiveRate: 0.08,
-  }).cells;
-}
-
 /** 找出当前已解锁花色中「可直接一步杂交出、但尚未解锁」的新花配方 */
 export function getNextUnlockableRecipes(ownedKeys: ReadonlySet<string>): FlowerRecipe[] {
   const seen = new Set<string>();
