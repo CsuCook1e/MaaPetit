@@ -95,6 +95,7 @@ def parse_targets(params, names) -> list[Target]:
 MAX_PLACEMENT_SIDE = 15
 MAX_PREVIEW_RETRIES = 2
 MAX_TAB_RETRIES = 2
+MAX_LEVEL_CONFIRM_ATTEMPTS = 6
 DRAG_CLEARANCE_PX = 100
 DRAG_SIDE = 60
 DRAG_TOP = 50
@@ -338,6 +339,47 @@ class FlowerPlacement:
             if attempt == 0:
                 grid = self.hover_grid()
 
+    def _confirm_level_ten(self, selector: Point) -> None:
+        # The level menu can still be collapsing or fading in right after the swipe.
+        # Retry recognition on fresh frames without repeating the swipe.
+        frame = self.park()
+        best_score: float | None = None
+        best_scores: dict[str, float] | None = None
+        best_rank: tuple[float, float] | None = None
+        for attempt in range(MAX_LEVEL_CONFIRM_ATTEMPTS):
+            if attempt:
+                self.rt.sleep(.2)
+                frame = self.capture()
+            if self.vision.button(frame, "ten"):
+                return
+            scores = getattr(self.vision, "last_ten_scores", None)
+            if isinstance(scores, dict):
+                numeric: dict[str, float] = {
+                    str(k): float(v)
+                    for k, v in scores.items()
+                    if isinstance(k, str) and type(v) in (int, float)
+                }
+                if numeric:
+                    eligible = [v for k, v in numeric.items() if not k.endswith("_rejected")]
+                    top = max(eligible) if eligible else -1.0
+                    rank = (top, numeric.get("bright_bg_digits_rejected", -1.0))
+                    if best_rank is None or rank > best_rank:
+                        best_rank = rank
+                        best_scores = numeric
+                        if eligible:
+                            best_score = top
+        reason = "未确认已切到 10 层，请检查右侧层数后重试。"
+        details: dict[str, object] = {
+            "attempts": MAX_LEVEL_CONFIRM_ATTEMPTS,
+            "selector": selector,
+        }
+        if best_score is not None:
+            details["best_score"] = round(best_score, 4)
+        if best_scores:
+            details["scores"] = best_scores
+        self.rt.diagnostic("flower_camera_level", reason, image=frame, details=details)
+        raise PlacementError(reason)
+
     def prepare_camera(self, rows: int, cols: int):
         self.log("正在检查镜头层数，请暂时松开鼠标。")
         frame = self.park()
@@ -352,9 +394,7 @@ class FlowerPlacement:
                 raise PlacementError("没有识别到层数选单，已停止。")
             if not self.rt.swipe(x-44, y, x-44, y+410, duration_ms=590, post_delay=.65):
                 raise PlacementError("调整镜头远近失败。")
-            frame = self.park()
-            if not self.vision.button(frame, "ten"):
-                raise PlacementError("未确认已切到 10 层，请检查右侧层数后重试。")
+            self._confirm_level_ten(selector)
         # The wheel zoom is independent of the level selector and persists between runs.
         self.log("正在将镜头拉到最远。")
         if not self.rt.scroll_in_place(*SCREEN_CENTER, dy=-120, steps=12):

@@ -302,6 +302,7 @@ class FlowerVision:
     def __init__(self, vertical_scale=1., horizontal_scale=1.):
         self.sy = vertical_scale
         self.sx = horizontal_scale
+        self.last_ten_scores: dict[str, float] | None = None
         with np.load(DATA / "flower_ui.npz") as ui:
             self.ui = dict(ui)
         with np.load(DATA / "flower_inventory.npz") as atlas:
@@ -314,28 +315,145 @@ class FlowerVision:
         if name in ("brush", "moon", "items"):
             # Toolbar icons are full color and change slots when the category or tool changes.
             return self._match(frame[:110, :275], name, frame, (0, 0))
+        return self._button_in_roi(frame, name, publish=True)
+
+    def _button_in_roi(self, frame, name: str, *, publish: bool = True) -> Point | None:
         x1, y1, x2, y2 = {
             "plant": (410, 472, 1100, 590), "flower": FLOWER_TAB_ROI,
             "ten": (1070, 75, 1280-round(70*self.sx), 200), "selector": (1160, 75, 1275, 200),
         }[name]
         roi = frame[y1:y2, x1:x2]
         mask = _mask(roi, (160, 200, 210), (255, 255, 255))
-        p = self._match(mask, name, frame, (x1, y1))
+        if name == "ten":
+            return self._match_ten(frame, roi, (x1, y1), mask, publish=publish)
+        target_frame = frame if publish else None
+        p = self._match(mask, name, target_frame, (x1, y1))
         if p is None:
             # Snow can pass the same white mask as the lettering. Match the
             # contrast in the highlights, keeping the blue floor to reject gold.
             gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
             highlights = np.where(roi[:, :, 0] >= 160, np.maximum(gray, 190) - 190, 0)
-            p = self._match(highlights, name, frame, (x1, y1))
+            p = self._match(highlights, name, target_frame, (x1, y1))
         return (x1+p[0], y1+p[1]) if p else None
 
-    def _match(self, image, name, frame=None, offset=(0, 0)) -> Point | None:
-        target = cv2.resize(self.ui[name], None, fx=self.sx, fy=self.sy, interpolation=cv2.INTER_AREA)
+    @staticmethod
+    def _template_match(image, target) -> tuple[float, Point] | None:
         h, w = target.shape[:2]
         if image.shape[0] < h or image.shape[1] < w:
             return None
         _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(image, target, cv2.TM_CCOEFF_NORMED))
+        return float(score), (int(x), int(y))
+
+    @staticmethod
+    def _strip_bright_background(mask, target):
+        """Remove large 4-connected bright regions while keeping glyph-sized strokes."""
+        h, w = target.shape[:2]
+        max_area = int((target > 127).sum())
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=4)
+        if count <= 1:
+            return mask
+        keep = (
+            (stats[:, cv2.CC_STAT_AREA] <= max_area)
+            & (stats[:, cv2.CC_STAT_WIDTH] <= w)
+            & (stats[:, cv2.CC_STAT_HEIGHT] <= h)
+        )
+        keep[0] = False
+        return np.where(keep[labels], 255, 0).astype(np.uint8)
+
+    @staticmethod
+    def _ten_digits_present(patch, target) -> bool:
+        """Require both '1' and '0' glyphs so single-digit levels cannot match."""
+        w = int(target.shape[1])
+        s1 = round(w * 12 / 44)
+        s2 = round(w * 25 / 44)
+        for left, right, min_score in ((0, s1, .68), (s1, s2, .64)):
+            sub_p, sub_t = patch[:, left:right], target[:, left:right]
+            if not sub_p.size or sub_p.std() == 0 or sub_t.std() == 0:
+                return False
+            score = float(cv2.matchTemplate(sub_p, sub_t, cv2.TM_CCOEFF_NORMED)[0, 0])
+            if score < min_score:
+                return False
+        return True
+
+    def _match_ten(self, frame, roi, offset: Point, mask, *, publish: bool = True) -> Point | None:
+        x1, y1 = offset
+        target = cv2.resize(self.ui["ten"], None, fx=self.sx, fy=self.sy, interpolation=cv2.INTER_AREA)
+        h, w = int(target.shape[0]), int(target.shape[1])
+        scores: dict[str, float] = {}
+        self.last_ten_scores = scores
+
+        def accept(x: int, y: int, score: float) -> Point:
+            if publish:
+                video_annotations.publish_frame_boxes(
+                    frame, ((x1 + x, y1 + y, w, h),), label=video_annotations.Label.BUTTON, scores=(score,),
+                )
+            return int(x1 + x + w // 2), int(y1 + y + h // 2)
+
+        hit = self._template_match(mask, target)
+        if hit is not None:
+            score, (x, y) = hit
+            scores["mask"] = round(score, 4)
+            if score >= .74:
+                return accept(x, y, score)
+
+        # Snow can pass the same white mask as the lettering. Match the
+        # contrast in the highlights, keeping the blue floor to reject gold.
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        highlights = np.where(roi[:, :, 0] >= 160, np.maximum(gray, 190) - 190, 0)
+        hit = self._template_match(highlights, target)
+        if hit is not None:
+            score, (x, y) = hit
+            scores["highlights"] = round(score, 4)
+            if score >= .74:
+                return accept(x, y, score)
+
+        # Light-yellow-white backgrounds or mixed snow/canopy edges wash out both
+        # the primary mask and highlights. Strip large bright connected components
+        # and search only the level-label band anchored to the selector button.
+        selector = self._button_in_roi(frame, "selector", publish=False)
+        if selector is None:
+            return None
+        dx_min, dx_max = round(42 * self.sx), round(78 * self.sx)
+        dy_tol = max(8, round(12 * self.sy))
+        sx1 = max(0, selector[0] - dx_max - w // 2 - x1)
+        sx2 = min(roi.shape[1], selector[0] - dx_min + (w - w // 2) - x1)
+        sy1 = max(0, selector[1] - dy_tol - h // 2 - y1)
+        sy2 = min(roi.shape[0], selector[1] + dy_tol + (h - h // 2) - y1)
+        if sy2 - sy1 < h or sx2 - sx1 < w:
+            return None
+
+        best_below: float | None = None
+        best_digits_rejected: float | None = None
+        for r_low in (240, 230, 210):
+            candidate = mask if r_low == 210 else _mask(roi, (160, 200, r_low), (255, 255, 255))
+            stripped = self._strip_bright_background(candidate, target)
+            band = stripped[sy1:sy2, sx1:sx2]
+            hit = self._template_match(band, target)
+            if hit is None:
+                continue
+            score, (lx, ly) = hit
+            if score >= .74:
+                if self._ten_digits_present(band[ly:ly+h, lx:lx+w], target):
+                    scores["bright_bg"] = round(score, 4)
+                    return accept(sx1 + lx, sy1 + ly, score)
+                if best_digits_rejected is None or score > best_digits_rejected:
+                    best_digits_rejected = score
+            elif best_below is None or score > best_below:
+                best_below = score
+        if best_below is not None:
+            scores["bright_bg"] = round(best_below, 4)
+        if best_digits_rejected is not None:
+            scores["bright_bg_digits_rejected"] = round(best_digits_rejected, 4)
+        return None
+
+    def _match(self, image, name, frame=None, offset=(0, 0)) -> Point | None:
+        target = cv2.resize(self.ui[name], None, fx=self.sx, fy=self.sy, interpolation=cv2.INTER_AREA)
+        hit = self._template_match(image, target)
+        if hit is None:
+            return None
+        score, (x, y) = hit
         if score >= .74:
+            h, w = target.shape[:2]
             video_annotations.publish_frame_boxes(
                 frame, ((offset[0] + x, offset[1] + y, w, h),), label=video_annotations.Label.BUTTON, scores=(score,),
             )

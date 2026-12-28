@@ -2844,3 +2844,278 @@ def test_real_flower_vision_waits_for_highlighted_card_instead_of_faking_zero():
     with pytest.raises(PlacementError, match="已确认绿色可放框，花苞库存 1 → 1。未重试"):
         run.place_next({Target(name, 12, 12): pos})
     assert run.placed == 0
+
+
+def _draw_selector(frame, vision: FlowerVision, sy: float, sx: float):
+    sel = (1280 - round(50*sx), round(131*sy))
+    glyph = cv2.resize(vision.ui["selector"], None, fx=sx, fy=sy, interpolation=cv2.INTER_AREA)
+    h, w = glyph.shape
+    x, y = sel[0] - w//2, sel[1] - h//2
+    frame[y-4:y+h+4, x-4:x+w+4] = (63, 69, 71)
+    frame[y:y+h, x:x+w][glyph > 127] = (217, 250, 255)
+    return sel
+
+
+def _draw_level_glyph(frame, glyph, center, *, ink=(215, 248, 254), halo_factor=.78, blur=False):
+    h, w = glyph.shape
+    x, y = center[0] - w//2, center[1] - h//2
+    patch = frame[y:y+h, x:x+w].astype(np.float32)
+    fg = (glyph > 127).astype(np.uint8)
+    halo = (cv2.dilate(fg, np.ones((3, 3), np.uint8)) > 0) & (fg == 0)
+    patch[halo] *= halo_factor
+    patch[fg > 0] = ink
+    out = np.clip(patch, 0, 255).astype(np.uint8)
+    if blur:
+        out = cv2.GaussianBlur(out, (3, 3), .45)
+    frame[y:y+h, x:x+w] = out
+
+
+def _single_digit_level_glyph(vision: FlowerVision, digit: int, sy: float, sx: float):
+    raw = np.zeros_like(vision.ui["ten"])
+    raw[:, 25:] = vision.ui["ten"][:, 25:]
+    d = vision.ui["digits"][vision.ui["labels"] == digit][0]
+    raw[4:18, 13:23] = cv2.resize((d > 140).astype(np.uint8) * 255, (10, 14), interpolation=cv2.INTER_NEAREST)
+    return cv2.resize(raw, None, fx=sx, fy=sy, interpolation=cv2.INTER_AREA)
+
+
+@pytest.mark.parametrize("confirm_frame", [2, 3, 4])
+def test_prepare_camera_retries_level_ten_confirmation_without_reswiping(confirm_frame):
+    run = FlowerPlacement(Mock(stopped=False))
+    run.vision = Mock()
+    run.vision.selector_open.return_value = True
+    run.vision.last_ten_scores = {"mask": 0.31, "highlights": 0.42, "bright_bg": 0.50}
+    run.park = Mock(side_effect=["initial", "fading_1"])
+    retries = [f"fading_{i}" for i in range(2, confirm_frame)] + ["level_ten"]
+    run.rt.capture.side_effect = ["selector_open", *retries]
+    run.vision.button.side_effect = lambda frame, name: (
+        (1170, 131) if name == "ten" and frame == "level_ten"
+        else None if name == "ten"
+        else (1230, 131)
+    )
+    run.prepare_camera(9, 9)
+    assert run.rt.click.call_count == 1
+    # One level swipe + two tilt swipes; confirmation retries never re-swipe.
+    assert run.rt.swipe.call_count == 3
+    assert run.rt.swipe.call_args_list[0].kwargs.get("contact", 0) == 0
+    assert [c.args for c in run.rt.sleep.call_args_list[:confirm_frame - 1]] == [(.2,)] * (confirm_frame - 1)
+    run.rt.scroll_in_place.assert_called_once()
+    run.rt.diagnostic.assert_not_called()
+
+
+def test_prepare_camera_records_diagnostic_when_level_ten_never_confirms():
+    run = FlowerPlacement(Mock(stopped=False))
+    vision = FlowerVision()
+    run.vision = vision
+    blank_snow = np.full((720, 1280, 3), (195, 232, 245), np.uint8)
+    _draw_selector(blank_snow, vision, 1., 1.)
+    # Draw plant button only on the initial frame via spy so selector & plant pass.
+    initial = blank_snow.copy()
+    real_button = vision.button
+
+    def button_side_effect(frame, name):
+        if name == "plant" and frame is initial:
+            return (797, 517)
+        return real_button(frame, name)
+
+    vision.button = button_side_effect
+    vision.selector_open = Mock(return_value=True)
+    run.park = Mock(side_effect=[initial, blank_snow])
+    run.rt.capture.side_effect = ["dropdown"] + [blank_snow] * 5
+    with pytest.raises(PlacementError, match="未确认已切到 10 层"):
+        run.prepare_camera(9, 9)
+    assert run.rt.swipe.call_count == 1
+    run.rt.scroll_in_place.assert_not_called()
+    run.rt.diagnostic.assert_called_once()
+    category, reason = run.rt.diagnostic.call_args.args
+    assert category == "flower_camera_level" and "10 层" in reason
+    assert run.rt.diagnostic.call_args.kwargs["image"] is blank_snow
+    details = run.rt.diagnostic.call_args.kwargs["details"]
+    assert details["attempts"] == action.MAX_LEVEL_CONFIRM_ATTEMPTS
+    assert details["selector"] == (1230, 131)
+    assert isinstance(details["best_score"], float)
+    assert set(details["scores"]) >= {"mask", "highlights", "bright_bg"}
+
+
+def test_prepare_camera_respects_stop_during_level_ten_confirmation():
+    run = FlowerPlacement(Mock(stopped=False))
+    run.vision = Mock()
+    run.vision.selector_open.return_value = True
+    run.vision.button.side_effect = lambda frame, name: None if name == "ten" else (1230, 131)
+    run.park = Mock(side_effect=["initial", "fading_1"])
+    run.rt.capture.side_effect = ["dropdown", TaskStopped("stop")]
+    with pytest.raises(TaskStopped):
+        run.prepare_camera(9, 9)
+    assert run.rt.swipe.call_count == 1
+    run.rt.diagnostic.assert_not_called()
+
+
+@pytest.mark.parametrize(("sy", "sx"), [(1., 1.), (.9, 1.), (1., .744)])
+@pytest.mark.parametrize("background", ["light_yellow", "yellow_gradient", "half_canopy"])
+def test_ten_button_matches_on_bright_yellow_snow_and_half_canopy_backgrounds(sy, sx, background):
+    vision = FlowerVision(sy, sx)
+    ten_pt = (1280 - round(110*sx), round(131*sy))
+    target = cv2.resize(vision.ui["ten"], None, fx=sx, fy=sy, interpolation=cv2.INTER_AREA)
+    if background == "light_yellow":
+        frame = np.full((720, 1280, 3), (195, 232, 245), np.uint8)
+        ink = (215, 248, 254)
+    elif background == "yellow_gradient":
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        grad = np.linspace(195, 248, 1280, dtype=np.uint8)[None, :]
+        frame[:, :, 0] = np.clip(grad - 30, 0, 255)
+        frame[:, :, 1] = np.clip(grad - 5, 0, 255)
+        frame[:, :, 2] = grad
+        ink = (215, 248, 254)
+    else:
+        frame = np.full((720, 1280, 3), (230, 235, 242), np.uint8)
+        frame[:, :ten_pt[0]] = (55, 65, 45)
+        ink = (212, 242, 247)
+    _draw_selector(frame, vision, sy, sx)
+    _draw_level_glyph(frame, target, ten_pt, ink=ink, halo_factor=.78, blur=True)
+    matched = vision.button(frame, "ten")
+    assert matched == pytest.approx(ten_pt, abs=1)
+    assert vision.last_ten_scores is not None
+    assert vision.last_ten_scores.get("mask", 0) < .74
+    assert vision.last_ten_scores.get("highlights", 0) < .74
+    assert vision.last_ten_scores.get("bright_bg", 0) >= .74
+
+
+@pytest.mark.parametrize(("sy", "sx"), [(1., 1.), (.9, 1.), (1., .744)])
+@pytest.mark.parametrize("digit", [1, 2, 5, 8, 9])
+def test_ten_button_rejects_single_digit_levels_on_bright_backgrounds(sy, sx, digit):
+    vision = FlowerVision(sy, sx)
+    ten_pt = (1280 - round(110*sx), round(131*sy))
+    frame = np.full((720, 1280, 3), (195, 232, 245), np.uint8)
+    _draw_selector(frame, vision, sy, sx)
+    glyph = _single_digit_level_glyph(vision, digit, sy, sx)
+    _draw_level_glyph(frame, glyph, ten_pt, ink=(215, 248, 254), halo_factor=.78)
+    assert vision.button(frame, "ten") is None
+
+
+def test_ten_button_rejects_blank_snow_bright_patches_shifted_text_and_noisy_blobs():
+    vision = FlowerVision()
+    ten_pt = (1170, 131)
+
+    # Blank snow, bright light-yellow-white, and near-pure white patches.
+    for color in ((225, 230, 235), (195, 232, 245), (245, 248, 252)):
+        frame = np.full((720, 1280, 3), color, np.uint8)
+        _draw_selector(frame, vision, 1., 1.)
+        assert vision.button(frame, "ten") is None
+
+    # Bright random foliage/cloud blobs inside the ten ROI.
+    rng = np.random.default_rng(1636)
+    noisy = np.full((720, 1280, 3), (195, 232, 245), np.uint8)
+    _draw_selector(noisy, vision, 1., 1.)
+    for _ in range(25):
+        cx = int(rng.integers(1070, 1210))
+        cy = int(rng.integers(75, 200))
+        col = tuple(int(c) for c in rng.integers(140, 255, 3))
+        cv2.ellipse(noisy, (cx, cy), (int(rng.integers(2, 10)), int(rng.integers(2, 8))), 0, 0, 360, col, -1)
+    assert vision.button(noisy, "ten") is None
+
+    # Shifted "10层" outside the selector-anchored band must not match on bright backgrounds.
+    shifted = np.full((720, 1280, 3), (195, 232, 245), np.uint8)
+    _draw_selector(shifted, vision, 1., 1.)
+    _draw_level_glyph(shifted, vision.ui["ten"], (1105, 175), ink=(215, 248, 254), halo_factor=.78)
+    assert vision.button(shifted, "ten") is None
+
+    # Bright-background fallback requires the selector anchor.
+    no_selector = np.full((720, 1280, 3), (195, 232, 245), np.uint8)
+    _draw_level_glyph(no_selector, vision.ui["ten"], ten_pt, ink=(215, 248, 254), halo_factor=.78)
+    assert vision.button(no_selector, "ten") is None
+
+    # Adversarial "9层" with an extra bright bar in the "1" column must still be rejected.
+    adversarial = np.full((720, 1280, 3), (195, 232, 245), np.uint8)
+    _draw_selector(adversarial, vision, 1., 1.)
+    glyph = _single_digit_level_glyph(vision, 9, 1., 1.)
+    glyph[5:16, 4:9] = 255
+    _draw_level_glyph(adversarial, glyph, ten_pt, ink=(215, 248, 254), halo_factor=.78)
+    assert vision.button(adversarial, "ten") is None
+    assert vision.last_ten_scores is not None
+    assert vision.last_ten_scores.get("bright_bg_digits_rejected", 0) >= .74
+    assert vision.last_ten_scores.get("bright_bg", 0) < .74
+
+
+def test_missed_ten_probe_preserves_video_annotations_and_never_reenters_button(monkeypatch):
+    import mmap
+    from maapetit.agent import video_annotations
+
+    vision = FlowerVision()
+    frame = np.full((720, 1280, 3), (195, 232, 245), np.uint8)
+    _draw_selector(frame, vision, 1., 1.)
+    _draw_level_glyph(frame, _single_digit_level_glyph(vision, 2, 1., 1.), (1170, 131),
+                      ink=(215, 248, 254), halo_factor=.78)
+    clock = Mock(return_value=7.0)
+    monkeypatch.setattr(video_annotations, "time", SimpleNamespace(monotonic=clock))
+    with mmap.mmap(-1, 2048) as shared:
+        monkeypatch.setattr(video_annotations, "_channel", lambda: shared)
+        assert video_annotations.snapshot() == {}
+        prior_box = (775, 505, 45, 24)
+        video_annotations.publish_frame_boxes(
+            frame, (prior_box,), label=video_annotations.Label.BUTTON, scores=(0.95,),
+        )
+        before = video_annotations.snapshot()
+        assert before == {"boxes": [prior_box], "labels": [(video_annotations.Label.BUTTON, 950)]}
+
+        calls: list[str] = []
+        orig_button = FlowerVision.button
+
+        def spy_button(self, img, name):
+            calls.append(name)
+            return orig_button(self, img, name)
+
+        monkeypatch.setattr(FlowerVision, "button", spy_button)
+        assert vision.button(frame, "ten") is None
+        assert calls == ["ten"]
+        assert video_annotations.snapshot() == before
+
+
+def test_confirm_level_ten_diagnostic_does_not_inflate_best_score_with_digit_rejected_match():
+    run = FlowerPlacement(Mock(stopped=False))
+    vision = FlowerVision()
+    run.vision = vision
+    adversarial = np.full((720, 1280, 3), (195, 232, 245), np.uint8)
+    sel = _draw_selector(adversarial, vision, 1., 1.)
+    glyph = _single_digit_level_glyph(vision, 9, 1., 1.)
+    glyph[5:16, 4:9] = 255
+    _draw_level_glyph(adversarial, glyph, (1170, 131), ink=(215, 248, 254), halo_factor=.78)
+    run.park = Mock(return_value=adversarial)
+    run.rt.capture.return_value = adversarial
+    with pytest.raises(PlacementError, match="未确认已切到 10 层"):
+        run._confirm_level_ten(sel)
+    details = run.rt.diagnostic.call_args.kwargs["details"]
+    assert details["best_score"] < .74
+    assert details["scores"]["bright_bg_digits_rejected"] >= .74
+
+
+@pytest.mark.parametrize("already_ten", [True, False])
+def test_prepare_camera_initial_bright_yellow_check_skips_only_on_ten(already_ten):
+    run = FlowerPlacement(Mock(stopped=False))
+    vision = FlowerVision()
+    run.vision = vision
+
+    def make_bright_frame(is_ten: bool):
+        frame = np.full((720, 1280, 3), (195, 232, 245), np.uint8)
+        _draw_selector(frame, vision, 1., 1.)
+        _draw_level_glyph(frame, vision.ui["plant"], (797, 517), ink=(217, 250, 255), halo_factor=1.0)
+        glyph = vision.ui["ten"] if is_ten else _single_digit_level_glyph(vision, 9, 1., 1.)
+        _draw_level_glyph(frame, glyph, (1170, 131), ink=(215, 248, 254), halo_factor=.78, blur=is_ten)
+        return frame
+
+    initial = make_bright_frame(already_ten)
+    after_ten = make_bright_frame(True)
+    dropdown = initial.copy()
+    # Yellow open selector dropdown strip to the left of selector (1230, 131).
+    dropdown[121:141, 1140:1220] = (95, 231, 255)
+    run.park = Mock(side_effect=[initial, after_ten])
+    run.rt.capture.return_value = dropdown
+    run.prepare_camera(9, 9)
+    if already_ten:
+        run.rt.click.assert_not_called()
+        assert run.rt.swipe.call_count == 2
+        assert all(call.kwargs.get("contact") == 1 for call in run.rt.swipe.call_args_list)
+    else:
+        run.rt.click.assert_called_once_with(1230, 131, post_delay=.55)
+        assert run.rt.swipe.call_count == 3
+        assert run.rt.swipe.call_args_list[0].kwargs.get("contact", 0) == 0
+    run.rt.scroll_in_place.assert_called_once()
+    run.rt.diagnostic.assert_not_called()
