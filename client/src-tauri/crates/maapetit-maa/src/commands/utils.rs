@@ -132,14 +132,15 @@ pub fn handle_task_callback(
                 state.statuses.insert(selected_id, status_str.to_string());
             }
 
-            // 检查所有已入队任务是否均已完成（存在待执行后续分段时暂不触发整轮完成）
+            // 检查所有已入队任务是否均已完成（存在待执行后续分段时暂不触发整轮完成；
+            // 定时截止后跳过未执行的前置任务状态为 "idle"，同样视作已收口）
             let all_completed = remaining_segments == 0
                 && state.pending_task_ids.iter().all(|id| {
                     state
                         .mappings
                         .get(id)
                         .and_then(|sel_id| state.statuses.get(sel_id))
-                        .map(|s| s == "succeeded" || s == "failed")
+                        .map(|s| s == "succeeded" || s == "failed" || s == "idle")
                         .unwrap_or(false)
                 });
 
@@ -404,5 +405,68 @@ mod tests {
             Some("succeeded")
         );
         assert_eq!(trs.overall_status.as_deref(), Some("Failed"));
+    }
+
+    #[test]
+    fn skipped_idle_body_tasks_allow_trailing_cleanup_to_complete_run() {
+        for (body_status, expected_overall) in [("succeeded", "Succeeded"), ("failed", "Failed")] {
+            let state = Arc::new(MaaState::default());
+            let events = EventBus::new(16);
+            let mut rx = events.subscribe();
+            {
+                let mut instances = state.instances.lock().unwrap();
+                let rt = instances.entry("inst".into()).or_default();
+                rt.remaining_segments = 0;
+                rt.task_run_state.register(101, Some("t-start"));
+                rt.task_run_state.register(102, Some("t-body"));
+                rt.task_run_state.register(103, Some("t-skipped"));
+                rt.task_run_state.register(104, Some("t-close"));
+                rt.task_run_state
+                    .statuses
+                    .insert("t-start".into(), "succeeded".into());
+                rt.task_run_state
+                    .statuses
+                    .insert("t-body".into(), body_status.into());
+                rt.task_run_state
+                    .statuses
+                    .insert("t-skipped".into(), "idle".into());
+            }
+
+            handle_task_callback(
+                &state,
+                &events,
+                "inst",
+                "Tasker.Task.Starting",
+                r#"{"task_id":104}"#,
+            );
+            handle_task_callback(
+                &state,
+                &events,
+                "inst",
+                "Tasker.Task.Succeeded",
+                r#"{"task_id":104}"#,
+            );
+
+            let snap = state.instances.lock().unwrap();
+            let trs = &snap.get("inst").unwrap().task_run_state;
+            assert_eq!(
+                trs.statuses.get("t-close").map(String::as_str),
+                Some("succeeded")
+            );
+            assert_eq!(
+                trs.statuses.get("t-skipped").map(String::as_str),
+                Some("idle")
+            );
+            assert_eq!(trs.overall_status.as_deref(), Some(expected_overall));
+            drop(snap);
+
+            let mut emitted = Vec::new();
+            while let Ok(evt) = rx.try_recv() {
+                if let CoreEvent::StateChanged { kind, .. } = evt {
+                    emitted.push(kind);
+                }
+            }
+            assert!(emitted.contains(&"tasks-completed".to_string()));
+        }
     }
 }

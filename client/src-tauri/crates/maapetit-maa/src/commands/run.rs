@@ -387,6 +387,7 @@ impl Reservation {
             runtime.task_run_state = Default::default();
             runtime.sessions.clear();
             runtime.remaining_segments = 0;
+            runtime.has_trailing_cleanup = false;
             runtime.segment_tasks = Default::default();
             runtime.privileged_task_ids.clear();
             runtime.runtime_privileged_nodes.clear();
@@ -521,6 +522,7 @@ impl Drop for Reservation {
                     runtime.preparing = false;
                     runtime.connection = None;
                     runtime.remaining_segments = 0;
+                    runtime.has_trailing_cleanup = false;
                     runtime.segment_tasks = Default::default();
                     runtime.privileged_task_ids.clear();
                     runtime.runtime_privileged_nodes.clear();
@@ -553,6 +555,7 @@ impl Reservation {
                 .ok_or("Instance not found")?;
             if runtime.active_run.as_ref().map(|r| r.id.as_str()) != Some(self.id.as_str())
                 || runtime.stop.requested()
+                || runtime.stop.in_cleanup()
             {
                 return Err("MXU_PRE_ACTION_CANCELLED".into());
             }
@@ -583,6 +586,86 @@ impl Reservation {
         Ok(())
     }
 
+    /// Return a diagnostic reason when the instance no longer holds both a connected
+    /// controller and a loaded resource for this run, or `None` when ready.
+    pub fn session_unavailable_reason(&self) -> Option<&'static str> {
+        let Ok(instances) = self.state.instances.lock() else {
+            return Some("instance state lock poisoned");
+        };
+        let Some(runtime) = instances.get(&self.instance) else {
+            return Some("instance removed");
+        };
+        if runtime.active_run.as_ref().map(|r| r.id.as_str()) != Some(self.id.as_str()) {
+            return Some("run no longer active");
+        }
+        let connected = runtime.controller.as_ref().is_some_and(|c| c.connected());
+        let loaded = runtime.resource.as_ref().is_some_and(|r| r.loaded());
+        match (connected, loaded) {
+            (true, true) => None,
+            (false, false) => Some("controller disconnected and resource not loaded"),
+            (false, true) => Some("controller disconnected"),
+            (true, false) => Some("resource not loaded"),
+        }
+    }
+
+    /// Return whether the instance currently retains a connected controller and loaded resource.
+    pub fn session_ready(&self) -> bool {
+        self.session_unavailable_reason().is_none()
+    }
+
+    /// Transition an active run into its trailing cleanup segment (e.g. `close_game`).
+    /// Keeps the connected controller and loaded resource intact while retiring the previous
+    /// tasker so the cleanup segment runs on a fresh `Tasker` unaffected by a prior `post_stop`.
+    pub fn begin_cleanup_segment(
+        &self,
+        cleanup_selected_ids: &[Option<&str>],
+        events: &crate::EventBus,
+    ) -> Result<(), String> {
+        if self.state.runs.is_closed() || self.stop.hard_stopped() {
+            return Err("MXU_PRE_ACTION_CANCELLED".into());
+        }
+        let retired_tasker = {
+            let mut instances = self.state.instances.lock().map_err(|e| e.to_string())?;
+            let runtime = instances
+                .get_mut(&self.instance)
+                .ok_or("Instance not found")?;
+            if runtime.active_run.as_ref().map(|r| r.id.as_str()) != Some(self.id.as_str())
+                || runtime.stop.hard_stopped()
+            {
+                return Err("MXU_PRE_ACTION_CANCELLED".into());
+            }
+            runtime.stop.enter_cleanup();
+            runtime.has_trailing_cleanup = false;
+            runtime.preparing = true;
+            runtime.connection = None;
+            runtime.segment_tasks = Default::default();
+            runtime.privileged_task_ids.clear();
+            runtime.runtime_privileged_nodes.clear();
+            runtime.start_generation = runtime.start_generation.wrapping_add(1);
+
+            let cleanup_keys: std::collections::HashSet<&str> = cleanup_selected_ids
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            for (key, status) in &mut runtime.task_run_state.statuses {
+                if cleanup_keys.contains(key.as_str()) {
+                    *status = "pending".to_owned();
+                } else if status == "running" {
+                    *status = "failed".to_owned();
+                } else if status == "pending" {
+                    *status = "idle".to_owned();
+                }
+            }
+            runtime.task_run_state.overall_status = Some("Running".to_owned());
+
+            runtime.tasker.take()
+        };
+        drop(retired_tasker);
+        crate::emit_state_changed(events, &self.instance, "task-progress");
+        Ok(())
+    }
+
     /// Update one task's displayed status during inter-segment preparation (e.g. launching the game).
     pub fn set_task_status(&self, selected_id: &str, status: &str, events: &crate::EventBus) {
         let updated = self
@@ -607,6 +690,18 @@ impl Reservation {
         }
     }
 
+    /// Record whether this run currently has a deferred trailing cleanup segment queued after
+    /// the active body segment (mirrors `TaskGroup::submit_inner` for host-level tests).
+    pub fn set_trailing_cleanup(&self, has_trailing_cleanup: bool) {
+        if let Ok(mut instances) = self.state.instances.lock() {
+            if let Some(runtime) = instances.get_mut(&self.instance) {
+                if runtime.active_run.as_ref().map(|r| r.id.as_str()) == Some(self.id.as_str()) {
+                    runtime.has_trailing_cleanup = has_trailing_cleanup;
+                }
+            }
+        }
+    }
+
     /// Close out remaining segments when a multi-segment run stops or fails before submitting later segments.
     pub fn finalize_incomplete(
         &self,
@@ -625,6 +720,7 @@ impl Reservation {
                     return None;
                 }
                 runtime.remaining_segments = 0;
+                runtime.has_trailing_cleanup = false;
                 runtime.preparing = false;
                 if stopped {
                     runtime.task_run_state.cancel_unfinished();
@@ -648,6 +744,80 @@ impl Reservation {
             })
             .is_some();
         if finalized {
+            if stopped {
+                maapetit_telemetry::on_run_cancelled(&self.instance);
+            } else {
+                maapetit_telemetry::on_run_failed(&self.instance);
+            }
+            crate::emit_state_changed(events, &self.instance, "task-progress");
+            crate::emit_state_changed(events, &self.instance, "tasks-completed");
+        }
+    }
+
+    /// Close out a run when trailing cleanup tasks are skipped without ever being submitted
+    /// (for example because the controller disconnected or resources are unavailable).
+    /// Unsubmitted skipped tasks are restored to `"idle"` rather than `"failed"` so task-level
+    /// status distinguishes skipped cleanup from an actual execution failure.
+    pub fn finalize_skipped_cleanup(
+        &self,
+        skipped_selected_ids: &[Option<&str>],
+        stopped: bool,
+        reason: &str,
+        events: &crate::EventBus,
+    ) {
+        let finalized = self
+            .state
+            .instances
+            .lock()
+            .ok()
+            .and_then(|mut instances| {
+                let runtime = instances.get_mut(&self.instance)?;
+                if runtime.active_run.as_ref().map(|r| r.id.as_str()) != Some(self.id.as_str()) {
+                    return None;
+                }
+                runtime.remaining_segments = 0;
+                runtime.has_trailing_cleanup = false;
+                runtime.preparing = false;
+                let skipped_keys: std::collections::HashSet<&str> = skipped_selected_ids
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                for (key, status) in &mut runtime.task_run_state.statuses {
+                    if skipped_keys.contains(key.as_str()) {
+                        if status != "succeeded" {
+                            *status = "idle".to_owned();
+                        }
+                    } else if status == "running" {
+                        *status = "failed".to_owned();
+                    } else if status == "pending" {
+                        // Unsubmitted body tasks skipped before trailing cleanup stay "idle",
+                        // matching `begin_cleanup_segment`.
+                        *status = "idle".to_owned();
+                    }
+                }
+                let has_failed = runtime
+                    .task_run_state
+                    .statuses
+                    .values()
+                    .any(|s| s == "failed");
+                runtime.task_run_state.overall_status = Some(
+                    if has_failed || !stopped {
+                        "Failed"
+                    } else {
+                        "Succeeded"
+                    }
+                    .to_owned(),
+                );
+                Some(())
+            })
+            .is_some();
+        if finalized {
+            log::warn!(
+                "Finalized {} after skipping {} unsubmitted trailing cleanup task(s): {reason}",
+                self.instance,
+                skipped_selected_ids.len()
+            );
             if stopped {
                 maapetit_telemetry::on_run_cancelled(&self.instance);
             } else {
@@ -798,14 +968,19 @@ impl TaskGroup {
         mut request: crate::TaskStart,
         is_continuation: bool,
     ) -> Result<Self, (Reservation, SubmissionError)> {
+        // Unambiguous finalization ownership: when `has_trailing_cleanup` is true,
+        // the caller (`execute_segments`) unconditionally owns either transitioning to
+        // trailing cleanup or calling `finalize_incomplete`, eliminating TOCTOU races
+        // if a manual stop arrives between `submit_inner` returning and the caller branching.
+        let finalize_here = is_continuation && !request.has_trailing_cleanup;
         if request.instance_id != reservation.instance {
-            if is_continuation {
+            if finalize_here {
                 reservation.finalize_incomplete(None, false, &events);
             }
             return Err((reservation, "实例与预约不一致".into()));
         }
         if reservation.check().is_err() {
-            if is_continuation {
+            if finalize_here {
                 reservation.finalize_incomplete(None, true, &events);
             }
             return Err((reservation, SubmissionError::CancelledBeforePost));
@@ -819,6 +994,10 @@ impl TaskGroup {
                 Some(runtime) => match runtime.check_setup(Some(&reservation.id)) {
                     Err(err) => Some(err.into()),
                     Ok(()) => {
+                        if request.is_cleanup_segment {
+                            runtime.stop.enter_cleanup();
+                        }
+                        runtime.has_trailing_cleanup = request.has_trailing_cleanup;
                         runtime.preparing = false;
                         runtime.connection = None;
                         None
@@ -827,7 +1006,7 @@ impl TaskGroup {
             },
         };
         if let Some(err) = setup_err {
-            if is_continuation {
+            if finalize_here {
                 let stopped = matches!(err, SubmissionError::CancelledBeforePost);
                 reservation.finalize_incomplete(None, stopped, &events);
             }
@@ -855,6 +1034,15 @@ impl TaskGroup {
         {
             Ok(jobs) => jobs,
             Err(error) => {
+                if let Ok(mut instances) = reservation.state.instances.lock() {
+                    if let Some(runtime) = instances.get_mut(&reservation.instance) {
+                        if runtime.active_run.as_ref().map(|r| r.id.as_str())
+                            == Some(reservation.id.as_str())
+                        {
+                            runtime.has_trailing_cleanup = false;
+                        }
+                    }
+                }
                 let state = Arc::clone(&reservation.state);
                 let instance = reservation.instance.clone();
                 match tokio::task::spawn_blocking(move || {
@@ -869,10 +1057,13 @@ impl TaskGroup {
                 // A stop during cleanup changes the outcome, but never proves that
                 // a continuation failed before attempting its first native post.
                 let stopped = reservation.check().is_err();
-                if is_continuation {
+                if finalize_here {
                     reservation.finalize_incomplete(None, stopped, &events);
-                } else if stopped {
-                    return Err((reservation, SubmissionError::Failed("MXU_PRE_ACTION_CANCELLED".into())));
+                } else if !is_continuation && stopped {
+                    return Err((
+                        reservation,
+                        SubmissionError::Failed("MXU_PRE_ACTION_CANCELLED".into()),
+                    ));
                 }
                 return Err((reservation, error));
             }
@@ -1040,6 +1231,9 @@ impl TaskGroup {
     /// The stop signal is scoped to the original group.
     pub fn stopped(&self) -> bool {
         self.reservation.stop.requested()
+    }
+    pub fn in_cleanup(&self) -> bool {
+        self.reservation.stop.in_cleanup()
     }
     pub fn exit_requested(&self) -> bool {
         self.reservation.stop.exit_requested()
@@ -1338,6 +1532,8 @@ mod update_activity_tests {
             reset_state: true,
             controller_info: None,
             remaining_segments: 0,
+            has_trailing_cleanup: false,
+            is_cleanup_segment: false,
             extra_pending_selected_ids: vec![],
             all_task_names: None,
         };
@@ -1715,6 +1911,8 @@ mod update_activity_tests {
             reset_state: false,
             controller_info: None,
             remaining_segments: 0,
+            has_trailing_cleanup: false,
+            is_cleanup_segment: false,
             extra_pending_selected_ids: vec![],
             all_task_names: None,
         }
@@ -1825,5 +2023,550 @@ mod update_activity_tests {
             &events,
         );
         assert!(next.is_ok());
+    }
+
+    #[test]
+    fn scheduled_deadline_preserves_trailing_cleanup_and_manual_stop_always_wins() {
+        use crate::{ReleaseControllerOutcome, RunPhase, StopOutcome};
+        let state = Arc::new(MaaState::default());
+        let events = crate::EventBus::new(16);
+        let run = crate::ActiveRun {
+            id: "sched-1".into(),
+            trigger: crate::RunTrigger::Schedule,
+            started_at: 10,
+            policy: Some("night".into()),
+        };
+        let permit = Reservation::acquire(&state, "inst", run, &events).unwrap();
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("inst").unwrap();
+            rt.preparing = false;
+            rt.remaining_segments = 1;
+            rt.has_trailing_cleanup = true;
+            rt.task_run_state.register(101, Some("t-start"));
+            rt.task_run_state.register(102, Some("t-fish"));
+            rt.task_run_state.register(103, Some("t-mid"));
+            rt.task_run_state
+                .statuses
+                .insert("t-start".into(), "succeeded".into());
+            rt.task_run_state
+                .statuses
+                .insert("t-fish".into(), "running".into());
+            rt.task_run_state
+                .statuses
+                .insert("t-close".into(), "pending".into());
+        }
+
+        // Scheduled deadline stops body work without marking trailing close_game failed.
+        assert_eq!(
+            crate::stop_scheduled_task(&state, "inst", "sched-1").unwrap(),
+            StopOutcome::Requested
+        );
+        assert_eq!(
+            crate::stop_scheduled_task(&state, "inst", "sched-1").unwrap(),
+            StopOutcome::AlreadyStopping
+        );
+        assert!(permit.signal().deadline_reached());
+        assert!(!permit.signal().hard_stopped());
+        assert!(permit.signal().requested());
+        // Reservation remains busy so idle window release cannot disconnect before close_game runs.
+        assert_eq!(
+            crate::release_controller(&state, "inst").unwrap(),
+            ReleaseControllerOutcome::Busy
+        );
+        {
+            let snap = crate::get_instance_state(&state, "inst").unwrap();
+            assert!(snap.is_running);
+            assert!(matches!(snap.phase, RunPhase::Stopping));
+            assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Running"));
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-close").map(String::as_str),
+                Some("pending")
+            );
+        }
+
+        // Entering trailing cleanup transitions skipped body tasks to idle and unblocks stop signal.
+        permit
+            .begin_cleanup_segment(&[Some("t-close")], &events)
+            .unwrap();
+        assert!(permit.signal().in_cleanup());
+        assert!(!permit.signal().requested());
+        assert_eq!(
+            crate::release_controller(&state, "inst").unwrap(),
+            ReleaseControllerOutcome::Busy
+        );
+        {
+            let snap = crate::get_instance_state(&state, "inst").unwrap();
+            assert!(snap.is_running);
+            assert!(matches!(snap.phase, RunPhase::Preparing));
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-start").map(String::as_str),
+                Some("succeeded")
+            );
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-fish").map(String::as_str),
+                Some("failed")
+            );
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-mid").map(String::as_str),
+                Some("idle")
+            );
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-close").map(String::as_str),
+                Some("pending")
+            );
+            assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Running"));
+        }
+
+        // A scheduled deadline arriving during cleanup must not abort close_game.
+        assert_eq!(
+            crate::stop_scheduled_task(&state, "inst", "sched-1").unwrap(),
+            StopOutcome::NoLongerActive
+        );
+        assert!(!permit.signal().requested());
+
+        // A genuine manual stop during cleanup must still abort immediately.
+        assert_eq!(
+            crate::stop_task(&state, "inst", "sched-1").unwrap(),
+            StopOutcome::Requested
+        );
+        assert!(permit.signal().hard_stopped());
+        assert!(permit.signal().requested());
+        let snap = crate::get_instance_state(&state, "inst").unwrap();
+        assert!(matches!(snap.phase, RunPhase::Stopping));
+        assert_eq!(
+            snap.task_run_state.statuses.get("t-close").map(String::as_str),
+            Some("failed")
+        );
+        assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Failed"));
+    }
+
+    #[test]
+    fn manual_stop_during_deadline_drain_cancels_deferred_cleanup() {
+        use crate::StopOutcome;
+        let state = Arc::new(MaaState::default());
+        let events = crate::EventBus::new(16);
+        let run = crate::ActiveRun {
+            id: "sched-2".into(),
+            trigger: crate::RunTrigger::Schedule,
+            started_at: 20,
+            policy: Some("night".into()),
+        };
+        let permit = Reservation::acquire(&state, "inst", run, &events).unwrap();
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("inst").unwrap();
+            rt.preparing = false;
+            rt.remaining_segments = 1;
+            rt.has_trailing_cleanup = true;
+            rt.task_run_state.register(201, Some("t-fish"));
+            rt.task_run_state
+                .statuses
+                .insert("t-fish".into(), "running".into());
+            rt.task_run_state
+                .statuses
+                .insert("t-close".into(), "pending".into());
+        }
+
+        assert_eq!(
+            crate::stop_scheduled_task(&state, "inst", "sched-2").unwrap(),
+            StopOutcome::Requested
+        );
+        // User clicks manual stop before body finishes draining: must escalate and cancel cleanup.
+        assert_eq!(
+            crate::stop_task(&state, "inst", "sched-2").unwrap(),
+            StopOutcome::Requested
+        );
+        assert!(permit.signal().hard_stopped());
+        assert_eq!(
+            permit.begin_cleanup_segment(&[Some("t-close")], &events),
+            Err("MXU_PRE_ACTION_CANCELLED".into())
+        );
+    }
+
+    #[test]
+    fn request_stop_with_scheduled_deadline_routes_through_scheduled_semantics() {
+        use crate::{StopOutcome, StopReason};
+        let state = Arc::new(MaaState::default());
+        let events = crate::EventBus::new(16);
+
+        // Manual run ignores ScheduledDeadline via request_stop just like stop_scheduled_task.
+        let manual = crate::ActiveRun {
+            id: "manual-1".into(),
+            trigger: crate::RunTrigger::Manual,
+            started_at: 1,
+            policy: None,
+        };
+        let manual_permit = Reservation::acquire(&state, "inst", manual, &events).unwrap();
+        assert_eq!(
+            crate::request_stop(&state, "inst", "manual-1", StopReason::ScheduledDeadline).unwrap(),
+            StopOutcome::NoLongerActive
+        );
+        assert!(!manual_permit.signal().requested());
+        drop(manual_permit);
+
+        // Scheduled run with trailing cleanup preserves pending cleanup status and ignores
+        // ScheduledDeadline once in_cleanup is active.
+        let sched = crate::ActiveRun {
+            id: "sched-route".into(),
+            trigger: crate::RunTrigger::Schedule,
+            started_at: 2,
+            policy: Some("night".into()),
+        };
+        let sched_permit = Reservation::acquire(&state, "inst", sched, &events).unwrap();
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("inst").unwrap();
+            rt.preparing = false;
+            rt.has_trailing_cleanup = true;
+            rt.task_run_state
+                .statuses
+                .insert("t-close".into(), "pending".into());
+            rt.task_run_state.overall_status = Some("Running".into());
+        }
+        assert_eq!(
+            crate::request_stop(&state, "inst", "sched-route", StopReason::ScheduledDeadline)
+                .unwrap(),
+            StopOutcome::Requested
+        );
+        assert!(sched_permit.signal().deadline_reached());
+        assert!(!sched_permit.signal().hard_stopped());
+        let snap = crate::get_instance_state(&state, "inst").unwrap();
+        assert_eq!(
+            snap.task_run_state.statuses.get("t-close").map(String::as_str),
+            Some("pending")
+        );
+        assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Running"));
+
+        sched_permit
+            .begin_cleanup_segment(&[Some("t-close")], &events)
+            .unwrap();
+        assert_eq!(
+            crate::request_stop(&state, "inst", "sched-route", StopReason::ScheduledDeadline)
+                .unwrap(),
+            StopOutcome::NoLongerActive
+        );
+        assert!(!sched_permit.signal().requested());
+    }
+
+    #[tokio::test]
+    async fn submit_continuation_with_trailing_cleanup_delegates_finalization_to_caller() {
+        let state = Arc::new(MaaState::default());
+        let events = Arc::new(crate::EventBus::new(16));
+        let mut rx = events.subscribe();
+        let run = crate::ActiveRun {
+            id: "run-cont-cleanup".into(),
+            trigger: crate::RunTrigger::Schedule,
+            started_at: 1,
+            policy: Some("night".into()),
+        };
+        let permit = Reservation::acquire(&state, "i", run, &events).unwrap();
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("i").unwrap();
+            rt.remaining_segments = 2;
+            rt.has_trailing_cleanup = true;
+            rt.task_run_state
+                .statuses
+                .insert("t-sg".into(), "running".into());
+            rt.task_run_state
+                .statuses
+                .insert("t-close".into(), "pending".into());
+            rt.task_run_state.overall_status = Some("Running".into());
+        }
+        while rx.try_recv().is_ok() {}
+
+        let request = crate::TaskStart {
+            instance_id: "i".into(),
+            tasks: vec![],
+            agent_configs: None,
+            cwd: String::new(),
+            tcp_compat_mode: false,
+            pi_envs: None,
+            reset_state: false,
+            controller_info: None,
+            remaining_segments: 1,
+            has_trailing_cleanup: true,
+            is_cleanup_segment: false,
+            extra_pending_selected_ids: vec![],
+            all_task_names: None,
+        };
+        let Err((returned_permit, _)) =
+            TaskGroup::submit_continuation(permit, Arc::clone(&events), request).await
+        else {
+            panic!("expected continuation submission to fail without loaded resource");
+        };
+
+        // Caller owns finalization: tasks-completed must not have been emitted yet and
+        // trailing close_game remains pending until caller decides.
+        let mut kinds = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let crate::CoreEvent::StateChanged { kind, .. } = evt {
+                kinds.push(kind);
+            }
+        }
+        assert!(!kinds.contains(&"tasks-completed".to_string()));
+        let snap = crate::get_instance_state(&state, "i").unwrap();
+        assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Running"));
+        assert_eq!(
+            snap.task_run_state.statuses.get("t-close").map(String::as_str),
+            Some("pending")
+        );
+        drop(returned_permit);
+    }
+
+    #[test]
+    fn run_task_rejects_external_appends_during_cleanup_while_manual_stop_interrupts() {
+        use crate::{StopOutcome, StopReason};
+        let state = Arc::new(MaaState::default());
+        let events = crate::EventBus::new(16);
+        let run = crate::ActiveRun {
+            id: "sched-append".into(),
+            trigger: crate::RunTrigger::Schedule,
+            started_at: 100,
+            policy: Some("night".into()),
+        };
+        let permit = Reservation::acquire(&state, "inst", run, &events).unwrap();
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("inst").unwrap();
+            rt.preparing = false;
+            rt.has_trailing_cleanup = true;
+            rt.task_run_state
+                .statuses
+                .insert("t-body".into(), "running".into());
+            rt.task_run_state
+                .statuses
+                .insert("t-close".into(), "pending".into());
+            rt.task_run_state.overall_status = Some("Running".into());
+        }
+
+        // 1. After scheduled deadline fires (draining body): run_task is rejected.
+        assert_eq!(
+            crate::stop_scheduled_task(&state, "inst", "sched-append").unwrap(),
+            StopOutcome::Requested
+        );
+        let drain_err = crate::run_task(
+            &state,
+            "inst",
+            "sched-append",
+            "MaaPetit_CoastalFishing",
+            "{}",
+            Some("t-extra"),
+        )
+        .unwrap_err();
+        assert_eq!(drain_err, "没有可追加的任务组");
+
+        // 2. After entering trailing cleanup (`stop.requested()` is false again):
+        //    external normal run_task MUST still be rejected under the instances lock.
+        permit
+            .begin_cleanup_segment(&[Some("t-close")], &events)
+            .unwrap();
+        assert!(permit.signal().in_cleanup());
+        assert!(!permit.signal().requested());
+        let cleanup_err = crate::run_task(
+            &state,
+            "inst",
+            "sched-append",
+            "MaaPetit_CoastalFishing",
+            "{}",
+            Some("t-extra"),
+        )
+        .unwrap_err();
+        assert!(
+            cleanup_err.contains("收尾"),
+            "expected cleanup rejection error, got: {cleanup_err}"
+        );
+
+        // 3. Even a cleanup segment reached naturally (without deadline) rejects external appends.
+        let natural_state = Arc::new(MaaState::default());
+        let natural_permit = Reservation::acquire(
+            &natural_state,
+            "inst",
+            crate::ActiveRun {
+                id: "sched-natural".into(),
+                trigger: crate::RunTrigger::Schedule,
+                started_at: 101,
+                policy: Some("night".into()),
+            },
+            &events,
+        )
+        .unwrap();
+        natural_permit
+            .begin_cleanup_segment(&[Some("t-close")], &events)
+            .unwrap();
+        let natural_err = crate::run_task(
+            &natural_state,
+            "inst",
+            "sched-natural",
+            "MaaPetit_ClaimMail",
+            "{}",
+            None,
+        )
+        .unwrap_err();
+        assert!(natural_err.contains("收尾"), "{natural_err}");
+        drop(natural_permit);
+
+        // 4. Manual hard stop still cleanly interrupts active cleanup.
+        assert_eq!(
+            crate::stop_task(&state, "inst", "sched-append").unwrap(),
+            StopOutcome::Requested
+        );
+        assert!(permit.signal().hard_stopped());
+        assert_eq!(permit.signal().hard_reason(), Some(StopReason::User));
+        let post_stop_err = crate::run_task(
+            &state,
+            "inst",
+            "sched-append",
+            "MaaPetit_CoastalFishing",
+            "{}",
+            Some("t-extra"),
+        )
+        .unwrap_err();
+        assert_eq!(post_stop_err, "没有可追加的任务组");
+    }
+
+    #[test]
+    fn cleanup_timeout_stop_only_targets_active_cleanup_segment() {
+        use crate::{StopOutcome, StopReason};
+        let state = Arc::new(MaaState::default());
+        let events = crate::EventBus::new(16);
+        let run = crate::ActiveRun {
+            id: "sched-timeout".into(),
+            trigger: crate::RunTrigger::Schedule,
+            started_at: 200,
+            policy: Some("night".into()),
+        };
+        let permit = Reservation::acquire(&state, "inst", run, &events).unwrap();
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("inst").unwrap();
+            rt.preparing = false;
+            rt.task_run_state
+                .statuses
+                .insert("t-close".into(), "pending".into());
+            rt.task_run_state.overall_status = Some("Running".into());
+        }
+
+        // Ignored before entering cleanup.
+        assert_eq!(
+            crate::request_stop(&state, "inst", "sched-timeout", StopReason::CleanupTimeout)
+                .unwrap(),
+            StopOutcome::NoLongerActive
+        );
+        assert!(!permit.signal().requested());
+
+        // Enter cleanup -> CleanupTimeout escalates to hard stop and fails pending/running cleanup.
+        permit
+            .begin_cleanup_segment(&[Some("t-close")], &events)
+            .unwrap();
+        assert_eq!(
+            crate::request_stop(&state, "inst", "stale-run", StopReason::CleanupTimeout).unwrap(),
+            StopOutcome::NoLongerActive
+        );
+        assert_eq!(
+            crate::request_stop(&state, "inst", "sched-timeout", StopReason::CleanupTimeout)
+                .unwrap(),
+            StopOutcome::Requested
+        );
+        assert_eq!(
+            crate::request_stop(&state, "inst", "sched-timeout", StopReason::CleanupTimeout)
+                .unwrap(),
+            StopOutcome::AlreadyStopping
+        );
+        assert!(permit.signal().hard_stopped());
+        assert_eq!(
+            permit.signal().hard_reason(),
+            Some(StopReason::CleanupTimeout)
+        );
+        let snap = crate::get_instance_state(&state, "inst").unwrap();
+        assert_eq!(
+            snap.task_run_state.statuses.get("t-close").map(String::as_str),
+            Some("failed")
+        );
+        assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Failed"));
+    }
+
+    #[test]
+    fn finalize_skipped_cleanup_preserves_unsubmitted_cleanup_as_idle() {
+        for (body_status, stopped, expected_overall) in [
+            ("succeeded", true, "Succeeded"),
+            ("failed", true, "Failed"),
+            ("running", true, "Failed"),
+            ("succeeded", false, "Failed"),
+        ] {
+            let state = Arc::new(MaaState::default());
+            let events = crate::EventBus::new(16);
+            let mut rx = events.subscribe();
+            let run = crate::ActiveRun {
+                id: "run-skip".into(),
+                trigger: crate::RunTrigger::Schedule,
+                started_at: 300,
+                policy: Some("night".into()),
+            };
+            let permit = Reservation::acquire(&state, "inst", run, &events).unwrap();
+            {
+                let mut instances = state.instances.lock().unwrap();
+                let rt = instances.get_mut("inst").unwrap();
+                rt.remaining_segments = 1;
+                rt.has_trailing_cleanup = true;
+                rt.task_run_state
+                    .statuses
+                    .insert("t-start".into(), "succeeded".into());
+                rt.task_run_state
+                    .statuses
+                    .insert("t-body".into(), body_status.into());
+                rt.task_run_state
+                    .statuses
+                    .insert("t-mid".into(), "pending".into());
+                rt.task_run_state
+                    .statuses
+                    .insert("t-close".into(), "pending".into());
+                rt.task_run_state.overall_status = Some("Running".into());
+            }
+            while rx.try_recv().is_ok() {}
+
+            permit.finalize_skipped_cleanup(
+                &[Some("t-close")],
+                stopped,
+                "controller disconnected",
+                &events,
+            );
+
+            let snap = crate::get_instance_state(&state, "inst").unwrap();
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-start").map(String::as_str),
+                Some("succeeded")
+            );
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-body").map(String::as_str),
+                Some(if body_status == "running" {
+                    "failed"
+                } else {
+                    body_status
+                })
+            );
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-mid").map(String::as_str),
+                Some("idle")
+            );
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-close").map(String::as_str),
+                Some("idle"),
+                "unsubmitted close_game must stay idle, not failed"
+            );
+            assert_eq!(
+                snap.task_run_state.overall_status.as_deref(),
+                Some(expected_overall)
+            );
+            let mut kinds = Vec::new();
+            while let Ok(evt) = rx.try_recv() {
+                if let crate::CoreEvent::StateChanged { kind, .. } = evt {
+                    kinds.push(kind);
+                }
+            }
+            assert!(kinds.contains(&"task-progress".to_string()));
+            assert!(kinds.contains(&"tasks-completed".to_string()));
+        }
     }
 }

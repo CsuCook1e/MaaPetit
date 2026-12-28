@@ -16,10 +16,64 @@ struct Runner {
     events: Arc<EventBus>,
 }
 
+/// Host-side total timeout budget covering trailing cleanup submission (`start_tasks` /
+/// agent handshake) and execution (`while group.running()`). Sized above the worst-case
+/// agent connect (60s) + `CloseGame` max graceful wait (20s) + force kill wait (3s).
+const CLEANUP_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn trigger_cleanup_timeout(maa: &MaaState, events: &EventBus, instance_id: &str, run_id: &str) {
+    match maa::request_stop(maa, instance_id, run_id, maa::StopReason::CleanupTimeout) {
+        Ok(maa::StopOutcome::Requested) => {
+            log::warn!(
+                "Trailing cleanup for {instance_id} exceeded host timeout budget; escalating to hard stop"
+            );
+            maa::emit_state_changed(events, instance_id, "stopping");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            log::error!("Trailing cleanup timeout stop failed for {instance_id}: {error}");
+        }
+    }
+}
+
+async fn watch_cleanup_deadline<F, T>(
+    deadline: tokio::time::Instant,
+    maa: &MaaState,
+    events: &EventBus,
+    instance_id: &str,
+    run_id: &str,
+    work: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        result = &mut work => result,
+        () = tokio::time::sleep_until(deadline) => {
+            trigger_cleanup_timeout(maa, events, instance_id, run_id);
+            // Continue polling `work` so it drives the existing hard-stop path
+            // (`post_stop` retries + 5s `terminate_agent_processes` + `stop_agent`)
+            // and returns `Reservation` cleanly for release.
+            work.await
+        }
+    }
+}
+
 fn start_error(id: &str, stop: &maa::StopSignal, error: String) -> Outcome {
     use maa::StopReason::*;
     match stop.reason() {
-        Some(User | Exit | PreparationCancelled | ExplorationRestart) => return Outcome::Stopped,
+        Some(
+            User
+            | Exit
+            | PreparationCancelled
+            | ExplorationRestart
+            | ScheduledDeadline
+            | CleanupTimeout,
+        ) => {
+            return Outcome::Stopped
+        }
         Some(Expired) => log::warn!("Preparation expired for {id}"),
         Some(PreparationFailed) => log::warn!("Client preparation failed for {id}"),
         None => log::error!("Failed to start {id}: {error}"),
@@ -176,19 +230,27 @@ impl Runner {
         &self,
         id: &str,
         permit: maa::Reservation,
-    ) -> Result<(maa::TaskGroup, Option<ContinuationPlan>), String> {
+        has_deadline: bool,
+    ) -> Result<
+        (
+            maa::TaskGroup,
+            Option<ContinuationPlan>,
+            Option<tokio::time::Instant>,
+        ),
+        String,
+    > {
         let snapshot = self.config.snapshot();
         let saved = Saved::resolve(&self.config, &snapshot, id)?;
-        let (plan, first_launch) = saved.scheduled_start(&self.maa)?;
-        let run_id = permit.id();
+        let (plan, first_launch) = saved.scheduled_start(&self.maa, has_deadline)?;
+        let run_id = permit.id().to_owned();
         permit.check()?;
         saved
-            .connect(&self.maa, &self.events, run_id, first_launch.as_ref())
+            .connect(&self.maa, &self.events, &run_id, first_launch.as_ref())
             .await?;
         permit.check()?;
         let paths = saved.resource_paths()?;
         if !maa::matches_resource(&self.maa, id, &paths)? {
-            maa::destroy_resource(&self.maa, id, Some(run_id))?;
+            maa::destroy_resource(&self.maa, id, Some(&run_id))?;
             let events = Arc::clone(&self.events);
             let callback = Arc::new(move |message: &str, details: &str| {
                 maa::emit_callback_event(&events, message, details)
@@ -198,12 +260,12 @@ impl Runner {
                 id,
                 &paths,
                 maa::InferenceDevice::Auto,
-                Some(run_id),
+                Some(&run_id),
                 callback,
                 Some(&self.events),
             )?;
             if jobs.len() != paths.len() {
-                maa::destroy_resource(&self.maa, id, Some(run_id))?;
+                maa::destroy_resource(&self.maa, id, Some(&run_id))?;
                 return Err("资源提交不完整".into());
             }
         }
@@ -230,8 +292,19 @@ impl Runner {
             self.events.clone(),
             maa::is_update_installing(&self.maa),
         );
-        let group = maa::TaskGroup::submit(permit, self.events.clone(), plan.first).await?;
-        Ok((group, plan.continuation))
+        let cleanup_deadline = plan
+            .first
+            .is_cleanup_segment
+            .then(|| tokio::time::Instant::now() + CLEANUP_TOTAL_TIMEOUT);
+        let submit = maa::TaskGroup::submit(permit, self.events.clone(), plan.first);
+        let group = match cleanup_deadline {
+            Some(deadline) => {
+                watch_cleanup_deadline(deadline, &self.maa, &self.events, id, &run_id, submit)
+                    .await?
+            }
+            None => submit.await?,
+        };
+        Ok((group, plan.continuation, cleanup_deadline))
     }
 
     /// Admit triggers in clock order, before spawning work that may run out of order.
@@ -256,7 +329,7 @@ impl Runner {
                     Ok(permit) => {
                         let stop = permit.signal().clone();
                         runner
-                            .launch(&id, permit)
+                            .launch(&id, permit, deadline.is_some())
                             .await
                             .map_err(|e| start_error(&id, &stop, e))
                     }
@@ -291,251 +364,38 @@ impl Runner {
         &self,
         id: &str,
         run: Run,
-        result: Result<(maa::TaskGroup, Option<ContinuationPlan>), Outcome>,
+        result: Result<
+            (
+                maa::TaskGroup,
+                Option<ContinuationPlan>,
+                Option<tokio::time::Instant>,
+            ),
+            Outcome,
+        >,
         fishing: maapetit_account::FishingRun,
     ) {
         let notify = external_notifications(id);
         let mut active_reservation: Option<maa::Reservation> = None;
         let evidence_result: Result<RunEvidence, Outcome> = match result {
             Err(outcome) => Err(outcome),
-            Ok((mut group, continuation_plan)) => {
-                let mut evidence = RunEvidence {
-                    fishing_complete: true,
-                    ..Default::default()
+            Ok((group, continuation_plan, cleanup_deadline)) => {
+                let mut driver = LiveSegmentDriver {
+                    runner: self,
+                    id,
+                    run: &run,
+                    notify,
+                    timer: None,
+                    sending: tokio::task::JoinSet::new(),
+                    timeouts: super::no_catch::Episodes::default(),
                 };
-                let (mut continuations, reconnect_and_template) = match continuation_plan {
-                    Some(plan) => (
-                        VecDeque::from(plan.continuations),
-                        Some((plan.reconnect, plan.template)),
-                    ),
-                    None => (VecDeque::new(), None),
-                };
-                let mut timer = None;
-                let mut sending = tokio::task::JoinSet::new();
-                let mut timeouts = super::no_catch::Episodes::default();
-
-                loop {
-                    #[cfg(windows)]
-                    group.hold_power(
-                        self.config.snapshot().value["globalOptionValues"]["TaskKeepAwake"]
-                            ["caseName"]
-                            .as_str(),
-                    );
-                    log::info!("Started {id} segment with {} tasks", group.ids().len());
-                    let mut stopping = None;
-                    let mut retry = tokio::time::Instant::now();
-                    let mut force_killed = false;
-                    while group.running() {
-                        if group.stopped() {
-                            sending.abort_all();
-                            #[cfg(windows)]
-                            group.release_power();
-                            let now = tokio::time::Instant::now();
-                            let since = *stopping.get_or_insert(now);
-                            if !force_killed && now.duration_since(since) >= Duration::from_secs(5) {
-                                force_killed = true;
-                                // Terminate child processes first without destroying BoundAgentClient
-                                // while MaaTasker is still running, avoiding native IPC use-after-free.
-                                let maa = Arc::clone(&self.maa);
-                                let instance_id = id.to_owned();
-                                match tokio::task::spawn_blocking(move || {
-                                    maa::terminate_agent_processes(&maa, &instance_id)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(error)) => {
-                                        log::warn!("Agent process termination for {id}: {error}");
-                                    }
-                                    Err(error) => {
-                                        log::warn!(
-                                            "Agent process termination task for {id}: {error}"
-                                        );
-                                    }
-                                }
-                            }
-                            if now >= retry {
-                                if let Err(error) = group.request_stop() {
-                                    log::warn!("Stopping {id}: {error}");
-                                }
-                                retry = now + Duration::from_millis(800);
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            continue;
-                        }
-                        if notify {
-                            timeouts.poll(&mut group, &self.config, run.id(), id);
-                            if let Some((summary, current)) =
-                                self.progress_due(id, &run, &mut timer, &group)
-                            {
-                                while sending.try_join_next().is_some() {}
-                                if sending.is_empty() {
-                                    if let Some(plan) = summary.plan(&self.config) {
-                                        let config = Arc::clone(&self.config);
-                                        sending.spawn(async move {
-                                            summary.send_if_current(&config, plan, current).await;
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    // The group still owns the activity guard, so a successor cannot lose its agents.
-                    // Disconnect/destroy BoundAgentClient only after `group.running()` is false, and
-                    // run the blocking SDK teardown off Tokio worker threads.
-                    let maa = Arc::clone(&self.maa);
-                    let instance_id = id.to_owned();
-                    match tokio::task::spawn_blocking(move || maa::stop_agent(&maa, &instance_id))
-                        .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => log::warn!("Agent cleanup for {id}: {error}"),
-                        Err(error) => log::warn!("Agent cleanup task for {id}: {error}"),
-                    }
-
-                    let statuses = group.statuses();
-                    let ids = group.ids().to_vec();
-                    evidence
-                        .submitted
-                        .extend_shifted(evidence.expected, group.submitted());
-                    evidence.expected += group.expected();
-                    evidence.stopped |= group.stopped();
-                    evidence.exit_requested |= group.exit_requested();
-                    if group.expected() == ids.len() {
-                        let entries = FishingScene::ALL.map(FishingScene::entry);
-                        match group.ids_for_entries(&entries) {
-                            Some(found) => evidence.fishing_tasks.extend(group.with_six_fishing(found)),
-                            None => evidence.fishing_complete = false,
-                        }
-                    } else {
-                        evidence.fishing_complete = false;
-                    }
-                    let start_game_ids = group
-                        .ids_for_entries(&[super::options::START_GAME_ENTRY])
-                        .unwrap_or_default();
-                    let start_game_failed = ids.iter().zip(statuses.iter()).any(|(tid, status)| {
-                        start_game_ids.contains(tid)
-                            && !matches!(status, maa::TaskStatus::Succeeded)
-                    });
-                    let aborted_early = statuses
-                        .iter()
-                        .any(|status| matches!(status, maa::TaskStatus::Pending));
-                    evidence.tasks.extend(ids.into_iter().zip(statuses));
-
-                    let permit = group.into_reservation();
-                    let Some(next_seg) = continuations.pop_front() else {
-                        active_reservation = Some(permit);
-                        break;
-                    };
-                    let remaining_tasks = next_seg.tasks.len()
-                        + continuations.iter().map(|c| c.tasks.len()).sum::<usize>();
-                    if evidence.stopped
-                        || evidence.exit_requested
-                        || start_game_failed
-                        || aborted_early
-                    {
-                        evidence.skip_continuations(remaining_tasks);
-                        if !evidence.stopped {
-                            evidence.failed = true;
-                        }
-                        permit.finalize_incomplete(None, evidence.stopped, &self.events);
-                        active_reservation = Some(permit);
-                        break;
-                    }
-
-                    let Some((reconnect, template)) = reconnect_and_template.as_ref() else {
-                        evidence.skip_continuations(remaining_tasks);
-                        evidence.failed = true;
-                        permit.finalize_incomplete(
-                            next_seg.launch.selected_task_id.as_deref(),
-                            false,
-                            &self.events,
-                        );
-                        active_reservation = Some(permit);
-                        break;
-                    };
-
-                    if let Err(err) = permit.begin_next_segment() {
-                        let stopped = permit.signal().requested()
-                            || self.maa.runs.is_closed()
-                            || err == "MXU_PRE_ACTION_CANCELLED";
-                        if stopped {
-                            evidence.stopped = true;
-                        } else {
-                            log::error!("Mid-run segment reset failed for {id}: {err}");
-                            evidence.failed = true;
-                        }
-                        evidence.skip_continuations(remaining_tasks);
-                        permit.finalize_incomplete(
-                            next_seg.launch.selected_task_id.as_deref().filter(|_| !stopped),
-                            stopped,
-                            &self.events,
-                        );
-                        active_reservation = Some(permit);
-                        break;
-                    }
-
-                    if let Some(sel_id) = next_seg.launch.selected_task_id.as_deref() {
-                        permit.set_task_status(sel_id, "running", &self.events);
-                    }
-                    maa::emit_state_changed(&self.events, id, "preparing");
-
-                    if let Err(err) = reconnect
-                        .reconnect_and_load(
-                            &self.config,
-                            &self.maa,
-                            &self.events,
-                            id,
-                            &permit,
-                            &next_seg.launch,
-                        )
-                        .await
-                    {
-                        let stopped = permit.signal().requested()
-                            || self.maa.runs.is_closed()
-                            || err == "MXU_PRE_ACTION_CANCELLED";
-                        if stopped {
-                            evidence.stopped = true;
-                        } else {
-                            log::error!("Mid-run start_game launch/reconnect failed for {id}: {err}");
-                            evidence.failed = true;
-                        }
-                        evidence.skip_continuations(remaining_tasks);
-                        permit.finalize_incomplete(
-                            next_seg.launch.selected_task_id.as_deref().filter(|_| !stopped),
-                            stopped,
-                            &self.events,
-                        );
-                        active_reservation = Some(permit);
-                        break;
-                    }
-
-                    let next_request = template.next_start(next_seg.tasks, continuations.len());
-                    match maa::TaskGroup::submit_continuation(
-                        permit,
-                        self.events.clone(),
-                        next_request,
-                    )
-                    .await
-                    {
-                        Ok(next_group) => {
-                            group = next_group;
-                        }
-                        Err((permit, err)) => {
-                            evidence.record_submission_error(
-                                remaining_tasks,
-                                &err,
-                                permit.signal().requested() || self.maa.runs.is_closed(),
-                            );
-                            if let maa::SubmissionError::Failed(message) = err {
-                                log::error!("Mid-run segment submit failed for {id}: {message}");
-                            }
-                            active_reservation = Some(permit);
-                            break;
-                        }
-                    }
-                }
+                let (evidence, permit) = execute_segments_with_deadline(
+                    &mut driver,
+                    group,
+                    continuation_plan,
+                    cleanup_deadline,
+                )
+                .await;
+                active_reservation = Some(permit);
                 Ok(evidence)
             }
         };
@@ -571,6 +431,548 @@ impl Runner {
             });
         } else if let Some((summary, plan)) = notification.filter(|_| !self.maa.runs.is_closed()) {
             summary.send(&self.config, plan).await;
+        }
+    }
+}
+
+struct SegmentSnapshot {
+    ids: Vec<i64>,
+    statuses: Box<[maa::TaskStatus]>,
+    submitted: maa::SubmittedJobs,
+    expected: usize,
+    fishing_tasks: Option<Vec<i64>>,
+    start_game_failed: bool,
+    aborted_early: bool,
+    interrupted: bool,
+    exit_requested: bool,
+}
+
+trait SegmentDriver {
+    type Group;
+
+    fn instance_id(&self) -> &str;
+    fn run_id(&self) -> &str;
+    fn maa(&self) -> &Arc<MaaState>;
+    fn events(&self) -> &Arc<EventBus>;
+    fn is_cleanup_group(&self, group: &Self::Group) -> bool;
+    fn cleanup_timeout(&self) -> Duration {
+        CLEANUP_TOTAL_TIMEOUT
+    }
+
+    async fn run_segment(&mut self, group: Self::Group) -> (maa::Reservation, SegmentSnapshot);
+
+    fn session_unavailable_reason(&self, permit: &maa::Reservation) -> Option<&'static str>;
+
+    async fn prepare_continuation(
+        &mut self,
+        permit: &maa::Reservation,
+        reconnect: &super::prepare::ReconnectContext,
+        launch: &super::options::LaunchSpec,
+    ) -> Result<(), String>;
+
+    async fn submit_next(
+        &mut self,
+        permit: maa::Reservation,
+        request: maa::TaskStart,
+    ) -> Result<Self::Group, (maa::Reservation, maa::SubmissionError)>;
+}
+
+struct LiveSegmentDriver<'a> {
+    runner: &'a Runner,
+    id: &'a str,
+    run: &'a Run,
+    notify: bool,
+    timer: Option<ProgressTimer>,
+    sending: tokio::task::JoinSet<()>,
+    timeouts: super::no_catch::Episodes,
+}
+
+impl SegmentDriver for LiveSegmentDriver<'_> {
+    type Group = maa::TaskGroup;
+
+    fn instance_id(&self) -> &str {
+        self.id
+    }
+
+    fn run_id(&self) -> &str {
+        self.run.id()
+    }
+
+    fn maa(&self) -> &Arc<MaaState> {
+        &self.runner.maa
+    }
+
+    fn events(&self) -> &Arc<EventBus> {
+        &self.runner.events
+    }
+
+    fn is_cleanup_group(&self, group: &maa::TaskGroup) -> bool {
+        group.in_cleanup()
+    }
+
+    async fn run_segment(&mut self, mut group: maa::TaskGroup) -> (maa::Reservation, SegmentSnapshot) {
+        let id = self.id;
+        #[cfg(windows)]
+        group.hold_power(
+            self.runner
+                .config
+                .snapshot()
+                .value["globalOptionValues"]["TaskKeepAwake"]["caseName"]
+                .as_str(),
+        );
+        log::info!("Started {id} segment with {} tasks", group.ids().len());
+        let mut stopping = None;
+        let mut retry = tokio::time::Instant::now();
+        let mut force_killed = false;
+        while group.running() {
+            if group.stopped() {
+                self.sending.abort_all();
+                #[cfg(windows)]
+                group.release_power();
+                let now = tokio::time::Instant::now();
+                let since = *stopping.get_or_insert(now);
+                if !force_killed && now.duration_since(since) >= Duration::from_secs(5) {
+                    force_killed = true;
+                    // Terminate child processes first without destroying BoundAgentClient
+                    // while MaaTasker is still running, avoiding native IPC use-after-free.
+                    let maa = Arc::clone(&self.runner.maa);
+                    let instance_id = id.to_owned();
+                    match tokio::task::spawn_blocking(move || {
+                        maa::terminate_agent_processes(&maa, &instance_id)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            log::warn!("Agent process termination for {id}: {error}");
+                        }
+                        Err(error) => {
+                            log::warn!("Agent process termination task for {id}: {error}");
+                        }
+                    }
+                }
+                if now >= retry {
+                    if let Err(error) = group.request_stop() {
+                        log::warn!("Stopping {id}: {error}");
+                    }
+                    retry = now + Duration::from_millis(800);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            if self.notify {
+                self.timeouts
+                    .poll(&mut group, &self.runner.config, self.run.id(), id);
+                if let Some((summary, current)) =
+                    self.runner
+                        .progress_due(id, self.run, &mut self.timer, &group)
+                {
+                    while self.sending.try_join_next().is_some() {}
+                    if self.sending.is_empty() {
+                        if let Some(plan) = summary.plan(&self.runner.config) {
+                            let config = Arc::clone(&self.runner.config);
+                            self.sending.spawn(async move {
+                                summary.send_if_current(&config, plan, current).await;
+                            });
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // The group still owns the activity guard, so a successor cannot lose its agents.
+        // Disconnect/destroy BoundAgentClient only after `group.running()` is false, and
+        // run the blocking SDK teardown off Tokio worker threads.
+        let maa = Arc::clone(&self.runner.maa);
+        let instance_id = id.to_owned();
+        match tokio::task::spawn_blocking(move || maa::stop_agent(&maa, &instance_id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::warn!("Agent cleanup for {id}: {error}"),
+            Err(error) => log::warn!("Agent cleanup task for {id}: {error}"),
+        }
+
+        let statuses = group.statuses();
+        let ids = group.ids().to_vec();
+        let submitted = group.submitted().clone();
+        let expected = group.expected();
+        let fishing_tasks = if expected == ids.len() {
+            let entries = FishingScene::ALL.map(FishingScene::entry);
+            group
+                .ids_for_entries(&entries)
+                .map(|found| group.with_six_fishing(found))
+        } else {
+            None
+        };
+        let start_game_ids = group
+            .ids_for_entries(&[super::options::START_GAME_ENTRY])
+            .unwrap_or_default();
+        let start_game_failed = ids.iter().zip(statuses.iter()).any(|(tid, status)| {
+            start_game_ids.contains(tid) && !matches!(status, maa::TaskStatus::Succeeded)
+        });
+        let aborted_early = statuses
+            .iter()
+            .any(|status| matches!(status, maa::TaskStatus::Pending));
+        let exit_requested = group.exit_requested();
+        let permit = group.into_reservation();
+
+        (
+            permit,
+            SegmentSnapshot {
+                ids,
+                statuses,
+                submitted,
+                expected,
+                fishing_tasks,
+                start_game_failed,
+                aborted_early,
+                interrupted: stopping.is_some(),
+                exit_requested,
+            },
+        )
+    }
+
+    fn session_unavailable_reason(&self, permit: &maa::Reservation) -> Option<&'static str> {
+        permit.session_unavailable_reason()
+    }
+
+    async fn prepare_continuation(
+        &mut self,
+        permit: &maa::Reservation,
+        reconnect: &super::prepare::ReconnectContext,
+        launch: &super::options::LaunchSpec,
+    ) -> Result<(), String> {
+        permit.begin_next_segment()?;
+        if let Some(sel_id) = launch.selected_task_id.as_deref() {
+            permit.set_task_status(sel_id, "running", &self.runner.events);
+        }
+        maa::emit_state_changed(&self.runner.events, self.id, "preparing");
+        reconnect
+            .reconnect_and_load(
+                &self.runner.config,
+                &self.runner.maa,
+                &self.runner.events,
+                self.id,
+                permit,
+                launch,
+            )
+            .await
+    }
+
+    async fn submit_next(
+        &mut self,
+        permit: maa::Reservation,
+        request: maa::TaskStart,
+    ) -> Result<maa::TaskGroup, (maa::Reservation, maa::SubmissionError)> {
+        maa::TaskGroup::submit_continuation(permit, self.runner.events.clone(), request).await
+    }
+}
+
+#[cfg(test)]
+async fn execute_segments<D: SegmentDriver>(
+    driver: &mut D,
+    group: D::Group,
+    continuation_plan: Option<ContinuationPlan>,
+) -> (RunEvidence, maa::Reservation) {
+    execute_segments_with_deadline(driver, group, continuation_plan, None).await
+}
+
+async fn execute_segments_with_deadline<D: SegmentDriver>(
+    driver: &mut D,
+    mut group: D::Group,
+    continuation_plan: Option<ContinuationPlan>,
+    mut active_cleanup_deadline: Option<tokio::time::Instant>,
+) -> (RunEvidence, maa::Reservation) {
+    let mut evidence = RunEvidence {
+        fishing_complete: true,
+        ..Default::default()
+    };
+    let (mut continuations, reconnect, mut trailing_cleanup, template) = match continuation_plan {
+        Some(plan) => (
+            VecDeque::from(plan.continuations),
+            plan.reconnect,
+            plan.trailing_cleanup,
+            Some(plan.template),
+        ),
+        None => (VecDeque::new(), None, Vec::new(), None),
+    };
+    let id = driver.instance_id().to_owned();
+    let run_id = driver.run_id().to_owned();
+
+    loop {
+        if active_cleanup_deadline.is_none() && driver.is_cleanup_group(&group) {
+            active_cleanup_deadline = Some(tokio::time::Instant::now() + driver.cleanup_timeout());
+        }
+        let (permit, seg) = match active_cleanup_deadline {
+            Some(deadline) => {
+                let maa = Arc::clone(driver.maa());
+                let events = Arc::clone(driver.events());
+                watch_cleanup_deadline(
+                    deadline,
+                    &maa,
+                    &events,
+                    &id,
+                    &run_id,
+                    driver.run_segment(group),
+                )
+                .await
+            }
+            None => driver.run_segment(group).await,
+        };
+        let in_cleanup = permit.signal().in_cleanup();
+        let hard_stopped = permit.signal().hard_stopped() || driver.maa().runs.is_closed();
+        let deadline_reached = permit.signal().deadline_reached();
+
+        evidence
+            .submitted
+            .extend_shifted(evidence.expected, &seg.submitted);
+        evidence.expected += seg.expected;
+        evidence.stopped |= hard_stopped || (!in_cleanup && seg.interrupted && deadline_reached);
+        evidence.exit_requested |= seg.exit_requested;
+        match seg.fishing_tasks {
+            Some(found) => evidence.fishing_tasks.extend(found),
+            None => evidence.fishing_complete = false,
+        }
+        evidence.tasks.extend(seg.ids.into_iter().zip(seg.statuses));
+
+        let mut aborted_early = seg.aborted_early;
+        let start_game_failed = seg.start_game_failed;
+
+        // 1. Handle any remaining mid-queue body continuations (`start_game` restarts).
+        let permit = if let Some(next_seg) = continuations.pop_front() {
+            let remaining_body_tasks = next_seg.tasks.len()
+                + continuations.iter().map(|c| c.tasks.len()).sum::<usize>();
+            let remaining_all_tasks = remaining_body_tasks + trailing_cleanup.len();
+            if hard_stopped || evidence.exit_requested {
+                evidence.stopped = true;
+                evidence.skip_continuations(remaining_all_tasks);
+                permit.finalize_incomplete(None, true, driver.events());
+                return (evidence, permit);
+            }
+            if deadline_reached {
+                // Scheduled deadline cutoff: skip remaining body continuations and
+                // proceed directly to any trailing cleanup (`close_game`) segment.
+                evidence.stopped = true;
+                evidence.skip_continuations(remaining_body_tasks);
+                continuations.clear();
+                aborted_early = false;
+                permit
+            } else if start_game_failed || aborted_early {
+                evidence.skip_continuations(remaining_all_tasks);
+                evidence.failed = true;
+                permit.finalize_incomplete(None, false, driver.events());
+                return (evidence, permit);
+            } else {
+                let Some((reconnect_ctx, template_ref)) =
+                    reconnect.as_ref().zip(template.as_ref())
+                else {
+                    evidence.skip_continuations(remaining_all_tasks);
+                    evidence.failed = true;
+                    permit.finalize_incomplete(
+                        next_seg.launch.selected_task_id.as_deref(),
+                        false,
+                        driver.events(),
+                    );
+                    return (evidence, permit);
+                };
+
+                if let Err(err) = driver
+                    .prepare_continuation(&permit, reconnect_ctx, &next_seg.launch)
+                    .await
+                {
+                    let hard = permit.signal().hard_stopped() || driver.maa().runs.is_closed();
+                    let deadline = permit.signal().deadline_reached() && !hard;
+                    if deadline && !trailing_cleanup.is_empty() {
+                        evidence.stopped = true;
+                        evidence.skip_continuations(remaining_body_tasks);
+                        continuations.clear();
+                        aborted_early = false;
+                        permit
+                    } else {
+                        let stopped = hard || deadline || err == "MXU_PRE_ACTION_CANCELLED";
+                        if stopped {
+                            evidence.stopped = true;
+                        } else {
+                            log::error!("Mid-run start_game launch/reconnect failed for {id}: {err}");
+                            evidence.failed = true;
+                        }
+                        evidence.skip_continuations(remaining_all_tasks);
+                        permit.finalize_incomplete(
+                            next_seg
+                                .launch
+                                .selected_task_id
+                                .as_deref()
+                                .filter(|_| !stopped),
+                            stopped,
+                            driver.events(),
+                        );
+                        return (evidence, permit);
+                    }
+                } else {
+                    let has_cleanup = !trailing_cleanup.is_empty();
+                    let next_request = template_ref.next_start(
+                        next_seg.tasks,
+                        continuations.len() + usize::from(has_cleanup),
+                        has_cleanup,
+                        false,
+                    );
+                    match driver.submit_next(permit, next_request).await {
+                        Ok(next_group) => {
+                            group = next_group;
+                            continue;
+                        }
+                        Err((permit, err)) => {
+                            let hard =
+                                permit.signal().hard_stopped() || driver.maa().runs.is_closed();
+                            let deadline = permit.signal().deadline_reached() && !hard;
+                            if deadline && !trailing_cleanup.is_empty() {
+                                evidence.record_submission_error(
+                                    remaining_body_tasks,
+                                    &err,
+                                    true,
+                                );
+                                continuations.clear();
+                                aborted_early = false;
+                                permit
+                            } else {
+                                let stop_requested = hard || deadline;
+                                evidence.record_submission_error(
+                                    remaining_all_tasks,
+                                    &err,
+                                    stop_requested,
+                                );
+                                if let maa::SubmissionError::Failed(message) = &err {
+                                    log::error!("Mid-run segment submit failed for {id}: {message}");
+                                }
+                                // When `has_cleanup` is true, `submit_inner` delegates finalization
+                                // unconditionally to this loop so no manual-stop TOCTOU can drop
+                                // `tasks-completed`.
+                                if has_cleanup {
+                                    let stopped = stop_requested
+                                        || matches!(err, maa::SubmissionError::CancelledBeforePost);
+                                    permit.finalize_incomplete(None, stopped, driver.events());
+                                }
+                                return (evidence, permit);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            permit
+        };
+
+        // 2. Handle deferred trailing cleanup (`close_game`) segment, if any.
+        if trailing_cleanup.is_empty() {
+            return (evidence, permit);
+        }
+
+        let cleanup_tasks = std::mem::take(&mut trailing_cleanup);
+        let cleanup_count = cleanup_tasks.len();
+        let hard_now = permit.signal().hard_stopped() || driver.maa().runs.is_closed();
+        let deadline_now = permit.signal().deadline_reached();
+        // Keep trailing close_game eligible when StartGame fails naturally before the deadline
+        // (matching unsplit queues, since `session_ready` already guards against unconnected windows).
+        let allow_cleanup = !hard_now
+            && !evidence.exit_requested
+            && (deadline_now || !aborted_early);
+
+        if !allow_cleanup {
+            evidence.expected += cleanup_count;
+            if hard_now {
+                evidence.stopped = true;
+            } else if !evidence.stopped {
+                evidence.failed = true;
+            }
+            permit.finalize_incomplete(None, evidence.stopped, driver.events());
+            return (evidence, permit);
+        }
+
+        let cleanup_selected_ids: Vec<Option<&str>> = cleanup_tasks
+            .iter()
+            .map(|t| t.selected_task_id.as_deref())
+            .collect();
+
+        let Some(template_ref) = template.as_ref() else {
+            evidence.expected += cleanup_count;
+            if !evidence.stopped {
+                evidence.failed = true;
+            }
+            permit.finalize_skipped_cleanup(
+                &cleanup_selected_ids,
+                evidence.stopped,
+                "missing cleanup segment template",
+                driver.events(),
+            );
+            return (evidence, permit);
+        };
+
+        if let Some(reason) = driver.session_unavailable_reason(&permit) {
+            log::warn!(
+                "Skipping trailing cleanup for {id} ({cleanup_count} unsubmitted task(s)): {reason}"
+            );
+            evidence.expected += cleanup_count;
+            if !evidence.stopped {
+                evidence.failed = true;
+            }
+            permit.finalize_skipped_cleanup(
+                &cleanup_selected_ids,
+                evidence.stopped,
+                reason,
+                driver.events(),
+            );
+            return (evidence, permit);
+        }
+
+        if let Err(err) = permit.begin_cleanup_segment(&cleanup_selected_ids, driver.events()) {
+            let hard = permit.signal().hard_stopped()
+                || driver.maa().runs.is_closed()
+                || err == "MXU_PRE_ACTION_CANCELLED";
+            if hard {
+                evidence.stopped = true;
+            } else {
+                log::error!("Trailing cleanup transition failed for {id}: {err}");
+                if !evidence.stopped {
+                    evidence.failed = true;
+                }
+            }
+            evidence.expected += cleanup_count;
+            permit.finalize_incomplete(None, evidence.stopped, driver.events());
+            return (evidence, permit);
+        }
+
+        if deadline_now {
+            log::info!(
+                "Scheduled deadline reached for {id}; executing {} trailing cleanup task(s)",
+                cleanup_count
+            );
+        }
+        let cleanup_deadline = tokio::time::Instant::now() + driver.cleanup_timeout();
+        active_cleanup_deadline = Some(cleanup_deadline);
+        let cleanup_request = template_ref.next_start(cleanup_tasks, 0, false, true);
+        let maa = Arc::clone(driver.maa());
+        let events = Arc::clone(driver.events());
+        match watch_cleanup_deadline(
+            cleanup_deadline,
+            &maa,
+            &events,
+            &id,
+            &run_id,
+            driver.submit_next(permit, cleanup_request),
+        )
+        .await
+        {
+            Ok(next_group) => {
+                group = next_group;
+            }
+            Err((permit, err)) => {
+                let stop_requested =
+                    permit.signal().hard_stopped() || driver.maa().runs.is_closed();
+                evidence.record_submission_error(cleanup_count, &err, stop_requested);
+                if let maa::SubmissionError::Failed(message) = &err {
+                    log::error!("Trailing cleanup submit failed for {id}: {message}");
+                }
+                return (evidence, permit);
+            }
         }
     }
 }
@@ -814,7 +1216,7 @@ async fn begin_preparation<F: std::future::Future<Output = ()> + Send + 'static>
                         .map_err(Clone::clone),
                 );
                 result
-                    .map(|group| (group, continuation))
+                    .map(|group| (group, continuation, None))
                     .map_err(|e| start_error(&id, &stop, e))
             }
             None => {
@@ -1312,5 +1714,1689 @@ mod tests {
         );
         assert!(maa::try_begin_update_install(&runner.maa).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct FakeGroup {
+        permit: maa::Reservation,
+        tasks: Vec<maa::TaskConfig>,
+        is_cleanup: bool,
+    }
+
+    #[derive(Clone)]
+    enum FakeStep {
+        /// Complete all tasks in the segment naturally with `Succeeded`.
+        CompleteAll,
+        /// Complete the segment without interruption using explicit per-task statuses.
+        FinishWith(Vec<maa::TaskStatus>),
+        /// Wait until `stop.requested()` fires, then stop the running task (`index`) and
+        /// leave any subsequent tasks in this segment as `Pending`.
+        WaitForStop {
+            active_index: usize,
+            active_status: maa::TaskStatus,
+            on_running: Option<fn(&MaaState, &str, &str)>,
+        },
+        /// Run an action while checking `stop.requested()` after triggering a hook
+        /// (e.g., firing a deadline or manual stop mid-execution).
+        RunWithHook {
+            hook: fn(&MaaState, &str, &str),
+        },
+        /// Simulate a hung native segment that ignores normal completion until a hard stop
+        /// arrives (e.g. cleanup timeout escalation), then drains for `drain_delay`.
+        HangUntilHardStop {
+            drain_delay: Duration,
+            on_start: Option<fn(&MaaState, &str, &str)>,
+        },
+    }
+
+    struct FakeDriver {
+        id: String,
+        run_id: String,
+        maa: Arc<MaaState>,
+        events: Arc<EventBus>,
+        steps: VecDeque<FakeStep>,
+        session_ready: bool,
+        session_unavailable_reason: &'static str,
+        cleanup_timeout: Duration,
+        submit_delay: Option<Duration>,
+        submit_hang_until_stop: bool,
+        next_task_id: i64,
+        submitted_segments: Vec<(Vec<String>, bool)>,
+        reconnect_calls: usize,
+        on_submit_next: Option<fn(&MaaState, &str, &str)>,
+        after_submit_err: Option<fn(&MaaState, &str, &str)>,
+        hard_stop_observed_at: Option<tokio::time::Instant>,
+    }
+
+    impl FakeDriver {
+        fn new(
+            id: &str,
+            run_id: &str,
+            maa: Arc<MaaState>,
+            events: Arc<EventBus>,
+            steps: Vec<FakeStep>,
+        ) -> Self {
+            Self {
+                id: id.into(),
+                run_id: run_id.into(),
+                maa,
+                events,
+                steps: VecDeque::from(steps),
+                session_ready: true,
+                session_unavailable_reason: "controller disconnected",
+                cleanup_timeout: CLEANUP_TOTAL_TIMEOUT,
+                submit_delay: None,
+                submit_hang_until_stop: false,
+                next_task_id: 100,
+                submitted_segments: Vec::new(),
+                reconnect_calls: 0,
+                on_submit_next: None,
+                after_submit_err: None,
+                hard_stop_observed_at: None,
+            }
+        }
+    }
+
+    impl SegmentDriver for FakeDriver {
+        type Group = FakeGroup;
+
+        fn instance_id(&self) -> &str {
+            &self.id
+        }
+
+        fn run_id(&self) -> &str {
+            &self.run_id
+        }
+
+        fn maa(&self) -> &Arc<MaaState> {
+            &self.maa
+        }
+
+        fn events(&self) -> &Arc<EventBus> {
+            &self.events
+        }
+
+        fn is_cleanup_group(&self, group: &FakeGroup) -> bool {
+            group.is_cleanup
+        }
+
+        fn cleanup_timeout(&self) -> Duration {
+            self.cleanup_timeout
+        }
+
+        async fn run_segment(
+            &mut self,
+            group: FakeGroup,
+        ) -> (maa::Reservation, SegmentSnapshot) {
+            let entries: Vec<String> = group.tasks.iter().map(|t| t.entry.clone()).collect();
+            self.submitted_segments.push((entries, group.is_cleanup));
+            let step = self
+                .steps
+                .pop_front()
+                .unwrap_or(FakeStep::CompleteAll);
+            let mut ids = Vec::with_capacity(group.tasks.len());
+            for _ in &group.tasks {
+                self.next_task_id += 1;
+                ids.push(self.next_task_id);
+            }
+            let expected = group.tasks.len();
+
+            // Verify idle window release is blocked throughout active segment execution.
+            assert_eq!(
+                maa::release_controller(&self.maa, &self.id).unwrap(),
+                maa::ReleaseControllerOutcome::Busy
+            );
+            assert!(maa::get_instance_state(&self.maa, &self.id).unwrap().is_running);
+
+            let (statuses, interrupted) = match step {
+                FakeStep::CompleteAll => (
+                    vec![maa::TaskStatus::Succeeded; expected].into_boxed_slice(),
+                    false,
+                ),
+                FakeStep::FinishWith(explicit) => {
+                    assert_eq!(explicit.len(), expected);
+                    (explicit.into_boxed_slice(), false)
+                }
+                FakeStep::WaitForStop {
+                    active_index,
+                    active_status,
+                    on_running,
+                } => {
+                    if let Some(hook) = on_running {
+                        hook(&self.maa, &self.id, &self.run_id);
+                    }
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !group.permit.signal().requested() {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("expected stop signal during segment");
+                    let mut statuses = Vec::with_capacity(expected);
+                    for idx in 0..expected {
+                        if idx < active_index {
+                            statuses.push(maa::TaskStatus::Succeeded);
+                        } else if idx == active_index {
+                            statuses.push(active_status.clone());
+                        } else {
+                            statuses.push(maa::TaskStatus::Pending);
+                        }
+                    }
+                    (statuses.into_boxed_slice(), true)
+                }
+                FakeStep::RunWithHook { hook } => {
+                    hook(&self.maa, &self.id, &self.run_id);
+                    let interrupted = group.permit.signal().requested();
+                    let status = if interrupted {
+                        maa::TaskStatus::Failed
+                    } else {
+                        maa::TaskStatus::Succeeded
+                    };
+                    (vec![status; expected].into_boxed_slice(), interrupted)
+                }
+                FakeStep::HangUntilHardStop {
+                    drain_delay,
+                    on_start,
+                } => {
+                    if let Some(hook) = on_start {
+                        hook(&self.maa, &self.id, &self.run_id);
+                    }
+                    while !group.permit.signal().hard_stopped() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    self.hard_stop_observed_at = Some(tokio::time::Instant::now());
+                    if !drain_delay.is_zero() {
+                        tokio::time::sleep(drain_delay).await;
+                    }
+                    (
+                        vec![maa::TaskStatus::Failed; expected].into_boxed_slice(),
+                        true,
+                    )
+                }
+            };
+
+            // Mirror `handle_task_callback` for tests that seed per-task `task_run_state`.
+            for (task, status) in group.tasks.iter().zip(statuses.iter()) {
+                if let Some(sel_id) = task.selected_task_id.as_deref() {
+                    let already_seeded = maa::get_instance_state(&self.maa, &self.id)
+                        .ok()
+                        .is_some_and(|s| s.task_run_state.statuses.contains_key(sel_id));
+                    if already_seeded {
+                        match status {
+                            maa::TaskStatus::Succeeded => {
+                                group.permit.set_task_status(sel_id, "succeeded", &self.events);
+                            }
+                            maa::TaskStatus::Failed => {
+                                group.permit.set_task_status(sel_id, "failed", &self.events);
+                            }
+                            maa::TaskStatus::Pending | maa::TaskStatus::Running => {}
+                        }
+                    }
+                }
+            }
+
+            let start_game_failed = group
+                .tasks
+                .iter()
+                .zip(statuses.iter())
+                .any(|(task, status)| {
+                    task.entry == crate::options::START_GAME_ENTRY
+                        && !matches!(status, maa::TaskStatus::Succeeded)
+                });
+            let aborted_early = statuses
+                .iter()
+                .any(|status| matches!(status, maa::TaskStatus::Pending));
+            let exit_requested = group.permit.signal().reason() == Some(maa::StopReason::Exit);
+            (
+                group.permit,
+                SegmentSnapshot {
+                    ids,
+                    statuses,
+                    submitted: maa::SubmittedJobs::default(),
+                    expected,
+                    fishing_tasks: Some(Vec::new()),
+                    start_game_failed,
+                    aborted_early,
+                    interrupted,
+                    exit_requested,
+                },
+            )
+        }
+
+        fn session_unavailable_reason(&self, _permit: &maa::Reservation) -> Option<&'static str> {
+            if self.session_ready {
+                None
+            } else {
+                Some(self.session_unavailable_reason)
+            }
+        }
+
+        async fn prepare_continuation(
+            &mut self,
+            permit: &maa::Reservation,
+            _reconnect: &crate::prepare::ReconnectContext,
+            _launch: &crate::options::LaunchSpec,
+        ) -> Result<(), String> {
+            self.reconnect_calls += 1;
+            permit.begin_next_segment()
+        }
+
+        async fn submit_next(
+            &mut self,
+            permit: maa::Reservation,
+            request: maa::TaskStart,
+        ) -> Result<FakeGroup, (maa::Reservation, maa::SubmissionError)> {
+            if let Some(hook) = self.on_submit_next.take() {
+                hook(&self.maa, &self.id, &self.run_id);
+            }
+            if self.submit_hang_until_stop {
+                while permit.check().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                self.hard_stop_observed_at = Some(tokio::time::Instant::now());
+            } else if let Some(delay) = self.submit_delay.take() {
+                let target = tokio::time::Instant::now() + delay;
+                while tokio::time::Instant::now() < target && permit.check().is_ok() {
+                    let rem = target.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
+                }
+            }
+            if permit.check().is_err() {
+                // Mirror TaskGroup::submit_inner: delegate finalization to execute_segments
+                // whenever `has_trailing_cleanup` is true.
+                if !request.has_trailing_cleanup {
+                    permit.finalize_incomplete(None, true, &self.events);
+                }
+                if let Some(after) = self.after_submit_err.take() {
+                    after(&self.maa, &self.id, &self.run_id);
+                }
+                return Err((permit, maa::SubmissionError::CancelledBeforePost));
+            }
+            Ok(FakeGroup {
+                permit,
+                tasks: request.tasks,
+                is_cleanup: request.is_cleanup_segment,
+            })
+        }
+    }
+
+    fn test_task(id: &str, name: &str, entry: &str) -> maa::TaskConfig {
+        maa::TaskConfig {
+            entry: entry.into(),
+            pipeline_override: "[]".into(),
+            selected_task_id: Some(id.into()),
+            task_name: Some(name.into()),
+            options: None,
+        }
+    }
+
+    fn test_template(instance_id: &str) -> crate::SegmentTemplate {
+        crate::SegmentTemplate {
+            instance_id: instance_id.into(),
+            agent_configs: None,
+            cwd: String::new(),
+            tcp_compat_mode: false,
+            pi_envs: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_deadline_during_body_stops_body_and_runs_trailing_close_game() {
+        let maa = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(16));
+        let run = Run::new("inst", Trigger::Schedule);
+        let run_id = run.id().to_owned();
+        let permit =
+            maa::Reservation::acquire(&maa, "inst", run.active(Some("night".into())), &events)
+                .unwrap();
+
+        let body = vec![
+            test_task("t1", "start_game", "MaaPetit_StartGame"),
+            test_task("t2", "fishing_coastal", "MaaPetit_CoastalFishing"),
+        ];
+        let cleanup = vec![test_task("t3", "close_game", "MaaPetit_CloseGame")];
+        let plan = Some(ContinuationPlan {
+            continuations: Vec::new(),
+            reconnect: None,
+            trailing_cleanup: cleanup,
+            template: test_template("inst"),
+        });
+        let mut driver = FakeDriver::new(
+            "inst",
+            &run_id,
+            Arc::clone(&maa),
+            Arc::clone(&events),
+            vec![
+                FakeStep::WaitForStop {
+                    active_index: 1,
+                    active_status: maa::TaskStatus::Succeeded,
+                    on_running: None,
+                },
+                FakeStep::CompleteAll,
+            ],
+        );
+
+        let past = chrono::Local::now().naive_local() - chrono::TimeDelta::minutes(1);
+        let mut out = None;
+        schedule::deadline::watch(&maa, "inst", &run_id, past, async {
+            out = Some(
+                execute_segments(
+                    &mut driver,
+                    FakeGroup {
+                        permit,
+                        tasks: body,
+                        is_cleanup: false,
+                    },
+                    plan,
+                )
+                .await,
+            );
+        })
+        .await;
+
+        let (evidence, active_permit) = out.unwrap();
+        assert_eq!(driver.submitted_segments.len(), 2);
+        assert_eq!(
+            driver.submitted_segments[0],
+            (
+                vec![
+                    "MaaPetit_StartGame".to_string(),
+                    "MaaPetit_CoastalFishing".to_string()
+                ],
+                false
+            )
+        );
+        assert_eq!(
+            driver.submitted_segments[1],
+            (vec!["MaaPetit_CloseGame".to_string()], true)
+        );
+        assert!(evidence.stopped);
+        assert_eq!(evidence.expected, 3);
+        assert_eq!(evidence.tasks.len(), 3);
+        assert!(matches!(evidence.tasks[2].1, maa::TaskStatus::Succeeded));
+
+        let record = run.finish(Ok(&evidence));
+        assert_eq!(record.outcome, Outcome::Stopped);
+        let summary = Summary::final_run(&record, Some(&evidence.submitted));
+        let (title, body) = summary.render_plain_zh().unwrap();
+        assert!(title.contains("已停止"), "{title}");
+        assert!(body.contains("#3"), "{body}");
+        assert!(!body.contains("失败"), "{body}");
+        drop(active_permit);
+        assert!(!maa::get_instance_state(&maa, "inst").unwrap().is_running);
+    }
+
+    #[tokio::test]
+    async fn scheduled_deadline_skips_middle_tasks_and_continuations_then_runs_trailing_close_game()
+    {
+        let maa = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(16));
+        let run = Run::new("inst", Trigger::Schedule);
+        let run_id = run.id().to_owned();
+        let permit =
+            maa::Reservation::acquire(&maa, "inst", run.active(Some("night".into())), &events)
+                .unwrap();
+
+        // [StartGame, TaskA, TaskB] in seg 0 + [StartGame_2, TaskC] continuation + [CloseGame] cleanup.
+        let body = vec![
+            test_task("t1", "start_game", "MaaPetit_StartGame"),
+            test_task("t2", "claim_mail", "MaaPetit_ClaimMail"),
+            test_task("t3", "fishing_coastal", "MaaPetit_CoastalFishing"),
+        ];
+        let cont = crate::Continuation {
+            launch: crate::options::LaunchSpec {
+                path: String::new(),
+                timeout: 120,
+                selected_task_id: Some("t4".into()),
+            },
+            tasks: vec![
+                test_task("t4", "start_game", "MaaPetit_StartGame"),
+                test_task("t5", "tree_chopping", "MaaPetit_TreeChopping"),
+            ],
+        };
+        let cleanup = vec![test_task("t6", "close_game", "MaaPetit_CloseGame")];
+        let plan = Some(ContinuationPlan {
+            continuations: vec![cont],
+            reconnect: None,
+            trailing_cleanup: cleanup,
+            template: test_template("inst"),
+        });
+
+        let mut driver = FakeDriver::new(
+            "inst",
+            &run_id,
+            Arc::clone(&maa),
+            Arc::clone(&events),
+            vec![
+                // Deadline fires during TaskA (index 1); TaskB (index 2) remains Pending.
+                FakeStep::WaitForStop {
+                    active_index: 1,
+                    active_status: maa::TaskStatus::Failed,
+                    on_running: None,
+                },
+                FakeStep::CompleteAll,
+            ],
+        );
+
+        let past = chrono::Local::now().naive_local() - chrono::TimeDelta::minutes(1);
+        let mut out = None;
+        schedule::deadline::watch(&maa, "inst", &run_id, past, async {
+            out = Some(
+                execute_segments(
+                    &mut driver,
+                    FakeGroup {
+                        permit,
+                        tasks: body,
+                        is_cleanup: false,
+                    },
+                    plan,
+                )
+                .await,
+            );
+        })
+        .await;
+
+        let (evidence, _permit) = out.unwrap();
+        assert_eq!(driver.reconnect_calls, 0, "must skip continuation relaunch");
+        assert_eq!(driver.submitted_segments.len(), 2);
+        assert_eq!(
+            driver.submitted_segments[1],
+            (vec!["MaaPetit_CloseGame".to_string()], true)
+        );
+        assert_eq!(evidence.expected, 6);
+        assert_eq!(evidence.tasks.len(), 4);
+        assert!(matches!(evidence.tasks[0].1, maa::TaskStatus::Succeeded));
+        assert!(matches!(evidence.tasks[1].1, maa::TaskStatus::Failed));
+        assert!(matches!(evidence.tasks[2].1, maa::TaskStatus::Pending));
+        assert!(matches!(evidence.tasks[3].1, maa::TaskStatus::Succeeded));
+        let record = run.finish(Ok(&evidence));
+        assert_eq!(record.outcome, Outcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn scheduled_deadline_during_running_close_game_does_not_abort_close_game() {
+        let maa = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(16));
+        let run = Run::new("inst", Trigger::Schedule);
+        let run_id = run.id().to_owned();
+        let permit =
+            maa::Reservation::acquire(&maa, "inst", run.active(Some("night".into())), &events)
+                .unwrap();
+
+        let body = vec![
+            test_task("t1", "start_game", "MaaPetit_StartGame"),
+            test_task("t2", "fishing_coastal", "MaaPetit_CoastalFishing"),
+        ];
+        let cleanup = vec![test_task("t3", "close_game", "MaaPetit_CloseGame")];
+        let plan = Some(ContinuationPlan {
+            continuations: Vec::new(),
+            reconnect: None,
+            trailing_cleanup: cleanup,
+            template: test_template("inst"),
+        });
+
+        let mut driver = FakeDriver::new(
+            "inst",
+            &run_id,
+            Arc::clone(&maa),
+            Arc::clone(&events),
+            vec![
+                FakeStep::CompleteAll,
+                FakeStep::RunWithHook {
+                    hook: |state, id, run_id| {
+                        assert_eq!(
+                            maa::stop_scheduled_task(state, id, run_id).unwrap(),
+                            maa::StopOutcome::NoLongerActive
+                        );
+                    },
+                },
+            ],
+        );
+
+        let (evidence, _permit) = execute_segments(
+            &mut driver,
+            FakeGroup {
+                permit,
+                tasks: body,
+                is_cleanup: false,
+            },
+            plan,
+        )
+        .await;
+
+        assert_eq!(driver.submitted_segments.len(), 2);
+        assert!(!evidence.stopped);
+        assert_eq!(evidence.expected, 3);
+        assert!(evidence
+            .tasks
+            .iter()
+            .all(|(_, status)| matches!(status, maa::TaskStatus::Succeeded)));
+        let record = run.finish(Ok(&evidence));
+        assert_eq!(record.outcome, Outcome::Completed);
+    }
+
+    #[tokio::test]
+    async fn manual_user_stop_skips_and_aborts_trailing_close_game() {
+        // Case A: manual stop during body skips close_game entirely.
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            let body = vec![
+                test_task("t1", "start_game", "MaaPetit_StartGame"),
+                test_task("t2", "fishing_coastal", "MaaPetit_CoastalFishing"),
+            ];
+            let plan = Some(ContinuationPlan {
+                continuations: Vec::new(),
+                reconnect: None,
+                trailing_cleanup: vec![test_task("t3", "close_game", "MaaPetit_CloseGame")],
+                template: test_template("inst"),
+            });
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![FakeStep::WaitForStop {
+                    active_index: 1,
+                    active_status: maa::TaskStatus::Failed,
+                    on_running: Some(|state, id, run_id| {
+                        assert_eq!(
+                            maa::stop_task(state, id, run_id).unwrap(),
+                            maa::StopOutcome::Requested
+                        );
+                    }),
+                }],
+            );
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: body,
+                    is_cleanup: false,
+                },
+                plan,
+            )
+            .await;
+            assert_eq!(driver.submitted_segments.len(), 1);
+            assert!(evidence.stopped);
+            assert_eq!(evidence.expected, 3);
+            assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Stopped);
+        }
+
+        // Case B: manual stop during trailing close_game after scheduled deadline aborts close_game.
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            let body = vec![
+                test_task("t1", "start_game", "MaaPetit_StartGame"),
+                test_task("t2", "fishing_coastal", "MaaPetit_CoastalFishing"),
+            ];
+            let plan = Some(ContinuationPlan {
+                continuations: Vec::new(),
+                reconnect: None,
+                trailing_cleanup: vec![test_task("t3", "close_game", "MaaPetit_CloseGame")],
+                template: test_template("inst"),
+            });
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![
+                    FakeStep::WaitForStop {
+                        active_index: 1,
+                        active_status: maa::TaskStatus::Succeeded,
+                        on_running: Some(|state, id, run_id| {
+                            assert_eq!(
+                                maa::stop_scheduled_task(state, id, run_id).unwrap(),
+                                maa::StopOutcome::Requested
+                            );
+                        }),
+                    },
+                    FakeStep::RunWithHook {
+                        hook: |state, id, run_id| {
+                            assert_eq!(
+                                maa::stop_task(state, id, run_id).unwrap(),
+                                maa::StopOutcome::Requested
+                            );
+                        },
+                    },
+                ],
+            );
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: body,
+                    is_cleanup: false,
+                },
+                plan,
+            )
+            .await;
+            assert_eq!(driver.submitted_segments.len(), 2);
+            assert!(evidence.stopped);
+            assert!(matches!(evidence.tasks[2].1, maa::TaskStatus::Failed));
+            assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Stopped);
+        }
+
+        // Case C: manual stop arrives while body is draining after scheduled deadline -> skips close_game.
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            let body = vec![test_task("t1", "fishing_coastal", "MaaPetit_CoastalFishing")];
+            let plan = Some(ContinuationPlan {
+                continuations: Vec::new(),
+                reconnect: None,
+                trailing_cleanup: vec![test_task("t2", "close_game", "MaaPetit_CloseGame")],
+                template: test_template("inst"),
+            });
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![FakeStep::WaitForStop {
+                    active_index: 0,
+                    active_status: maa::TaskStatus::Succeeded,
+                    on_running: Some(|state, id, run_id| {
+                        assert_eq!(
+                            maa::stop_scheduled_task(state, id, run_id).unwrap(),
+                            maa::StopOutcome::Requested
+                        );
+                        assert_eq!(
+                            maa::stop_task(state, id, run_id).unwrap(),
+                            maa::StopOutcome::Requested
+                        );
+                    }),
+                }],
+            );
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: body,
+                    is_cleanup: false,
+                },
+                plan,
+            )
+            .await;
+            assert_eq!(driver.submitted_segments.len(), 1);
+            assert!(evidence.stopped);
+            assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_deadline_without_trailing_close_game_stops_and_drains() {
+        let maa = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(16));
+        let run = Run::new("inst", Trigger::Schedule);
+        let run_id = run.id().to_owned();
+        let permit =
+            maa::Reservation::acquire(&maa, "inst", run.active(Some("night".into())), &events)
+                .unwrap();
+        let body = vec![
+            test_task("t1", "start_game", "MaaPetit_StartGame"),
+            test_task("t2", "fishing_coastal", "MaaPetit_CoastalFishing"),
+        ];
+        let mut driver = FakeDriver::new(
+            "inst",
+            &run_id,
+            Arc::clone(&maa),
+            Arc::clone(&events),
+            vec![FakeStep::WaitForStop {
+                active_index: 1,
+                active_status: maa::TaskStatus::Succeeded,
+                on_running: None,
+            }],
+        );
+        let past = chrono::Local::now().naive_local() - chrono::TimeDelta::minutes(1);
+        let mut out = None;
+        schedule::deadline::watch(&maa, "inst", &run_id, past, async {
+            out = Some(
+                execute_segments(
+                    &mut driver,
+                    FakeGroup {
+                        permit,
+                        tasks: body,
+                        is_cleanup: false,
+                    },
+                    None,
+                )
+                .await,
+            );
+        })
+        .await;
+        let (evidence, _permit) = out.unwrap();
+        assert_eq!(driver.submitted_segments.len(), 1);
+        assert!(evidence.stopped);
+        assert_eq!(evidence.expected, 2);
+        assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn close_game_only_queue_finishes_on_deadline_but_stops_on_manual_cancel() {
+        // Deadline while close_game is already executing does not abort it.
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            permit
+                .begin_cleanup_segment(&[Some("t1")], &events)
+                .unwrap();
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![FakeStep::RunWithHook {
+                    hook: |state, id, run_id| {
+                        assert_eq!(
+                            maa::stop_scheduled_task(state, id, run_id).unwrap(),
+                            maa::StopOutcome::NoLongerActive
+                        );
+                    },
+                }],
+            );
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: vec![test_task("t1", "close_game", "MaaPetit_CloseGame")],
+                    is_cleanup: true,
+                },
+                None,
+            )
+            .await;
+            assert!(!evidence.stopped);
+            assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Completed);
+        }
+
+        // Manual stop while close_game is executing aborts it immediately.
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            permit
+                .begin_cleanup_segment(&[Some("t1")], &events)
+                .unwrap();
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![FakeStep::RunWithHook {
+                    hook: |state, id, run_id| {
+                        assert_eq!(
+                            maa::stop_task(state, id, run_id).unwrap(),
+                            maa::StopOutcome::Requested
+                        );
+                    },
+                }],
+            );
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: vec![test_task("t1", "close_game", "MaaPetit_CloseGame")],
+                    is_cleanup: true,
+                },
+                None,
+            )
+            .await;
+            assert!(evidence.stopped);
+            assert!(matches!(evidence.tasks[0].1, maa::TaskStatus::Failed));
+            assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_deadline_skips_trailing_close_game_when_session_is_disconnected() {
+        // Case A: Body stops cleanly on scheduled deadline, then controller disconnects before
+        // trailing close_game is submitted -> close_game stays "idle" (NOT "failed") and report
+        // does not list any failed task.
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let mut rx = events.subscribe();
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            permit.set_trailing_cleanup(true);
+            permit.set_task_status("t1", "running", &events);
+            permit.set_task_status("t2", "pending", &events);
+            let plan = Some(ContinuationPlan {
+                continuations: Vec::new(),
+                reconnect: None,
+                trailing_cleanup: vec![test_task("t2", "close_game", "MaaPetit_CloseGame")],
+                template: test_template("inst"),
+            });
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![FakeStep::WaitForStop {
+                    active_index: 0,
+                    active_status: maa::TaskStatus::Succeeded,
+                    on_running: Some(|state, id, run_id| {
+                        maa::stop_scheduled_task(state, id, run_id).unwrap();
+                    }),
+                }],
+            );
+            driver.session_ready = false;
+            driver.session_unavailable_reason = "controller disconnected";
+            while rx.try_recv().is_ok() {}
+
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: vec![test_task("t1", "fishing_coastal", "MaaPetit_CoastalFishing")],
+                    is_cleanup: false,
+                },
+                plan,
+            )
+            .await;
+
+            assert_eq!(driver.submitted_segments.len(), 1);
+            assert!(evidence.stopped);
+            assert_eq!(evidence.expected, 2);
+            assert_eq!(evidence.tasks.len(), 1);
+            assert!(matches!(evidence.tasks[0].1, maa::TaskStatus::Succeeded));
+
+            let snap = maa::get_instance_state(&maa, "inst").unwrap();
+            assert_eq!(
+                snap.task_run_state.statuses.get("t1").map(String::as_str),
+                Some("succeeded")
+            );
+            assert_eq!(
+                snap.task_run_state.statuses.get("t2").map(String::as_str),
+                Some("idle"),
+                "skipped unsubmitted close_game must stay idle, not failed"
+            );
+            assert_eq!(
+                snap.task_run_state.overall_status.as_deref(),
+                Some("Succeeded")
+            );
+
+            let mut kinds = Vec::new();
+            while let Ok(evt) = rx.try_recv() {
+                if let maa::CoreEvent::StateChanged { kind, .. } = evt {
+                    kinds.push(kind);
+                }
+            }
+            assert!(kinds.contains(&"tasks-completed".to_string()));
+
+            let record = run.finish(Ok(&evidence));
+            assert_eq!(record.outcome, Outcome::Stopped);
+            let (_, body) = Summary::final_run(&record, Some(&evidence.submitted))
+                .render_plain_zh()
+                .unwrap();
+            assert!(!body.contains("失败"), "{body}");
+        }
+
+        // Case B: Body task fails on deadline interruption, middle task is skipped, and resource
+        // is unavailable -> interrupted body is "failed", middle & close_game are both "idle"
+        // (distinct from an executed close_game failure).
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            permit.set_trailing_cleanup(true);
+            permit.set_task_status("t1", "running", &events);
+            permit.set_task_status("t2", "pending", &events);
+            permit.set_task_status("t3", "pending", &events);
+            let plan = Some(ContinuationPlan {
+                continuations: Vec::new(),
+                reconnect: None,
+                trailing_cleanup: vec![test_task("t3", "close_game", "MaaPetit_CloseGame")],
+                template: test_template("inst"),
+            });
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![FakeStep::WaitForStop {
+                    active_index: 0,
+                    active_status: maa::TaskStatus::Failed,
+                    on_running: Some(|state, id, run_id| {
+                        maa::stop_scheduled_task(state, id, run_id).unwrap();
+                    }),
+                }],
+            );
+            driver.session_ready = false;
+            driver.session_unavailable_reason = "resource not loaded";
+
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: vec![
+                        test_task("t1", "fishing_coastal", "MaaPetit_CoastalFishing"),
+                        test_task("t2", "claim_mail", "MaaPetit_ClaimMail"),
+                    ],
+                    is_cleanup: false,
+                },
+                plan,
+            )
+            .await;
+
+            let snap = maa::get_instance_state(&maa, "inst").unwrap();
+            assert_eq!(
+                snap.task_run_state.statuses.get("t1").map(String::as_str),
+                Some("failed")
+            );
+            assert_eq!(
+                snap.task_run_state.statuses.get("t2").map(String::as_str),
+                Some("idle")
+            );
+            assert_eq!(
+                snap.task_run_state.statuses.get("t3").map(String::as_str),
+                Some("idle"),
+                "unsubmitted close_game must stay idle even when an earlier body task failed"
+            );
+            assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Failed"));
+            assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_stop_racing_after_deadline_continuation_submit_still_finalizes_without_close_game()
+    {
+        let maa = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(16));
+        let mut rx = events.subscribe();
+        let run = Run::new("inst", Trigger::Schedule);
+        let run_id = run.id().to_owned();
+        let permit =
+            maa::Reservation::acquire(&maa, "inst", run.active(Some("night".into())), &events)
+                .unwrap();
+
+        let body = vec![test_task("t1", "claim_mail", "MaaPetit_ClaimMail")];
+        let cont = crate::Continuation {
+            launch: crate::options::LaunchSpec {
+                path: String::new(),
+                timeout: 120,
+                selected_task_id: Some("t2".into()),
+            },
+            tasks: vec![
+                test_task("t2", "start_game", "MaaPetit_StartGame"),
+                test_task("t3", "fishing_coastal", "MaaPetit_CoastalFishing"),
+            ],
+        };
+        let plan = Some(ContinuationPlan {
+            continuations: vec![cont],
+            reconnect: Some(crate::prepare::ReconnectContext::dummy()),
+            trailing_cleanup: vec![test_task("t4", "close_game", "MaaPetit_CloseGame")],
+            template: test_template("inst"),
+        });
+
+        let mut driver = FakeDriver::new(
+            "inst",
+            &run_id,
+            Arc::clone(&maa),
+            Arc::clone(&events),
+            vec![FakeStep::CompleteAll],
+        );
+        // Simulate TOCTOU: deadline fails continuation submit (so submit_inner skips finalize),
+        // then manual stop arrives BEFORE execute_segments reads permit.signal().
+        driver.on_submit_next = Some(|state, id, run_id| {
+            assert_eq!(
+                maa::stop_scheduled_task(state, id, run_id).unwrap(),
+                maa::StopOutcome::Requested
+            );
+        });
+        driver.after_submit_err = Some(|state, id, run_id| {
+            assert_eq!(
+                maa::stop_task(state, id, run_id).unwrap(),
+                maa::StopOutcome::Requested
+            );
+        });
+
+        while rx.try_recv().is_ok() {}
+        let (evidence, _permit) = execute_segments(
+            &mut driver,
+            FakeGroup {
+                permit,
+                tasks: body,
+                is_cleanup: false,
+            },
+            plan,
+        )
+        .await;
+
+        // Manual stop must prevent trailing close_game AND finalize_incomplete must still emit tasks-completed.
+        assert_eq!(driver.reconnect_calls, 1);
+        assert_eq!(driver.submitted_segments.len(), 1);
+        assert!(evidence.stopped);
+        assert_eq!(evidence.expected, 4);
+        assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Stopped);
+        let snap = maa::get_instance_state(&maa, "inst").unwrap();
+        assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Failed"));
+        let mut kinds = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let maa::CoreEvent::StateChanged { kind, .. } = evt {
+                kinds.push(kind);
+            }
+        }
+        assert!(kinds.contains(&"tasks-completed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn start_game_failure_before_deadline_still_runs_trailing_close_game_while_skipping_mid_continuations()
+    {
+        // Case 1: Single-segment [StartGame, CloseGame] where StartGame fails naturally before deadline
+        // with a connected game window -> trailing CloseGame still runs to close the launched window.
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            let plan = Some(ContinuationPlan {
+                continuations: Vec::new(),
+                reconnect: None,
+                trailing_cleanup: vec![test_task("t2", "close_game", "MaaPetit_CloseGame")],
+                template: test_template("inst"),
+            });
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![
+                    FakeStep::FinishWith(vec![maa::TaskStatus::Failed]),
+                    FakeStep::CompleteAll,
+                ],
+            );
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: vec![test_task("t1", "start_game", "MaaPetit_StartGame")],
+                    is_cleanup: false,
+                },
+                plan,
+            )
+            .await;
+            assert_eq!(driver.submitted_segments.len(), 2);
+            assert_eq!(
+                driver.submitted_segments[1],
+                (vec!["MaaPetit_CloseGame".to_string()], true)
+            );
+            assert!(!evidence.stopped);
+            assert!(matches!(evidence.tasks[0].1, maa::TaskStatus::Failed));
+            assert!(matches!(evidence.tasks[1].1, maa::TaskStatus::Succeeded));
+            assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Failed);
+        }
+
+        // Case 2: Multi-segment queue where StartGame_1 fails before deadline -> mid-queue StartGame_2
+        // continuation is still skipped cleanly.
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            let cont = crate::Continuation {
+                launch: crate::options::LaunchSpec {
+                    path: String::new(),
+                    timeout: 120,
+                    selected_task_id: Some("t2".into()),
+                },
+                tasks: vec![test_task("t2", "start_game", "MaaPetit_StartGame")],
+            };
+            let plan = Some(ContinuationPlan {
+                continuations: vec![cont],
+                reconnect: Some(crate::prepare::ReconnectContext::dummy()),
+                trailing_cleanup: vec![test_task("t3", "close_game", "MaaPetit_CloseGame")],
+                template: test_template("inst"),
+            });
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![FakeStep::FinishWith(vec![maa::TaskStatus::Failed])],
+            );
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: vec![test_task("t1", "start_game", "MaaPetit_StartGame")],
+                    is_cleanup: false,
+                },
+                plan,
+            )
+            .await;
+            assert_eq!(driver.reconnect_calls, 0);
+            assert_eq!(driver.submitted_segments.len(), 1);
+            assert_eq!(evidence.expected, 3);
+            assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Failed);
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_deadline_reports_interrupted_body_failure_and_true_close_game_outcome() {
+        // Case A: Interrupted body task fails on deadline stop, trailing CloseGame succeeds.
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            let body = vec![
+                test_task("t1", "start_game", "MaaPetit_StartGame"),
+                test_task("t2", "fishing_coastal", "MaaPetit_CoastalFishing"),
+            ];
+            let plan = Some(ContinuationPlan {
+                continuations: Vec::new(),
+                reconnect: None,
+                trailing_cleanup: vec![test_task("t3", "close_game", "MaaPetit_CloseGame")],
+                template: test_template("inst"),
+            });
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![
+                    FakeStep::WaitForStop {
+                        active_index: 1,
+                        active_status: maa::TaskStatus::Failed,
+                        on_running: Some(|state, id, run_id| {
+                            assert_eq!(
+                                maa::stop_scheduled_task(state, id, run_id).unwrap(),
+                                maa::StopOutcome::Requested
+                            );
+                        }),
+                    },
+                    FakeStep::CompleteAll,
+                ],
+            );
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: body,
+                    is_cleanup: false,
+                },
+                plan,
+            )
+            .await;
+            assert_eq!(driver.submitted_segments.len(), 2);
+            assert!(matches!(evidence.tasks[0].1, maa::TaskStatus::Succeeded));
+            assert!(matches!(evidence.tasks[1].1, maa::TaskStatus::Failed));
+            assert!(matches!(evidence.tasks[2].1, maa::TaskStatus::Succeeded));
+            let record = run.finish(Ok(&evidence));
+            assert_eq!(record.outcome, Outcome::Stopped);
+            let (title, body) = Summary::final_run(&record, Some(&evidence.submitted))
+                .render_plain_zh()
+                .unwrap();
+            assert!(title.contains("已停止"), "{title}");
+            assert!(body.contains("✗ 失败 1 项：#2"), "{body}");
+            assert!(body.contains("✓ 成功 2 项：#1、#3"), "{body}");
+        }
+
+        // Case B: Body task stops cleanly on deadline, trailing CloseGame genuinely fails.
+        {
+            let maa = Arc::new(MaaState::default());
+            let events = Arc::new(EventBus::new(16));
+            let run = Run::new("inst", Trigger::Schedule);
+            let run_id = run.id().to_owned();
+            let permit = maa::Reservation::acquire(
+                &maa,
+                "inst",
+                run.active(Some("night".into())),
+                &events,
+            )
+            .unwrap();
+            let body = vec![
+                test_task("t1", "start_game", "MaaPetit_StartGame"),
+                test_task("t2", "fishing_coastal", "MaaPetit_CoastalFishing"),
+            ];
+            let plan = Some(ContinuationPlan {
+                continuations: Vec::new(),
+                reconnect: None,
+                trailing_cleanup: vec![test_task("t3", "close_game", "MaaPetit_CloseGame")],
+                template: test_template("inst"),
+            });
+            let mut driver = FakeDriver::new(
+                "inst",
+                &run_id,
+                Arc::clone(&maa),
+                Arc::clone(&events),
+                vec![
+                    FakeStep::WaitForStop {
+                        active_index: 1,
+                        active_status: maa::TaskStatus::Succeeded,
+                        on_running: Some(|state, id, run_id| {
+                            assert_eq!(
+                                maa::stop_scheduled_task(state, id, run_id).unwrap(),
+                                maa::StopOutcome::Requested
+                            );
+                        }),
+                    },
+                    FakeStep::FinishWith(vec![maa::TaskStatus::Failed]),
+                ],
+            );
+            let (evidence, _permit) = execute_segments(
+                &mut driver,
+                FakeGroup {
+                    permit,
+                    tasks: body,
+                    is_cleanup: false,
+                },
+                plan,
+            )
+            .await;
+            assert_eq!(driver.submitted_segments.len(), 2);
+            assert!(matches!(evidence.tasks[0].1, maa::TaskStatus::Succeeded));
+            assert!(matches!(evidence.tasks[1].1, maa::TaskStatus::Succeeded));
+            assert!(matches!(evidence.tasks[2].1, maa::TaskStatus::Failed));
+            let record = run.finish(Ok(&evidence));
+            assert_eq!(record.outcome, Outcome::Stopped);
+            let (title, body) = Summary::final_run(&record, Some(&evidence.submitted))
+                .render_plain_zh()
+                .unwrap();
+            assert!(title.contains("已停止"), "{title}");
+            assert!(body.contains("✗ 失败 1 项：#3"), "{body}");
+            assert!(body.contains("✓ 成功 2 项：#1、#2"), "{body}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_execution_timeout_triggers_hard_stop_and_releases_reservation() {
+        let maa = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(32));
+        let mut rx = events.subscribe();
+        let run = Run::new("inst", Trigger::Schedule);
+        let run_id = run.id().to_owned();
+        let permit =
+            maa::Reservation::acquire(&maa, "inst", run.active(Some("night".into())), &events)
+                .unwrap();
+        permit.set_trailing_cleanup(true);
+        permit.set_task_status("t1", "running", &events);
+        permit.set_task_status("t2", "pending", &events);
+
+        let plan = Some(ContinuationPlan {
+            continuations: Vec::new(),
+            reconnect: None,
+            trailing_cleanup: vec![test_task("t2", "close_game", "MaaPetit_CloseGame")],
+            template: test_template("inst"),
+        });
+        let mut driver = FakeDriver::new(
+            "inst",
+            &run_id,
+            Arc::clone(&maa),
+            Arc::clone(&events),
+            vec![
+                FakeStep::WaitForStop {
+                    active_index: 0,
+                    active_status: maa::TaskStatus::Succeeded,
+                    on_running: Some(|state, id, run_id| {
+                        assert_eq!(
+                            maa::stop_scheduled_task(state, id, run_id).unwrap(),
+                            maa::StopOutcome::Requested
+                        );
+                    }),
+                },
+                FakeStep::HangUntilHardStop {
+                    drain_delay: Duration::from_secs(5),
+                    on_start: None,
+                },
+            ],
+        );
+        driver.cleanup_timeout = Duration::from_secs(30);
+        while rx.try_recv().is_ok() {}
+        let started_at = tokio::time::Instant::now();
+
+        let (evidence, permit) = execute_segments(
+            &mut driver,
+            FakeGroup {
+                permit,
+                tasks: vec![test_task("t1", "fishing_coastal", "MaaPetit_CoastalFishing")],
+                is_cleanup: false,
+            },
+            plan,
+        )
+        .await;
+
+        let hard_stop_at = driver
+            .hard_stop_observed_at
+            .expect("cleanup timeout must trigger hard stop");
+        let elapsed_until_stop = hard_stop_at.duration_since(started_at);
+        assert!(
+            elapsed_until_stop >= Duration::from_secs(30)
+                && elapsed_until_stop < Duration::from_secs(31),
+            "expected timeout at ~30s virtual time, got {elapsed_until_stop:?}"
+        );
+        assert_eq!(
+            permit.signal().hard_reason(),
+            Some(maa::StopReason::CleanupTimeout)
+        );
+        assert!(evidence.stopped);
+        assert!(matches!(evidence.tasks[1].1, maa::TaskStatus::Failed));
+        assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Stopped);
+
+        let snap = maa::get_instance_state(&maa, "inst").unwrap();
+        assert_eq!(
+            snap.task_run_state.statuses.get("t2").map(String::as_str),
+            Some("failed")
+        );
+        assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Failed"));
+
+        let mut kinds = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let maa::CoreEvent::StateChanged { kind, .. } = evt {
+                kinds.push(kind);
+            }
+        }
+        assert!(kinds.contains(&"stopping".to_string()));
+
+        // Releasing the returned permit must reopen admission for subsequent scheduled runs.
+        drop(permit);
+        let next = Run::new("inst", Trigger::Schedule);
+        let next_permit =
+            maa::Reservation::acquire(&maa, "inst", next.active(Some("morning".into())), &events);
+        assert!(next_permit.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_submission_timeout_triggers_hard_stop_and_releases_reservation() {
+        let maa = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(32));
+        let mut rx = events.subscribe();
+        let run = Run::new("inst", Trigger::Schedule);
+        let run_id = run.id().to_owned();
+        let permit =
+            maa::Reservation::acquire(&maa, "inst", run.active(Some("night".into())), &events)
+                .unwrap();
+        permit.set_trailing_cleanup(true);
+        permit.set_task_status("t1", "running", &events);
+        permit.set_task_status("t2", "pending", &events);
+
+        let plan = Some(ContinuationPlan {
+            continuations: Vec::new(),
+            reconnect: None,
+            trailing_cleanup: vec![test_task("t2", "close_game", "MaaPetit_CloseGame")],
+            template: test_template("inst"),
+        });
+        let mut driver = FakeDriver::new(
+            "inst",
+            &run_id,
+            Arc::clone(&maa),
+            Arc::clone(&events),
+            vec![FakeStep::WaitForStop {
+                active_index: 0,
+                active_status: maa::TaskStatus::Succeeded,
+                on_running: Some(|state, id, run_id| {
+                    assert_eq!(
+                        maa::stop_scheduled_task(state, id, run_id).unwrap(),
+                        maa::StopOutcome::Requested
+                    );
+                }),
+            }],
+        );
+        driver.cleanup_timeout = Duration::from_secs(20);
+        driver.submit_hang_until_stop = true;
+        while rx.try_recv().is_ok() {}
+        let started_at = tokio::time::Instant::now();
+
+        let (evidence, permit) = execute_segments(
+            &mut driver,
+            FakeGroup {
+                permit,
+                tasks: vec![test_task("t1", "fishing_coastal", "MaaPetit_CoastalFishing")],
+                is_cleanup: false,
+            },
+            plan,
+        )
+        .await;
+
+        let hard_stop_at = driver
+            .hard_stop_observed_at
+            .expect("cleanup submit timeout must trigger hard stop");
+        let elapsed_until_stop = hard_stop_at.duration_since(started_at);
+        assert!(
+            elapsed_until_stop >= Duration::from_secs(20)
+                && elapsed_until_stop < Duration::from_secs(21),
+            "expected submit timeout at ~20s virtual time, got {elapsed_until_stop:?}"
+        );
+        assert_eq!(driver.submitted_segments.len(), 1);
+        assert_eq!(
+            permit.signal().hard_reason(),
+            Some(maa::StopReason::CleanupTimeout)
+        );
+        assert!(evidence.stopped);
+        assert_eq!(evidence.expected, 2);
+        assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Stopped);
+
+        let snap = maa::get_instance_state(&maa, "inst").unwrap();
+        assert_eq!(
+            snap.task_run_state.statuses.get("t2").map(String::as_str),
+            Some("failed")
+        );
+        assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Failed"));
+
+        let mut kinds = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let maa::CoreEvent::StateChanged { kind, .. } = evt {
+                kinds.push(kind);
+            }
+        }
+        assert!(kinds.contains(&"stopping".to_string()));
+        assert!(kinds.contains(&"tasks-completed".to_string()));
+
+        // Releasing the returned permit must reopen admission immediately.
+        drop(permit);
+        let next = Run::new("inst", Trigger::Schedule);
+        assert!(
+            maa::Reservation::acquire(&maa, "inst", next.active(Some("morning".into())), &events)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_timeout_budget_is_shared_between_submission_and_execution() {
+        let maa = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(32));
+        let run = Run::new("inst", Trigger::Schedule);
+        let run_id = run.id().to_owned();
+        let permit =
+            maa::Reservation::acquire(&maa, "inst", run.active(Some("night".into())), &events)
+                .unwrap();
+
+        let plan = Some(ContinuationPlan {
+            continuations: Vec::new(),
+            reconnect: None,
+            trailing_cleanup: vec![test_task("t2", "close_game", "MaaPetit_CloseGame")],
+            template: test_template("inst"),
+        });
+        let mut driver = FakeDriver::new(
+            "inst",
+            &run_id,
+            Arc::clone(&maa),
+            Arc::clone(&events),
+            vec![
+                FakeStep::CompleteAll,
+                FakeStep::HangUntilHardStop {
+                    drain_delay: Duration::ZERO,
+                    on_start: None,
+                },
+            ],
+        );
+        driver.cleanup_timeout = Duration::from_secs(30);
+        // Spend 12s during cleanup submission -> execution must only have ~18s left (total 30s).
+        driver.submit_delay = Some(Duration::from_secs(12));
+        let started_at = tokio::time::Instant::now();
+
+        let (evidence, permit) = execute_segments(
+            &mut driver,
+            FakeGroup {
+                permit,
+                tasks: vec![test_task("t1", "fishing_coastal", "MaaPetit_CoastalFishing")],
+                is_cleanup: false,
+            },
+            plan,
+        )
+        .await;
+
+        let elapsed = driver
+            .hard_stop_observed_at
+            .expect("shared cleanup budget must fire during execution")
+            .duration_since(started_at);
+        assert!(
+            elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(31),
+            "expected shared 30s total budget (12s submit + 18s exec), got {elapsed:?}"
+        );
+        assert_eq!(
+            permit.signal().hard_reason(),
+            Some(maa::StopReason::CleanupTimeout)
+        );
+        assert!(evidence.stopped);
+        drop(permit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_game_only_run_cleanup_timeout_triggers_hard_stop_and_releases_reservation() {
+        let maa = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(32));
+        let run = Run::new("inst", Trigger::Schedule);
+        let run_id = run.id().to_owned();
+        let permit =
+            maa::Reservation::acquire(&maa, "inst", run.active(Some("night".into())), &events)
+                .unwrap();
+        permit
+            .begin_cleanup_segment(&[Some("t1")], &events)
+            .unwrap();
+
+        let mut driver = FakeDriver::new(
+            "inst",
+            &run_id,
+            Arc::clone(&maa),
+            Arc::clone(&events),
+            vec![FakeStep::HangUntilHardStop {
+                drain_delay: Duration::from_secs(1),
+                on_start: Some(|state, id, run_id| {
+                    // Scheduled deadline during close_game-only cleanup is ignored,
+                    // while host cleanup timeout still bounds execution.
+                    assert_eq!(
+                        maa::stop_scheduled_task(state, id, run_id).unwrap(),
+                        maa::StopOutcome::NoLongerActive
+                    );
+                }),
+            }],
+        );
+        driver.cleanup_timeout = Duration::from_secs(25);
+        let started_at = tokio::time::Instant::now();
+
+        let (evidence, permit) = execute_segments(
+            &mut driver,
+            FakeGroup {
+                permit,
+                tasks: vec![test_task("t1", "close_game", "MaaPetit_CloseGame")],
+                is_cleanup: true,
+            },
+            None,
+        )
+        .await;
+
+        let elapsed = driver
+            .hard_stop_observed_at
+            .expect("close_game-only cleanup must also be bounded")
+            .duration_since(started_at);
+        assert!(
+            elapsed >= Duration::from_secs(25) && elapsed < Duration::from_secs(26),
+            "expected 25s timeout, got {elapsed:?}"
+        );
+        assert_eq!(
+            permit.signal().hard_reason(),
+            Some(maa::StopReason::CleanupTimeout)
+        );
+        assert!(evidence.stopped);
+        assert_eq!(run.finish(Ok(&evidence)).outcome, Outcome::Stopped);
+        drop(permit);
+        let next = Run::new("inst", Trigger::Schedule);
+        assert!(
+            maa::Reservation::acquire(&maa, "inst", next.active(Some("morning".into())), &events)
+                .is_ok()
+        );
     }
 }

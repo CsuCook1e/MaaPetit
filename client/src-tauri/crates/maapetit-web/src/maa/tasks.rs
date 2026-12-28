@@ -178,6 +178,8 @@ pub(super) async fn start_tasks(
             reset_state: body.reset_state.unwrap_or(true),
             controller_info: body.controller_info,
             remaining_segments: 0,
+            has_trailing_cleanup: false,
+            is_cleanup_segment: false,
             extra_pending_selected_ids: Vec::new(),
             all_task_names: None,
         },
@@ -462,7 +464,10 @@ mod tests {
     use axum::body::Body;
     use tower::ServiceExt;
 
-    async fn paired_router(base: &std::path::Path, data: &std::path::Path) -> (Router, String) {
+    async fn paired_router_with_state(
+        base: &std::path::Path,
+        data: &std::path::Path,
+    ) -> (Router, String, WebState) {
         let sessions = Arc::new(session::Sessions::default());
         let state = WebState {
             restart: Arc::default(),
@@ -476,7 +481,7 @@ mod tests {
             events: Arc::new(EventBus::new(16)),
             aggregator: Arc::new(AggregatorState::new(None).unwrap()),
         };
-        let api = router(state);
+        let api = router(state.clone());
         let pair_req = axum::http::Request::post("/api/session/pair")
             .header("host", "127.0.0.1:12701")
             .header("origin", "http://127.0.0.1:12701")
@@ -494,6 +499,11 @@ mod tests {
             .next()
             .unwrap()
             .to_owned();
+        (api, cookie, state)
+    }
+
+    async fn paired_router(base: &std::path::Path, data: &std::path::Path) -> (Router, String) {
+        let (api, cookie, _state) = paired_router_with_state(base, data).await;
         (api, cookie)
     }
 
@@ -823,5 +833,88 @@ mod tests {
             );
             assert_eq!(body["error"], "Instance not found");
         }
+    }
+
+    #[tokio::test]
+    async fn web_run_task_rejects_append_during_cleanup_while_manual_stop_interrupts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let data = tempfile::tempdir().unwrap();
+        let (api, cookie, state) = paired_router_with_state(&root, data.path()).await;
+        let mut rx = state.events.subscribe();
+
+        let permit = maapetit_maa::Reservation::acquire(
+            &state.maa_state,
+            "inst-1",
+            maapetit_maa::ActiveRun {
+                id: "run-cleanup".into(),
+                trigger: maapetit_maa::RunTrigger::Schedule,
+                started_at: 1,
+                policy: Some("night".into()),
+            },
+            &state.events,
+        )
+        .unwrap();
+        assert_eq!(
+            maapetit_maa::stop_scheduled_task(&state.maa_state, "inst-1", "run-cleanup").unwrap(),
+            maapetit_maa::StopOutcome::Requested
+        );
+        permit
+            .begin_cleanup_segment(&[Some("t-close")], &state.events)
+            .unwrap();
+        assert!(permit.signal().in_cleanup());
+        assert!(!permit.signal().requested());
+        while rx.try_recv().is_ok() {}
+
+        // Appending a normal task via Web API during trailing cleanup must be rejected (409).
+        let (status, body) = post_json(
+            &api,
+            &cookie,
+            "/api/maa/instances/inst-1/tasks/run",
+            serde_json::json!({
+                "run_id": "run-cleanup",
+                "tasks": [{
+                    "entry": "MaaPetit_CoastalFishing",
+                    "pipeline_override": "{}"
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body={body}");
+        assert!(
+            body["error"].as_str().is_some_and(|e| e.contains("收尾")),
+            "expected cleanup rejection error, got body={body}"
+        );
+        // No task-started event should be emitted for rejected appends.
+        while let Ok(evt) = rx.try_recv() {
+            if let maapetit_maa::CoreEvent::StateChanged { kind, .. } = evt {
+                assert_ne!(kind, "task-started");
+            }
+        }
+
+        // Manual stop via Web API must still cleanly interrupt active cleanup.
+        let (status, body) = post_json(
+            &api,
+            &cookie,
+            "/api/maa/instances/inst-1/tasks/stop",
+            serde_json::json!({
+                "run_id": "run-cleanup"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(body, serde_json::json!("requested"));
+        assert!(permit.signal().hard_stopped());
+        assert!(permit.signal().requested());
+        assert_eq!(
+            permit.signal().hard_reason(),
+            Some(maapetit_maa::StopReason::User)
+        );
+        let mut kinds = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let maapetit_maa::CoreEvent::StateChanged { kind, .. } = evt {
+                kinds.push(kind);
+            }
+        }
+        assert!(kinds.contains(&"stopping".to_string()));
     }
 }

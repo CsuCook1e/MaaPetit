@@ -355,6 +355,8 @@ pub struct InstanceRuntime {
     pub task_run_state: TaskRunState,
     /// 当前分段之后仍待执行的分段数（为 0 时最后一个任务结束才触发整轮完成事件）
     pub(super) remaining_segments: usize,
+    /// 当前分段之后是否存在队尾清理分段（定时截止时保留清理任务状态、待体任务收尾后继续执行）
+    pub(super) has_trailing_cleanup: bool,
     /// 仅属于当前分段 Tasker 的原生任务与结算信息。
     pub(super) segment_tasks: SegmentTasks,
     /// 已加载资源包中绑定宿主机特权动作的节点名集合（规范化小写）
@@ -630,6 +632,10 @@ pub struct TaskStart {
     pub controller_info: Option<ControllerInfo>,
     /// 本分段之后尚未提交的分段数量（用于抑制中间分段提前触发 tasks-completed）。
     pub remaining_segments: usize,
+    /// 本分段之后是否存在队尾清理分段（`close_game`），供定时截止时保留其状态。
+    pub has_trailing_cleanup: bool,
+    /// 本分段本身是否为队尾清理分段（提交后不再被定时截止中断，仍响应手动停止）。
+    pub is_cleanup_segment: bool,
     /// 首批提交时为后续分段预置 `"pending"` 状态的选中任务 ID 列表。
     pub extra_pending_selected_ids: Vec<String>,
     /// 多分段运行时首段传给遥测的完整任务名列表。

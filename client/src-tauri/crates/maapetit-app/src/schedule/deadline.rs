@@ -75,4 +75,35 @@ mod tests {
         watch(&maa, "a", run.id(), past, async {}).await;
         assert!(!permit.signal().requested());
     }
+
+    #[tokio::test]
+    async fn deadline_watch_does_not_interrupt_trailing_cleanup_segment() {
+        let maa = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(8));
+        let run = Run::new("a", Trigger::Schedule);
+        let permit = Reservation::acquire(&maa, "a", run.active(Some("night".into())), &events)
+            .unwrap();
+        permit
+            .begin_cleanup_segment(&[Some("t-close")], &events)
+            .unwrap();
+        assert!(permit.signal().in_cleanup());
+
+        let past = Local::now().naive_local() - TimeDelta::minutes(1);
+        let mut finished = false;
+        watch(&maa, "a", run.id(), past, async {
+            assert!(!permit.signal().requested());
+            assert!(!permit.signal().deadline_reached());
+            finished = true;
+        })
+        .await;
+        assert!(finished);
+
+        // Manual stop still cancels even while in cleanup.
+        assert_eq!(
+            maapetit_maa::stop_task(&maa, "a", run.id()).unwrap(),
+            StopOutcome::Requested
+        );
+        assert!(permit.signal().requested());
+        assert!(permit.signal().hard_stopped());
+    }
 }

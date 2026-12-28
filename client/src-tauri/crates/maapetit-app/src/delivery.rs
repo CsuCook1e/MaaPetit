@@ -36,6 +36,13 @@ pub(super) struct Summary {
 }
 
 impl Summary {
+    #[cfg(test)]
+    pub(super) fn render_plain_zh(&self) -> Option<(String, String)> {
+        self.report
+            .as_ref()
+            .map(|report| report.render(&chrono::Utc, Some("zh-CN"), true, false, None))
+    }
+
     pub(super) fn final_run(
         record: &Record,
         submitted: Option<&maapetit_maa::SubmittedJobs>,

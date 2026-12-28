@@ -108,6 +108,8 @@ impl SegmentTemplate {
         &self,
         tasks: Vec<maapetit_maa::TaskConfig>,
         remaining_segments: usize,
+        has_trailing_cleanup: bool,
+        is_cleanup_segment: bool,
     ) -> TaskStart {
         TaskStart {
             instance_id: self.instance_id.clone(),
@@ -119,16 +121,20 @@ impl SegmentTemplate {
             reset_state: false,
             controller_info: None,
             remaining_segments,
+            has_trailing_cleanup,
+            is_cleanup_segment,
             extra_pending_selected_ids: Vec::new(),
             all_task_names: None,
         }
     }
 }
 
-/// Host-owned continuation state passed alongside Segment 0 when a queue restarts the game mid-run.
+/// Host-owned continuation state passed alongside Segment 0 when a queue restarts the game
+/// mid-run or defers trailing cleanup (`close_game`) past a scheduled deadline cutoff.
 pub(crate) struct ContinuationPlan {
     pub(crate) continuations: Vec<Continuation>,
-    pub(crate) reconnect: prepare::ReconnectContext,
+    pub(crate) reconnect: Option<prepare::ReconnectContext>,
+    pub(crate) trailing_cleanup: Vec<maapetit_maa::TaskConfig>,
     pub(crate) template: SegmentTemplate,
 }
 
@@ -141,7 +147,7 @@ pub struct RunPlan {
 impl RunPlan {
     /// Enforce process, working directory, and task invariants once for all callers.
     pub fn parse(project: &AppConfigState, request: TaskStart) -> Result<Self, String> {
-        Self::parse_segments(project, request, Vec::new(), None)
+        Self::parse_segments(project, request, Vec::new(), None, Vec::new())
     }
 
     pub(crate) fn parse_segments(
@@ -149,6 +155,7 @@ impl RunPlan {
         mut first: TaskStart,
         continuations: Vec<Continuation>,
         reconnect: Option<prepare::ReconnectContext>,
+        trailing_cleanup: Vec<maapetit_maa::TaskConfig>,
     ) -> Result<Self, String> {
         if first.instance_id.trim().is_empty() || first.tasks.is_empty() {
             return Err("实例和任务不能为空".into());
@@ -156,10 +163,12 @@ impl RunPlan {
         if !continuations.is_empty() && reconnect.is_none() {
             return Err("缺少中途重连上下文".into());
         }
+        let has_trailing_cleanup = !trailing_cleanup.is_empty();
         let all_tasks: Vec<&maapetit_maa::TaskConfig> = first
             .tasks
             .iter()
             .chain(continuations.iter().flat_map(|c| c.tasks.iter()))
+            .chain(trailing_cleanup.iter())
             .collect();
         let selected: Vec<_> = all_tasks
             .iter()
@@ -202,26 +211,30 @@ impl RunPlan {
             project.project().and_then(|p| p.agents),
         )?;
         environment(project, &mut first);
-        first.remaining_segments = continuations.len();
+        first.has_trailing_cleanup = has_trailing_cleanup;
+        first.remaining_segments = continuations.len() + usize::from(has_trailing_cleanup);
         first.extra_pending_selected_ids = continuations
             .iter()
             .flat_map(|c| c.tasks.iter())
+            .chain(trailing_cleanup.iter())
             .filter_map(|t| t.selected_task_id.clone())
             .collect();
-        if !continuations.is_empty() {
+        if !continuations.is_empty() || has_trailing_cleanup {
             first.all_task_names = Some(
                 first
                     .tasks
                     .iter()
                     .chain(continuations.iter().flat_map(|c| c.tasks.iter()))
+                    .chain(trailing_cleanup.iter())
                     .map(|task| task.task_name.clone().unwrap_or_else(|| task.entry.clone()))
                     .collect(),
             );
         }
-        let continuation = match (continuations.is_empty(), reconnect) {
-            (false, Some(reconnect)) => Some(ContinuationPlan {
+        let continuation = (!continuations.is_empty() || has_trailing_cleanup).then(|| {
+            ContinuationPlan {
                 continuations,
                 reconnect,
+                trailing_cleanup,
                 template: SegmentTemplate {
                     instance_id: first.instance_id.clone(),
                     agent_configs: first.agent_configs.clone(),
@@ -229,9 +242,8 @@ impl RunPlan {
                     tcp_compat_mode: first.tcp_compat_mode,
                     pi_envs: first.pi_envs.clone(),
                 },
-            }),
-            _ => None,
-        };
+            }
+        });
         Ok(Self {
             first,
             continuation,
@@ -469,6 +481,8 @@ mod tests {
             reset_state: false,
             controller_info: None,
             remaining_segments: 0,
+            has_trailing_cleanup: false,
+            is_cleanup_segment: false,
             extra_pending_selected_ids: Vec::new(),
             all_task_names: None,
         };

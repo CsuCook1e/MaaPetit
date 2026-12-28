@@ -48,6 +48,8 @@ pub(in super::super) async fn start_tasks(
         reset_state,
         controller_info,
         remaining_segments,
+        has_trailing_cleanup,
+        is_cleanup_segment: _,
         extra_pending_selected_ids,
         all_task_names,
     } = start;
@@ -243,6 +245,7 @@ pub(in super::super) async fn start_tasks(
         )?;
         instance.agents.append(&mut agents);
         instance.remaining_segments = remaining_segments;
+        instance.has_trailing_cleanup = has_trailing_cleanup;
         instance.segment_tasks = Default::default();
         instance.privileged_task_ids.clear();
         instance.runtime_privileged_nodes.clear();
@@ -322,6 +325,7 @@ pub(in super::super) async fn start_tasks(
         if instance.segment_tasks.ids.is_empty() {
             drop(telemetry_posting);
             instance.remaining_segments = 0;
+            instance.has_trailing_cleanup = false;
             if reset_state {
                 instance.task_run_state.overall_status = Some("Failed".into());
                 maapetit_telemetry::on_run_start_failed(&instance_id);
