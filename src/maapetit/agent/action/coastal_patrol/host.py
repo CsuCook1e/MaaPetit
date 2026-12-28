@@ -39,6 +39,7 @@ class CoastalPatrolHost(Protocol):
         stop_on_ocean: bool = ...,
         stop_on_front_ocean: bool = ...,
         stop_on_shore_lane: bool = ...,
+        stop_on_patrol_ocean: bool = ...,
         stop_on_pier: bool = ...,
         desired_offset_px: float = ...,
         stop_if_ocean_lost: bool = ...,

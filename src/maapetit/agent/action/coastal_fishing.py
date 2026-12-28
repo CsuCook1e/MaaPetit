@@ -213,6 +213,10 @@ from .coastal_patrol.state import (
 from .coastal_patrol.telemetry import _build_coastal_tracker_meta, _build_coastal_telemetry_extra
 from .coastal_patrol import casting, movement, scan, turn, pier, recovery
 
+_HORIZON_RETURN_COOLDOWN_S: float = 8.0
+_HORIZON_RETURN_MAX_STREAK: int = 2
+_HORIZON_RETURN_RECOVERED_OCEAN_RATIO: float = 0.08
+
 
 @agent_action("maapetit.coastal_fishing")
 class CoastalFishingAction(CustomAction):
@@ -453,6 +457,8 @@ class CoastalFishingAction(CustomAction):
         stall_ticks = 0
         place_warned = False
         lost_coast_ticks = 0
+        horizon_return_streak = 0
+        horizon_return_cooldown_until = -1e9
         turn_in_place_ticks = 0
         turn_in_place_yaw_accum = 0
         straight_patrol_ticks = 0
@@ -879,6 +885,8 @@ class CoastalFishingAction(CustomAction):
                     place_history.clear()
                     place_warned = False
                     stall_ticks = lost_coast_ticks = quick_stall_streak = 0
+                    horizon_return_streak = 0
+                    horizon_return_cooldown_until = -1e9
                     stall_grace_until = last_loop_at + 2.0
                     continue
                 if _check_stop_reached(timed_stop) is not None:
@@ -926,6 +934,8 @@ class CoastalFishingAction(CustomAction):
                             consecutive_skip_ticks = 0
                             stall_ticks = 0
                             lost_coast_ticks = 0
+                            horizon_return_streak = 0
+                            horizon_return_cooldown_until = -1e9
                             turn_in_place_ticks = 0
                             turn_in_place_yaw_accum = 0
                             fish_confirm_streak = 0
@@ -1887,6 +1897,7 @@ class CoastalFishingAction(CustomAction):
                 @timed_fn("turn")
                 def _do_turnaround(*, _streak_updated: bool = False) -> bool:
                     nonlocal walking, ocean_side, turnarounds, lost_coast_ticks, stall_ticks
+                    nonlocal horizon_return_streak, horizon_return_cooldown_until
                     nonlocal turn_in_place_ticks, turn_in_place_yaw_accum, place_warned, prev_motion_frame, stall_grace_until
                     nonlocal last_turnaround_walk, quick_stall_streak
                     _reset_contour_pier_state()
@@ -1924,6 +1935,8 @@ class CoastalFishingAction(CustomAction):
                     )
                     turnarounds += 1
                     lost_coast_ticks = 0
+                    horizon_return_streak = 0
+                    horizon_return_cooldown_until = -1e9
                     stall_ticks = 0
                     turn_in_place_ticks = 0
                     turn_in_place_yaw_accum = 0
@@ -1975,6 +1988,7 @@ class CoastalFishingAction(CustomAction):
                     label: str = "海岸尽头障碍",
                 ) -> bool:
                     nonlocal walking, ocean_side, turnarounds, lost_coast_ticks, stall_ticks
+                    nonlocal horizon_return_streak, horizon_return_cooldown_until
                     nonlocal turn_in_place_ticks, turn_in_place_yaw_accum, place_warned, prev_motion_frame
                     nonlocal stall_grace_until, last_turnaround_walk, quick_stall_streak
                     _reset_contour_pier_state()
@@ -2027,6 +2041,8 @@ class CoastalFishingAction(CustomAction):
                         ocean_side = new_side
                         turnarounds += 1
                         lost_coast_ticks = 0
+                        horizon_return_streak = 0
+                        horizon_return_cooldown_until = -1e9
                         stall_ticks = 0
                         place_history.clear()
                         place_warned = False
@@ -2219,6 +2235,8 @@ class CoastalFishingAction(CustomAction):
                             pier_bypasses += 1
                             stall_ticks = 0
                             lost_coast_ticks = 0
+                            horizon_return_streak = 0
+                            horizon_return_cooldown_until = -1e9
                             turn_in_place_ticks = 0
                             turn_in_place_yaw_accum = 0
                             place_history.clear()
@@ -2336,7 +2354,14 @@ class CoastalFishingAction(CustomAction):
                     # Wide-beach horizon return: if patrol-band ocean disappeared while clear ocean
                     # still sits directly ahead at the top of the screen, walk straight toward it
                     # first instead of yawing ~80 deg away and losing sight of the waterline.
-                    if (not legacy_steering) and lost_coast_ticks == 1 and _ahead_horizon_ocean_ratio(steer_ocean) >= 0.08:
+                    if (
+                        (not legacy_steering)
+                        and lost_coast_ticks == 1
+                        and horizon_return_streak < _HORIZON_RETURN_MAX_STREAK
+                        and now >= horizon_return_cooldown_until
+                        and _ahead_horizon_ocean_ratio(steer_ocean) >= 0.08
+                    ):
+                        horizon_return_streak += 1
                         horizon_res = self._walk_guarded(
                             runtime,
                             adapter,
@@ -2344,13 +2369,17 @@ class CoastalFishingAction(CustomAction):
                             2.2,
                             ocean_side=ocean_side,
                             tracker=adaptive_tracker,
-                            stop_on_ocean=True,
+                            stop_on_patrol_ocean=True,
                             stop_on_front_ocean=True,
+                            stop_on_pier=True,
                         )
                         if runtime.stopped:
                             return False
+                        horizon_return_cooldown_until = task_time.monotonic() + _HORIZON_RETURN_COOLDOWN_S
                         if horizon_res == "ocean":
-                            lost_coast_ticks = 0
+                            # Keep `lost_coast_ticks` non-zero until the next patrol tick confirms
+                            # real mid-band coastline recovery; otherwise escalate cleanly instead
+                            # of resetting into a ~1s horizon-return livelock.
                             turn_in_place_ticks = 0
                             turn_in_place_yaw_accum = 0
                             prev_motion_frame = None
@@ -2373,12 +2402,12 @@ class CoastalFishingAction(CustomAction):
                             2.0,
                             ocean_side=ocean_side,
                             tracker=adaptive_tracker,
-                            stop_on_ocean=True,
+                            stop_on_patrol_ocean=True,
+                            stop_on_front_ocean=True,
                         )
                         if runtime.stopped:
                             return False
                         if probe_res == "ocean":
-                            lost_coast_ticks = 0
                             turn_in_place_ticks = 0
                             turn_in_place_yaw_accum = 0
                             prev_motion_frame = None
@@ -2420,6 +2449,8 @@ class CoastalFishingAction(CustomAction):
                             place_warned = False
                             stall_ticks = 0
                             quick_stall_streak = 0
+                            horizon_return_streak = 0
+                            horizon_return_cooldown_until = -1e9
                             _reset_contour_pier_state()
                             stall_grace_until = task_time.monotonic() + 2.0
                             runtime.log(
@@ -2457,6 +2488,8 @@ class CoastalFishingAction(CustomAction):
                     runtime.sleep(0.10)
                     continue
                 lost_coast_ticks = 0
+                if coast.ocean_ratio >= _HORIZON_RETURN_RECOVERED_OCEAN_RATIO:
+                    horizon_return_streak = 0
                 ever_saw_coast = True
 
                 ahead_corridor_ratio = _ahead_corridor_water_ratio(steer_ocean)
@@ -2822,6 +2855,8 @@ class CoastalFishingAction(CustomAction):
                             pier_bypasses += 1
                             stall_ticks = 0
                             lost_coast_ticks = 0
+                            horizon_return_streak = 0
+                            horizon_return_cooldown_until = -1e9
                             turn_in_place_ticks = 0
                             turn_in_place_yaw_accum = 0
                             place_history.clear()

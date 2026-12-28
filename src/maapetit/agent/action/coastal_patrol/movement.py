@@ -19,6 +19,8 @@ from maapetit.agent.task_control import task_time
 
 from .steering import _hs_kwargs, _ahead_corridor_water_ratio
 
+_PATROL_OCEAN_MIN_RATIO: float = 0.08
+
 
 def _hold_keys_timed(
     adapter: ForegroundInput,
@@ -61,6 +63,7 @@ def _walk_guarded(
     stop_on_ocean: bool = False,
     stop_on_front_ocean: bool = False,
     stop_on_shore_lane: bool = False,
+    stop_on_patrol_ocean: bool = False,
     stop_on_pier: bool = False,
     desired_offset_px: float = 45.0,
     stop_if_ocean_lost: bool = False,
@@ -92,7 +95,13 @@ def _walk_guarded(
                 return "stopped"
             cur_f = runtime.capture()
             oc = None
-            if stop_on_ocean or stop_on_front_ocean or stop_on_shore_lane or stop_on_pier:
+            if (
+                stop_on_ocean
+                or stop_on_front_ocean
+                or stop_on_shore_lane
+                or stop_on_patrol_ocean
+                or stop_on_pier
+            ):
                 oc, pier_m = segment_coastal_scene(
                     cur_f, tracker=tracker, **_hs_kwargs(horizontal_scale_of(runtime)),
                 )
@@ -106,10 +115,12 @@ def _walk_guarded(
                         return "stalled"
                 if stop_on_front_ocean and _ahead_corridor_water_ratio(oc) >= 0.22:
                     return "ocean"
-                if stop_on_shore_lane and ocean_side in ("left", "right"):
+                steer_oc = None
+                if (stop_on_shore_lane and ocean_side in ("left", "right")) or stop_on_patrol_ocean:
                     steer_oc = extend_ocean_with_surf(
                         cur_f, oc, pier_mask=pier_m, **_hs_kwargs(horizontal_scale_of(runtime)),
                     )
+                if stop_on_shore_lane and ocean_side in ("left", "right") and steer_oc is not None:
                     coast_g = analyze_coastline(
                         cur_f,
                         ocean_side,
@@ -124,6 +135,15 @@ def _walk_guarded(
                         )
                     )
                     if coast_g.ocean_ratio >= 0.14 and on_lane:
+                        return "ocean"
+                if stop_on_patrol_ocean and steer_oc is not None:
+                    # Match `analyze_coastline`'s mid patrol band (`y=110..600` at 720p) so
+                    # distant top-of-frame horizon ocean (`y=0..110`) never aborts a wide-beach
+                    # horizon-return walk before ocean actually enters the patrol band.
+                    py0 = int(round(oh * 110.0 / 720.0))
+                    py1 = int(round(oh * 600.0 / 720.0))
+                    patrol_band = steer_oc[py0:py1, :]
+                    if patrol_band.size > 0 and float(np.mean(patrol_band > 0)) >= _PATROL_OCEAN_MIN_RATIO:
                         return "ocean"
                 if stop_on_ocean:
                     if ocean_side in ("left", "right"):
