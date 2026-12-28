@@ -82,12 +82,17 @@ WALK_DEAD_S: float = 0.08
 WALK_DEAD_FROM_REST_S: float = 0.14
 SPEED_SAMPLE_MIN_STEP_S: float = 0.30
 BACKWARD_TURN_S: float = 0.135
+REVERSE_TURN_S: float = 0.10
+MISSING_LINE_LATERAL_STEP_S: float = 0.20
 
 SETTLE_POLL_S: float = 0.07
 SETTLE_STILL_PX: float = 4.0
 RECENTER_MIN_OFFSET_PX: float = 45.0
 STAND_LATERAL_GLIDE_PX: float = 25.0
 STAND_LATERAL_PX_PER_S: float = 300.0
+POST_CHOP_LATERAL_RECOVERY_MAX_STEPS: int = 3
+POST_CHOP_LATERAL_RECOVERY_STEP_S: float = 0.22
+POST_CHOP_FOCUS_SETTLE_S: float = 0.20
 
 RAIL_OFF_ROAD_PX: float = 34.0
 CRUISE_STEP_S: float = 0.45
@@ -610,27 +615,41 @@ def capture_settled_view(
     observe: RouteObserver,
     *,
     max_polls: int = 3,
+    retry_missing: bool = False,
 ) -> tuple[Frame, RouteView] | None:
     """Capture until the road column stops moving on screen; returns `(frame, view)`."""
-    frame = runtime.capture()
-    if frame is None:
-        return None
-    view = observe(frame)
-    for _ in range(max(0, int(max_polls) - 1)):
-        if view.rail_x is None or runtime.stopped:
-            break
-        runtime.sleep(SETTLE_POLL_S)
+    polls = max(1, int(max_polls))
+    frame: Frame | None = None
+    view: RouteView | None = None
+    for poll_idx in range(polls):
+        if poll_idx > 0:
+            if runtime.stopped:
+                break
+            runtime.sleep(SETTLE_POLL_S)
+            if runtime.stopped:
+                break
         nxt = runtime.capture()
         if nxt is None:
-            break
+            if not retry_missing:
+                return None if frame is None or view is None else (frame, view)
+            frame, view = None, None
+            continue
         nview = observe(nxt)
+        if view is None:
+            frame, view = nxt, nview
+            if view.rail_x is None and not retry_missing:
+                break
+            continue
         if nview.rail_x is None:
+            if retry_missing:
+                frame, view = nxt, nview
+                continue
             break
-        still = abs(nview.rail_x - view.rail_x) <= SETTLE_STILL_PX
+        prev_rail = view.rail_x
         frame, view = nxt, nview
-        if still:
+        if prev_rail is not None and abs(nview.rail_x - prev_rail) <= SETTLE_STILL_PX:
             break
-    return (frame, view)
+    return None if frame is None or view is None else (frame, view)
 
 
 def settled_line_view(
@@ -652,17 +671,27 @@ def recenter_on_rail(
     max_pulses: int = 2,
     first_turn_s: float = 0.0,
     log_tag: str | None = None,
+    retry_missing: bool = False,
+    settle_polls: int = 2,
 ) -> tuple[float | None, str | None]:
     """Bring the feet back next to the road column only when clearly off it, with coarse standing taps."""
     ox, _ = PLAYER_TILE_CENTER_XY
-    settled = capture_settled_view(runtime, observe, max_polls=2)
-    if settled is None or settled[1].rail_x is None:
+    polls = max(2, int(settle_polls))
+    settled = capture_settled_view(runtime, observe, max_polls=polls, retry_missing=retry_missing)
+    if settled is None:
+        if log_tag:
+            runtime.log(f"{log_tag}回正未执行：未获取到游戏画面。", detail=True)
         return (None, None)
-    rail = float(settled[1].rail_x)
+    if settled[1].rail_x is None:
+        if log_tag:
+            runtime.log(f"{log_tag}回正未执行：未识别到主路/白线（rail=-）。", detail=True)
+        return (None, None)
+    rail: float | None = float(settled[1].rail_x)
     trail = [f"{rail - float(ox):+.0f}"]
     first_right: bool | None = None
+    lost_after_pulse = False
     for _ in range(max(1, int(max_pulses))):
-        if runtime.stopped:
+        if runtime.stopped or rail is None:
             break
         rdx = rail - float(ox)
         if abs(rdx) <= float(min_offset_px):
@@ -676,15 +705,170 @@ def recenter_on_rail(
         hold_binding_timed(adapter, key, dur)
         trail.append(f"{'D' if first_right else 'A'}{dur:.2f}")
         runtime.sleep(0.10)
-        settled = capture_settled_view(runtime, observe, max_polls=2)
-        if settled is None or settled[1].rail_x is None:
+        settled = capture_settled_view(runtime, observe, max_polls=polls, retry_missing=retry_missing)
+        if settled is None:
+            trail.append("无画面")
+            rail = None
+            lost_after_pulse = True
+            break
+        if settled[1].rail_x is None:
+            trail.append("rail=-")
+            rail = None
+            lost_after_pulse = True
             break
         rail = float(settled[1].rail_x)
         trail.append(f"{rail - float(ox):+.0f}")
-    if log_tag and len(trail) > 1:
-        runtime.log(f"{log_tag}回正 rail: {' → '.join(trail)}", detail=True)
+    if log_tag:
+        if len(trail) > 1:
+            suffix = "（横移后未确认主路/白线）" if lost_after_pulse else ""
+            runtime.log(f"{log_tag}回正 rail: {' → '.join(trail)}{suffix}", detail=True)
+        elif rail is not None and not runtime.stopped and abs(rail - float(ox)) <= float(min_offset_px):
+            runtime.log(
+                f"{log_tag}回正跳过：当前 rail {rail - float(ox):+.0f}px 在阈值 ±{float(min_offset_px):.0f}px 内。",
+                detail=True,
+            )
     moved = None if first_right is None else ("east" if first_right else "west")
     return (rail, moved)
+
+
+def recover_to_rail_from_side(
+    runtime: Runtime,
+    adapter: ForegroundInput,
+    observe: RouteObserver,
+    *,
+    chop_side: str,
+    realign_camera: Callable[[Frame, RouteView], tuple[Frame, RouteView] | None] | None = None,
+    already_moved_side: str | None = None,
+    max_steps: int = POST_CHOP_LATERAL_RECOVERY_MAX_STEPS,
+    step_s: float = POST_CHOP_LATERAL_RECOVERY_STEP_S,
+    first_turn_s: float = REVERSE_TURN_S,
+    log_tag: str = "砍树后",
+) -> tuple[float | None, str | None, int]:
+    """Bounded side-aware lateral recovery back toward the road when post-chop recenter loses `rail_x`.
+
+    After stepping off the road toward `chop_side` (`'east'` or `'west'`), the road lies on the opposite
+    side (`'west'`/`A` or `'east'`/`D`), unless a prior recenter pulse (`already_moved_side`) or a live
+    re-observation indicates the other side. Retries one settled observation (and optional camera
+    realignment) first, then steps laterally back toward the road up to `max_steps` times until `rail_x`
+    reappears.
+
+    Returns `(final_rail, moved_side, recovery_steps)`.
+    """
+    if chop_side not in ("west", "east") or runtime.stopped:
+        return (None, already_moved_side, 0)
+    ox, _ = PLAYER_TILE_CENTER_XY
+
+    def _side_controls(side: str) -> tuple[str, str, str]:
+        return (side, "left" if side == "west" else "right", "A" if side == "west" else "D")
+
+    initial_return_side = (
+        already_moved_side
+        if already_moved_side in ("west", "east")
+        else ("west" if chop_side == "east" else "east")
+    )
+    return_side, return_key, key_zh = _side_controls(initial_return_side)
+    chop_zh = "右侧(东)" if chop_side == "east" else "左侧(西)"
+    moved_side: str | None = already_moved_side
+    steps_budget = max(1, int(max_steps))
+
+    runtime.log(
+        f"{log_tag}回正未看到主路/白线（已知进站侧为{chop_zh}），开始向{key_zh}横移找回主路（最多 {steps_budget} 步）。",
+        detail=True,
+    )
+
+    runtime.sleep(0.10)
+    if runtime.stopped:
+        return (None, moved_side, 0)
+    recheck = capture_settled_view(runtime, observe, max_polls=2, retry_missing=True)
+    if recheck is not None:
+        r_frame, r_view = recheck
+        if r_view.rail_x is None and realign_camera is not None and not runtime.stopped:
+            aligned = realign_camera(r_frame, r_view)
+            if aligned is not None:
+                r_frame, r_view = aligned
+        if r_view.rail_x is not None:
+            rail_seen = float(r_view.rail_x)
+            runtime.log(
+                f"{log_tag}复测重新看到主路/白线（rail {rail_seen - float(ox):+.0f}px），继续对齐。",
+                detail=True,
+            )
+            if abs(rail_seen - float(ox)) <= RAIL_OFF_ROAD_PX:
+                return (rail_seen, moved_side, 0)
+            need_side = "east" if rail_seen > float(ox) else "west"
+            return_side, return_key, key_zh = _side_controls(need_side)
+            turn_s = float(first_turn_s) if moved_side != need_side else 0.0
+            final_rail, rec_moved = recenter_on_rail(
+                runtime,
+                adapter,
+                observe,
+                min_offset_px=RAIL_OFF_ROAD_PX,
+                max_pulses=2,
+                first_turn_s=turn_s,
+                log_tag=f"{log_tag}复测",
+                retry_missing=True,
+            )
+            if rec_moved in ("west", "east"):
+                moved_side = rec_moved
+                return_side, return_key, key_zh = _side_controls(rec_moved)
+            if final_rail is not None:
+                return (final_rail, moved_side, 0)
+            if runtime.stopped:
+                return (None, moved_side, 0)
+
+    steps_taken = 0
+    for _ in range(steps_budget):
+        if runtime.stopped:
+            break
+        turn = float(first_turn_s) if moved_side != return_side else 0.0
+        dur = turn + max(0.08, float(step_s))
+        hold_binding_timed(adapter, return_key, dur)
+        moved_side = return_side
+        steps_taken += 1
+        runtime.sleep(0.10)
+        if runtime.stopped:
+            break
+        settled = capture_settled_view(runtime, observe, max_polls=2, retry_missing=True)
+        if settled is None:
+            continue
+        s_frame, s_view = settled
+        if s_view.rail_x is None and realign_camera is not None and not runtime.stopped:
+            aligned = realign_camera(s_frame, s_view)
+            if aligned is not None:
+                s_frame, s_view = aligned
+        if s_view.rail_x is not None:
+            rail = float(s_view.rail_x)
+            runtime.log(
+                f"{log_tag}向{key_zh}横移找回主路/白线（第 {steps_taken}/{steps_budget} 步，"
+                f"{key_zh}{dur:.2f} → rail {rail - float(ox):+.0f}px）。",
+                detail=True,
+            )
+            if abs(rail - float(ox)) <= RAIL_OFF_ROAD_PX:
+                return (rail, moved_side, steps_taken)
+            need_side = "east" if rail > float(ox) else "west"
+            return_side, return_key, key_zh = _side_controls(need_side)
+            re_turn = float(first_turn_s) if moved_side != need_side else 0.0
+            final_rail, rec_moved = recenter_on_rail(
+                runtime,
+                adapter,
+                observe,
+                min_offset_px=RAIL_OFF_ROAD_PX,
+                max_pulses=2,
+                first_turn_s=re_turn,
+                log_tag=f"{log_tag}找回后",
+                retry_missing=True,
+            )
+            if rec_moved in ("west", "east"):
+                moved_side = rec_moved
+                return_side, return_key, key_zh = _side_controls(rec_moved)
+            if final_rail is not None:
+                return (final_rail, moved_side, steps_taken)
+
+    if not runtime.stopped:
+        runtime.log(
+            f"{log_tag}向{key_zh}连续横移 {steps_taken} 步后仍未看到主路/白线，停止盲移并交由主循环处理。",
+            detail=True,
+        )
+    return (None, moved_side, steps_taken)
 
 
 def measure_forward_progress(
@@ -1414,12 +1598,15 @@ class LineRouteNavigator:
         state: LineFrameState,
         *,
         walk_step_s: float = DEFAULT_WALK_STEP_S,
-    ) -> Literal["ok", "walked", "backed", "lost"]:
+        recovery_side: str | None = None,
+    ) -> Literal["ok", "walked", "backed", "sidestepped", "lost"]:
         """Handle a frame where no leg runs through the player's column."""
         view = state.view
+        side_recovery = recovery_side if recovery_side in ("west", "east") else None
         if (
             view.rail_x is None
             and not state.corner_here
+            and (side_recovery is None or view.resume_ahead_px is not None)
             and (view.resume_ahead_px is not None or self.hidden_walks > 0 or self.came_from is not None)
             and self.hidden_walks < HIDDEN_WALK_MAX
         ):
@@ -1441,6 +1628,16 @@ class LineRouteNavigator:
             self.lost_back_steps.append(self.grid_steps)
             if self.lost_count > LINE_LOST_MAX or len(self.lost_back_steps) >= LINE_LOST_WINDOW_MAX:
                 return "lost"
+            if side_recovery is not None:
+                key = "left" if side_recovery == "west" else "right"
+                side_zh = "左(A)" if side_recovery == "west" else "右(D)"
+                turn = REVERSE_TURN_S if self.lateral_facing != side_recovery else 0.0
+                dur = turn + MISSING_LINE_LATERAL_STEP_S
+                runtime.log(f"脚下看不到白线，按砍树进站侧先向{side_zh}横移找回白线。", detail=True)
+                self._walk(runtime, adapter, key, dur)
+                self.lateral_facing = side_recovery
+                self.grid_steps += 1
+                return "sidestepped"
             runtime.log("脚下看不到白线，先退回一小步再找。", detail=True)
             self._walk(runtime, adapter, "backward", BACKWARD_TURN_S + 0.12)
             self.pending_progress_px -= self.fwd_speed * 0.12
@@ -1771,10 +1968,14 @@ class LineRouteNavigator:
                             )
                             if final_rail is not None:
                                 reverted_rail = float(final_rail)
+                            elif moved_side is not None:
+                                reverted_rail = None
                             if moved_side is not None:
                                 reverted_facing = moved_side
-                        if abs(reverted_rail - this_leg) <= 1.5 * float(GRID_STEP_X):
+                        if reverted_rail is not None and abs(reverted_rail - this_leg) <= 1.5 * float(GRID_STEP_X):
                             shift = reverted_rail - this_leg
+                        elif reverted_rail is None:
+                            shift = 0.0
                     elif reverted is not None and reverted.rail_x is None:
                         hold_binding_timed(
                             adapter,

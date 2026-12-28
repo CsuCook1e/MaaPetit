@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, assert_never
 
 from maapetit.agent.action.assist.pickup_prompt import PickupDetector
@@ -22,10 +22,25 @@ from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.img_types import Frame
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.line_route import (
+    LINE_SKEW_MIN_ROWS,
+    LINE_YAW_FALLBACK_DEG,
+    LINE_YAW_RECOVERY_MIN_PX,
+    LINE_YAW_RETRIM_DEG,
+    POST_CHOP_FOCUS_SETTLE_S,
+    POST_CHOP_LATERAL_RECOVERY_MAX_STEPS,
+    RAIL_OFF_ROAD_PX,
+    REVERSE_TURN_S,
+    LineFrameState,
     LineRouteNavigator,
+    RouteView,
+    align_camera_to_line,
+    capture_settled_view,
     landmark_progress as _landmark_progress,
     light_zh as _light_zh,
     lighting_label_zh,
+    pitch_to_top_down,
+    recenter_on_rail,
+    recover_to_rail_from_side,
     track_corner as _track_corner,
     view_log as _view_log,
 )
@@ -45,6 +60,7 @@ from maapetit.agent.tree_chopping.line import (
     TASK_AI_TRUST_AREA_PX,
     TASK_MIN_AREA_PX,
     TASK_SIDE_DX,
+    estimate_route_yaw_deg,
     game_hour_now,
     observe_line_route,
     observe_line_route as _default_observe_line_route,
@@ -384,7 +400,7 @@ def _backup_to_behind_tile(
     runtime.sleep(0.08)
     if runtime.stopped:
         return _BehindBackupResult(None, frame, view.rail_x, None, leg_pos_px, stopped=True)
-    settled = tc._capture_settled_view(runtime, None, None, observe=observe)
+    settled = capture_settled_view(runtime, observe)
     nav.grid_steps += 1
     nav.end_confirmed = False
     nav.end_dy = None
@@ -441,15 +457,13 @@ def _backup_to_behind_tile(
     settled_line_px = int(getattr(settled_view, "line_px", 0))
     if settled_view.rail_x is None and settled_line_px < 100:
         return _BehindBackupResult(None, cur_frame, cur_rail_x, cur_facing, next_leg_pos)
-    if settled_view.rail_x is not None and abs(settled_view.rail_x - float(ox)) >= tc.RAIL_OFF_ROAD_PX:
-        re_rail, re_moved_side = tc._recenter_on_rail(
+    if settled_view.rail_x is not None and abs(settled_view.rail_x - float(ox)) >= RAIL_OFF_ROAD_PX:
+        re_rail, re_moved_side = recenter_on_rail(
             runtime,
             adapter,
-            None,
-            None,
-            min_offset_px=tc.RAIL_OFF_ROAD_PX,
+            observe_line_only,
+            min_offset_px=RAIL_OFF_ROAD_PX,
             log_tag="退回补砍前",
-            observe=observe_line_only,
         )
         if re_rail is not None:
             re_shift = re_rail - settled_view.rail_x
@@ -471,7 +485,33 @@ def _backup_to_behind_tile(
             re_frame = runtime.capture()
             if re_frame is not None:
                 cur_frame = re_frame
+        elif re_moved_side is not None:
+            nav.prev_rail_x = None
+            cur_rail_x = None
+            cur_facing = re_moved_side
     return _BehindBackupResult(ready_tile, cur_frame, cur_rail_x, cur_facing, next_leg_pos)
+
+
+@dataclass
+class _LateralRecoveryState:
+    """Short-lived lateral return hint and memory anchor carried across unconfirmed post-chop frames."""
+
+    return_side: str | None = None
+    return_budget: int = 0
+    mem_rail_x: float | None = None
+
+    def clear(self) -> None:
+        self.return_side = None
+        self.return_budget = 0
+        self.mem_rail_x = None
+
+
+@dataclass(frozen=True)
+class _PostChopRecoveryResult:
+    final_rail: float | None
+    moved_side: str | None
+    loop_focus_gen: int
+    stopped: bool = False
 
 
 @dataclass(frozen=True)
@@ -487,6 +527,7 @@ class _ChopRunConfig:
     chop_hold_s: float
     pickup_hold_s: float | None
     auto_eat: bool
+    align_camera: bool
     tree_cap: int
     trust_min_area: int
     observe: Callable[[Frame], LineRouteView]
@@ -495,7 +536,7 @@ class _ChopRunConfig:
 
 @dataclass
 class _ChopRouteState:
-    """Mutable per-run chopping counters and tile-tracking state."""
+    """Mutable per-run chopping counters, tile-tracking, focus-generation, and recovery state."""
 
     memories: list[tc._ChopMemory]
     seen_tiles: list[_SeenTile]
@@ -505,11 +546,287 @@ class _ChopRouteState:
     leg_pos_px: float = 0.0
     last_tree_step: int = 0
     end_catchup_count: int = 0
+    loop_focus_gen: int = 0
+    recovery: _LateralRecoveryState = field(default_factory=_LateralRecoveryState)
 
     def reset_leg_tracking(self) -> None:
         self.leg_pos_px = 0.0
         self.behind_cleared = {"west": -1e9, "east": -1e9}
         self.end_catchup_count = 0
+        self.recovery.clear()
+
+
+def _realign_camera_if_skewed(
+    runtime: Runtime,
+    adapter: ForegroundInput,
+    nav: LineRouteNavigator,
+    cur_frame: Frame,
+    cur_view: RouteView,
+    *,
+    align_camera: bool,
+    observe_line_only: Callable[[Frame], LineRouteView],
+) -> tuple[Frame, LineRouteView] | None:
+    """Realign a skewed camera during focus/lateral recovery and return a refreshed `(frame, view)`."""
+    if not align_camera or runtime.stopped or not isinstance(cur_view, LineRouteView):
+        return None
+    if cur_view.rail_x is None:
+        if cur_view.line_px < LINE_YAW_RECOVERY_MIN_PX:
+            return None
+        est = estimate_route_yaw_deg(cur_frame)
+        if est is None or abs(est) <= LINE_YAW_FALLBACK_DEG:
+            return None
+        runtime.log(f"回正期间检测到白线大幅偏斜（{est:+.1f}°），先按任意角估算回正镜头。", detail=True)
+        align_camera_to_line(
+            runtime,
+            adapter,
+            max_iters=4,
+            camera_move_fn=nav.camera_move_fn,
+            yaw_calibration=nav.yaw_calibration,
+        )
+    elif (
+        cur_view.skew_deg is not None
+        and cur_view.leg_rows >= LINE_SKEW_MIN_ROWS
+        and abs(cur_view.skew_deg) > LINE_YAW_RETRIM_DEG
+    ):
+        runtime.log(f"回正期间检测到镜头偏转 {cur_view.skew_deg:+.1f}°，先按白线回正镜头。", detail=True)
+        align_camera_to_line(
+            runtime,
+            adapter,
+            max_iters=3,
+            camera_move_fn=nav.camera_move_fn,
+            yaw_calibration=nav.yaw_calibration,
+        )
+    else:
+        return None
+    if runtime.stopped:
+        return None
+    refreshed = runtime.capture()
+    if refreshed is None:
+        return None
+    return (refreshed, observe_line_only(refreshed))
+
+
+def _settle_after_focus_return(
+    runtime: Runtime,
+    adapter: ForegroundInput,
+    nav: LineRouteNavigator,
+    *,
+    tag: str,
+    align_camera: bool,
+    observe_line_only: Callable[[Frame], LineRouteView],
+) -> Frame | None:
+    """Wait for a stable frame and restore top-down pitch/yaw after the game window returns to foreground."""
+    runtime.log(f"{tag}期间游戏曾离开前台，焦点恢复后先等待画面稳定再继续。", detail=True)
+    runtime.sleep(POST_CHOP_FOCUS_SETTLE_S)
+    if runtime.stopped:
+        return None
+    settled = capture_settled_view(runtime, observe_line_only, max_polls=3, retry_missing=True)
+    if settled is None or runtime.stopped:
+        return None
+    s_frame, s_view = settled
+    if align_camera:
+        if s_view.rail_x is None:
+            pitch_to_top_down(
+                runtime,
+                adapter,
+                steps=3,
+                dy_step=160,
+                camera_move_fn=nav.camera_move_fn,
+            )
+            if runtime.stopped:
+                return None
+            post_pitch = capture_settled_view(runtime, observe_line_only, max_polls=2, retry_missing=True)
+            if post_pitch is not None:
+                s_frame, s_view = post_pitch
+        aligned = _realign_camera_if_skewed(
+            runtime,
+            adapter,
+            nav,
+            s_frame,
+            s_view,
+            align_camera=align_camera,
+            observe_line_only=observe_line_only,
+        )
+        if aligned is not None:
+            s_frame, s_view = aligned
+    return s_frame
+
+
+def _reconcile_post_chop_memories(
+    route: _ChopRouteState,
+    view: LineRouteView,
+    state: LineFrameState,
+) -> float:
+    """Keep chopped-tile memories and seen-tile tracks aligned across lateral road shifts and recovery frames."""
+    if route.recovery.mem_rail_x is not None and view.rail_x is not None:
+        reconcile_dx = float(view.rail_x) - route.recovery.mem_rail_x
+        tiles_list = list(view.tiles)
+        unshifted_better = bool(tiles_list) and (
+            tc._memory_match_score(route.memories, tiles_list, state.progress_px, 0.0)
+            > tc._memory_match_score(route.memories, tiles_list, state.progress_px, reconcile_dx)
+        )
+        route.recovery.mem_rail_x = None
+        if 0.0 < abs(reconcile_dx) <= 260.0 and not unshifted_better:
+            tc._shift_chop_memories(route.memories, reconcile_dx)
+            tc._shift_chop_memories(route.seen_tiles, reconcile_dx)
+            return reconcile_dx
+        return 0.0
+    if state.rail_shift is not None:
+        if tc._follow_road_shift(route.memories, list(view.tiles), state.progress_px, state.rail_shift):
+            return state.rail_shift
+    return 0.0
+
+
+def _recover_after_chop(
+    runtime: Runtime,
+    adapter: ForegroundInput,
+    nav: LineRouteNavigator,
+    *,
+    chop_side: str,
+    chop_gen_before: int,
+    loop_focus_gen: int,
+    will_stop_after_chop: bool,
+    align_camera: bool,
+    observe_line_only: Callable[[Frame], LineRouteView],
+    recovery: _LateralRecoveryState,
+) -> _PostChopRecoveryResult:
+    """Settle focus, recenter onto the white line, and run bounded side-aware recovery after a chop."""
+    focus_interrupted = int(getattr(adapter, "generation", 0)) != chop_gen_before
+    if focus_interrupted and not will_stop_after_chop:
+        _settle_after_focus_return(
+            runtime,
+            adapter,
+            nav,
+            tag="砍树/拾取",
+            align_camera=align_camera,
+            observe_line_only=observe_line_only,
+        )
+        loop_focus_gen = int(getattr(adapter, "generation", 0))
+        if runtime.stopped:
+            return _PostChopRecoveryResult(None, None, loop_focus_gen, stopped=True)
+
+    final_rail, moved_side = recenter_on_rail(
+        runtime,
+        adapter,
+        observe_line_only,
+        first_turn_s=REVERSE_TURN_S,
+        log_tag="砍树后",
+        retry_missing=True,
+        settle_polls=3 if focus_interrupted else 2,
+    )
+    rec_steps = 0
+    if (
+        final_rail is None
+        and not runtime.stopped
+        and not will_stop_after_chop
+        and chop_side in ("west", "east")
+    ):
+        realign = (
+            (
+                lambda cf, cv: _realign_camera_if_skewed(
+                    runtime,
+                    adapter,
+                    nav,
+                    cf,
+                    cv,
+                    align_camera=align_camera,
+                    observe_line_only=observe_line_only,
+                )
+            )
+            if align_camera
+            else None
+        )
+        final_rail, moved_side, rec_steps = recover_to_rail_from_side(
+            runtime,
+            adapter,
+            observe_line_only,
+            chop_side=chop_side,
+            realign_camera=realign,
+            already_moved_side=moved_side,
+            first_turn_s=REVERSE_TURN_S,
+            log_tag="砍树后",
+        )
+
+    # Only arm lateral recovery fallback when the character is actually unconfirmed or still laterally
+    # off-road (> RAIL_OFF_ROAD_PX). A confirmed on-road recenter skip (`abs <= RAIL_OFF_ROAD_PX`, even with
+    # `moved_side is None`) must leave `recovery.return_side = None` so canopy occlusion never suppresses
+    # straight `came_from` walking after a turn.
+    ox_f = float(PLAYER_TILE_CENTER_XY[0])
+    if chop_side in ("west", "east") and not will_stop_after_chop:
+        return_side = "west" if chop_side == "east" else "east"
+        if final_rail is None:
+            rem = max(0, POST_CHOP_LATERAL_RECOVERY_MAX_STEPS - rec_steps)
+            fallback_side = moved_side if moved_side in ("west", "east") else return_side
+            recovery.return_side = fallback_side if rem > 0 else None
+            recovery.return_budget = rem
+        elif abs(final_rail - ox_f) > RAIL_OFF_ROAD_PX:
+            recovery.return_side = "east" if final_rail > ox_f else "west"
+            recovery.return_budget = 2
+        else:
+            recovery.return_side = None
+            recovery.return_budget = 0
+    else:
+        recovery.return_side = None
+        recovery.return_budget = 0
+
+    return _PostChopRecoveryResult(final_rail, moved_side, loop_focus_gen)
+
+
+def _record_chopped_tile_memory(
+    runtime: Runtime,
+    nav: LineRouteNavigator,
+    route: _ChopRouteState,
+    ready_tile: ForwardChopTile,
+    *,
+    pre_chop_rail_x: float | None,
+    final_rail: float | None,
+    chopped_dx: float,
+    chopped_dy: float,
+    observe: Callable[[Frame], LineRouteView],
+) -> None:
+    """Update chopped-tile memories, seen-tile tracks, and leg position after a chop transaction."""
+    rail_shift = final_rail - pre_chop_rail_x if final_rail is not None and pre_chop_rail_x is not None else 0.0
+    live_tile = tc._locate_chopped_tile(runtime, None, None, chopped_dx + rail_shift, chopped_dy, observe=observe)
+    mem_rail_ref: float | None
+    if live_tile is not None:
+        shift_dy = live_tile.dy - ready_tile.dy
+        tc._shift_chop_memories(route.memories, live_tile.dx - ready_tile.dx, shift_dy)
+        tc._shift_chop_memories(route.seen_tiles, live_tile.dx - ready_tile.dx, shift_dy)
+        route.memories.append(tc._ChopMemory(pred_dx=live_tile.dx, pred_dy=live_tile.dy))
+        mem_rail_ref = (
+            float(pre_chop_rail_x) + float(live_tile.dx - ready_tile.dx)
+            if pre_chop_rail_x is not None
+            else (None if final_rail is None else float(final_rail))
+        )
+    else:
+        shift_dy = chopped_dy - ready_tile.dy
+        tc._shift_chop_memories(route.memories, rail_shift, shift_dy)
+        tc._shift_chop_memories(route.seen_tiles, rail_shift, shift_dy)
+        route.memories.append(tc._ChopMemory(pred_dx=chopped_dx + rail_shift, pred_dy=chopped_dy))
+        mem_rail_ref = (
+            float(final_rail)
+            if final_rail is not None
+            else (None if pre_chop_rail_x is None else float(pre_chop_rail_x))
+        )
+    route.recovery.mem_rail_x = (
+        mem_rail_ref if (route.recovery.return_side is not None or final_rail is None) else None
+    )
+    last = route.memories[-1]
+    route.seen_tiles[:] = [
+        s
+        for s in route.seen_tiles
+        if math.hypot(s.pred_dx - last.pred_dx, s.pred_dy - last.pred_dy) > tc.CHOP_MEMORY_MATCH_PX
+    ]
+    if nav.end_dy is not None:
+        nav.end_dy = float(nav.end_dy + shift_dy)
+    route.leg_pos_px = float(route.leg_pos_px + shift_dy)
+    if ready_tile.side in route.behind_cleared:
+        route.behind_cleared[ready_tile.side] = max(
+            route.behind_cleared[ready_tile.side],
+            (route.leg_pos_px - last.pred_dy) + BEHIND_REVEAL_CLEAR_MARGIN_PX,
+        )
+    nav.prev_rail_x = final_rail
+    nav.grid_steps += 1
 
 
 def _finish_tree_result(
@@ -543,10 +860,14 @@ def _execute_and_record_chop(
     pre_facing: str | None,
     refresh_first: bool,
 ) -> tuple[TreeChoppingResult | None, bool]:
-    """Run one side-spur chop, recenter on rail, and update memories/watermarks.
+    """Run one side-spur chop, recover/recenter on rail, and update memories/watermarks.
+
+    Shared by both mid-route chopping and pre-`route_end` catch-up so focus-return settling,
+    bounded side-aware lateral recovery, and memory reconciliation stay identical.
 
     Returns `(terminal_result, stopped)`.
     """
+    chop_gen_before = int(getattr(adapter, "generation", 0))
     outcome, eaten_spur, chopped_dx, chopped_dy = tc._execute_side_spur_chop_transaction(
         runtime,
         adapter,
@@ -585,46 +906,37 @@ def _execute_and_record_chop(
     if outcome != "no_tree":
         route.trees_chopped += 1
         report_tree_count(route.trees_chopped)
-    final_rail, moved_side = tc._recenter_on_rail(
+
+    will_stop_after_chop = outcome == "vitality_exhausted" or (
+        cfg.tree_cap > 0 and route.trees_chopped >= cfg.tree_cap
+    )
+    post_rec = _recover_after_chop(
         runtime,
         adapter,
-        None,
-        None,
-        first_turn_s=tc.REVERSE_TURN_S,
-        log_tag="砍树后",
-        observe=cfg.observe_line_only,
+        nav,
+        chop_side=target_tile.side,
+        chop_gen_before=chop_gen_before,
+        loop_focus_gen=route.loop_focus_gen,
+        will_stop_after_chop=will_stop_after_chop,
+        align_camera=cfg.align_camera,
+        observe_line_only=cfg.observe_line_only,
+        recovery=route.recovery,
     )
-    nav.lateral_facing = moved_side
-    rail_shift = final_rail - pre_rail_x if final_rail is not None and pre_rail_x is not None else 0.0
-    live_tile = tc._locate_chopped_tile(
-        runtime, None, None, chopped_dx + rail_shift, chopped_dy, observe=cfg.observe
+    route.loop_focus_gen = post_rec.loop_focus_gen
+    if post_rec.stopped:
+        return (None, True)
+    nav.lateral_facing = post_rec.moved_side
+    _record_chopped_tile_memory(
+        runtime,
+        nav,
+        route,
+        target_tile,
+        pre_chop_rail_x=pre_rail_x,
+        final_rail=post_rec.final_rail,
+        chopped_dx=chopped_dx,
+        chopped_dy=chopped_dy,
+        observe=cfg.observe,
     )
-    if live_tile is not None:
-        shift_dy = live_tile.dy - target_tile.dy
-        tc._shift_chop_memories(route.memories, live_tile.dx - target_tile.dx, shift_dy)
-        tc._shift_chop_memories(route.seen_tiles, live_tile.dx - target_tile.dx, shift_dy)
-        route.memories.append(tc._ChopMemory(pred_dx=live_tile.dx, pred_dy=live_tile.dy))
-    else:
-        shift_dy = chopped_dy - target_tile.dy
-        tc._shift_chop_memories(route.memories, rail_shift, shift_dy)
-        tc._shift_chop_memories(route.seen_tiles, rail_shift, shift_dy)
-        route.memories.append(tc._ChopMemory(pred_dx=chopped_dx + rail_shift, pred_dy=chopped_dy))
-    last = route.memories[-1]
-    route.seen_tiles[:] = [
-        s
-        for s in route.seen_tiles
-        if math.hypot(s.pred_dx - last.pred_dx, s.pred_dy - last.pred_dy) > tc.CHOP_MEMORY_MATCH_PX
-    ]
-    if nav.end_dy is not None:
-        nav.end_dy = float(nav.end_dy + shift_dy)
-    route.leg_pos_px = float(route.leg_pos_px + shift_dy)
-    if target_tile.side in route.behind_cleared:
-        route.behind_cleared[target_tile.side] = max(
-            route.behind_cleared[target_tile.side],
-            (route.leg_pos_px - last.pred_dy) + BEHIND_REVEAL_CLEAR_MARGIN_PX,
-        )
-    nav.prev_rail_x = final_rail
-    nav.grid_steps += 1
     side_zh = "左侧 A" if target_tile.side == "west" else "右侧 D"
     if outcome == "no_tree":
         runtime.log(f"{side_zh[:2]}这块任务点旁没有树（挥第一斧时角色被带离了白线），已跳过并记住此处。")
@@ -727,6 +1039,162 @@ def _try_route_end_catchup(
     return (True, terminal, stopped_in_chop, end_frame, end_view)
 
 
+def _resolve_segmenters(
+    runtime: Runtime,
+    line_detector: str,
+    line_segmenter: Any | None,
+    tile_segmenter: Any | None,
+) -> tuple[str, str, str, Any | None, Any | None]:
+    """Resolve requested line and chop-tile segmenters with graceful CV fallback."""
+    req_detector = str(line_detector or "ai").strip().lower()
+    if req_detector not in ("cv", "ai"):
+        req_detector = "ai"
+    if req_detector != "ai":
+        return (req_detector, "cv", "cv", None, None)
+
+    ai_seg = line_segmenter
+    if ai_seg is None:
+        from maapetit.agent.inland_ai import get_inland_segmenter
+
+        ai_seg = get_inland_segmenter()
+    if ai_seg is not None:
+        active_detector = "ai"
+        seg_backend = str(getattr(ai_seg, "backend", "ai"))
+    else:
+        active_detector = "cv"
+        seg_backend = "ai_fallback_cv"
+        runtime.log("AI 语义分割模型不可用，自动砍树白线识别已自动回退至经典视觉方案。")
+
+    ai_tile_seg = tile_segmenter
+    if ai_tile_seg is None:
+        from maapetit.agent.tree_chopping.tile_ai import get_chop_tile_segmenter
+
+        ai_tile_seg = get_chop_tile_segmenter()
+    if ai_tile_seg is None:
+        runtime.log("砍树点 AI 语义分割模型不可用，砍树点识别已自动回退至颜色规则方案。")
+    return (req_detector, active_detector, seg_backend, ai_seg, ai_tile_seg)
+
+
+def _capture_loop_frame(
+    runtime: Runtime,
+    adapter: ForegroundInput,
+    nav: LineRouteNavigator,
+    route: _ChopRouteState,
+    *,
+    probe: Any,
+    chain_before: int,
+    align_camera: bool,
+    observe_line_only: Callable[[Frame], LineRouteView],
+) -> tuple[Frame | None, Any, int]:
+    """Capture the next main-loop frame, settling camera/focus if the game left foreground."""
+    frame = runtime.capture()
+    cur_focus_gen = int(getattr(adapter, "generation", 0))
+    if cur_focus_gen != route.loop_focus_gen:
+        route.loop_focus_gen = cur_focus_gen
+        probe = None
+        chain_before = 0
+        nav.prev_rail_x = None
+        settled_frame = _settle_after_focus_return(
+            runtime,
+            adapter,
+            nav,
+            tag="行进",
+            align_camera=align_camera,
+            observe_line_only=observe_line_only,
+        )
+        if settled_frame is not None and not runtime.stopped:
+            frame = settled_frame
+    return (frame, probe, chain_before)
+
+
+def _startup_line_route(
+    runtime: Runtime,
+    adapter: ForegroundInput,
+    nav: LineRouteNavigator,
+    sampler: CoastalSampleCollector,
+    *,
+    align_camera: bool,
+    active_detector: str,
+    seg_backend: str,
+    sunrise_h: float,
+    sunset_h: float,
+    chop_hits: int,
+    chop_interval_s: float,
+    chop_hold_s: float,
+    pickup_hold_s: float | None,
+) -> TreeChoppingResult | None:
+    """Align onto the starting white line, submit startup samples, and log the run plan."""
+    start = nav.startup(
+        runtime,
+        adapter,
+        align_camera=align_camera,
+        missing_line_msg=(
+            "未在角色脚下找到白线。白线路线需要：路面铺耕种土路，路中间印上「印花 → 绿茵场」白线，"
+            "砍树点铺原始沙土路；请站在路线起点的白线上，并先把镜头转到白线朝屏幕上方延伸、"
+            "前方一段不被树冠挡住，再启动。"
+        ),
+        no_camera_msg="白线没有朝屏幕上方延伸，且未开启自动转镜头：请把镜头转到路线朝前的方向再启动。",
+        on_start_frame=lambda f: tc._save_trace_snapshot("00_start", f),
+        on_aligned_frame=lambda f: tc._save_trace_snapshot("01_aligned", f),
+    )
+    if not start.ok or start.view is None:
+        if start.reason == "empty_frame":
+            runtime.log("未获取到游戏画面，自动砍树停止。")
+        elif start.frame is not None:
+            sampler.submit(
+                start.frame,
+                "tree_line_lost",
+                meta={
+                    "frame_kind": "startup",
+                    "reason": str(start.reason or "no_start_line"),
+                    "line_detector": active_detector,
+                    "seg_backend": seg_backend,
+                },
+                priority=True,
+            )
+        return TreeChoppingResult(False, 0, 0, 0, start.reason or "no_start_line")
+
+    if start.frame is not None:
+        sampler.submit(
+            start.frame,
+            "tree_startup",
+            meta={
+                "frame_kind": "startup",
+                "lighting_hint": str(start.view.lighting),
+                "line_detector": active_detector,
+                "seg_backend": seg_backend,
+            },
+        )
+
+    lighting_zh = lighting_label_zh(start.view.lighting)
+    detector_zh = f"AI 语义分割({seg_backend})" if active_detector == "ai" else "经典视觉"
+    runtime.log(
+        f"自动砍树已启动（白线路线：耕种土路 + 绿茵场白线，{detector_zh}，{lighting_zh}，"
+        f"{_light_zh(start.light, sunrise_h, sunset_h, now_hour=game_hour_now())}；"
+        f"{tc.chop_plan_zh(chop_hits, chop_interval_s, chop_hold_s)}，{tc.pickup_plan_zh(pickup_hold_s)}）。"
+    )
+    return None
+
+
+def _record_observe_metrics(
+    req_detector: str,
+    seg_backend: str,
+    observe_ms_samples: list[float],
+) -> None:
+    """Record median observation latency and detector telemetry on route exit."""
+    from maapetit.agent.telemetry import record_task_metrics
+
+    obs_p50: float | None = None
+    if observe_ms_samples:
+        ordered = sorted(observe_ms_samples)
+        obs_p50 = round(ordered[len(ordered) // 2], 1)
+    record_task_metrics(
+        line_detector=req_detector,
+        seg_backend=seg_backend,
+        observe_ms_p50=obs_p50,
+    )
+
+
 def run_line_route(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -773,34 +1241,9 @@ def run_line_route(
     )
     net_guard = NetworkReconnectGuard() if reconnect_guard is None else reconnect_guard
 
-    req_detector = str(line_detector or "ai").strip().lower()
-    if req_detector not in ("cv", "ai"):
-        req_detector = "ai"
-    active_detector = "cv"
-    seg_backend = "cv"
-    ai_seg: Any | None = None
-    ai_tile_seg: Any | None = None
-    if req_detector == "ai":
-        if line_segmenter is not None:
-            ai_seg = line_segmenter
-        else:
-            from maapetit.agent.inland_ai import get_inland_segmenter
-
-            ai_seg = get_inland_segmenter()
-        if ai_seg is not None:
-            active_detector = "ai"
-            seg_backend = str(getattr(ai_seg, "backend", "ai"))
-        else:
-            seg_backend = "ai_fallback_cv"
-            runtime.log("AI 语义分割模型不可用，自动砍树白线识别已自动回退至经典视觉方案。")
-        if tile_segmenter is not None:
-            ai_tile_seg = tile_segmenter
-        else:
-            from maapetit.agent.tree_chopping.tile_ai import get_chop_tile_segmenter
-
-            ai_tile_seg = get_chop_tile_segmenter()
-        if ai_tile_seg is None:
-            runtime.log("砍树点 AI 语义分割模型不可用，砍树点识别已自动回退至颜色规则方案。")
+    req_detector, active_detector, seg_backend, ai_seg, ai_tile_seg = _resolve_segmenters(
+        runtime, line_detector, line_segmenter, tile_segmenter
+    )
 
     observe_ms_samples: list[float] = []
 
@@ -841,6 +1284,7 @@ def run_line_route(
         chop_hold_s=chop_hold_s,
         pickup_hold_s=pickup_hold_s,
         auto_eat=auto_eat,
+        align_camera=align_camera,
         tree_cap=max(0, int(max_trees)),
         trust_min_area=TASK_AI_TRUST_AREA_PX if ai_tile_seg is not None else TASK_MIN_AREA_PX,
         observe=_observe,
@@ -858,64 +1302,44 @@ def run_line_route(
         if not ensure_axe_equipped(runtime, adapter, vision):
             return TreeChoppingResult(False, 0, 0, 0, "axe_equip_failed")
 
-        start = nav.startup(
+        startup_err = _startup_line_route(
             runtime,
             adapter,
+            nav,
+            sampler,
             align_camera=align_camera,
-            missing_line_msg=(
-                "未在角色脚下找到白线。白线路线需要：路面铺耕种土路，路中间印上「印花 → 绿茵场」白线，"
-                "砍树点铺原始沙土路；请站在路线起点的白线上，并先把镜头转到白线朝屏幕上方延伸、"
-                "前方一段不被树冠挡住，再启动。"
-            ),
-            no_camera_msg="白线没有朝屏幕上方延伸，且未开启自动转镜头：请把镜头转到路线朝前的方向再启动。",
-            on_start_frame=lambda f: tc._save_trace_snapshot("00_start", f),
-            on_aligned_frame=lambda f: tc._save_trace_snapshot("01_aligned", f),
+            active_detector=active_detector,
+            seg_backend=seg_backend,
+            sunrise_h=sunrise_h,
+            sunset_h=sunset_h,
+            chop_hits=chop_hits,
+            chop_interval_s=chop_interval_s,
+            chop_hold_s=chop_hold_s,
+            pickup_hold_s=pickup_hold_s,
         )
-        if not start.ok or start.view is None:
-            if start.reason == "empty_frame":
-                runtime.log("未获取到游戏画面，自动砍树停止。")
-            elif start.frame is not None:
-                sampler.submit(
-                    start.frame,
-                    "tree_line_lost",
-                    meta={
-                        "frame_kind": "startup",
-                        "reason": str(start.reason or "no_start_line"),
-                        "line_detector": active_detector,
-                        "seg_backend": seg_backend,
-                    },
-                    priority=True,
-                )
-            return TreeChoppingResult(False, 0, 0, 0, start.reason or "no_start_line")
-
-        if start.frame is not None:
-            sampler.submit(
-                start.frame,
-                "tree_startup",
-                meta={
-                    "frame_kind": "startup",
-                    "lighting_hint": str(start.view.lighting),
-                    "line_detector": active_detector,
-                    "seg_backend": seg_backend,
-                },
-            )
-
-        lighting_zh = lighting_label_zh(start.view.lighting)
-        detector_zh = f"AI 语义分割({seg_backend})" if active_detector == "ai" else "经典视觉"
-        runtime.log(
-            f"自动砍树已启动（白线路线：耕种土路 + 绿茵场白线，{detector_zh}，{lighting_zh}，"
-            f"{_light_zh(start.light, sunrise_h, sunset_h, now_hour=game_hour_now())}；"
-            f"{tc.chop_plan_zh(chop_hits, chop_interval_s, chop_hold_s)}，{tc.pickup_plan_zh(pickup_hold_s)}）。"
-        )
+        if startup_err is not None:
+            return startup_err
 
         loop_idx = 0
         tc._reset_trace_sequence()
         step_budget = max(1, int(max_steps_without_tree))
+        route.loop_focus_gen = int(getattr(adapter, "generation", 0))
 
         while nav.grid_steps - route.last_tree_step < step_budget and not runtime.stopped:
             t_loop = time.perf_counter()
             probe, chain_before, light = nav.consume_step_context()
-            frame = runtime.capture()
+            frame, probe, chain_before = _capture_loop_frame(
+                runtime,
+                adapter,
+                nav,
+                route,
+                probe=probe,
+                chain_before=chain_before,
+                align_camera=align_camera,
+                observe_line_only=_observe_line_only,
+            )
+            if runtime.stopped:
+                break
             if frame is None:
                 return TreeChoppingResult(False, route.trees_chopped, nav.grid_steps, route.food_eaten, "empty_frame")
 
@@ -926,6 +1350,7 @@ def run_line_route(
                 case NetworkRecovered():
                     nav.reset_after_activity(runtime, adapter, align_camera=align_camera)
                     route.reset_leg_tracking()
+                    route.loop_focus_gen = int(getattr(adapter, "generation", 0))
                     continue
                 case NetworkFatal() | NetworkStopped():
                     return TreeChoppingResult(
@@ -977,10 +1402,7 @@ def run_line_route(
             frame = state.frame
             view = state.view
 
-            rail_followed = 0.0
-            if state.rail_shift is not None:
-                if tc._follow_road_shift(route.memories, list(view.tiles), state.progress_px, state.rail_shift):
-                    rail_followed = state.rail_shift
+            rail_followed = _reconcile_post_chop_memories(route, view, state)
             fresh_tiles = tc._track_chop_memories(route.memories, list(view.tiles), state.progress_px)
             _track_seen_tiles(route.seen_tiles, fresh_tiles, state.progress_px, route.memories)
             route.leg_pos_px = float(route.leg_pos_px + state.progress_px)
@@ -1003,7 +1425,24 @@ def run_line_route(
             )
 
             # 0. Missing leg under feet.
-            miss_res = nav.handle_missing_line(runtime, adapter, state, walk_step_s=walk_step_s)
+            if view.rail_x is not None:
+                route.recovery.return_side = None
+                route.recovery.return_budget = 0
+            miss_res = nav.handle_missing_line(
+                runtime,
+                adapter,
+                state,
+                walk_step_s=walk_step_s,
+                recovery_side=route.recovery.return_side if route.recovery.return_budget > 0 else None,
+            )
+            if miss_res == "sidestepped":
+                route.recovery.return_budget = max(0, route.recovery.return_budget - 1)
+                if route.recovery.return_budget == 0:
+                    route.recovery.return_side = None
+                continue
+            if miss_res in ("walked", "backed"):
+                route.recovery.clear()
+                continue
             if miss_res == "lost":
                 tc._save_trace_snapshot("03_route_end", frame)
                 sampler.submit(
@@ -1032,6 +1471,8 @@ def run_line_route(
                 if shift_dx:
                     tc._shift_chop_memories(route.memories, shift_dx)
                     tc._shift_chop_memories(route.seen_tiles, shift_dx)
+                elif nav.prev_rail_x is None and view.rail_x is not None:
+                    route.recovery.mem_rail_x = float(view.rail_x)
                 continue
 
             # 2. Never-chopped task tile beside the current row: 进站.
@@ -1127,6 +1568,7 @@ def run_line_route(
 
             # 3-5. Advance along the white line (corner / walk / end probe).
             extra_targets = (approach_dy,) if approach_dy is not None else ()
+            pre_advance_mem_rail_x = route.recovery.mem_rail_x
             steps_before_advance = nav.grid_steps
             adv = nav.advance(
                 runtime,
@@ -1137,10 +1579,15 @@ def run_line_route(
                 extra_targets=extra_targets,
                 loop_at_end=False,
             )
+            route.recovery.clear()
             if adv.kind == "jog_reverted":
                 if adv.lateral_shift_px:
                     tc._shift_chop_memories(route.memories, adv.lateral_shift_px)
                     tc._shift_chop_memories(route.seen_tiles, adv.lateral_shift_px)
+                if nav.prev_rail_x is None:
+                    anchor_rail = float(view.rail_x) if view.rail_x is not None else pre_advance_mem_rail_x
+                    if anchor_rail is not None:
+                        route.recovery.mem_rail_x = anchor_rail + float(adv.lateral_shift_px)
                 continue
             if adv.kind == "jog":
                 tc._shift_chop_memories(route.memories, adv.lateral_shift_px)
@@ -1198,14 +1645,4 @@ def run_line_route(
         set_tile_segmenter(None)
         nav.close()
         adapter.release()
-        from maapetit.agent.telemetry import record_task_metrics
-
-        obs_p50: float | None = None
-        if observe_ms_samples:
-            ordered = sorted(observe_ms_samples)
-            obs_p50 = round(ordered[len(ordered) // 2], 1)
-        record_task_metrics(
-            line_detector=req_detector,
-            seg_backend=seg_backend,
-            observe_ms_p50=obs_p50,
-        )
+        _record_observe_metrics(req_detector, seg_backend, observe_ms_samples)
