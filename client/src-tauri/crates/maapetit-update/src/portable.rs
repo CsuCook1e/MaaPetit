@@ -75,34 +75,37 @@ pub async fn check(state: &AppConfigState) -> Result<Option<Offer>, String> {
     let current = Version::parse(current).map_err(|_| "Invalid project version")?;
     let config = state.snapshot();
     let settings = &config.value["settings"];
-    let mut client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("MaaPetit");
-    if let Some(proxy) = state.update_proxy()? {
-        client = client.proxy(reqwest::Proxy::all(proxy).map_err(|_| "Invalid proxy")?);
-    }
+    let proxy = state.update_proxy()?;
     let url = format!(
         "https://api.github.com/repos/{}/releases?per_page=20",
         update_mirrors::CONFIG.repository
     );
-    let mut request = client
-        .build()
-        .map_err(|_| "Update client unavailable")?
-        .get(url);
+    let mut headers = Vec::new();
     if let Some(token) =
         maapetit_config::get_credential_if_configured(state, CredentialKind::GithubPat)?
     {
-        request = request.bearer_auth(token);
+        headers.push((
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", token.trim()),
+        ));
     }
-    let releases: Vec<GitHubRelease> = request
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|_| "Release check failed")?
-        .json()
-        .await
-        .map_err(|_| "Invalid release response")?;
+    let mut options =
+        crate::download::RequestOptions::new(Duration::from_secs(10), Duration::from_secs(25), None);
+    options.max_redirects = 0;
+    let releases: Vec<GitHubRelease> = crate::download::send_pinned_https_get(
+        &url,
+        proxy.as_deref(),
+        options,
+        &headers,
+        None,
+    )
+    .await
+    .map_err(|_| "Release check failed".to_string())?
+    .error_for_status()
+    .map_err(|_| "Release check failed".to_string())?
+    .json()
+    .await
+    .map_err(|_| "Invalid release response")?;
     update_mirrors::remember(&releases, update_mirrors::IntegritySource::Official);
     Ok(select(
         releases,

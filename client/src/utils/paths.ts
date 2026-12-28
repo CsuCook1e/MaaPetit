@@ -8,9 +8,15 @@ const DIR_DEBUG = 'debug';
 const DIR_CONFIG = 'config';
 const DIR_CACHE = 'cache';
 
-// 检测是否在 Tauri 环境中
+// 检测是否在 Tauri 环境中（withGlobalTauri 关闭后优先依赖 Tauri v2 运行时标记，
+// 同时兼容单元测试对 __TAURI_INTERNALS__ / __TAURI__ 的 stub）
 export const isTauri = () => {
-  return typeof window !== 'undefined' && '__TAURI__' in window;
+  if (typeof window === 'undefined') return false;
+  return (
+    Boolean((window as unknown as { isTauri?: unknown }).isTauri) ||
+    '__TAURI_INTERNALS__' in window ||
+    '__TAURI__' in window
+  );
 };
 
 // ============ 平台判断（唯一入口，避免各处重复写 UA 正则） ============
@@ -144,10 +150,10 @@ export function getProcessNameFromPath(path: string): string {
 }
 
 /**
- * 打开指定目录（仅 Tauri 环境有效）
+ * 打开指定目录（仅 Tauri 环境有效，经 Rust 侧校验为已存在目录后打开）
  */
 export async function openDirectory(dirPath: string): Promise<void> {
   if (!isTauri()) return;
-  const { openPath } = await import('@tauri-apps/plugin-opener');
-  await openPath(dirPath);
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('open_directory', { path: dirPath });
 }

@@ -10,8 +10,7 @@ import {
 import { simpleMarkdownToHtml } from '@/services/contentResolver';
 import clsx from 'clsx';
 import { toast } from 'sonner';
-import { openPath } from '@tauri-apps/plugin-opener';
-import { isTauri } from '@/utils/paths';
+import { isTauri, openDirectory as openLocalDirectory } from '@/utils/paths';
 import { applyUpdateAndRestart } from '@/services/silentUpdater';
 
 export function InstallErrorAlert({
@@ -49,7 +48,7 @@ export function InstallErrorAlert({
     }
 
     try {
-      await openPath(fallbackDir);
+      await openLocalDirectory(fallbackDir);
     } catch {
       toast.error(t('silentUpdate.openPathFailed'));
     }

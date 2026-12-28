@@ -4445,6 +4445,15 @@ export default {
     errorDirEmpty: '유효한 게임 폴더를 먼저 선택해 주세요.',
     errorScanFailed: '로컬 앨범 스캔 실패: {{error}}',
     errorExportInsideGameDir: '게임 및 스크린샷 폴더 외부의 내보내기 위치를 선택하세요.',
+    reauthorizeExportDirTitle: '사진 내보내기 폴더 재승인',
+    reauthorizeExportDirBanner:
+      '보안 업그레이드 이후 저장된 사용자 지정 내보내기 폴더는 시스템 선택 창에서 다시 승인해야 하며, 기존 경로가 기본 위치로 열립니다.',
+    reauthorizeExportDirAction: '폴더 다시 승인',
+    reauthorizeExportDirPrompt:
+      '저장된 사용자 지정 내보내기 폴더의 권한을 다시 확인해야 합니다. 시스템 폴더 창에서 선택해 주세요.',
+    reauthorizeFolderTitle: '대상 폴더 재승인',
+    folderNeedsReauth:
+      '이 사용자 지정 폴더는 아직 접근 권한이 승인되지 않았습니다. 폴더를 다시 선택해 승인해 주세요.',
     desktopOnlyTitle: '데스크톱 앱 전용 기능',
     desktopOnlyDesc:
       '로컬 앨범 내보내기는 로컬 게임 폴더에 직접 접근해야 하므로 데스크톱 MaaPetit 앱에서 사용해 주세요.',

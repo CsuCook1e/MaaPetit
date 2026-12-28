@@ -4,8 +4,38 @@ use log::{debug, info};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use super::notification_ipc_guard::{check_direct_notification_ipc, require_weixin_access, MAX_DIRECT_NOTIFICATION_TITLE_BYTES, MAX_DIRECT_NOTIFICATION_CONTENT_BYTES};
-use tauri::{Manager, State};
+use super::ipc_guard::{
+    authorize_picked_directory, check_directory_authorization as check_dir_auth,
+    clear_active_extract_dir, prepare_verified_download_request, record_active_extract_dir,
+    register_downloaded_artifact, require_main_window, require_window_label,
+    resolve_picker_default_dir, resolve_staging_cancel_path,
+    revoke_authorized_directory as revoke_dir_auth, validate_cleanup_cache_dir,
+    validate_custom_mirrors, validate_exe_target_dir, validate_open_directory,
+    validate_staging_move_to_old, verify_active_extract_dir, verify_archive_for_extraction,
+    verify_installer_for_execution, verify_pending_update_artifact, DirectoryAuthorizationStatus,
+    TrustedSourceKind, MAIN_WINDOW_LABEL,
+};
+use super::notification_ipc_guard::{
+    check_direct_notification_ipc, require_weixin_access, MAX_DIRECT_NOTIFICATION_CONTENT_BYTES,
+    MAX_DIRECT_NOTIFICATION_TITLE_BYTES,
+};
+use tauri::{Manager, State, WebviewWindow};
+
+const FISHING_STATS_WINDOWS: &[&str] = &[MAIN_WINDOW_LABEL, "fishing-overlay"];
+
+fn require_main_aggregator(window: &WebviewWindow) -> Result<(), AggregatorError> {
+    require_main_window(window).map_err(|message| AggregatorError {
+        code: "FORBIDDEN_WINDOW".into(),
+        message,
+        retry_after_ms: 0,
+        status: 403,
+    })
+}
+
+fn require_main_commit(window: &WebviewWindow) -> Result<(), maapetit_config::CommitError> {
+    require_main_window(window)
+        .map_err(|_| maapetit_config::CommitError::Invalid("Main window required"))
+}
 
 use maapetit_aggregator::{
     AggregatorError, AggregatorFetchRequest, AggregatorFetchResponse, AggregatorMutateRequest,
@@ -57,9 +87,11 @@ pub async fn api(
 
 #[tauri::command]
 pub async fn aggregator_fetch(
+    window: WebviewWindow,
     state: State<'_, Arc<AggregatorState>>,
     request: AggregatorFetchRequest,
 ) -> Result<AggregatorFetchResponse, String> {
+    require_main_window(&window)?;
     maapetit_web::publication::fetch(&state, "desktop", request)
         .await
         .map_err(|error| serde_json::json!({"error": error}).to_string())
@@ -67,15 +99,21 @@ pub async fn aggregator_fetch(
 
 #[tauri::command]
 pub async fn aggregator_mutate(
+    window: WebviewWindow,
     state: State<'_, Arc<AggregatorState>>,
     request: AggregatorMutateRequest,
 ) -> Result<AggregatorMutateResponse, AggregatorError> {
+    require_main_aggregator(&window)?;
     maapetit_web::publication::mutate(&state, "desktop", request, || true).await
 }
 
 #[tauri::command]
-pub fn aggregator_prepare(legacy: maapetit_web::publication::Snapshot) -> Result<maapetit_web::publication::Snapshot, AggregatorError> {
-    maapetit_web::publication::prepare("desktop",legacy)
+pub fn aggregator_prepare(
+    window: WebviewWindow,
+    legacy: maapetit_web::publication::Snapshot,
+) -> Result<maapetit_web::publication::Snapshot, AggregatorError> {
+    require_main_aggregator(&window)?;
+    maapetit_web::publication::prepare("desktop", legacy)
 }
 
 // ============================================================================
@@ -84,16 +122,20 @@ pub fn aggregator_prepare(legacy: maapetit_web::publication::Snapshot) -> Result
 
 #[tauri::command]
 pub async fn resolve_bot_stats_account(
+    window: WebviewWindow,
     selected_account_key: Option<String>,
 ) -> Result<maapetit_account::BotStatsAccount, String> {
+    require_main_window(&window)?;
     maapetit_account::resolve_bot_stats_account(selected_account_key).await
 }
 
 #[tauri::command]
 pub async fn get_fishing_stats_readonly(
+    window: WebviewWindow,
     account_key: String,
     bot_account: Option<maapetit_account::BotStatsAccount>,
 ) -> Result<Value, String> {
+    require_window_label(&window, FISHING_STATS_WINDOWS)?;
     match bot_account {
         Some(account) => maapetit_account::get_bot_fishing_stats_readonly(account_key, account).await,
         None => maapetit_account::get_fishing_stats_readonly(account_key).await,
@@ -101,17 +143,24 @@ pub async fn get_fishing_stats_readonly(
 }
 
 #[tauri::command]
-pub fn list_routes() -> Result<Value, String> {
+pub fn list_routes(window: WebviewWindow) -> Result<Value, String> {
+    require_main_window(&window)?;
     maapetit_routes::list_routes()
 }
 
 #[tauri::command]
-pub fn save_user_route(id: String, route: Value) -> Result<String, String> {
+pub fn save_user_route(
+    window: WebviewWindow,
+    id: String,
+    route: Value,
+) -> Result<String, String> {
+    require_main_window(&window)?;
     maapetit_routes::save_user_route(&id, &route)
 }
 
 #[tauri::command]
-pub fn delete_user_route(id: String) -> Result<(), String> {
+pub fn delete_user_route(window: WebviewWindow, id: String) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_routes::delete_user_route(&id)
 }
 
@@ -120,42 +169,61 @@ pub fn delete_user_route(id: String) -> Result<(), String> {
 // ============================================================================
 
 #[tauri::command]
-pub fn set_hdr_capture_settings(mode: String, brightness: u16) -> Result<(), String> {
+pub fn set_hdr_capture_settings(
+    window: WebviewWindow,
+    mode: String,
+    brightness: u16,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_maa::set_hdr_capture_settings(&mode, brightness)
 }
 
 #[tauri::command]
 pub fn maa_init(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     lib_dir: Option<String>,
 ) -> Result<String, String> {
+    require_main_window(&window)?;
     maapetit_maa::init(&state, lib_dir)
 }
 
 #[tauri::command]
 pub fn maa_set_resource_dir(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     resource_dir: String,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_maa::set_resource_dir(&state, &resource_dir)
 }
 
 #[tauri::command]
-pub fn maa_get_version(state: State<'_, Arc<MaaState>>) -> Result<String, String> {
+pub fn maa_get_version(
+    window: WebviewWindow,
+    state: State<'_, Arc<MaaState>>,
+) -> Result<String, String> {
+    require_main_window(&window)?;
     maapetit_maa::get_version(&state)
 }
 
 #[tauri::command]
-pub fn maa_check_version(state: State<'_, Arc<MaaState>>) -> Result<VersionCheckResult, String> {
+pub fn maa_check_version(
+    window: WebviewWindow,
+    state: State<'_, Arc<MaaState>>,
+) -> Result<VersionCheckResult, String> {
+    require_main_window(&window)?;
     maapetit_maa::check_version(&state)
 }
 
 #[tauri::command]
 pub async fn maa_request_macos_permissions(
+    window: WebviewWindow,
     app: tauri::AppHandle,
     state: State<'_, Arc<MaaState>>,
     settings: Option<maapetit_maa::MacOSPermissionSettings>,
 ) -> Result<maapetit_maa::MacOSPermissions, String> {
+    require_main_window(&window)?;
     #[cfg(target_os = "macos")]
     {
         let state = state.inner().clone();
@@ -178,12 +246,14 @@ pub async fn maa_request_macos_permissions(
 
 #[tauri::command]
 pub async fn maa_connect_controller(
+    window: WebviewWindow,
     events: State<'_, Arc<EventBus>>,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
     config: ControllerConfig,
     run_id: Option<String>,
 ) -> Result<i64, String> {
+    require_main_window(&window)?;
     info!(
         "maa_connect_controller called, instance_id: {}",
         instance_id
@@ -206,14 +276,17 @@ pub async fn maa_connect_controller(
 
 #[tauri::command]
 pub fn maa_get_connection_status(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
 ) -> Result<ConnectionStatus, String> {
+    require_main_window(&window)?;
     maapetit_maa::get_connection_status(&state, &instance_id)
 }
 
 #[tauri::command]
 pub fn maa_load_resource(
+    window: WebviewWindow,
     events: State<'_, Arc<EventBus>>,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
@@ -221,6 +294,7 @@ pub fn maa_load_resource(
     inference: Option<maapetit_maa::InferenceDevice>,
     run_id: Option<String>,
 ) -> Result<Vec<i64>, String> {
+    require_main_window(&window)?;
     let events_for_cb = events.inner().clone();
     let res_ids = maapetit_maa::load_resource(
         &state,
@@ -239,22 +313,27 @@ pub fn maa_load_resource(
 
 #[tauri::command]
 pub fn maa_is_resource_loaded(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     maapetit_maa::is_resource_loaded(&state, &instance_id)
 }
 
 #[tauri::command]
 pub fn maa_get_resource_hash(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
 ) -> Result<Option<String>, String> {
+    require_main_window(&window)?;
     maapetit_maa::get_resource_hash(&state, &instance_id)
 }
 
 #[tauri::command]
 pub fn maa_run_task(
+    window: WebviewWindow,
     project: State<'_, Arc<AppConfigState>>,
     events: State<'_, Arc<EventBus>>,
     state: State<'_, Arc<MaaState>>,
@@ -262,6 +341,7 @@ pub fn maa_run_task(
     task: maapetit_maa::TaskConfig,
     run_id: String,
 ) -> Result<i64, String> {
+    require_main_window(&window)?;
     let maapetit_maa::TaskConfig {
         entry,
         pipeline_override,
@@ -287,10 +367,12 @@ pub fn maa_run_task(
 
 #[tauri::command]
 pub fn maa_get_task_status(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
     task_id: i64,
 ) -> Result<TaskStatus, String> {
+    require_main_window(&window)?;
     maapetit_maa::get_task_status(&state, &instance_id, task_id)
 }
 
@@ -303,6 +385,7 @@ pub async fn maa_begin_manual(
     window: tauri::WebviewWindow,
     desktop_startup: Option<bool>,
 ) -> Result<String, String> {
+    require_main_window(&window)?;
     if desktop_startup == Some(true) {
         let startup = window.state::<super::system::DesktopStartup>();
         let expected = startup
@@ -327,8 +410,10 @@ pub async fn maa_begin_manual(
     maapetit_app::begin_manual(&project, events.inner().clone(), &state, instance_id).await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn maa_prepare_saved(
+    window: WebviewWindow,
     project: State<'_, Arc<AppConfigState>>,
     events: State<'_, Arc<EventBus>>,
     state: State<'_, Arc<MaaState>>,
@@ -337,6 +422,7 @@ pub async fn maa_prepare_saved(
     revision: u64,
     selected: Vec<String>,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_app::prepare::saved(
         &project, &state, &events, &instance_id, &run_id, revision, &selected,
     ).await
@@ -344,35 +430,43 @@ pub async fn maa_prepare_saved(
 
 #[tauri::command]
 pub fn maa_override_pipeline(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
     task_id: i64,
     pipeline_override: String,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     maapetit_maa::override_pipeline(&state, &instance_id, task_id, &pipeline_override)
 }
 
 #[tauri::command]
 pub fn maa_is_running(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     maapetit_maa::get_instance_state(&state, &instance_id).map(|snapshot| snapshot.is_running)
 }
 
 #[tauri::command]
 pub fn maa_post_screencap(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
 ) -> Result<i64, String> {
+    require_main_window(&window)?;
     maapetit_maa::post_screencap(&state, &instance_id)
 }
 
 #[tauri::command]
 pub fn maa_get_cached_image(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
 ) -> Result<String, String> {
+    require_main_window(&window)?;
     maapetit_maa::get_cached_image(&state, &instance_id)
 }
 
@@ -383,6 +477,7 @@ pub fn maa_get_cached_image(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn maa_start_tasks(
+    window: WebviewWindow,
     project: State<'_, Arc<AppConfigState>>,
     events: State<'_, Arc<EventBus>>,
     state: State<'_, Arc<MaaState>>,
@@ -397,6 +492,7 @@ pub async fn maa_start_tasks(
     controller_info: Option<ControllerInfo>,
     saved_revision: Option<u64>,
 ) -> Result<Vec<i64>, String> {
+    require_main_window(&window)?;
     let plan = maapetit_app::RunPlan::interactive(
         &state,
         &project,
@@ -423,44 +519,136 @@ pub async fn maa_start_tasks(
 // ============================================================================
 
 #[tauri::command]
-pub fn read_local_file(filename: String) -> Result<String, String> {
+pub fn read_local_file(window: WebviewWindow, filename: String) -> Result<String, String> {
+    require_main_window(&window)?;
     runtime::read_local_file(filename)
 }
 
 #[tauri::command]
-pub fn read_local_file_base64(filename: String) -> Result<String, String> {
+pub fn read_local_file_base64(window: WebviewWindow, filename: String) -> Result<String, String> {
+    require_main_window(&window)?;
     runtime::read_local_file_base64(filename)
+}
+
+/// 在系统文件管理器中打开已存在的本地目录（拒绝普通文件与 UNC 路径）。
+#[tauri::command]
+pub fn open_directory(window: WebviewWindow, path: String) -> Result<(), String> {
+    require_main_window(&window)?;
+    let dir = validate_open_directory(&path)?;
+    tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// 打开已通过宿主会话与完整性校验的更新安装包（.exe / .dmg）。
+#[tauri::command]
+pub async fn open_update_installer(window: WebviewWindow, path: String) -> Result<(), String> {
+    require_main_window(&window)?;
+    let installer = run_blocking_update(move || verify_installer_for_execution(&path)).await?;
+    tauri_plugin_opener::open_path(installer, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// 通过原生系统目录选择对话框选取目录，校验后按槽位授予并持久化运行时 `fs_scope` 权限
+/// （仅接受操作系统原生对话框返回的真实目录，替换槽位时同步撤销旧目录权限）。
+#[tauri::command]
+pub async fn pick_authorized_directory(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    title: String,
+    default_path: Option<String>,
+    slot: Option<String>,
+) -> Result<Option<String>, String> {
+    require_main_window(&window)?;
+    use tauri_plugin_dialog::DialogExt;
+    let mut builder = app.dialog().file().set_title(title);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        builder = builder.set_parent(&window);
+    }
+    if let Some(dir) = default_path
+        .as_deref()
+        .and_then(resolve_picker_default_dir)
+    {
+        builder = builder.set_directory(dir);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.pick_folder(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(picked) = rx.await.map_err(|_| "目录选择对话框已取消".to_string())? else {
+        return Ok(None);
+    };
+    let path = picked
+        .into_path()
+        .map_err(|e| format!("无法解析所选目录路径: {e}"))?;
+    let clean = authorize_picked_directory(&app, slot.as_deref(), &path)?;
+    Ok(Some(clean.to_string_lossy().into_owned()))
+}
+
+/// 显式撤销指定槽位或路径的目录授权，并同步收紧运行时 `fs_scope`。
+#[tauri::command]
+pub fn revoke_authorized_directory(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    slot: Option<String>,
+    path: Option<String>,
+) -> Result<bool, String> {
+    require_main_window(&window)?;
+    revoke_dir_auth(&app, slot.as_deref(), path.as_deref())
+}
+
+/// 只读检查指定目录当前是否已具备运行时访问授权（绝不自动扩大权限）。
+#[tauri::command]
+pub fn check_directory_authorization(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    path: String,
+    mode: Option<String>,
+) -> Result<DirectoryAuthorizationStatus, String> {
+    require_main_window(&window)?;
+    check_dir_auth(&app, &path, mode.as_deref())
+}
+
+/// 验证待安装更新包是否仍绑定宿主可信会话且完整性未被篡改。
+#[tauri::command]
+pub async fn verify_pending_update(window: WebviewWindow, path: String) -> Result<bool, String> {
+    require_main_window(&window)?;
+    run_blocking_update(move || verify_pending_update_artifact(&path)).await
 }
 
 #[tauri::command]
 pub fn preflight(
+    window: WebviewWindow,
     project: State<'_, Arc<AppConfigState>>,
     movement: Value,
     tasks: Vec<Value>,
-) -> Vec<maapetit_app::preflight::Reminder> {
-    maapetit_app::preflight::reminders(
+) -> Result<Vec<maapetit_app::preflight::Reminder>, String> {
+    require_main_window(&window)?;
+    Ok(maapetit_app::preflight::reminders(
         project.project().map_or(&Value::Null, |p| p.options),
         &movement,
         &tasks,
-    )
+    ))
 }
 
 #[tauri::command]
-pub fn get_exe_dir() -> Result<String, String> {
+pub fn get_exe_dir(window: WebviewWindow) -> Result<String, String> {
+    require_main_window(&window)?;
     runtime::get_exe_dir()
 }
 
 #[tauri::command]
-pub fn get_data_dir() -> Result<String, String> {
+pub fn get_data_dir(window: WebviewWindow) -> Result<String, String> {
+    require_main_window(&window)?;
     runtime::get_data_dir()
 }
 
 #[tauri::command]
 pub fn clear_log_files(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     exclude_file_name: Option<String>,
     confirmed: bool,
 ) -> Result<u64, String> {
+    require_main_window(&window)?;
     let deleted = runtime::clear_log_files(&state, exclude_file_name, confirmed)?;
     crate::debug_trace::clear();
     Ok(deleted + crate::debug_incidents::clear()?)
@@ -468,35 +656,46 @@ pub fn clear_log_files(
 
 #[tauri::command]
 pub async fn cleanup_expired_logs(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     retention_days: u32,
     exclude_file_name: Option<String>,
 ) -> Result<u64, String> {
+    require_main_window(&window)?;
     runtime::cleanup_expired_logs(Arc::clone(state.inner()), retention_days, exclude_file_name)
         .await
 }
 
 #[tauri::command]
-pub fn get_cwd() -> Result<String, String> {
+pub fn get_cwd(window: WebviewWindow) -> Result<String, String> {
+    require_main_window(&window)?;
     runtime::get_cwd()
 }
 
 #[tauri::command]
-pub fn check_exe_path() -> Option<String> {
-    runtime::check_exe_path()
+pub fn check_exe_path(window: WebviewWindow) -> Result<Option<String>, String> {
+    require_main_window(&window)?;
+    Ok(runtime::check_exe_path())
 }
 
 #[tauri::command]
-pub fn set_executable(file_path: String) -> Result<(), String> {
-    runtime::set_executable(file_path)
+pub async fn set_executable(window: WebviewWindow, file_path: String) -> Result<(), String> {
+    require_main_window(&window)?;
+    run_blocking_update(move || {
+        let validated = verify_installer_for_execution(&file_path)?;
+        runtime::set_executable(validated.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn export_logs(
+    window: WebviewWindow,
     project_name: Option<String>,
     project_version: Option<String>,
     client_context: Option<ExportClientContext>,
 ) -> Result<String, String> {
+    require_main_window(&window)?;
     let diagnostics = tauri::async_runtime::spawn_blocking(crate::debug_export::diagnostics)
         .await
         .unwrap_or_default();
@@ -505,31 +704,41 @@ pub async fn export_logs(
 
 #[tauri::command]
 pub async fn trim_log_budgets(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     exclude_file_name: Option<String>,
 ) -> Result<CleanupStats, String> {
+    require_main_window(&window)?;
     runtime::trim_log_budgets(Arc::clone(state.inner()), exclude_file_name).await
 }
 
 #[tauri::command]
 pub async fn get_storage_usage(
+    window: WebviewWindow,
     pending_update_path: Option<String>,
 ) -> Result<StorageUsageReport, String> {
+    require_main_window(&window)?;
     runtime::get_storage_usage(pending_update_path).await
 }
 
 #[tauri::command]
 pub async fn cleanup_cache_artifacts(
+    window: WebviewWindow,
     app: tauri::AppHandle,
     pending_update_path: Option<String>,
     force_manual: Option<bool>,
 ) -> Result<CacheCleanupResult, String> {
+    require_main_window(&window)?;
     let pearpal_window_open = app.get_webview_window(LOGIN_WINDOW).is_some();
     runtime::cleanup_cache_artifacts(pending_update_path, force_manual, pearpal_window_open).await
 }
 
 #[tauri::command]
-pub async fn clear_unused_webview2_runtime(confirmed: bool) -> Result<CleanupStats, String> {
+pub async fn clear_unused_webview2_runtime(
+    window: WebviewWindow,
+    confirmed: bool,
+) -> Result<CleanupStats, String> {
+    require_main_window(&window)?;
     runtime::clear_unused_webview2_runtime(confirmed).await
 }
 
@@ -539,9 +748,11 @@ pub async fn clear_unused_webview2_runtime(confirmed: bool) -> Result<CleanupSta
 
 #[tauri::command]
 pub fn maa_get_instance_state(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
 ) -> Result<InstanceState, String> {
+    require_main_window(&window)?;
     debug!(
         "maa_get_instance_state called, instance_id: {}",
         instance_id
@@ -550,24 +761,30 @@ pub fn maa_get_instance_state(
 }
 
 #[tauri::command]
-pub fn log_to_stdout(message: String) {
+pub fn log_to_stdout(window: WebviewWindow, message: String) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_maa::log_to_stdout(&message);
+    Ok(())
 }
 
 #[tauri::command]
 pub fn push_log(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
     entry: LogEntryDto,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_maa::push_log(&state, &instance_id, entry)
 }
 
 #[tauri::command]
 pub fn clear_instance_logs(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_maa::clear_instance_logs(&state, &instance_id)
 }
 
@@ -577,11 +794,13 @@ pub fn clear_instance_logs(
 
 #[tauri::command]
 pub fn set_credential(
+    window: WebviewWindow,
     events: State<'_, Arc<EventBus>>,
     state: State<'_, Arc<AppConfigState>>,
     kind: String,
     value: String,
 ) -> Result<maapetit_config::CredentialReceipt, String> {
+    require_main_window(&window)?;
     maapetit_config::set_credential(
         |revision| maapetit_maa::emit_config_changed(&events, revision, None),
         &state,
@@ -592,10 +811,12 @@ pub fn set_credential(
 
 #[tauri::command]
 pub fn delete_credential(
+    window: WebviewWindow,
     events: State<'_, Arc<EventBus>>,
     state: State<'_, Arc<AppConfigState>>,
     kind: String,
 ) -> Result<maapetit_config::CredentialReceipt, String> {
+    require_main_window(&window)?;
     maapetit_config::delete_credential(
         |revision| maapetit_maa::emit_config_changed(&events, revision, None),
         &state,
@@ -605,12 +826,14 @@ pub fn delete_credential(
 
 #[tauri::command]
 pub async fn check_mirrorchyan_update(
+    window: WebviewWindow,
     state: State<'_, Arc<AppConfigState>>,
     resource_id: String,
     current_version: String,
     channel: Option<String>,
     user_agent: Option<String>,
 ) -> Result<Value, String> {
+    require_main_window(&window)?;
     maapetit_update::check_mirrorchyan_update(
         &state,
         resource_id,
@@ -626,12 +849,20 @@ pub async fn check_mirrorchyan_update(
 // ============================================================================
 
 #[tauri::command]
-pub fn begin_update_install(state: State<'_, Arc<MaaState>>) -> Result<bool, String> {
+pub fn begin_update_install(
+    window: WebviewWindow,
+    state: State<'_, Arc<MaaState>>,
+) -> Result<bool, String> {
+    require_main_window(&window)?;
     maapetit_maa::try_begin_update_install(&state)
 }
 
 #[tauri::command]
-pub fn end_update_install(state: State<'_, Arc<MaaState>>) -> Result<(), String> {
+pub fn end_update_install(
+    window: WebviewWindow,
+    state: State<'_, Arc<MaaState>>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_maa::end_update_install(&state)
 }
 
@@ -647,31 +878,62 @@ where
 }
 
 #[tauri::command]
-pub async fn extract_zip(zip_path: String, dest_dir: String) -> Result<(), String> {
-    run_blocking_update(move || maapetit_update::extract_zip(zip_path, dest_dir)).await
+pub async fn extract_zip(
+    window: WebviewWindow,
+    zip_path: String,
+    dest_dir: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    run_blocking_update(move || {
+        let (zip, dest) = verify_archive_for_extraction(&zip_path, &dest_dir)?;
+        maapetit_update::extract_zip(
+            zip.to_string_lossy().into_owned(),
+            dest.to_string_lossy().into_owned(),
+        )?;
+        record_active_extract_dir(&dest);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn check_changes_json(extract_dir: String) -> Result<Option<ChangesJson>, String> {
-    run_blocking_update(move || maapetit_update::check_changes_json(extract_dir)).await
+pub async fn check_changes_json(
+    window: WebviewWindow,
+    extract_dir: String,
+) -> Result<Option<ChangesJson>, String> {
+    require_main_window(&window)?;
+    let dir = verify_active_extract_dir(&extract_dir)?;
+    run_blocking_update(move || {
+        maapetit_update::check_changes_json(dir.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn move_file_to_old(file_path: String) -> Result<(), String> {
-    run_blocking_update(move || maapetit_update::move_file_to_old(file_path)).await
+pub async fn move_file_to_old(window: WebviewWindow, file_path: String) -> Result<(), String> {
+    require_main_window(&window)?;
+    let path = validate_staging_move_to_old(&file_path)?;
+    run_blocking_update(move || {
+        maapetit_update::move_file_to_old(path.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn apply_incremental_update(
+    window: WebviewWindow,
     extract_dir: String,
     target_dir: String,
     deleted_files: Vec<String>,
     deleted_dirs: Option<Vec<String>>,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
+    let extract = verify_active_extract_dir(&extract_dir)?;
+    let target = validate_exe_target_dir(&target_dir)?;
     run_blocking_update(move || {
         maapetit_update::apply_incremental_update(
-            extract_dir,
-            target_dir,
+            extract.to_string_lossy().into_owned(),
+            target.to_string_lossy().into_owned(),
             deleted_files,
             deleted_dirs,
         )
@@ -681,39 +943,94 @@ pub async fn apply_incremental_update(
 
 #[tauri::command]
 pub async fn apply_project_patch(
+    window: WebviewWindow,
     extract_dir: String,
     target_dir: String,
     new_version: String,
 ) -> Result<(), String> {
-    maapetit_update::apply_project_patch(extract_dir, target_dir, new_version).await
+    require_main_window(&window)?;
+    let extract = verify_active_extract_dir(&extract_dir)?;
+    let target = validate_exe_target_dir(&target_dir)?;
+    maapetit_update::apply_project_patch(
+        extract.to_string_lossy().into_owned(),
+        target.to_string_lossy().into_owned(),
+        new_version,
+    )
+    .await
 }
 
 #[tauri::command]
-pub async fn apply_full_update(extract_dir: String, target_dir: String) -> Result<(), String> {
-    run_blocking_update(move || maapetit_update::apply_full_update(extract_dir, target_dir)).await
-}
-
-#[tauri::command]
-pub async fn cleanup_extract_dir(extract_dir: String) -> Result<(), String> {
-    run_blocking_update(move || maapetit_update::cleanup_extract_dir(extract_dir)).await
-}
-
-#[tauri::command]
-pub async fn fallback_update(
+pub async fn apply_full_update(
+    window: WebviewWindow,
     extract_dir: String,
     target_dir: String,
-    new_version: String,
-) -> Result<String, String> {
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let extract = verify_active_extract_dir(&extract_dir)?;
+    let target = validate_exe_target_dir(&target_dir)?;
     run_blocking_update(move || {
-        maapetit_update::fallback_update(extract_dir, target_dir, new_version)
+        maapetit_update::apply_full_update(
+            extract.to_string_lossy().into_owned(),
+            target.to_string_lossy().into_owned(),
+        )
     })
     .await
 }
 
 #[tauri::command]
-pub async fn cleanup_update_artifacts(target_dir: String, cache_dir: String) -> Result<(), String> {
-    run_blocking_update(move || maapetit_update::cleanup_update_artifacts(target_dir, cache_dir))
-        .await
+pub async fn cleanup_extract_dir(
+    window: WebviewWindow,
+    extract_dir: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let dir = clear_active_extract_dir(&extract_dir)?;
+    run_blocking_update(move || {
+        maapetit_update::cleanup_extract_dir(dir.to_string_lossy().into_owned())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn fallback_update(
+    window: WebviewWindow,
+    extract_dir: String,
+    target_dir: String,
+    new_version: String,
+) -> Result<String, String> {
+    require_main_window(&window)?;
+    let extract = verify_active_extract_dir(&extract_dir)?;
+    let target = validate_exe_target_dir(&target_dir)?;
+    run_blocking_update(move || {
+        maapetit_update::fallback_update(
+            extract.to_string_lossy().into_owned(),
+            target.to_string_lossy().into_owned(),
+            new_version,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cleanup_update_artifacts(
+    window: WebviewWindow,
+    target_dir: String,
+    cache_dir: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let target = validate_exe_target_dir(&target_dir)?;
+    let (cache, staging) = validate_cleanup_cache_dir(&cache_dir)?;
+    run_blocking_update(move || {
+        let target_str = target.to_string_lossy().into_owned();
+        maapetit_update::cleanup_update_artifacts(
+            target_str.clone(),
+            cache.to_string_lossy().into_owned(),
+        )?;
+        maapetit_update::cleanup_update_artifacts(
+            target_str,
+            staging.to_string_lossy().into_owned(),
+        )
+    })
+    .await
 }
 
 // ============================================================================
@@ -722,6 +1039,7 @@ pub async fn cleanup_update_artifacts(target_dir: String, cache_dir: String) -> 
 
 #[tauri::command]
 pub async fn get_github_release_by_version(
+    window: WebviewWindow,
     state: State<'_, Arc<AppConfigState>>,
     owner: String,
     repo: String,
@@ -729,6 +1047,10 @@ pub async fn get_github_release_by_version(
     custom_mirrors: Option<Vec<String>>,
     custom_mirrors_only: Option<bool>,
 ) -> Result<Option<GitHubRelease>, GitHubFetchError> {
+    require_main_window(&window)
+        .map_err(|message| GitHubFetchError::InvalidResponse { message })?;
+    let custom_mirrors = validate_custom_mirrors(custom_mirrors)
+        .map_err(|message| GitHubFetchError::InvalidResponse { message })?;
     let proxy_url = state
         .update_proxy()
         .map_err(|message| GitHubFetchError::InvalidResponse { message })?;
@@ -746,12 +1068,17 @@ pub async fn get_github_release_by_version(
 
 #[tauri::command]
 pub async fn get_github_releases(
+    window: WebviewWindow,
     state: State<'_, Arc<AppConfigState>>,
     owner: String,
     repo: String,
     custom_mirrors: Option<Vec<String>>,
     custom_mirrors_only: Option<bool>,
 ) -> Result<Vec<GitHubRelease>, GitHubFetchError> {
+    require_main_window(&window)
+        .map_err(|message| GitHubFetchError::InvalidResponse { message })?;
+    let custom_mirrors = validate_custom_mirrors(custom_mirrors)
+        .map_err(|message| GitHubFetchError::InvalidResponse { message })?;
     let proxy_url = state
         .update_proxy()
         .map_err(|message| GitHubFetchError::InvalidResponse { message })?;
@@ -769,6 +1096,7 @@ pub async fn get_github_releases(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn download_file(
+    window: WebviewWindow,
     state: State<'_, Arc<AppConfigState>>,
     app: tauri::AppHandle,
     url: String,
@@ -779,8 +1107,15 @@ pub async fn download_file(
     custom_mirrors: Option<Vec<String>>,
     custom_mirrors_only: Option<bool>,
 ) -> Result<DownloadResult, String> {
-    let proxy_url = state.desktop_update_proxy(proxy_url, maapetit_update::is_official_asset(&url))?;
-    maapetit_update::download_file(
+    require_main_window(&window)?;
+    let custom_mirrors = validate_custom_mirrors(custom_mirrors)?;
+    let prepared = prepare_verified_download_request(&url, &save_path, expected_sha256)?;
+    let proxy_url = state.desktop_update_proxy(
+        proxy_url,
+        prepared.trusted_source == TrustedSourceKind::OfficialGitHub,
+    )?;
+    let source_url = url.clone();
+    let mut result = maapetit_update::download_file(
         move |progress| {
             use tauri::Emitter;
             if let Err(error) = app.emit("download-progress", progress) {
@@ -788,19 +1123,27 @@ pub async fn download_file(
             }
         },
         url,
-        save_path,
+        prepared.staged_save.to_string_lossy().into_owned(),
         total_size,
         proxy_url,
-        expected_sha256,
+        prepared.expected_sha256,
         custom_mirrors,
         custom_mirrors_only,
     )
-    .await
+    .await?;
+    let actual_path = result.actual_save_path.clone();
+    let registered =
+        run_blocking_update(move || register_downloaded_artifact(&source_url, &actual_path))
+            .await?;
+    result.actual_save_path = registered.to_string_lossy().into_owned();
+    Ok(result)
 }
 
 #[tauri::command]
-pub fn cancel_download(save_path: String) -> Result<(), String> {
-    maapetit_update::cancel_download(save_path)
+pub fn cancel_download(window: WebviewWindow, save_path: String) -> Result<(), String> {
+    require_main_window(&window)?;
+    let staged_save = resolve_staging_cancel_path(&save_path)?;
+    maapetit_update::cancel_download(staged_save.to_string_lossy().into_owned())
 }
 
 // ============================================================================
@@ -981,20 +1324,27 @@ pub fn notification_delivery_history(
 }
 
 #[tauri::command]
-pub async fn qq_bind_start() -> Result<QqBindStartResult, String> {
+pub async fn qq_bind_start(window: WebviewWindow) -> Result<QqBindStartResult, String> {
+    require_main_window(&window)?;
     maapetit_notification::qq_bind_start().await
 }
 
 #[tauri::command]
-pub async fn qq_bind_poll(session_id: String) -> Result<QqBindPollResult, String> {
+pub async fn qq_bind_poll(
+    window: WebviewWindow,
+    session_id: String,
+) -> Result<QqBindPollResult, String> {
+    require_main_window(&window)?;
     maapetit_notification::qq_bind_poll(session_id).await
 }
 
 #[tauri::command]
 pub async fn qq_botkey_start(
+    window: WebviewWindow,
     state: State<'_, Arc<AppConfigState>>,
     credentials: maapetit_app::qq_botkey::Credentials,
 ) -> Result<maapetit_app::qq_botkey::Start, String> {
+    require_main_window(&window)?;
     Ok(maapetit_app::qq_botkey::start(state.inner().clone(), credentials))
 }
 
@@ -1003,13 +1353,18 @@ pub async fn qq_botkey_start(
 // ============================================================================
 
 #[tauri::command]
-pub fn read_config(state: State<'_, Arc<AppConfigState>>) -> Result<serde_json::Value, String> {
+pub fn read_config(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppConfigState>>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     state.desktop_config()
 }
 
 /// Commit before notifying subscribers.
 #[tauri::command]
 pub fn save_config(
+    window: WebviewWindow,
     events: State<'_, Arc<maapetit_maa::EventBus>>,
     state: State<'_, Arc<AppConfigState>>,
     revision: u64,
@@ -1017,6 +1372,7 @@ pub fn save_config(
     change: Option<String>,
     degraded: Option<bool>,
 ) -> Result<maapetit_config::CommitReceipt, maapetit_config::CommitError> {
+    require_main_commit(&window)?;
     let next = state.save_desktop(revision, config, degraded.unwrap_or(false))?;
     maapetit_maa::emit_config_changed(&events, next.revision, change);
     Ok(next)
@@ -1024,36 +1380,53 @@ pub fn save_config(
 
 #[tauri::command]
 pub fn take_config_recovery_notice(
+    window: WebviewWindow,
     state: State<'_, Arc<AppConfigState>>,
 ) -> Result<Option<ConfigRecoveryNotice>, String> {
+    require_main_window(&window)?;
     state.take_recovery_notice()
 }
 
 #[tauri::command]
-pub async fn telemetry_init(config: TelemetryInitConfig) {
+pub async fn telemetry_init(
+    window: WebviewWindow,
+    config: TelemetryInitConfig,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_telemetry::telemetry_init(config).await;
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn telemetry_set_enabled(enabled: bool, route_telemetry_enabled: Option<bool>) {
+pub async fn telemetry_set_enabled(
+    window: WebviewWindow,
+    enabled: bool,
+    route_telemetry_enabled: Option<bool>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_telemetry::telemetry_set_enabled(enabled, route_telemetry_enabled).await;
+    Ok(())
 }
 
 /// Copy a desktop file into the managed background store.
 #[tauri::command]
 pub fn import_background(
+    window: WebviewWindow,
     state: State<'_, Arc<AppConfigState>>,
     path: std::path::PathBuf,
 ) -> Result<String, String> {
+    require_main_window(&window)?;
     maapetit_assets::import(state.data(), &path).map_err(|e| e.to_string())
 }
 
 /// Resolve a managed background for the desktop WebView.
 #[tauri::command]
 pub fn read_background(
+    window: WebviewWindow,
     state: State<'_, Arc<AppConfigState>>,
     name: String,
 ) -> Result<tauri::ipc::Response, String> {
+    require_main_window(&window)?;
     maapetit_assets::background(state.data(), &name)
         .map(|asset| tauri::ipc::Response::new(asset.bytes))
         .map_err(|e| e.to_string())
@@ -1062,10 +1435,12 @@ pub fn read_background(
 /// Both transports parse imports as constrained business changes, including desktop imports.
 #[tauri::command]
 pub fn config_import(
+    window: WebviewWindow,
     state: State<'_, Arc<AppConfigState>>,
     events: State<'_, Arc<EventBus>>,
     payload: maapetit_config::ConfigChange,
 ) -> Result<u64, maapetit_config::CommitError> {
+    require_main_commit(&window)?;
     let revision = state.apply_web(payload)?.revision;
     maapetit_maa::emit_config_changed(&events, revision, None);
     Ok(revision)
@@ -1073,22 +1448,27 @@ pub fn config_import(
 
 #[tauri::command]
 pub async fn aggregator_capture_shop_item(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
 ) -> Result<maapetit_maa::shop_ocr::ShopOcrCaptureResult, String> {
+    require_main_window(&window)?;
     maapetit_maa::shop_ocr::aggregator_capture_shop_item_impl(state.inner()).await
 }
 
 #[tauri::command]
-pub async fn aggregator_release_shop_ocr() -> Result<(), String> {
+pub async fn aggregator_release_shop_ocr(window: WebviewWindow) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_maa::shop_ocr::aggregator_release_shop_ocr_impl().await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn maa_capture_frame_size(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
 ) -> Result<[u32; 2], String> {
+    require_main_window(&window)?;
     // Screenshot + wait is blocking FFI work. Keep it off the Tauri async thread and
     // let `capture_frame_size_impl` release the instances lock before waiting.
     let state = state.inner().clone();
@@ -1101,11 +1481,13 @@ pub async fn maa_capture_frame_size(
 
 #[tauri::command]
 pub fn reset_locked_config_secrets(
+    window: WebviewWindow,
     events: State<'_, Arc<maapetit_maa::EventBus>>,
     state: State<'_, Arc<AppConfigState>>,
     revision: u64,
     change: String,
 ) -> Result<u64, maapetit_config::CommitError> {
+    require_main_commit(&window)?;
     let next = state.reset_locked(revision)?;
     maapetit_maa::emit_config_changed(&events, next, Some(change));
     Ok(next)
@@ -1114,34 +1496,48 @@ pub fn reset_locked_config_secrets(
 /// 前端按内置格式生成钓鱼统计小结后，由指令网关按发起通道（QQ/微信）发回私聊。
 #[tauri::command]
 pub async fn qq_stats_reply(
+    window: WebviewWindow,
     project: State<'_, Arc<AppConfigState>>,
     request_id: String,
     plain: String,
     markdown: Option<String>,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_app::bot::complete_stats(&project, &request_id, &plain, markdown.as_deref()).await
 }
 
 /// 桌面端执行启动前复核请求 ID、期限、开关、绑定和实例。
 #[tauri::command]
-pub fn qq_start_check(project: State<'_, Arc<AppConfigState>>, request_id: String) -> bool {
-    maapetit_app::bot::validate_start_request(&project, &request_id).is_ok()
+pub fn qq_start_check(
+    window: WebviewWindow,
+    project: State<'_, Arc<AppConfigState>>,
+    request_id: String,
+) -> Result<bool, String> {
+    require_main_window(&window)?;
+    Ok(maapetit_app::bot::validate_start_request(&project, &request_id).is_ok())
 }
 
 /// 预检完成后认领一次性执行资格；失败会撤销尚未执行的请求。
 #[tauri::command]
-pub fn qq_start_claim(project: State<'_, Arc<AppConfigState>>, request_id: String) -> bool {
-    maapetit_app::bot::claim_start_request(&project, &request_id).is_ok()
+pub fn qq_start_claim(
+    window: WebviewWindow,
+    project: State<'_, Arc<AppConfigState>>,
+    request_id: String,
+) -> Result<bool, String> {
+    require_main_window(&window)?;
+    Ok(maapetit_app::bot::claim_start_request(&project, &request_id).is_ok())
 }
 
 /// 桌面端完成 QQ/微信启动请求后回传真实结果。
 #[tauri::command]
 pub async fn qq_start_result(
+    window: WebviewWindow,
     project: State<'_, Arc<AppConfigState>>,
     request_id: String,
     status: String,
     reason: Option<String>,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     maapetit_app::bot::complete_start(&project, &request_id, &status, reason.as_deref()).await
 }
 

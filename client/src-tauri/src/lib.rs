@@ -53,11 +53,11 @@ impl maapetit_maa::EventSink for TauriEventSink {
             }
         }
         if let maapetit_maa::CoreEvent::ConfigChanged { .. } = event {
-            if let (Some(video), Some(config)) = (
-                self.0.try_state::<commands::task_video::VideoHub>(),
-                self.0.try_state::<Arc<AppConfigState>>(),
-            ) {
-                video.sync_dev_mode(config.snapshot().value["settings"]["devMode"] == true);
+            if let Some(config) = self.0.try_state::<Arc<AppConfigState>>() {
+                let snapshot = config.snapshot().value;
+                if let Some(video) = self.0.try_state::<commands::task_video::VideoHub>() {
+                    video.sync_dev_mode(snapshot["settings"]["devMode"] == true);
+                }
             }
         }
         match event {
@@ -547,6 +547,19 @@ pub fn run() {
                     }
                 });
             }
+
+            // 在创建任何 WebView 前按最小权限配置运行时 `plugin-fs` 目录作用域，
+            // 并显式禁止访问 WebView2 与 PearPal 浏览器配置/Cookie 目录。
+            #[cfg(windows)]
+            let runtime_webview_dir = Some(webview_data_dir.as_path());
+            #[cfg(not(windows))]
+            let runtime_webview_dir: Option<&std::path::Path> = None;
+            commands::ipc_guard::configure_runtime_fs_scope(
+                app.handle(),
+                &data_dir,
+                &app_config.snapshot().value,
+                runtime_webview_dir,
+            );
 
             if let Some(main_cfg) = app
                 .config()

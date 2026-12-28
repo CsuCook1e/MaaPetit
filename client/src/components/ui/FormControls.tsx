@@ -8,7 +8,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink, FolderOpen } from 'lucide-react';
 import { toast } from 'sonner';
-import { openScreenshotFolder } from '@/utils/screenshotFolder';
+import { openScreenshotFolder, resolveScreenshotFolder } from '@/utils/screenshotFolder';
 import clsx from 'clsx';
 import { open } from '@tauri-apps/plugin-dialog';
 import { isTauri } from '@tauri-apps/api/core';
@@ -388,7 +388,29 @@ interface FileInputProps extends Pick<TextInputProps, 'ariaLabel' | 'describedBy
   browseTitle?: string;
   directory?: boolean;
   defaultDirectory?: string;
+  directorySlot?: string;
   className?: string;
+}
+
+const MAX_DIRECTORY_SLOT_LEN = 96;
+
+/** Sanitize and bound a directory authorization slot key to match host `ipc_guard` rules (<=96 ASCII chars). */
+export function normalizeDirectorySlot(raw: string): string {
+  const sanitized = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9._:-]+/g, '_')
+    .replace(/_+/g, '_');
+  const base = sanitized || 'folder:general';
+  if (base.length <= MAX_DIRECTORY_SLOT_LEN) {
+    return base;
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  const suffix = `:${hash.toString(16).padStart(8, '0')}`;
+  return base.slice(0, MAX_DIRECTORY_SLOT_LEN - suffix.length) + suffix;
 }
 
 const defaultFileFilters = [
@@ -408,17 +430,47 @@ export function FileInput({
   browseTitle,
   directory = false,
   defaultDirectory,
+  directorySlot,
   className,
 }: FileInputProps) {
   const { t } = useTranslation();
   const [opening, setOpening] = useState(false);
 
+  const folderSlot = directorySlot
+    ? normalizeDirectorySlot(directorySlot)
+    : defaultDirectory
+      ? normalizeDirectorySlot(`screenshot:${defaultDirectory.replace(/[^a-zA-Z0-9._:-]+/g, ':')}`)
+      : 'folder:general';
+
   const handleOpen = async () => {
     if (!isTauri() || opening || !directory || !defaultDirectory) return;
     setOpening(true);
     try {
+      const { flushSaveConfigAsync } = await import('@/stores/appStore');
+      await flushSaveConfigAsync();
+      const target = await resolveScreenshotFolder(value, defaultDirectory);
+      const { checkDirectoryAuthorization, pickAlbumDirectory } = await import(
+        '@/services/photoAlbumService'
+      );
+      const auth = await checkDirectoryAuthorization(target, 'read_write');
+      if (!auth.authorized) {
+        const picked = await pickAlbumDirectory(
+          browseTitle || t('photoAlbum.reauthorizeFolderTitle'),
+          target,
+          folderSlot,
+        );
+        if (!picked) {
+          toast.info(t('photoAlbum.folderNeedsReauth'));
+          return;
+        }
+        onChange(picked);
+        await flushSaveConfigAsync();
+        await openScreenshotFolder(picked, defaultDirectory);
+        return;
+      }
       await openScreenshotFolder(value, defaultDirectory);
-    } catch {
+    } catch (err) {
+      console.error('Failed to open screenshot directory:', err);
       toast.error(t('silentUpdate.openPathFailed'));
     } finally {
       setOpening(false);
@@ -429,10 +481,27 @@ export function FileInput({
     if (!isTauri() || disabled) return;
 
     try {
+      if (directory) {
+        const { pickAlbumDirectory } = await import('@/services/photoAlbumService');
+        const hint = value.trim()
+          ? await resolveScreenshotFolder(value, defaultDirectory || '').catch(() => value.trim())
+          : (defaultDirectory
+              ? await resolveScreenshotFolder('', defaultDirectory).catch(() => undefined)
+              : undefined);
+        const selected = await pickAlbumDirectory(
+          browseTitle || t('action.browse'),
+          hint,
+          folderSlot,
+        );
+        if (selected) {
+          onChange(selected);
+        }
+        return;
+      }
       const selected = await open({
         multiple: false,
-        directory,
-        ...(directory ? {} : { filters }),
+        directory: false,
+        filters,
       });
 
       if (selected && typeof selected === 'string') {
@@ -440,6 +509,7 @@ export function FileInput({
       }
     } catch (err) {
       console.error('Failed to open file dialog:', err);
+      toast.error(t('silentUpdate.openPathFailed'));
     }
   };
 

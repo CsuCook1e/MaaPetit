@@ -4425,6 +4425,13 @@ export default {
     errorDirEmpty: '请先选择有效的游戏目录。',
     errorScanFailed: '扫描本地相册失败：{{error}}',
     errorExportInsideGameDir: '请选择游戏目录和截图目录以外的导出位置。',
+    reauthorizeExportDirTitle: '重新授权照片导出目录',
+    reauthorizeExportDirBanner:
+      '安全策略升级后，已保存的自定义导出目录需要通过系统对话框重新确认授权，原路径将作为默认位置打开。',
+    reauthorizeExportDirAction: '重新选择并授权',
+    reauthorizeExportDirPrompt: '已保存的自定义导出目录尚未授权，请在系统对话框中重新确认该目录。',
+    reauthorizeFolderTitle: '重新授权目标文件夹',
+    folderNeedsReauth: '该自定义目录尚未获得当前版本的访问授权，请点击选择文件夹以重新确认授权。',
     desktopOnlyTitle: '仅桌面客户端可用',
     desktopOnlyDesc: '本地相册导出需要直接读取本机游戏目录，请在 Windows 桌面端 MaaPetit 中使用。',
   },

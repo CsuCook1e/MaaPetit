@@ -522,7 +522,12 @@ fn ensure_tracker_running(app: &AppHandle) {
 
 /// 主窗口同步置顶状态、透明度与穿透策略。
 #[tauri::command]
-pub fn sync_window_pin(app: AppHandle, options: WindowPinOptions) -> Result<(), String> {
+pub fn sync_window_pin(
+    window: WebviewWindow,
+    app: AppHandle,
+    options: WindowPinOptions,
+) -> Result<(), String> {
+    super::ipc_guard::require_main_window(&window)?;
     let options = options.normalized();
     // 取消置顶时在锁内提前置位并摘除 tracker_stop，避免跟踪线程在 apply_window_state 解除置顶后再补一轮；
     // 启用时的线程拉起与复用统一交给 ensure_tracker_running。

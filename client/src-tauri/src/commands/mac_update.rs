@@ -5,15 +5,23 @@ use tauri::ipc::Channel;
 // Cancellation is available until the verified image is handed to the installer.
 static CANCEL: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
 
-#[tauri::command]
-pub fn cancel_mac_update() {
+pub(super) fn cancel_mac_update_internal() {
     if let Some(tx) = CANCEL.lock().unwrap().take() {
         let _ = tx.send(());
     }
 }
 
 #[tauri::command]
+pub fn cancel_mac_update(window: tauri::WebviewWindow) -> Result<(), String> {
+    super::ipc_guard::require_main_window(&window)?;
+    cancel_mac_update_internal();
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn install_mac_update(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     version: String,
     state: tauri::State<'_, Arc<maapetit_maa::MaaState>>,
@@ -22,6 +30,8 @@ pub async fn install_mac_update(
     custom_mirrors: Option<Vec<String>>,
     custom_mirrors_only: Option<bool>,
 ) -> Result<(), String> {
+    super::ipc_guard::require_main_window(&window)?;
+    let custom_mirrors = super::ipc_guard::validate_custom_mirrors(custom_mirrors)?;
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return Err("Requires Apple Silicon".into());
     }
@@ -229,8 +239,8 @@ fn rejects_draft_wrong_tag_or_untrusted_download() {
 fn cancellation_revokes_install_handoff() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     *CANCEL.lock().unwrap() = Some(tx);
-    cancel_mac_update();
-    cancel_mac_update();
+    cancel_mac_update_internal();
+    cancel_mac_update_internal();
     assert!(rx.try_recv().is_ok());
     assert!(CANCEL.lock().unwrap().is_none());
 }

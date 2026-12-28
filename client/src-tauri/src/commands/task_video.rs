@@ -373,11 +373,13 @@ impl VideoHub {
 
 #[tauri::command]
 pub fn task_video_settings(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     hub: tauri::State<'_, VideoHub>,
     change: Option<VideoChange>,
     dev_mode: Option<bool>,
 ) -> Result<VideoSettings, String> {
+    super::ipc_guard::require_main_window(&window)?;
     if let Some(enabled) = dev_mode {
         hub.sync_dev_mode(enabled);
     }
@@ -401,14 +403,19 @@ pub struct RecordingUsage {
 }
 
 #[tauri::command]
-pub fn task_recording_directory() -> Result<String, String> {
+pub fn task_recording_directory(window: tauri::WebviewWindow) -> Result<String, String> {
+    super::ipc_guard::require_main_window(&window)?;
     super::recording_files::ensure_directory(&get_exe_directory()?)
         .map(|dir| dir.to_string_lossy().into_owned())
         .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
-pub fn task_recordings(clear: Option<Vec<String>>) -> Result<RecordingUsage, String> {
+pub fn task_recordings(
+    window: tauri::WebviewWindow,
+    clear: Option<Vec<String>>,
+) -> Result<RecordingUsage, String> {
+    super::ipc_guard::require_main_window(&window)?;
     let app = get_exe_directory()?;
     let records = super::recording_files::catalog(&app, clear.as_deref().unwrap_or_default())
         .map_err(|err| err.to_string())?;

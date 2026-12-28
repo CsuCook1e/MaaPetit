@@ -70,6 +70,7 @@ export function PhotoAlbumPage({ open }: PhotoAlbumPageProps) {
       createUidSubfolder={album.createUidSubfolder}
       onToggleUidSubfolder={album.handleToggleUidSubfolder}
       exportDir={album.exportDir}
+      exportDirNeedsAuth={album.exportDirNeedsAuth}
       onPickExportDir={() => void album.handlePickExportDir()}
       onSelectAll={album.handleSelectAllVisible}
       onInvertSelection={album.handleInvertSelection}

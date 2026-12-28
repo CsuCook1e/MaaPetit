@@ -126,7 +126,7 @@ export async function getScreenshotFolders(
   const hasPreference = candidates.some((item) => item.key === preferred);
   const preferredFolder = byKey.get(preferred);
   const preferredListing = preferredFolder && listings[all.indexOf(preferredFolder)];
-  return { options, active, listing, hasPreference, preferredListing };
+  return { options, active, listing, hasPreference, preferredFolder, preferredListing };
 }
 
 /** Screenshots include microseconds. Stitch folders use whole seconds and a UUID. */

@@ -4457,6 +4457,15 @@ export default {
     errorDirEmpty: '有効なゲームフォルダを選択してください。',
     errorScanFailed: 'ローカルアルバムのスキャンに失敗しました：{{error}}',
     errorExportInsideGameDir: 'ゲームとスクリーンショットのフォルダー以外を選択してください。',
+    reauthorizeExportDirTitle: '書き出し先フォルダを再認可',
+    reauthorizeExportDirBanner:
+      'セキュリティ更新により、保存済みのカスタム書き出し先フォルダはシステム選択ダイアログで再確認が必要です（元のパスが既定で開きます）。',
+    reauthorizeExportDirAction: '再選択して認可',
+    reauthorizeExportDirPrompt:
+      '保存済みのカスタム書き出し先フォルダは未認可です。システムダイアログで再確認してください。',
+    reauthorizeFolderTitle: '対象フォルダを再認可',
+    folderNeedsReauth:
+      'このカスタムフォルダはまだアクセス認可されていません。フォルダを再選択して認可してください。',
     desktopOnlyTitle: 'デスクトップ版限定機能',
     desktopOnlyDesc:
       'ローカルアルバムの書き出しにはローカルのゲームフォルダへのアクセスが必要です。デスクトップ版 MaaPetit でご利用ください。',

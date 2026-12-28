@@ -2,7 +2,7 @@
 //!
 //! 提供流式文件下载功能，支持进度回调和取消
 
-use log::{error, info, warn};
+use log::{info, warn};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -16,7 +16,10 @@ use reqwest::header::{ACCEPT, AUTHORIZATION};
 
 use super::types::{DownloadProgressEvent, DownloadResult};
 use super::update::move_to_old_folder;
-use maapetit_platform::build_user_agent;
+
+mod network;
+pub use network::{validate_remote_https_parsed_url, validate_remote_https_url};
+pub(crate) use network::{send_pinned_https_get, RequestOptions};
 
 mod proxy;
 pub(crate) use proxy::*;

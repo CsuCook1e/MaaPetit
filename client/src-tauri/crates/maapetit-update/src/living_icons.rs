@@ -7,7 +7,7 @@ use log::warn;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::download::{build_github_routes, build_http_client, RequestRoute};
+use super::download::{build_github_routes, send_pinned_https_get, RequestOptions, RequestRoute};
 use super::update_mirrors::{collect_custom_bases, collect_proxy_bases};
 
 /// 智能体从这里读（`shared/item_lists.py` 的 `living_pack`）。
@@ -98,19 +98,21 @@ fn routes(
     )
 }
 
-async fn fetch(url: &str, proxy: Option<&str>) -> Result<Vec<u8>, String> {
-    let client = build_http_client(
-        proxy,
-        Duration::from_secs(10),
-        Duration::from_secs(120),
-        Some(Duration::from_secs(20)),
-    )?;
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| error.without_url().to_string())?;
+async fn fetch(url: String, proxy: Option<String>) -> Result<Vec<u8>, String> {
+    let mut response = send_pinned_https_get(
+        &url,
+        proxy.as_deref(),
+        RequestOptions::new(
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+            Some(Duration::from_secs(20)),
+        ),
+        &[],
+        None,
+    )
+    .await?
+    .error_for_status()
+    .map_err(|error| error.without_url().to_string())?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -137,9 +139,22 @@ pub async fn install_living_icon_pack(
 }
 
 async fn install(data_dir: &Path, pack: &Pack, routes: Vec<RequestRoute>) -> Result<(), String> {
+    install_with_fetcher(data_dir, pack, routes, fetch).await
+}
+
+async fn install_with_fetcher<F, Fut>(
+    data_dir: &Path,
+    pack: &Pack,
+    routes: Vec<RequestRoute>,
+    mut fetcher: F,
+) -> Result<(), String>
+where
+    F: FnMut(String, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
     let mut errors = Vec::new();
     for route in routes {
-        match fetch(&route.url, route.proxy.as_deref()).await {
+        match fetcher(route.url.clone(), route.proxy.clone()).await {
             Ok(bytes) if is_current(&bytes, pack) => {
                 let path = data_dir.join(INSTALLED);
                 return tokio::task::spawn_blocking(move || {
@@ -225,13 +240,38 @@ mod tests {
         assert!(proxied(&routes(&pack, None, &[], false)).contains(&(pack.url.as_str(), None)));
     }
 
+    async fn fetch_test_http(url: String, _proxy: Option<String>) -> Result<Vec<u8>, String> {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        response
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| e.to_string())
+    }
+
     #[tokio::test]
     async fn only_the_right_file_is_installed() {
         let dir = tempfile::tempdir().unwrap();
         let pack = pack_of(b"icons");
         assert_eq!(pack_state(dir.path(), &pack), LivingIconPack::Missing);
         let url = serve(vec![("404 Not Found", b""), ("200 OK", b"other"), ("200 OK", b"icons")]);
-        install(dir.path(), &pack, vec![direct(&url), direct(&url), direct(&url)]).await.unwrap();
+        install_with_fetcher(
+            dir.path(),
+            &pack,
+            vec![direct(&url), direct(&url), direct(&url)],
+            fetch_test_http,
+        )
+        .await
+        .unwrap();
         assert_eq!(pack_state(dir.path(), &pack), LivingIconPack::Current);
         assert_eq!(pack_state(dir.path(), &pack_of(b"newer")), LivingIconPack::Outdated);
     }
@@ -240,11 +280,39 @@ mod tests {
     async fn a_failed_download_leaves_the_installed_pack_alone() {
         let dir = tempfile::tempdir().unwrap();
         let old = pack_of(b"old");
-        install(dir.path(), &old, vec![direct(&serve(vec![("200 OK", b"old")]))]).await.unwrap();
+        install_with_fetcher(
+            dir.path(),
+            &old,
+            vec![direct(&serve(vec![("200 OK", b"old")]))],
+            fetch_test_http,
+        )
+        .await
+        .unwrap();
         let url = serve(vec![("200 OK", b"broken")]);
-        let error = install(dir.path(), &pack_of(b"icons"), vec![direct(&url)]).await.unwrap_err();
+        let error = install_with_fetcher(
+            dir.path(),
+            &pack_of(b"icons"),
+            vec![direct(&url)],
+            fetch_test_http,
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("不一致"), "{error}");
         assert_eq!(pack_state(dir.path(), &old), LivingIconPack::Current);
+    }
+
+    #[tokio::test]
+    async fn production_install_rejects_plaintext_or_loopback_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = pack_of(b"icons");
+        let err = install(
+            dir.path(),
+            &pack,
+            vec![direct("http://127.0.0.1:9999/pack")],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("HTTPS"), "{err}");
     }
 
     #[test]

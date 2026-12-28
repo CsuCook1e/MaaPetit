@@ -1,0 +1,640 @@
+//! Host-isolated trusted directory authorization, revocation, and runtime
+//! `tauri-plugin-fs` scope management.
+//!
+//! Security invariants:
+//! - Persisted user-picked directory authorizations live under `<data_dir>/security/authorized_dirs.json`,
+//!   which is explicitly forbidden from frontend `plugin-fs` and `read_local_file*`.
+//! - Business configuration edits (`save_config`, `config_import`, WebUI config updates)
+//!   NEVER expand `app.fs_scope()`.
+//! - Directory authorization is strictly slot-based with replacement and explicit revocation.
+//! - Authorization errors are propagated to callers and never silently ignored.
+
+use maapetit_storage::get_app_data_dir;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use tauri::Manager;
+use tauri_plugin_fs::FsExt;
+
+use super::{
+    canonicalize_root, current_webview_data_dir, forbidden_host_paths, is_filesystem_root,
+    is_inside_any, is_sensitive_system_dir, is_unc_path, path_eq_ci, path_has_parent_traversal,
+    path_starts_with_ci, resolve_with_existing_ancestor, strip_windows_verbatim_disk,
+    FORBIDDEN_CACHE_SUBDIRS, HOST_SECURITY_DIR,
+};
+
+const AUTHORIZED_DIRS_FILE: &str = "authorized_dirs.json";
+const MAX_AUTHORIZED_SLOTS: usize = 32;
+const MAX_SLOT_KEY_LEN: usize = 96;
+const DEFAULT_SLOT_KEY: &str = "album:general";
+const ALLOWED_BACKGROUND_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+const APP_WORKING_SUBDIRS: &[&str] = &[
+    "debug",
+    "debug_exports",
+    "cache",
+    "config",
+    "screenshots",
+    "exports",
+];
+
+static AUTHORIZED_DIRS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Minimal abstraction over `tauri::fs::Scope` so authorization, replacement,
+/// revocation, and error-propagation behavior are directly unit-testable.
+pub(crate) trait RuntimeFsScope {
+    fn allow_dir(&self, path: &Path, recursive: bool) -> Result<(), String>;
+    fn allow_single_file(&self, path: &Path) -> Result<(), String>;
+    fn forbid_dir(&self, path: &Path, recursive: bool) -> Result<(), String>;
+    fn path_is_allowed(&self, path: &Path) -> bool;
+    fn path_is_forbidden(&self, path: &Path) -> bool;
+}
+
+impl RuntimeFsScope for tauri::fs::Scope {
+    fn allow_dir(&self, path: &Path, recursive: bool) -> Result<(), String> {
+        self.allow_directory(path, recursive)
+            .map_err(|e| e.to_string())
+    }
+
+    fn allow_single_file(&self, path: &Path) -> Result<(), String> {
+        self.allow_file(path).map_err(|e| e.to_string())
+    }
+
+    fn forbid_dir(&self, path: &Path, recursive: bool) -> Result<(), String> {
+        self.forbid_directory(path, recursive)
+            .map_err(|e| e.to_string())
+    }
+
+    fn path_is_allowed(&self, path: &Path) -> bool {
+        self.is_allowed(path)
+    }
+
+    fn path_is_forbidden(&self, path: &Path) -> bool {
+        self.is_forbidden(path)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct AuthorizedDirStore {
+    version: u32,
+    slots: BTreeMap<String, String>,
+}
+
+impl Default for AuthorizedDirStore {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            slots: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DirectoryAuthorizationStatus {
+    pub(crate) authorized: bool,
+    pub(crate) exists: bool,
+    pub(crate) normalized_path: String,
+    pub(crate) reason: Option<String>,
+}
+
+pub(crate) fn normalize_slot_key(raw: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    let key = trimmed.unwrap_or(DEFAULT_SLOT_KEY);
+    if key.len() > MAX_SLOT_KEY_LEN
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err("目录授权槽位标识无效".into());
+    }
+    Ok(key.to_string())
+}
+
+pub(crate) fn authorized_dirs_store_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(HOST_SECURITY_DIR).join(AUTHORIZED_DIRS_FILE)
+}
+
+pub(crate) fn validate_authorized_dir_in(
+    raw: &Path,
+    home_dir: Option<&Path>,
+    forbidden_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let raw_str = raw.to_string_lossy();
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || is_unc_path(trimmed) {
+        return Err("目录路径无效".into());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() || path_has_parent_traversal(path) {
+        return Err("目录路径必须是无穿越的绝对路径".into());
+    }
+    let canonical =
+        std::fs::canonicalize(path).map_err(|e| format!("目录不存在或无法访问: {e}"))?;
+    let clean = strip_windows_verbatim_disk(canonical)?;
+    let meta = std::fs::metadata(&clean).map_err(|e| format!("无法读取目录信息: {e}"))?;
+    if !meta.is_dir() {
+        return Err("仅允许授权已存在的目录".into());
+    }
+    if is_filesystem_root(&clean) || is_sensitive_system_dir(&clean) {
+        return Err("不允许授权根目录或系统关键目录".into());
+    }
+    if let Some(home) = home_dir {
+        let home_canon = canonicalize_root(home).unwrap_or_else(|_| home.to_path_buf());
+        if path_eq_ci(&clean, &home_canon) {
+            return Err("不允许直接授权用户主目录".into());
+        }
+    }
+    if is_inside_any(&clean, forbidden_roots) {
+        return Err("不允许授权受保护的应用内部目录".into());
+    }
+    Ok(clean)
+}
+
+fn read_store_unlocked(
+    data_dir: &Path,
+    home_dir: Option<&Path>,
+    forbidden_roots: &[PathBuf],
+) -> BTreeMap<String, PathBuf> {
+    let store_path = authorized_dirs_store_path(data_dir);
+    let Ok(content) = std::fs::read_to_string(&store_path) else {
+        return BTreeMap::new();
+    };
+    let Ok(store) = serde_json::from_str::<AuthorizedDirStore>(&content) else {
+        return BTreeMap::new();
+    };
+    let mut valid = BTreeMap::new();
+    for (slot, raw_path) in store.slots.into_iter().take(MAX_AUTHORIZED_SLOTS) {
+        let Ok(clean_slot) = normalize_slot_key(Some(&slot)) else {
+            continue;
+        };
+        if let Ok(clean_dir) =
+            validate_authorized_dir_in(Path::new(&raw_path), home_dir, forbidden_roots)
+        {
+            valid.insert(clean_slot, clean_dir);
+        }
+    }
+    valid
+}
+
+fn write_store_unlocked(data_dir: &Path, slots: &BTreeMap<String, PathBuf>) -> Result<(), String> {
+    let store_path = authorized_dirs_store_path(data_dir);
+    if let Some(parent) = store_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建安全存储目录: {e}"))?;
+    }
+    let payload = AuthorizedDirStore {
+        version: 1,
+        slots: slots
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_string_lossy().into_owned()))
+            .collect(),
+    };
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("无法序列化目录授权列表: {e}"))?;
+    let tmp = store_path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, json).map_err(|e| format!("无法写入目录授权列表: {e}"))?;
+    if let Err(err) = std::fs::rename(&tmp, &store_path) {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(&store_path);
+            if let Err(err2) = std::fs::rename(&tmp, &store_path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("无法保存目录授权列表: {err2}"));
+            }
+            let _ = err;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("无法保存目录授权列表: {err}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_authorized_dirs(
+    data_dir: &Path,
+    home_dir: Option<&Path>,
+    forbidden_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let _guard = AUTHORIZED_DIRS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let slots = read_store_unlocked(data_dir, home_dir, forbidden_roots);
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for dir in slots.into_values() {
+        if !unique.iter().any(|existing| path_eq_ci(existing, &dir)) {
+            unique.push(dir);
+        }
+    }
+    unique
+}
+
+pub(crate) fn can_safely_forbid_runtime(
+    candidate: &Path,
+    remaining_slots: &BTreeMap<String, PathBuf>,
+    builtin_dirs: &[PathBuf],
+) -> bool {
+    if matches_static_game_photo_scope(candidate) {
+        return false;
+    }
+    let protected = remaining_slots.values().chain(builtin_dirs.iter());
+    for keep in protected {
+        let keep_canon = canonicalize_root(keep).unwrap_or_else(|_| keep.clone());
+        // Never forbid a directory if it equals, is an ancestor of, OR is a descendant of
+        // any still-active authorized slot or built-in runtime directory.
+        if path_starts_with_ci(&keep_canon, candidate)
+            || path_starts_with_ci(candidate, &keep_canon)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn builtin_runtime_dirs(data_dir: &Path, picture_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = APP_WORKING_SUBDIRS
+        .iter()
+        .map(|sub| data_dir.join(sub))
+        .collect();
+    if let Some(pic) = picture_dir {
+        dirs.push(pic.join("MaaPetit_Photos"));
+    }
+    dirs
+}
+
+pub(crate) fn apply_forbidden_host_scopes<S: RuntimeFsScope>(
+    scope: &S,
+    data_dir: &Path,
+    webview_data_dir: Option<&Path>,
+) -> Result<(), String> {
+    scope
+        .forbid_dir(&data_dir.join(HOST_SECURITY_DIR), true)
+        .map_err(|e| format!("无法锁定宿主安全目录: {e}"))?;
+    let cache_dir = data_dir.join("cache");
+    for sub in FORBIDDEN_CACHE_SUBDIRS {
+        scope
+            .forbid_dir(&cache_dir.join(sub), true)
+            .map_err(|e| format!("无法锁定受保护缓存目录 cache/{sub}: {e}"))?;
+    }
+    if let Some(wv) = webview_data_dir {
+        scope
+            .forbid_dir(wv, true)
+            .map_err(|e| format!("无法锁定 WebView 数据目录: {e}"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_legacy_background_file(
+    config: &serde_json::Value,
+    forbidden_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let raw = config
+        .get("settings")
+        .and_then(|s| s.get("backgroundImage"))
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if raw.is_empty() || raw.contains('\0') || is_unc_path(raw) {
+        return None;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() || path_has_parent_traversal(path) {
+        return None;
+    }
+    // Check symlink_metadata BEFORE canonicalize so symlinks (e.g. evil.png -> ~/.ssh/id_rsa)
+    // are rejected immediately instead of being dereferenced.
+    let orig_meta = std::fs::symlink_metadata(path).ok()?;
+    if orig_meta.file_type().is_symlink() || !orig_meta.file_type().is_file() {
+        return None;
+    }
+    let canonical = strip_windows_verbatim_disk(std::fs::canonicalize(path).ok()?).ok()?;
+    let ext = canonical
+        .extension()
+        .and_then(|s| s.to_str())?
+        .to_ascii_lowercase();
+    if !ALLOWED_BACKGROUND_EXTENSIONS.contains(&ext.as_str()) {
+        return None;
+    }
+    if is_inside_any(&canonical, forbidden_roots) {
+        return None;
+    }
+    std::fs::metadata(&canonical)
+        .ok()?
+        .is_file()
+        .then_some(canonical)
+}
+
+/// Core testable logic for authorizing a user-picked directory for a logical slot,
+/// persisting it in `<data_dir>/security/authorized_dirs.json`, granting it on
+/// `scope`, and revoking any displaced unreferenced directory.
+pub(crate) fn authorize_slot_on_scope<S: RuntimeFsScope>(
+    scope: &S,
+    data_dir: &Path,
+    slot: Option<&str>,
+    picked: &Path,
+    home_dir: Option<&Path>,
+    picture_dir: Option<&Path>,
+    webview_data_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let slot_key = normalize_slot_key(slot)?;
+    let forbidden = forbidden_host_paths(data_dir, webview_data_dir);
+    let clean = validate_authorized_dir_in(picked, home_dir, &forbidden)?;
+
+    if scope.path_is_forbidden(&clean) {
+        return Err("该目录在当前会话中已被撤销或受限，请重启应用后再重新授权".into());
+    }
+
+    let _guard = AUTHORIZED_DIRS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut slots = read_store_unlocked(data_dir, home_dir, &forbidden);
+    if !slots.contains_key(&slot_key) && slots.len() >= MAX_AUTHORIZED_SLOTS {
+        return Err("已授权目录数量达到上限，请先撤销不再使用的目录授权".into());
+    }
+
+    // Grant runtime scope FIRST and propagate any failure before persisting.
+    scope
+        .allow_dir(&clean, true)
+        .map_err(|e| format!("无法授予目录访问权限: {e}"))?;
+    apply_forbidden_host_scopes(scope, data_dir, webview_data_dir)?;
+    if !scope.path_is_allowed(&clean) {
+        return Err("目录访问授权未生效，请重新选择目录".into());
+    }
+
+    let displaced = slots.insert(slot_key, clean.clone());
+    write_store_unlocked(data_dir, &slots)?;
+
+    if let Some(old_dir) = displaced {
+        if !path_eq_ci(&old_dir, &clean) {
+            let builtins = builtin_runtime_dirs(data_dir, picture_dir);
+            if can_safely_forbid_runtime(&old_dir, &slots, &builtins) {
+                scope
+                    .forbid_dir(&old_dir, true)
+                    .map_err(|e| format!("无法撤销已替换的旧目录权限: {e}"))?;
+            }
+        }
+    }
+
+    Ok(clean)
+}
+
+/// Core testable logic for revoking a previously authorized directory slot or path.
+pub(crate) fn revoke_on_scope<S: RuntimeFsScope>(
+    scope: &S,
+    data_dir: &Path,
+    slot: Option<&str>,
+    path: Option<&str>,
+    home_dir: Option<&Path>,
+    picture_dir: Option<&Path>,
+    webview_data_dir: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    if slot.is_none() && path.is_none() {
+        return Err("请指定要撤销的目录槽位或路径".into());
+    }
+    let slot_filter = match slot {
+        Some(raw) => Some(normalize_slot_key(Some(raw))?),
+        None => None,
+    };
+    let path_filter = match path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if raw.contains('\0') || is_unc_path(raw) {
+                return Err("目录路径无效".into());
+            }
+            Some(resolve_with_existing_ancestor(Path::new(raw))?)
+        }
+        None => None,
+    };
+
+    let forbidden = forbidden_host_paths(data_dir, webview_data_dir);
+    let _guard = AUTHORIZED_DIRS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut slots = read_store_unlocked(data_dir, home_dir, &forbidden);
+    let mut removed = Vec::new();
+    let keys_to_remove: Vec<String> = slots
+        .iter()
+        .filter(|(k, v)| {
+            let slot_matches = slot_filter.as_deref().is_some_and(|sf| sf == k.as_str());
+            let path_matches = path_filter.as_deref().is_some_and(|pf| path_eq_ci(v, pf));
+            slot_matches || path_matches
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    for key in keys_to_remove {
+        if let Some(dir) = slots.remove(&key) {
+            removed.push(dir);
+        }
+    }
+    if removed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    write_store_unlocked(data_dir, &slots)?;
+
+    let builtins = builtin_runtime_dirs(data_dir, picture_dir);
+    let mut forbidden_now = Vec::new();
+    for dir in removed {
+        if can_safely_forbid_runtime(&dir, &slots, &builtins) {
+            scope
+                .forbid_dir(&dir, true)
+                .map_err(|e| format!("无法撤销运行时目录权限: {e}"))?;
+            forbidden_now.push(dir);
+        }
+    }
+    Ok(forbidden_now)
+}
+
+fn matches_static_game_photo_scope(path: &Path) -> bool {
+    path.components().any(|comp| {
+        let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        s == "petitplanet game" || s == "phdata"
+    })
+}
+
+/// Pure read-only authorization check (NEVER grants or persists scope).
+pub(crate) fn check_directory_authorization_on_scope<S: RuntimeFsScope>(
+    scope: &S,
+    data_dir: &Path,
+    raw_path: &str,
+    mode: Option<&str>,
+    webview_data_dir: Option<&Path>,
+) -> Result<DirectoryAuthorizationStatus, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || is_unc_path(trimmed) {
+        return Ok(DirectoryAuthorizationStatus {
+            authorized: false,
+            exists: false,
+            normalized_path: String::new(),
+            reason: Some("invalid_path".into()),
+        });
+    }
+    let resolved = match resolve_with_existing_ancestor(Path::new(trimmed)) {
+        Ok(path) => path,
+        Err(_) => {
+            return Ok(DirectoryAuthorizationStatus {
+                authorized: false,
+                exists: false,
+                normalized_path: trimmed.to_string(),
+                reason: Some("invalid_path".into()),
+            });
+        }
+    };
+    let normalized_path = resolved.to_string_lossy().into_owned();
+    let exists = std::fs::metadata(&resolved).is_ok_and(|meta| meta.is_dir());
+    let forbidden = forbidden_host_paths(data_dir, webview_data_dir);
+    if is_inside_any(&resolved, &forbidden) || scope.path_is_forbidden(&resolved) {
+        return Ok(DirectoryAuthorizationStatus {
+            authorized: false,
+            exists,
+            normalized_path,
+            reason: Some("forbidden".into()),
+        });
+    }
+
+    let runtime_allowed = scope.path_is_allowed(&resolved);
+    let game_read_allowed =
+        mode == Some("game_read") && matches_static_game_photo_scope(&resolved);
+    let authorized = runtime_allowed || game_read_allowed;
+
+    Ok(DirectoryAuthorizationStatus {
+        authorized,
+        exists,
+        normalized_path,
+        reason: if authorized {
+            None
+        } else {
+            Some("reauthorization_required".into())
+        },
+    })
+}
+
+/// Validate, authorize, and persist a directory returned directly by the native
+/// OS folder picker, revoking any replaced directory in the same slot.
+pub(crate) fn authorize_picked_directory(
+    app: &tauri::AppHandle,
+    slot: Option<&str>,
+    picked: &Path,
+) -> Result<PathBuf, String> {
+    let data_dir = get_app_data_dir()?;
+    let home_dir = app.path().home_dir().ok();
+    let picture_dir = app.path().picture_dir().ok();
+    let scope = app.fs_scope();
+    authorize_slot_on_scope(
+        &scope,
+        &data_dir,
+        slot,
+        picked,
+        home_dir.as_deref(),
+        picture_dir.as_deref(),
+        current_webview_data_dir(),
+    )
+}
+
+/// Revoke a previously authorized directory slot or path from both the trusted
+/// host store and the active runtime `plugin-fs` scope.
+pub(crate) fn revoke_authorized_directory(
+    app: &tauri::AppHandle,
+    slot: Option<&str>,
+    path: Option<&str>,
+) -> Result<bool, String> {
+    let data_dir = get_app_data_dir()?;
+    let home_dir = app.path().home_dir().ok();
+    let picture_dir = app.path().picture_dir().ok();
+    let scope = app.fs_scope();
+    let revoked = revoke_on_scope(
+        &scope,
+        &data_dir,
+        slot,
+        path,
+        home_dir.as_deref(),
+        picture_dir.as_deref(),
+        current_webview_data_dir(),
+    )?;
+    Ok(!revoked.is_empty())
+}
+
+/// Inspect whether `raw_path` is currently authorized without granting any new permission.
+pub(crate) fn check_directory_authorization(
+    app: &tauri::AppHandle,
+    raw_path: &str,
+    mode: Option<&str>,
+) -> Result<DirectoryAuthorizationStatus, String> {
+    let data_dir = get_app_data_dir()?;
+    let scope = app.fs_scope();
+    check_directory_authorization_on_scope(
+        &scope,
+        &data_dir,
+        raw_path,
+        mode,
+        current_webview_data_dir(),
+    )
+}
+
+/// Core startup runtime scope setup (parameterized over [`RuntimeFsScope`] for testing).
+pub(crate) fn configure_scope_on<S: RuntimeFsScope>(
+    scope: &S,
+    data_dir: &Path,
+    config: &serde_json::Value,
+    home_dir: Option<&Path>,
+    picture_dir: Option<&Path>,
+    webview_data_dir: Option<&Path>,
+) {
+    for dir in builtin_runtime_dirs(data_dir, picture_dir) {
+        if let Err(err) = scope.allow_dir(&dir, true) {
+            log::warn!("Failed to allow fs scope for {}: {err}", dir.display());
+        }
+    }
+
+    let forbidden = forbidden_host_paths(data_dir, webview_data_dir);
+    for dir in load_authorized_dirs(data_dir, home_dir, &forbidden) {
+        if let Err(err) = scope.allow_dir(&dir, true) {
+            log::warn!(
+                "Failed to allow fs scope for persisted authorized dir {}: {err}",
+                dir.display()
+            );
+        }
+    }
+
+    if let Some(bg) = resolve_legacy_background_file(config, &forbidden) {
+        if let Err(err) = scope.allow_single_file(&bg) {
+            log::warn!(
+                "Failed to allow fs scope for legacy background image {}: {err}",
+                bg.display()
+            );
+        }
+    }
+
+    if let Err(err) = apply_forbidden_host_scopes(scope, data_dir, webview_data_dir) {
+        log::error!("Failed to apply forbidden host fs scopes: {err}");
+    }
+}
+
+/// Configure the runtime `tauri-plugin-fs` scope at startup (before any WebView
+/// is created). Grants ONLY:
+/// - app working subdirectories (`debug`, `debug_exports`, `cache`, `config`, `screenshots`, `exports`),
+/// - default photo export directory (`$PICTURE/MaaPetit_Photos`),
+/// - host-persisted user-picked directories from `<data_dir>/security/authorized_dirs.json`,
+/// - validated legacy background image file (for migration).
+///
+/// Business config task options are intentionally NEVER used to expand `fs_scope`.
+/// Host-only internal dirs (`security/`, `cache/update_staging/`, WebView profiles)
+/// are always explicitly forbidden.
+pub(crate) fn configure_runtime_fs_scope(
+    app: &tauri::AppHandle,
+    data_dir: &Path,
+    config: &serde_json::Value,
+    webview_data_dir: Option<&Path>,
+) {
+    let scope = app.fs_scope();
+    let home_dir = app.path().home_dir().ok();
+    let picture_dir = app.path().picture_dir().ok();
+    configure_scope_on(
+        &scope,
+        data_dir,
+        config,
+        home_dir.as_deref(),
+        picture_dir.as_deref(),
+        webview_data_dir,
+    );
+}

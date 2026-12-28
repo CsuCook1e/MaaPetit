@@ -4490,6 +4490,14 @@ export default {
     errorDirEmpty: 'Please select a valid game folder first.',
     errorScanFailed: 'Failed to scan local album: {{error}}',
     errorExportInsideGameDir: 'Choose a destination outside the game and screenshot folders.',
+    reauthorizeExportDirTitle: 'Re-authorize Photo Export Folder',
+    reauthorizeExportDirBanner:
+      'After the security upgrade, your saved custom export folder needs to be re-confirmed via the system picker (pre-positioned at your previous path).',
+    reauthorizeExportDirAction: 'Re-authorize Folder',
+    reauthorizeExportDirPrompt:
+      'The saved custom export folder requires re-authorization. Please confirm it in the system folder dialog.',
+    reauthorizeFolderTitle: 'Re-authorize Folder',
+    folderNeedsReauth: 'This custom folder is not authorized yet. Pick the folder again to confirm access.',
     desktopOnlyTitle: 'Desktop App Only',
     desktopOnlyDesc:
       'Local album export requires direct access to your local game folder. Please open it in the MaaPetit desktop app.',

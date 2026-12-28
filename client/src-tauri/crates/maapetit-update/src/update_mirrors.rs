@@ -6,6 +6,7 @@ use std::sync::{LazyLock, Mutex};
 use log::warn;
 use serde::Deserialize;
 
+use super::download::validate_remote_https_parsed_url;
 use super::types::{GitHubAsset, GitHubRelease};
 
 #[derive(Deserialize)]
@@ -160,15 +161,12 @@ fn push_valid_base(raw: &str, out: &mut Vec<String>) {
     let Ok(parsed) = reqwest::Url::parse(trimmed) else {
         return;
     };
-    // 更新镜像严格要求无凭据的 https:// 地址，拦截明文 http:// 遭中间人篡改的风险。
-    if parsed.scheme() != "https"
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
+    // 更新镜像严格要求无凭据、非本地/内网的 https:// 地址，拦截明文 http:// 与 SSRF 风险。
+    if validate_remote_https_parsed_url(&parsed).is_err()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
-        warn!("[更新镜像] 已忽略无效或非 HTTPS 镜像地址");
+        warn!("[更新镜像] 已忽略无效或非安全 HTTPS 镜像地址");
         return;
     }
     let normalized = parsed.as_str().trim_end_matches('/');
@@ -388,6 +386,21 @@ badhash  MaaPetit-v0.1.16-bad.zip
             "http://mirror.example.com".to_string(),
             "http://127.0.0.1:8080".to_string(),
             "http://localhost:8080".to_string(),
+            "https://127.0.0.1:8443".to_string(),
+            "https://localhost".to_string(),
+            "https://sub.localhost".to_string(),
+            "https://printer.local".to_string(),
+            "https://metadata.internal".to_string(),
+            "https://169.254.169.254".to_string(),
+            "https://10.0.0.1".to_string(),
+            "https://100.64.0.1".to_string(),
+            "https://198.18.0.1".to_string(),
+            "https://240.0.0.1".to_string(),
+            "https://[::1]".to_string(),
+            "https://[::ffff:127.0.0.1]".to_string(),
+            "https://[::127.0.0.1]".to_string(),
+            "https://[64:ff9b::127.0.0.1]".to_string(),
+            "https://[64:ff9b:1::1]".to_string(),
             "ftp://mirror.example.com".to_string(),
             "https://user:pass@mirror.example.com".to_string(),
             "https://mirror.example.com?token=1".to_string(),

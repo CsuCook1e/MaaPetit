@@ -887,9 +887,11 @@ pub fn destroy_overlay(app: &AppHandle) {
 /// 同步独立调试悬浮窗的配置与显示状态（必须为 async，避免在 Windows WebView2 主线程回调中建窗死锁）
 #[tauri::command]
 pub async fn sync_debug_overlay(
+    caller: WebviewWindow,
     app: AppHandle,
     options: DebugOverlayOptions,
 ) -> Result<(), String> {
+    crate::commands::ipc_guard::require_main_window(&caller)?;
     // 悬浮窗依赖 Windows 的 WDA 截图排除与 Win32 命中测试；非 Windows 平台不创建窗口也不启动 UDP 接收。
     if !cfg!(target_os = "windows") {
         destroy_overlay(&app);
@@ -963,12 +965,17 @@ pub async fn sync_debug_overlay(
 /// 由调试悬浮窗页面根据自然 CSS 尺寸与有效像素倍率更新原生窗口物理尺寸
 #[tauri::command]
 pub async fn set_debug_overlay_size(
+    caller: WebviewWindow,
     app: AppHandle,
     width: f64,
     height: f64,
     header_height: Option<f64>,
     pixel_ratio: Option<f64>,
 ) -> Result<OverlaySizeResult, String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
     let window = app.get_webview_window(OVERLAY_WINDOW_LABEL);
     let measurement = Measurement::read(window.as_ref(), width, height, header_height, pixel_ratio);
     let scale = measurement.scale;
@@ -995,7 +1002,14 @@ pub async fn set_debug_overlay_size(
 
 /// 开始手动拖动调试悬浮窗（挂起自动定位）
 #[tauri::command]
-pub async fn debug_overlay_drag_start(app: AppHandle) -> Result<(), String> {
+pub async fn debug_overlay_drag_start(
+    caller: WebviewWindow,
+    app: AppHandle,
+) -> Result<(), String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
     {
         let mut st = lock_state();
         if !st.options.enabled || !st.options.visible {
@@ -1012,8 +1026,13 @@ pub async fn debug_overlay_drag_start(app: AppHandle) -> Result<(), String> {
 /// 结束手动拖动，回算相对游戏客户区（或目标显示器工作区）左上角的逻辑坐标偏移并通知主窗口持久化
 #[tauri::command]
 pub async fn debug_overlay_drag_end(
+    caller: WebviewWindow,
     app: AppHandle,
 ) -> Result<Option<DebugOverlayDragResult>, String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
     let Some(id) = lock_state().drag_id() else {
         return Ok(None);
     };
@@ -1105,33 +1124,46 @@ pub async fn debug_overlay_drag_end(
 
 /// 查询当前调试悬浮窗配置（供副窗口初始化加载）
 #[tauri::command]
-pub fn get_debug_overlay_options() -> DebugOverlayOptions {
-    lock_state().options.clone()
+pub fn get_debug_overlay_options(caller: WebviewWindow) -> Result<DebugOverlayOptions, String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
+    Ok(lock_state().options.clone())
 }
 
 /// 查询当前最新遥测状态与缓存日志（供副窗口冷启动瞬间回填）
 #[tauri::command]
-pub fn get_debug_overlay_snapshot() -> DebugOverlaySnapshot {
+pub fn get_debug_overlay_snapshot(caller: WebviewWindow) -> Result<DebugOverlaySnapshot, String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
     let tb = lock_telemetry();
-    DebugOverlaySnapshot {
+    Ok(DebugOverlaySnapshot {
         udp_port: tb.udp_port,
         latest_state: tb.latest_state.clone(),
         logs: tb.logs.iter().cloned().collect(),
-    }
+    })
 }
 
 /// 接收主窗口转发的运行日志（info / warning / error / focus）并同步到调试悬浮窗
 #[tauri::command]
-pub fn push_debug_overlay_ui_log(app: AppHandle, entry: serde_json::Value) {
+pub fn push_debug_overlay_ui_log(
+    caller: WebviewWindow,
+    app: AppHandle,
+    entry: serde_json::Value,
+) -> Result<(), String> {
+    crate::commands::ipc_guard::require_main_window(&caller)?;
     if !cfg!(target_os = "windows") {
-        return;
+        return Ok(());
     }
     let enabled = lock_state().options.enabled;
     if !enabled {
-        return;
+        return Ok(());
     }
     if crate::debug_trace::island_visible() {
-        return;
+        return Ok(());
     }
     {
         let mut tb = lock_telemetry();
@@ -1140,11 +1172,16 @@ pub fn push_debug_overlay_ui_log(app: AppHandle, entry: serde_json::Value) {
     if let Some(window) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
         let _ = window.emit("debug-overlay-log", &entry);
     }
+    Ok(())
 }
 
 /// 清空调试悬浮窗内存日志缓冲
 #[tauri::command]
-pub fn clear_debug_overlay_logs(app: AppHandle) {
+pub fn clear_debug_overlay_logs(caller: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
     {
         let mut tb = lock_telemetry();
         tb.logs.clear();
@@ -1152,6 +1189,7 @@ pub fn clear_debug_overlay_logs(app: AppHandle) {
     if let Some(window) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
         let _ = window.emit("debug-overlay-logs-cleared", ());
     }
+    Ok(())
 }
 
 #[cfg(test)]

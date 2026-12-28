@@ -41,6 +41,12 @@ interface DownloadProgress {
   session_id: number;
 }
 
+interface DownloadFileResult {
+  session_id: number;
+  actual_save_path: string;
+  detected_filename?: string | null;
+}
+
 type Status = 'downloading' | 'download_failed' | 'installing' | 'retrying' | 'success' | 'failed';
 
 interface VCRedistModalProps {
@@ -82,20 +88,21 @@ export function VCRedistModal({ show, onClose }: VCRedistModalProps) {
 
       log.info(`开始下载 VC++ 运行库: ${vcredistUrl} -> ${downloadPath}`);
 
-      const sessionId = await invoke<number>('download_file', {
+      const downloadResult = await invoke<DownloadFileResult>('download_file', {
         url: vcredistUrl,
         savePath: downloadPath,
         totalSize: null,
       });
 
-      currentSessionId.current = sessionId;
-      log.info('VC++ 运行库下载完成');
+      currentSessionId.current = downloadResult.session_id;
+      const installerPath = downloadResult.actual_save_path || downloadPath;
+      log.info(`VC++ 运行库下载完成: ${installerPath}`);
 
       // 2. 运行安装程序并等待
       setStatus('installing');
-      log.info(`运行安装程序: ${downloadPath}`);
+      log.info(`运行安装程序: ${installerPath}`);
 
-      const exitCode = await invoke<number>('run_and_wait', { filePath: downloadPath });
+      const exitCode = await invoke<number>('run_and_wait', { filePath: installerPath });
       log.info(`安装程序退出，退出码: ${exitCode}`);
 
       // 3. 重试加载 DLL

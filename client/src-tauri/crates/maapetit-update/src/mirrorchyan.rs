@@ -4,6 +4,8 @@
 //! 前端只拿到 `{ code, msg, data }`，不会接触完整 CDK，也不会把它写进日志。
 
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use maapetit_config::AppConfigState;
@@ -14,6 +16,79 @@ const API_BASES: [&str; 2] = [
     "https://mirrorchyan.com/api/resources",
     "https://mirrorchyan.net/api/resources",
 ];
+const MAX_TRUSTED_MIRRORCHYAN_ENTRIES: usize = 32;
+
+/// Host-side registry of MirrorChyan download URLs returned directly by the
+/// hardcoded MirrorChyan API (`code == 0`), mapped to their normalized 64-hex
+/// SHA-256 digest (when provided by the API).
+static TRUSTED_MIRRORCHYAN_DOWNLOADS: LazyLock<Mutex<HashMap<String, Option<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn parse_optional_sha256(raw: Option<&str>) -> Result<Option<String>, ()> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let stripped = raw
+        .strip_prefix("sha256:")
+        .or_else(|| raw.strip_prefix("SHA256:"))
+        .unwrap_or(raw)
+        .trim();
+    if stripped.len() == 64 && stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(stripped.to_ascii_lowercase()))
+    } else {
+        Err(())
+    }
+}
+
+fn remember_trusted_response_in(cache: &mut HashMap<String, Option<String>>, value: &Value) {
+    if value.get("code").and_then(|code| code.as_i64()) != Some(0) {
+        return;
+    }
+    let Some(data) = value.get("data") else {
+        return;
+    };
+    let Some(url) = data
+        .get("url")
+        .and_then(|u| u.as_str())
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    else {
+        return;
+    };
+    if super::download::validate_remote_https_url(url).is_err() {
+        return;
+    }
+    let Ok(sha256) = parse_optional_sha256(data.get("sha256").and_then(|s| s.as_str())) else {
+        // MirrorChyan returned a malformed sha256; do not trust this download URL.
+        return;
+    };
+    if cache.len() >= MAX_TRUSTED_MIRRORCHYAN_ENTRIES && !cache.contains_key(url) {
+        cache.clear();
+    }
+    cache.insert(url.to_string(), sha256);
+}
+
+fn remember_trusted_response(value: &Value) {
+    let mut cache = TRUSTED_MIRRORCHYAN_DOWNLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    remember_trusted_response_in(&mut cache, value);
+}
+
+/// Look up whether `url` was issued directly by `check_mirrorchyan_update`.
+/// Returns `Some(Some(sha256))` when MirrorChyan supplied a valid SHA-256,
+/// `Some(None)` when MirrorChyan issued the URL without a digest, or `None`
+/// if `url` was never recorded by the host MirrorChyan client.
+pub fn lookup_trusted_mirrorchyan_url(url: &str) -> Option<Option<String>> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cache = TRUSTED_MIRRORCHYAN_DOWNLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.get(trimmed).cloned()
+}
 
 fn os_param() -> &'static str {
     match std::env::consts::OS {
@@ -77,14 +152,6 @@ pub async fn check_mirrorchyan_update(
     let mut last_error: Option<String> = None;
 
     for proxy_url in attempts {
-        let client = super::download::build_http_client(
-            proxy_url,
-            Duration::from_secs(6),
-            Duration::from_secs(10),
-            None,
-        )
-        .map_err(|error| format!("创建 HTTP 客户端失败：{error}"))?;
-
         let label = match proxy_url {
             Some(p) => format!("带代理 {}", super::download::describe_proxy(p)),
             None => "直连".to_string(),
@@ -106,11 +173,23 @@ pub async fn check_mirrorchyan_update(
                 query.push(("cdk", cdk.trim().to_string()));
             }
 
-            let response = match client.get(&url).query(&query).send().await {
+            let response = match super::download::send_pinned_https_get(
+                &url,
+                proxy_url,
+                super::download::RequestOptions::new(
+                    Duration::from_secs(6),
+                    Duration::from_secs(10),
+                    None,
+                ),
+                &[],
+                Some(&query),
+            )
+            .await
+            {
                 Ok(response) => response,
                 Err(error) => {
                     // 绝不把 URL 写进错误/日志：URL 里带有 CDK。
-                    last_error = Some(format!("Mirror酱连接失败：{}", error.without_url()));
+                    last_error = Some(format!("Mirror酱连接失败：{error}"));
                     log::warn!(
                         "[MirrorChyan] API 请求失败（{}）",
                         if url.contains("mirrorchyan.net") {
@@ -133,6 +212,7 @@ pub async fn check_mirrorchyan_update(
             match serde_json::from_str::<Value>(&body) {
                 Ok(value) => {
                     if value.get("code").and_then(|code| code.as_i64()) == Some(0) {
+                        remember_trusted_response(&value);
                         return Ok(value);
                     }
                     // 业务错误仍保留响应体：前端需要 code/msg/data 展示 7001-7005。
@@ -159,14 +239,63 @@ pub async fn check_mirrorchyan_update(
 
 #[cfg(test)]
 mod tests {
-    use super::{arch_param, check_mirrorchyan_update, os_param};
+    use super::{
+        arch_param, check_mirrorchyan_update, os_param, remember_trusted_response_in,
+    };
     use maapetit_config::AppConfigState;
+    use std::collections::HashMap;
 
     #[test]
     fn platform_params_match_frontend_contract() {
         // 这两个值必须与 updateService.ts 的 os/arch 参数保持一致。
         assert!(matches!(os_param(), "win" | "darwin" | "linux"));
         assert!(matches!(arch_param(), "x64" | "arm64"));
+    }
+
+    #[test]
+    fn remembers_only_valid_https_mirrorchyan_downloads_with_normalized_sha256() {
+        let mut cache = HashMap::new();
+        let valid_hash = "A".repeat(64);
+        remember_trusted_response_in(
+            &mut cache,
+            &serde_json::json!({
+                "code": 0,
+                "data": {
+                    "url": "https://cdn.mirrorchyan.com/pkg/MaaPetit-v2.8.0.zip",
+                    "sha256": format!("SHA256:{valid_hash}")
+                }
+            }),
+        );
+        assert_eq!(
+            cache.get("https://cdn.mirrorchyan.com/pkg/MaaPetit-v2.8.0.zip"),
+            Some(&Some("a".repeat(64)))
+        );
+
+        // Non-zero code, plaintext HTTP, loopback URL, or malformed sha256 must never be recorded.
+        for rejected in [
+            serde_json::json!({
+                "code": 7001,
+                "data": { "url": "https://cdn.mirrorchyan.com/pkg/expired.zip" }
+            }),
+            serde_json::json!({
+                "code": 0,
+                "data": { "url": "http://cdn.mirrorchyan.com/pkg/plain.zip" }
+            }),
+            serde_json::json!({
+                "code": 0,
+                "data": { "url": "https://127.0.0.1/pkg/local.zip" }
+            }),
+            serde_json::json!({
+                "code": 0,
+                "data": {
+                    "url": "https://cdn.mirrorchyan.com/pkg/badhash.zip",
+                    "sha256": "not-a-valid-sha256"
+                }
+            }),
+        ] {
+            remember_trusted_response_in(&mut cache, &rejected);
+        }
+        assert_eq!(cache.len(), 1);
     }
 
     #[tokio::test]

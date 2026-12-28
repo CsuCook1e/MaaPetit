@@ -3,7 +3,6 @@ import i18n from '@/i18n';
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
-  openPath: vi.fn(),
   relaunch: vi.fn(),
   downloadWithProxy: vi.fn(),
   toastInfo: vi.fn(),
@@ -21,7 +20,7 @@ vi.mock('@tauri-apps/api/path', () => ({
 }));
 vi.mock('@tauri-apps/plugin-fs', () => ({ exists: vi.fn(async () => true) }));
 vi.mock('@tauri-apps/plugin-http', () => ({ fetch: vi.fn() }));
-vi.mock('@tauri-apps/plugin-opener', () => ({ openPath: mocks.openPath, openUrl: vi.fn() }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
 vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: mocks.relaunch }));
 vi.mock('sonner', () => ({
   toast: {
@@ -76,7 +75,6 @@ describe('silentUpdater + updateService fallback to executable installer (end-to
     mocks.resume.mockImplementation(() => {
       mocks.assistBusy = true;
     });
-    mocks.openPath.mockResolvedValue(undefined);
     mocks.invoke.mockImplementation(async (cmd: string) => {
       if (cmd === 'begin_update_install') return true;
       if (cmd === 'get_data_dir') return 'C:/MaaPetit';
@@ -141,7 +139,7 @@ describe('silentUpdater + updateService fallback to executable installer (end-to
 
     await expect(applyUpdateAndRestart()).resolves.toBe(true);
 
-    expect(mocks.openPath).toHaveBeenCalledWith(exePath);
+    expect(mocks.invoke).toHaveBeenCalledWith('open_update_installer', { path: exePath });
     expect(peekUpdateCompleteInfo()).toMatchObject({
       previousVersion: '0.2.1',
       newVersion: 'v0.2.2',
@@ -207,7 +205,7 @@ describe('silentUpdater + updateService fallback to executable installer (end-to
 
     await expect(applyUpdateAndRestart()).resolves.toBe(true);
 
-    expect(mocks.openPath).toHaveBeenCalledWith(exePath);
+    expect(mocks.invoke).toHaveBeenCalledWith('open_update_installer', { path: exePath });
     expect(peekUpdateCompleteInfo()).toMatchObject({
       previousVersion: '0.2.1',
       newVersion: 'v0.2.2',
@@ -265,7 +263,7 @@ describe('silentUpdater + updateService fallback to executable installer (end-to
 
     await expect(applyUpdateAndRestart()).resolves.toBe(true);
 
-    expect(mocks.openPath).not.toHaveBeenCalled();
+    expect(mocks.invoke).not.toHaveBeenCalledWith('open_update_installer', expect.anything());
     expect(peekUpdateCompleteInfo()).toMatchObject({
       previousVersion: '0.2.1',
       newVersion: 'v0.2.2',
@@ -295,7 +293,7 @@ describe('silentUpdater + updateService fallback to executable installer (end-to
 
     await expect(applyUpdateAndRestart()).resolves.toBe(true);
 
-    expect(mocks.openPath).not.toHaveBeenCalled();
+    expect(mocks.invoke).not.toHaveBeenCalledWith('open_update_installer', expect.anything());
     expect(peekUpdateCompleteInfo()).toMatchObject({
       previousVersion: '0.2.1',
       newVersion: 'v0.2.2',
@@ -321,7 +319,7 @@ describe('silentUpdater + updateService fallback to executable installer (end-to
 
     await expect(applyUpdateAndRestart()).resolves.toBe(true);
 
-    expect(mocks.openPath).toHaveBeenCalledWith(exePath);
+    expect(mocks.invoke).toHaveBeenCalledWith('open_update_installer', { path: exePath });
     expect(peekUpdateCompleteInfo()).toMatchObject({
       previousVersion: '0.2.1',
       newVersion: 'v0.2.2',

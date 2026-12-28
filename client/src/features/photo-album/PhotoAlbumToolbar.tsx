@@ -28,6 +28,7 @@ export interface PhotoAlbumToolbarProps {
   createUidSubfolder: boolean;
   onToggleUidSubfolder: () => void;
   exportDir: string;
+  exportDirNeedsAuth?: boolean;
   onPickExportDir: () => void;
   onSelectAll: () => void;
   onInvertSelection: () => void;
@@ -57,6 +58,7 @@ export function PhotoAlbumToolbar({
   createUidSubfolder,
   onToggleUidSubfolder,
   exportDir,
+  exportDirNeedsAuth = false,
   onPickExportDir,
   onSelectAll,
   onInvertSelection,
@@ -185,12 +187,19 @@ export function PhotoAlbumToolbar({
           <div className="inline-flex items-center gap-1">
             <button
               type="button"
-              className="mp-btn mp-btn-sm max-w-[200px]"
+              className={clsx(
+                'mp-btn mp-btn-sm max-w-[200px]',
+                exportDirNeedsAuth && 'border-warning/50 text-warning',
+              )}
               onClick={onPickExportDir}
               disabled={exporting}
               data-mp-tooltip={exportDir || t('photoAlbum.chooseExportDir')}
             >
-              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+              {exportDirNeedsAuth ? (
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warning" />
+              ) : (
+                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+              )}
               <span className="truncate text-body">
                 {exportDir
                   ? exportDir.split(/[\\/]/).filter(Boolean).slice(-1)[0] || exportDir
@@ -211,6 +220,28 @@ export function PhotoAlbumToolbar({
           </div>
         </div>
       </PageToolbar>
+
+      {!exporting && exportDir && exportDirNeedsAuth && (
+        <div
+          role="status"
+          className="shrink-0 border-b border-warning/35 bg-warning/10 px-[var(--mp-page-gutter)] py-2 flex flex-wrap items-center justify-between gap-2 text-body text-text-primary"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="h-4 w-4 shrink-0 text-warning" />
+            <span className="truncate" data-mp-tooltip={exportDir}>
+              {t('photoAlbum.reauthorizeExportDirBanner')}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="mp-btn mp-btn-xs shrink-0"
+            onClick={onPickExportDir}
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            <span>{t('photoAlbum.reauthorizeExportDirAction')}</span>
+          </button>
+        </div>
+      )}
 
       {exporting && exportProgress && (
         <div className="shrink-0 max-md:border-b max-md:border-border bg-bg-elevated px-[var(--mp-page-gutter)] py-2.5 flex items-center gap-3">
