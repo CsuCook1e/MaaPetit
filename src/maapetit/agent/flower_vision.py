@@ -240,6 +240,29 @@ def preview_center(frame, expected: Point, grid: Grid, *, blocked=False) -> Poin
                 center = _preview_span(outline, width, height, left, top, require_outline=True)
                 if center is not None:
                     break
+    if center is None and not blocked:
+        # Bright yellow-green grass also satisfies `green`, so the mask spans
+        # the whole crop. Sample the surrounding outer ring so the preview tile
+        # cannot bias the grass baseline, then require a hollow green-shifted
+        # outline brighter than that grass.
+        grass = green & (g >= (80 if at_bottom else 128))
+        if grass.mean() >= .45:
+            yy, xx = np.indices(crop.shape[:2])
+            in_tile = (np.abs(xx - (x - left)) <= .55 * width) & (np.abs(yy - (y - top)) <= .55 * height)
+            outer = grass & ~in_tile
+            if outer.mean() >= .15:
+                base_g = float(np.median(g[outer]))
+                base_gr = float(np.median((g - r)[outer]))
+                border_hue = (
+                    (10*b <= 7*g) & (r <= g) & (5*r >= 2*g)
+                    & (g - b >= (32 if at_bottom else 48))
+                    & (g - r >= base_gr + (8 if at_bottom else 12))
+                )
+                for delta in (42, 36, 30, 24, 18):
+                    outline = border_hue & (g >= base_g + delta)
+                    center = _preview_span(outline, width, height, left, top, require_outline=True)
+                    if center is not None:
+                        break
     # A yellow patch above the top row can pull the measured outline up
     # even when its overall span looks plausible. Recheck on the local grid.
     if center and not (y < 100 and abs(center[1]-y) > .20*height):

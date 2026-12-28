@@ -1606,6 +1606,117 @@ def test_emerald_grass_preview_detects_green_box_without_false_positives(pitch):
     assert preview_center(red, point, grid, blocked=True) == point
 
 
+@pytest.mark.parametrize(("point", "size"), [((612, 205), (46., 42.)), ((567, 244), (46., 46.))])
+def test_bright_yellow_green_grass_preview_detects_green_box_without_false_positives(point, size):
+    width, height = size
+    grid = Grid(point, (width, 0.), (0., height))
+    x, y = point
+    half_w, half_h = round(width / 2), round(height / 2)
+    noise = np.random.default_rng(7).integers(-4, 5, (720, 1280, 1), dtype=np.int16)
+    grass = np.clip(np.array((40, 172, 142), np.int16) + noise, 0, 255).astype(np.uint8)
+    # Plain bright yellow-green grass and a small bright noise patch must not trigger.
+    assert preview_center(grass, point, grid) is None
+    blob = grass.copy()
+    cv2.rectangle(blob, (x-8, y-8), (x+8, y+8), (45, 214, 148), -1)
+    assert preview_center(blob, point, grid) is None
+    # Translucent green fill plus brighter border over bright yellow-green grass.
+    frame = grass.copy()
+    cv2.rectangle(frame, (x-half_w, y-half_h), (x+half_w, y+half_h), (45, 200, 148), -1)
+    cv2.rectangle(frame, (x-half_w, y-half_h), (x+half_w, y+half_h), (52, 224, 156), 2)
+    assert preview_center(frame, point, grid) == point
+    assert preview_center(frame, point, grid, blocked=True) is None
+    assert preview_center(frame, grid.point(1, 0), grid) is None
+    # Missing bottom border or a missing corner must reject the preview.
+    missing_bottom = frame.copy()
+    missing_bottom[y+half_h-2:y+half_h+3] = grass[y+half_h-2:y+half_h+3]
+    assert preview_center(missing_bottom, point, grid) is None
+    missing_corner = grass.copy()
+    cv2.rectangle(missing_corner, (x-half_w, y-half_h), (x+half_w, y+half_h), (52, 224, 156), 2)
+    missing_corner[y-half_h-1:y-half_h+7, x-half_w-1:x-half_w+7] = grass[y-half_h-1:y-half_h+7, x-half_w-1:x-half_w+7]
+    assert preview_center(missing_corner, point, grid) is None
+    # A tile at a grass/dirt edge (grass ~54% of crop, tile >50% of grass) still uses the uncontaminated outer ring.
+    edge = grass.copy()
+    edge[:, :x-half_w-2] = (68, 136, 151)
+    edge[:y-half_h-2, :] = (68, 136, 151)
+    edge[:, x+half_w+10:] = (68, 136, 151)
+    cv2.rectangle(edge, (x-half_w, y-half_h), (x+half_w, y+half_h), (45, 200, 148), -1)
+    cv2.rectangle(edge, (x-half_w, y-half_h), (x+half_w, y+half_h), (52, 214, 152), 2)
+    assert preview_center(edge, point, grid) == point
+    # A blocked red tile on this grass must still classify as blocked, never green.
+    red = grass.copy()
+    cv2.rectangle(red, (x-half_w, y-half_h), (x+half_w, y+half_h), (89, 117, 205), -1)
+    cv2.rectangle(red, (x-half_w, y-half_h), (x+half_w, y+half_h), (50, 73, 206), 2)
+    assert preview_center(red, point, grid) is None
+    assert preview_center(red, point, grid, blocked=True) == point
+
+
+@pytest.mark.parametrize("case", [
+    "bush_circle", "flower_pink_center", "flower_white_center", "flat_solid_square",
+    "sunlit_circle", "yellow_solid", "yellow_hollow", "soil_oversized_foliage",
+    "partial_red_stripes_over_foliage",
+])
+def test_bright_yellow_green_grass_rejects_foliage_sunlight_yellow_and_partial_red(case):
+    point = (612, 205)
+    x, y = point
+    grid = Grid(point, (46., 0.), (0., 42.))
+    half_w, half_h = 23, 21
+    noise = np.random.default_rng(7).integers(-4, 5, (720, 1280, 1), dtype=np.int16)
+    grass = np.clip(np.array((40, 172, 142), np.int16) + noise, 0, 255).astype(np.uint8)
+    frame = grass.copy()
+    if case == "bush_circle":
+        cv2.circle(frame, point, 23, (48, 220, 145), -1)
+    elif case == "flower_pink_center":
+        cv2.circle(frame, point, 23, (48, 220, 145), -1)
+        cv2.circle(frame, point, 8, (200, 160, 240), -1)
+    elif case == "flower_white_center":
+        cv2.circle(frame, point, 23, (48, 220, 145), -1)
+        cv2.circle(frame, point, 8, (240, 245, 250), -1)
+    elif case == "flat_solid_square":
+        cv2.rectangle(frame, (x-half_w, y-half_h), (x+half_w, y+half_h), (48, 220, 145), -1)
+    elif case == "sunlit_circle":
+        cv2.circle(frame, point, 23, (46, 198, 164), -1)
+    elif case == "yellow_solid":
+        cv2.rectangle(frame, (x-half_w, y-half_h), (x+half_w, y+half_h), (40, 210, 200), -1)
+    elif case == "yellow_hollow":
+        cv2.rectangle(frame, (x-half_w, y-half_h), (x+half_w, y+half_h), (40, 210, 200), 2)
+    elif case == "soil_oversized_foliage":
+        frame[:] = (68, 136, 151)
+        cv2.rectangle(frame, (x-30, y-30), (x+30, y+30), (32, 150, 100), -1)
+        cv2.rectangle(frame, (x-19, y-19), (x+19, y+19), (38, 190, 120), -1)
+    elif case == "partial_red_stripes_over_foliage":
+        cv2.circle(frame, point, 23, (48, 220, 145), -1)
+        stripes = np.indices((46, 46)).sum(axis=0) % 12 < 3
+        frame[y-23:y+23, x-23:x+23][stripes] = (50, 73, 206)
+    assert preview_center(frame, point, grid) is None
+    assert preview_center(frame, point, grid, blocked=True) is None
+
+
+@pytest.mark.parametrize(("point", "ground", "fill", "border"), [
+    ((600, 260), (32, 168, 152), (38, 194, 154), (48, 214, 160)),  # Warmer yellow-green grass.
+    ((600, 260), (30, 146, 118), (34, 174, 122), (42, 194, 130)),  # Slightly darker yellow-green grass.
+    ((600, 640), (20, 112, 92), (24, 136, 96), (32, 152, 102)),    # Bottom-shaded yellow-green grass.
+])
+def test_bright_yellow_green_grass_preview_across_shades_and_bottom_shade(point, ground, fill, border):
+    grid = Grid(point, (46., 0.), (0., 42.))
+    x, y = point
+    half_w, half_h = 23, 21
+    noise = np.random.default_rng(11).integers(-3, 4, (720, 1280, 1), dtype=np.int16)
+    grass = np.clip(np.array(ground, np.int16) + noise, 0, 255).astype(np.uint8)
+    assert preview_center(grass, point, grid) is None
+    frame = grass.copy()
+    cv2.rectangle(frame, (x-half_w, y-half_h), (x+half_w, y+half_h), fill, -1)
+    cv2.rectangle(frame, (x-half_w, y-half_h), (x+half_w, y+half_h), border, 2)
+    assert preview_center(frame, point, grid) == point
+    assert preview_center(frame, point, grid, blocked=True) is None
+    assert preview_center(frame, grid.point(1, 0), grid) is None
+    if y >= 600:
+        red = grass.copy()
+        cv2.rectangle(red, (x-half_w, y-half_h), (x+half_w, y+half_h), (64, 84, 148), -1)
+        cv2.rectangle(red, (x-half_w, y-half_h), (x+half_w, y+half_h), (36, 52, 148), 2)
+        assert preview_center(red, point, grid) is None
+        assert preview_center(red, point, grid, blocked=True) == point
+
+
 @pytest.mark.parametrize("height", [50, 45])
 def test_drag_preview_requires_four_green_edges_at_the_expected_tile(height):
     grid = Grid((405, 54), (50., 0.), (0., float(height)))
