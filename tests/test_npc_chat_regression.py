@@ -1628,6 +1628,270 @@ class TestNpcChatRealGameRegressions(unittest.TestCase):
         self.assertEqual(prog.exit_reason, "收到手动停止信号")
         self.assertEqual(prog.completed_rounds, 2)
 
+    def test_indoor_map_open_failed_stops_immediately_without_second_retry(self):
+        # Issue #1281：室内无法打开地图时，auto 模式必须在第 1 次开图失败后立即停止重试，
+        # 绝不发起第 2 次徒劳的 8 秒开图尝试，并给出清晰的室内/仅原地聊天提示。
+        from maapetit.agent.navigation import beacon_nav
+
+        clock = FakeClock(100.0)
+        empty_frame = FakeFrame("indoor_empty", main_hud=True)
+        open_map_calls = 0
+
+        class IndoorRuntime(ScriptedRuntime):
+            def find_text(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+            def click_text(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+        rt = IndoorRuntime(lambda: empty_frame, clock)
+        nav = FakeNavigator()
+
+        orig_open_map = beacon_nav.open_map
+
+        def failing_open_map(runtime):
+            nonlocal open_map_calls
+            open_map_calls += 1
+            return orig_open_map(runtime)
+
+        with (
+            mock.patch.object(beacon_nav, "open_map", side_effect=failing_open_map),
+            mock.patch.object(beacon_nav, "_is_dialogue_open_for_runtime", return_value=False),
+            mock.patch.object(beacon_nav, "_is_map_open", return_value=False),
+        ):
+            cfg = npc_chat.parse_npc_chat_params(
+                {"target_mode": "缇卡", "max_rounds": 5, "nav_mode": "auto", "reacquire_wait_s": 0.2}
+            )
+            res = npc_chat.run_npc_chat(
+                rt,
+                cfg,
+                navigator=nav,
+                detector=FakeDetector(),
+                tracker=beacon_nav.start_map_tracking,
+                clock=clock,
+            )
+
+        self.assertFalse(res.succeeded)
+        self.assertEqual(res.completed_rounds, 0)
+        self.assertEqual(res.nav_attempts, 1)
+        self.assertEqual(open_map_calls, 1)
+        self.assertEqual(nav.navigate_calls, [])
+        self.assertIn("未能打开地图界面", res.exit_reason)
+        self.assertIn("室内", res.exit_reason)
+        self.assertIn("仅原地聊天", res.exit_reason)
+        summary = npc_chat._format_summary(cfg, res.completed_rounds, res.exit_reason)
+        self.assertNotIn("。。", summary)
+
+        # 不支持 aliases 的旧式/包装 tracker 遇到 map_open_failed 时，同样不得继续重试第二个别名。
+        legacy_calls: list[str] = []
+
+        class _LegacyMapFailTracker:
+            last_failure_reason = "map_open_failed"
+
+            def __call__(self, runtime, name, *, category="友邻"):
+                del runtime, category
+                legacy_calls.append(name)
+                return False
+
+        rt_legacy = ScriptedRuntime(lambda: empty_frame, FakeClock(200.0))
+        cfg_alias = npc_chat.parse_npc_chat_params(
+            {"target_mode": "萨飞里", "max_rounds": 3, "nav_mode": "auto", "reacquire_wait_s": 0.0}
+        )
+        res_legacy = npc_chat.run_npc_chat(
+            rt_legacy,
+            cfg_alias,
+            navigator=FakeNavigator(),
+            detector=FakeDetector(),
+            tracker=_LegacyMapFailTracker(),
+            clock=FakeClock(200.0),
+        )
+        self.assertFalse(res_legacy.succeeded)
+        self.assertEqual(res_legacy.nav_attempts, 1)
+        self.assertEqual(legacy_calls, ["萨飞里"])
+
+    def test_non_map_open_nav_failures_still_retry_twice(self):
+        # 非「无法打开地图」原因（如地图已打开但未找到目标、信标寻路超时、通用伪 tracker 返回 False）
+        # 仍保持 MAX_CONSECUTIVE_NAV_FAILURES = 2 的正常重试行为。
+        from maapetit.agent.navigation import beacon_nav
+
+        empty_frame = FakeFrame("outdoor_empty", main_hud=True)
+
+        # Case A：start_map_tracking 正常开图但 target_not_found -> 重试 2 次。
+        class OutdoorRuntime(ScriptedRuntime):
+            def find_text(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+        select_calls = 0
+
+        def fake_select_miss(*args, **kwargs):
+            nonlocal select_calls
+            del args, kwargs
+            select_calls += 1
+            return False
+
+        rt_a = OutdoorRuntime(lambda: empty_frame, FakeClock(100.0))
+        with (
+            mock.patch.object(beacon_nav, "open_map", return_value=True),
+            mock.patch.object(beacon_nav, "_select_map_target", side_effect=fake_select_miss),
+            mock.patch.object(beacon_nav, "_close_map_safe", return_value=True),
+        ):
+            cfg_a = npc_chat.parse_npc_chat_params(
+                {"target_mode": "云果", "max_rounds": 3, "nav_mode": "auto", "reacquire_wait_s": 0.0}
+            )
+            res_a = npc_chat.run_npc_chat(
+                rt_a,
+                cfg_a,
+                navigator=FakeNavigator(),
+                detector=FakeDetector(),
+                tracker=beacon_nav.start_map_tracking,
+                clock=FakeClock(100.0),
+            )
+        self.assertFalse(res_a.succeeded)
+        self.assertEqual(res_a.nav_attempts, 2)
+        self.assertEqual(select_calls, 2)
+        self.assertIn("连续 2 次", res_a.exit_reason)
+
+        # Case B：地图追踪成功，但 navigate_to 超时失败（last_failure_reason="timeout"）-> 重试 2 次。
+        rt_b = ScriptedRuntime(lambda: empty_frame, FakeClock(200.0))
+        nav_b = FakeNavigator(navigate_fn=lambda _name, _timeout: False)
+        nav_b.last_failure_reason = "timeout"  # type: ignore[attr-defined]
+        res_b = npc_chat.run_npc_chat(
+            rt_b,
+            cfg_a,
+            navigator=nav_b,
+            detector=FakeDetector(),
+            tracker=lambda *a, **k: True,
+            clock=FakeClock(200.0),
+        )
+        self.assertFalse(res_b.succeeded)
+        self.assertEqual(res_b.nav_attempts, 2)
+        self.assertEqual(len(nav_b.navigate_calls), 2)
+        self.assertIn("连续 2 次", res_b.exit_reason)
+
+        # Case C：上下文中残留上一次的 map_open_failed 不得串扰后续普通伪 tracker 的 2 次重试。
+        beacon_nav._LAST_MAP_TRACKING_FAILURE_VAR.set("map_open_failed")
+        rt_c = ScriptedRuntime(lambda: empty_frame, FakeClock(300.0))
+        calls_c: list[str] = []
+        res_c = npc_chat.run_npc_chat(
+            rt_c,
+            cfg_a,
+            navigator=FakeNavigator(),
+            detector=FakeDetector(),
+            tracker=lambda _rt, name, **_kw: (calls_c.append(name), False)[1],
+            clock=FakeClock(300.0),
+        )
+        self.assertFalse(res_c.succeeded)
+        self.assertEqual(res_c.nav_attempts, 2)
+        self.assertEqual(len(calls_c), 2)
+
+    def test_indoor_nearby_target_succeeds_without_opening_map(self):
+        # 室内但目标友邻的 [F] 提示已在面前可见时，auto 模式直接交互完成聊天，绝不调用 open_map。
+        from maapetit.agent.navigation import beacon_nav
+
+        clock = FakeClock(100.0)
+        chat_box = (860, 260, 260, 44)
+        exit_box = (860, 320, 260, 44)
+        hud_near = FakeFrame("indoor_near", main_hud=True, nearby_npcs={"云果"})
+        menu = FakeFrame(
+            "menu",
+            has_bubble=True,
+            hit_kind="choice",
+            pills=[chat_box, exit_box],
+            choice_ocr=[FakeOCRHit("找你聊天。", chat_box), FakeOCRHit("现在没事了……", exit_box)],
+        )
+        bubble = FakeFrame("bubble", has_bubble=True, hit_kind="teardrop")
+        stage = {"cur": "near"}
+
+        def on_action(kind, payload):
+            if kind == "press_key" and payload == "interact":
+                stage["cur"] = "menu"
+            elif kind == "click_box" and payload == chat_box:
+                stage["cur"] = "bubble"
+            elif kind == "press_key" and payload == "skip":
+                stage["cur"] = "near"
+
+        rt = ScriptedRuntime(
+            lambda: {"near": hud_near, "menu": menu, "bubble": bubble}[stage["cur"]],
+            clock,
+            on_action=on_action,
+        )
+        with mock.patch.object(beacon_nav, "open_map", return_value=False) as m_open_map:
+            cfg = npc_chat.parse_npc_chat_params(
+                {"target_mode": "云果", "max_rounds": 1, "nav_mode": "auto"}
+            )
+            res = npc_chat.run_npc_chat(
+                rt,
+                cfg,
+                navigator=FakeNavigator(),
+                detector=FakeDetector(),
+                tracker=beacon_nav.start_map_tracking,
+                clock=clock,
+            )
+
+        self.assertTrue(res.succeeded)
+        self.assertEqual(res.completed_rounds, 1)
+        self.assertEqual(res.nav_attempts, 0)
+        m_open_map.assert_not_called()
+
+    def test_open_map_dialogue_guard_enters_dialogue_instead_of_fast_failing(self):
+        # open_map 命中对话保护返回 dialogue_open 时，补检应正常进入对话并完成本轮，而非误报室内打不开地图。
+        from maapetit.agent.navigation import beacon_nav
+
+        clock = FakeClock(100.0)
+        chat_box = (860, 260, 260, 44)
+        exit_box = (860, 320, 260, 44)
+        empty = FakeFrame("empty", main_hud=True)
+        menu = FakeFrame(
+            "menu",
+            has_bubble=True,
+            hit_kind="choice",
+            pills=[chat_box, exit_box],
+            choice_ocr=[FakeOCRHit("找你聊天。", chat_box), FakeOCRHit("现在没事了……", exit_box)],
+        )
+        done = FakeFrame("done", main_hud=True)
+        stage = {"cur": "empty"}
+
+        class DialogGuardRuntime(ScriptedRuntime):
+            def find_text(self, *args, **kwargs):
+                del args, kwargs
+                return None
+
+        def on_action(kind, payload):
+            if kind == "click_box" and payload == chat_box:
+                stage["cur"] = "done"
+
+        def provider():
+            return {"empty": empty, "menu": menu, "done": done}[stage["cur"]]
+
+        rt = DialogGuardRuntime(provider, clock, on_action=on_action)
+
+        orig_open_map = beacon_nav.open_map
+
+        def dialogue_appears_on_open_map(runtime):
+            stage["cur"] = "menu"
+            with mock.patch.object(beacon_nav, "_is_dialogue_open_for_runtime", return_value=True):
+                return orig_open_map(runtime)
+
+        with mock.patch.object(beacon_nav, "open_map", side_effect=dialogue_appears_on_open_map):
+            cfg = npc_chat.parse_npc_chat_params(
+                {"target_mode": "云果", "max_rounds": 1, "nav_mode": "auto", "reacquire_wait_s": 0.0}
+            )
+            res = npc_chat.run_npc_chat(
+                rt,
+                cfg,
+                navigator=FakeNavigator(),
+                detector=FakeDetector(),
+                tracker=beacon_nav.start_map_tracking,
+                clock=clock,
+            )
+
+        self.assertTrue(res.succeeded)
+        self.assertEqual(res.completed_rounds, 1)
+        self.assertEqual(res.nav_attempts, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

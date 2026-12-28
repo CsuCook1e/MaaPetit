@@ -676,6 +676,119 @@ class MapSessionNeighborSearchTests(unittest.TestCase):
         self.assertIn("停止=未识别到页签", summary)
         self.assertNotIn("单页未满", summary)
 
+    def test_open_map_and_start_map_tracking_failure_reasons_and_reset(self) -> None:
+        # 1) 室内无法打开地图：open_map 与 start_map_tracking 均记录 map_open_failed。
+        rt_indoor = _ScriptedMapRuntime(initial_tab="友邻")
+        rt_indoor.map_open = False
+        rt_indoor.press_key = lambda key, *, post_delay=0.0: True  # type: ignore[method-assign]
+        with patch.object(beacon_nav, "_is_dialogue_open_for_runtime", return_value=False):
+            ok = beacon_nav.start_map_tracking(rt_indoor, "缇卡", category="友邻")  # type: ignore[arg-type]
+        self.assertFalse(ok)
+        self.assertEqual(beacon_nav.get_last_open_map_failure(), "map_open_failed")
+        self.assertEqual(beacon_nav.get_last_map_tracking_failure(), "map_open_failed")
+        self.assertTrue(any("未能打开地图界面" in msg for msg, _ in rt_indoor.logs))
+
+        # 2) 对话已打开触发保护：open_map 与 start_map_tracking 记为 dialogue_open（非 map_open_failed）。
+        rt_dlg = _ScriptedMapRuntime(initial_tab="友邻")
+        rt_dlg.map_open = False
+        with patch.object(beacon_nav, "_is_dialogue_open_for_runtime", return_value=True):
+            ok_dlg = beacon_nav.start_map_tracking(rt_dlg, "缇卡", category="友邻")  # type: ignore[arg-type]
+        self.assertFalse(ok_dlg)
+        self.assertEqual(beacon_nav.get_last_open_map_failure(), "dialogue_open")
+        self.assertEqual(beacon_nav.get_last_map_tracking_failure(), "dialogue_open")
+        self.assertFalse(any("未能打开地图界面" in msg for msg, _ in rt_dlg.logs))
+
+        # 3) 地图正常打开但列表找不到目标：记为 target_not_found。
+        rt_miss = _ScriptedMapRuntime(initial_tab="友邻", tab_pages={"友邻": [["莫白", "云果"]]})
+        with patch.object(beacon_nav, "_load_bgr", return_value=None):
+            ok_miss = beacon_nav.start_map_tracking(
+                rt_miss, "缇卡", category="友邻", map_already_open=True,  # type: ignore[arg-type]
+            )
+        self.assertFalse(ok_miss)
+        self.assertEqual(beacon_nav.get_last_map_tracking_failure(), "target_not_found")
+
+        # 4) 后续成功启动追踪后，失败原因必须清零为 None。
+        rt_ok = _ScriptedMapRuntime(initial_tab="友邻", tab_pages={"友邻": [["莫白", "缇卡"]]})
+        with patch.object(beacon_nav, "_load_bgr", return_value=None):
+            ok_hit = beacon_nav.start_map_tracking(
+                rt_ok, "缇卡", category="友邻", map_already_open=True,  # type: ignore[arg-type]
+            )
+        self.assertTrue(ok_hit)
+        self.assertIsNone(beacon_nav.get_last_map_tracking_failure())
+
+        # 5) stopped 状态记为 stopped 且不输出错误日志。
+        rt_stop = _ScriptedMapRuntime(initial_tab="友邻")
+        rt_stop.map_open = False
+        rt_stop.stopped = True
+        self.assertFalse(beacon_nav.start_map_tracking(rt_stop, "缇卡", category="友邻"))  # type: ignore[arg-type]
+        self.assertEqual(beacon_nav.get_last_map_tracking_failure(), "stopped")
+        self.assertEqual(rt_stop.logs, [])
+
+    def test_beacon_navigator_records_and_resets_last_failure_reason(self) -> None:
+        class _FakeAdapter:
+            def foreground(self) -> bool:
+                return True
+
+            def release(self) -> None:
+                pass
+
+        class _FakeNavRT:
+            def __init__(self, *, stopped: bool = False) -> None:
+                self.stopped = stopped
+                self.controller = object()
+                self.logs: list[str] = []
+
+            def _foreground_guard(self, *, require_foreground: bool = True) -> None:
+                del require_foreground
+
+            def _foreground_input(self) -> _FakeAdapter:
+                return _FakeAdapter()
+
+            def capture(self) -> np.ndarray:
+                return np.zeros((720, 1280, 3), dtype=np.uint8)
+
+            def find_text(self, *args: Any, **kwargs: Any) -> Any:
+                del args, kwargs
+                return None
+
+            def log(self, text: str) -> None:
+                self.logs.append(text)
+
+        # 1) 缺少信标模板 -> missing_beacon_template
+        nav = beacon_nav.BeaconNavigator.__new__(beacon_nav.BeaconNavigator)
+        nav.runtime = _FakeNavRT()  # type: ignore[assignment]
+        nav._beacon_tpl = None
+        nav._beacon_mask = None
+        nav._f_tpl = None
+        self.assertFalse(nav.navigate_to("缇卡"))
+        self.assertEqual(nav.last_failure_reason, "missing_beacon_template")
+
+        # 2) 超时退出 -> timeout
+        nav._beacon_tpl = np.zeros((8, 8, 3), dtype=np.uint8)
+        t_seq = iter([100.0, 200.0])
+        with (
+            patch.object(beacon_nav.task_time, "monotonic", side_effect=lambda: next(t_seq)),
+            patch.object(beacon_nav.wall_time, "monotonic", return_value=100.0),
+        ):
+            self.assertFalse(nav.navigate_to("缇卡", timeout_s=15.0))
+        self.assertEqual(nav.last_failure_reason, "timeout")
+
+        # 3) 收到停止信号 -> stopped
+        nav.runtime = _FakeNavRT(stopped=True)  # type: ignore[assignment]
+        self.assertFalse(nav.navigate_to("缇卡"))
+        self.assertEqual(nav.last_failure_reason, "stopped")
+
+        # 4) 后续到达成功 -> last_failure_reason 重置为 None
+        nav.runtime = _FakeNavRT(stopped=False)  # type: ignore[assignment]
+        nav.detect_target_interact = lambda _frame, _name: True  # type: ignore[method-assign]
+        with (
+            patch.object(beacon_nav, "_is_dialogue_open", return_value=False),
+            patch.object(beacon_nav.task_time, "monotonic", return_value=100.0),
+            patch.object(beacon_nav.wall_time, "monotonic", return_value=100.0),
+        ):
+            self.assertTrue(nav.navigate_to("缇卡"))
+        self.assertIsNone(nav.last_failure_reason)
+
 
 if __name__ == "__main__":
     unittest.main()
