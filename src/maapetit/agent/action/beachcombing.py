@@ -704,6 +704,7 @@ class _BeachRun:
         self._running_search_exit = False
         self._active_pursuit: int | None = None
         self._pending_clamps: list[_PendingClamp] = []
+        self._last_registered_clamp = 0
         self._toast_baseline: Frame | None = None
         self._seen_toasts: set[str] = set()
         self._unreadable_toast = False
@@ -1552,16 +1553,40 @@ class _BeachRun:
     def attempts(self) -> int:
         return self.taps + self.releases
 
-    def _expire_clamps(self, now: float) -> None:
+    def _expire_clamps(self, now: float, *, save: bool = True) -> None:
         while self._pending_clamps and now - self._pending_clamps[0].issued >= _CONFIRM_TIMEOUT:
             expired = self._pending_clamps.pop(0)
             if expired.number == self.attempts:
                 self._late_clamp = expired
             self.unconfirmed += 1
-            self._save_summary("running")
+            if save:
+                self._save_summary("running")
             self.rt.log(f"赶海第 {expired.number} 次出钳未确认收获（已过 {now - expired.issued:.2f} 秒）。")
         if not self._pending_clamps:
             self._toast_baseline = None
+
+    def _register_clamp(self, before: Frame, target: BeachDetection | None) -> float:
+        """Idempotently register the current clamp attempt before any guard can raise `_Rescan`."""
+        ts = task_time.monotonic()
+        self._expire_clamps(ts)
+        clamp_no = self.attempts
+        if clamp_no <= self._last_registered_clamp:
+            return ts
+        if not self._pending_clamps:
+            # Read the pre-clamp text lazily only if a toast actually appears.
+            self._toast_baseline = before
+            self._toast_gap = 0
+            self._unreadable_toast = False
+            self._next_toast_ocr = ts + 0.18
+        self._pending_clamps.append(_PendingClamp(
+            clamp_no,
+            self._active_pursuit or clamp_no,
+            target.class_id if target is not None else None,
+            ts,
+        ))
+        self._last_registered_clamp = clamp_no
+        self.next_status = ts + 0.35
+        return ts
 
     def _single_tongs_icon(self, frame: Frame) -> tuple[float, float] | None:
         """Only a single, template-confirmed tongs icon can guide a step."""
@@ -1686,6 +1711,9 @@ class _BeachRun:
             return None
         else:
             self.taps += 1
+        # Track the issued clamp before _guard() so immediate focus loss / _Rescan
+        # still lets _observe_clamps() / _expire_clamps() settle it.
+        self._register_clamp(frame, target)
         # Persist the input before confirmation, even if focus is lost immediately.
         self._save_summary("running")
         self._emit_hud(
@@ -2655,19 +2683,7 @@ class _BeachRun:
         """Queue the result. Use the very next detection for steering, without a reward wait."""
         previous = self._last_approach_target
         self._last_approach_target = None
-        now = task_time.monotonic()
-        self._expire_clamps(now)
-        if not self._pending_clamps:
-            # Read the pre-clamp text lazily only if a toast actually appears.
-            self._toast_baseline = before
-            self._toast_gap = 0
-            self._unreadable_toast = False
-            self._next_toast_ocr = now + 0.18
-        self._pending_clamps.append(_PendingClamp(
-            self.attempts, self._active_pursuit or self.attempts,
-            previous.class_id if previous is not None else None, now,
-        ))
-        self.next_status = now + 0.35
+        now = self._register_clamp(before, previous)
         tag = f"第 {self.attempts} 钳复追"
         if previous is None or previous.class_id in LOBSTERS or not allow_rechase:
             reason = "未锁定目标" if previous is None else (
@@ -4470,6 +4486,7 @@ class _BeachRun:
                         self._patrol()
                 except _Rescan:
                     self.adapter.release()
+                    self._expire_clamps(task_time.monotonic())
                     self._detail("赶海重新识别当前场景，保留已记录的出钳和收获。")
                     self.cooldown = 0.0
                     continue
@@ -4490,6 +4507,7 @@ class _BeachRun:
         finally:
             try:
                 self.adapter.release()
+                self._expire_clamps(task_time.monotonic(), save=False)
                 if self._harvest_stats is not None:
                     self._sync_harvest_meta()
                     self._harvest_stats.finish(status=stop_status, stop_reason=stop_reason)

@@ -184,6 +184,34 @@ class TestBeachDetector(unittest.TestCase):
             for call in load.call_args_list:
                 self.assertNotIn("use_dml", call.kwargs)
 
+    def test_beach_models_attribute_model_id_for_ort_and_cv2_fallback(self) -> None:
+        from maapetit.agent.model_metrics import model_metrics_scope
+
+        with patch.object(ai, "create_ort_session", return_value=Mock()) as load:
+            ai.BeachDetectorAI()
+            ai.BeachSegmenterAI()
+        self.assertEqual(load.call_count, 2)
+        self.assertEqual(load.call_args_list[0].kwargs.get("model_id"), "beachcombing/beachcombing_det")
+        self.assertEqual(load.call_args_list[1].kwargs.get("model_id"), "beachcombing/beach_seg")
+
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        with patch.object(ai, "create_ort_session", return_value=None):
+            det_fb = ai.BeachDetectorAI()
+            seg_fb = ai.BeachSegmenterAI()
+        self.addCleanup(det_fb.close)
+        self.addCleanup(seg_fb.close)
+        with (
+            patch.dict(os.environ, {"MAAPETIT_MODEL_METRICS": "1"}),
+            model_metrics_scope(flush=lambda _: None) as scope,
+        ):
+            det_fb.detect(frame)
+            seg_fb.segment(frame)
+        assert scope is not None
+        snap = scope.snapshot()
+        self.assertIn(("beachcombing/beachcombing_det", "cv2"), snap)
+        self.assertIn(("beachcombing/beach_seg", "cv2"), snap)
+        self.assertNotIn(("unattributed", "cv2"), snap)
+
     def test_missing_bundled_models_are_unavailable(self) -> None:
         with (
             patch.object(ai, "_DETECTORS", {}),
