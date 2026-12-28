@@ -11,7 +11,7 @@ from maapetit.agent.img_types import Frame
 from maapetit.agent.task_control import task_time
 from maapetit.agent.passive_poll import poll_passive_frame
 
-from .models import EatDiagnostics, EatFailure, FoodBagGuard, FoodBagBackoff, PreEatTimeout
+from .models import EatDiagnostics, EatFailure, FoodBagGuard, FoodBagBackoff, PreEatTimeout, StaminaTrigger
 from .vision import (
     FoodStatus, FoodVision, _FoodRuntime, OCRHitLike, is_food_bag, _matches_any_keyword,
     is_overeat_confirm_texts, is_miracle_food_confirm_texts, VK_ESCAPE,
@@ -304,6 +304,7 @@ class _SafeEatSession:
     sent: int = field(init=False, default=0)
     ref_st: FoodStatus = field(init=False)
     started_from_toast: bool = field(init=False, default=False)
+    trigger_source: str = field(init=False, default=StaminaTrigger.HUNGER.value)
     saw_animation: bool = field(init=False, default=False)
 
     bag_backoff: FoodBagBackoff = field(init=False)
@@ -315,6 +316,12 @@ class _SafeEatSession:
         self.started_from_toast = bool(
             self.stamina_toast_active_fn is not None
             or (self.ref_st.low_stamina_toast and not self.ref_st.hunger_zero)
+        )
+        tagged_source = getattr(self.stamina_toast_active_fn, "trigger_source", "")
+        self.trigger_source = (
+            str(tagged_source)
+            if tagged_source
+            else (StaminaTrigger.TOAST.value if self.started_from_toast else StaminaTrigger.HUNGER.value)
         )
 
     def _is_gameplay_hud_visible(
@@ -500,6 +507,7 @@ class _SafeEatSession:
                 attempt_idx, self.pre_retries, self.pre_elapsed + now - started,
                 self.started_from_toast, result.rejected, self.sent,
                 self.pre_retries >= len(windows) or now >= deadline, deadline,
+                source=self.trigger_source,
             )
             self.final_timeout = event.final
             reason = self.recovery.on_timeout(self.latest, event)
@@ -824,6 +832,7 @@ class _SafeEatSession:
                 from_toast=self.started_from_toast, sent=self.sent, final=True,
                 blocked=bool(self.eat_rejected_fn and self.eat_rejected_fn(result[2])),
                 deadline=task_time.monotonic(), failure=self.diagnostics.stop_reason,
+                source=self.trigger_source,
             ))
         return result
 

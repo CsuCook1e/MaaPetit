@@ -621,6 +621,53 @@ class FoodVision:
             and self._locate_z_keycap(frame, self._squeezed()) is not None
         )
 
+    def diagnose_hud(self, frame: Frame) -> dict[str, object]:
+        """Measure best [Z] keycap template scores and ROI for failure diagnostics only."""
+        scale = round(self.horizontal_scale(), 3)
+        if (
+            not isinstance(frame, np.ndarray)
+            or frame.ndim != 3
+            or frame.shape[0] < 720
+            or frame.shape[1] < 1280
+            or frame.shape[2] != 3
+            or frame.dtype != np.uint8
+            or not self.ready
+        ):
+            return {"ready": bool(self.ready), "h_scale": scale}
+
+        sq = self._squeezed()
+        x, y, w, h = sq.key_search_roi
+        crop = frame[y:y + h, x:x + w]
+        best_cc = -1.0
+        best_sq = 0.0
+        best_passed_cc: tuple[float, float] | None = None
+        for template in sq.z_templates:
+            th, tw = template.shape[:2]
+            if crop.shape[0] < th or crop.shape[1] < tw:
+                continue
+            corr = cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED)
+            valid = np.where(np.isfinite(corr) & (corr <= 1.01), corr, -1.0)
+            _, cc_raw, _, (px, py) = cv2.minMaxLoc(valid)
+            cc = float(cc_raw)
+            patch = crop[py:py + th, px:px + tw]
+            sq_raw = float(cv2.matchTemplate(patch, template, cv2.TM_SQDIFF_NORMED)[0, 0])
+            sim = 1.0 - sq_raw if np.isfinite(sq_raw) else 0.0
+            if cc > best_cc:
+                best_cc, best_sq = cc, sim
+            if cc >= Z_KEY_CC_THRESHOLD and (best_passed_cc is None or sim > best_passed_cc[1]):
+                best_passed_cc = (cc, sim)
+        if best_passed_cc is not None:
+            best_cc, best_sq = best_passed_cc
+        return {
+            "ready": True,
+            "z_cc": round(max(0.0, best_cc), 4),
+            "z_sq": round(max(0.0, best_sq), 4),
+            "z_cc_thr": Z_KEY_CC_THRESHOLD,
+            "z_sq_thr": Z_KEY_SQ_THRESHOLD,
+            "h_scale": sq.scale,
+            "z_roi": [x, y, w, h],
+        }
+
     def _empty_slot_score(self, frame: Frame, key_xy: tuple[int, int], sq: _SqueezedFood) -> float:
         """Grayscale NCC against the crossed spoon-and-fork placeholder above the key."""
         x, y = key_xy

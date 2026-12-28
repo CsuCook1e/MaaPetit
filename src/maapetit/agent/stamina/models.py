@@ -97,6 +97,13 @@ class PreEatTimeout:
     final: bool
     deadline: float
     failure: str = ""
+    source: str = ""
+
+    @property
+    def trigger_source(self) -> str:
+        if self.source:
+            return self.source
+        return StaminaTrigger.TOAST.value if self.from_toast else StaminaTrigger.HUNGER.value
 
 
 @dataclass
@@ -165,6 +172,7 @@ StaminaOutcome = StaminaReady | StaminaDepleted | StaminaBlocked | StaminaStoppe
 class StaminaTrigger(StrEnum):
     HUNGER = "hunger_zero"
     TOAST = "toast"
+    PORTABLE = "portable_gauge"
     VITALITY = "multiplayer_vitality"
 
 

@@ -328,3 +328,233 @@ def test_resident_skips_prompt_ocr_during_unrelated_npc_dialogue(session):
     assert not tick.acted
     assert rt.ocr.call_count == 0
     assert rt.click_box.call_count == 0
+
+
+def _make_hud_frame(vision: FoodVision, *, with_z: bool = True, digit: int | None = None) -> np.ndarray:
+    from maapetit.agent.stamina import portable
+
+    frame = np.full((720, 1280, 3), (74, 90, 80), dtype=np.uint8)
+    if with_z and vision._z_tpl is not None:
+        key = vision._z_tpl
+        frame[592 : 592 + key.shape[0], 1080 : 1080 + key.shape[1]] = key
+        # Populate a food icon region above [Z] so it does not match empty placeholder.
+        frame[556:586, 1076:1108] = (40, 140, 210)
+        if digit == 0 and vision._zero_shape is not None:
+            zh, zw = vision._zero_shape.shape[:2]
+            frame[564 : 564 + zh, 1025 : 1025 + zw][vision._zero_shape > 0] = (45, 125, 240)
+        elif digit is not None:
+            kx = 1080 + key.shape[1] // 2
+            ky = 592 + key.shape[0] // 2
+            x0 = kx - 87 + 20
+            y0 = ky - 51 + 13
+            glyph = portable._GLYPHS[digit]
+            color = (45, 125, 240) if digit <= 6 else (245, 245, 245)
+            frame[y0 : y0 + 16, x0 : x0 + 12][glyph > 0] = color
+    return frame
+
+
+@pytest.mark.parametrize("trigger,expected_source,expected_label", [
+    (StaminaTrigger.TOAST, "toast", "力气不足提示"),
+    (StaminaTrigger.HUNGER, "hunger_zero", "体力归零"),
+])
+def test_hidden_hud_timeout_never_presses_z_and_records_hud_probe_and_source(
+    monkeypatch, trigger, expected_source, expected_label,
+):
+    rt = RuntimeStub()
+    rt.capture_horizontal_scale = 1.0
+    monkeypatch.setattr(task_time, "monotonic", lambda: rt.now)
+    vision = FoodVision(runtime=rt)
+    hidden = _make_hud_frame(vision, with_z=False)
+    rt.frame = hidden
+    rt.capture.return_value = hidden
+    service = StaminaService(rt, vision)
+
+    if trigger == StaminaTrigger.HUNGER:
+        initial = _make_hud_frame(vision, with_z=True, digit=0)
+        assert vision.inspect(initial).hunger_zero
+        result = service.ensure(
+            initial,
+            policy=ToolIdlePolicy(is_idle=lambda _: True, label="测试任务"),
+            trigger=trigger,
+        )
+    else:
+        result = service.ensure(
+            hidden,
+            policy=ToolIdlePolicy(is_idle=lambda _: True, label="测试任务"),
+            trigger=trigger,
+        )
+
+    assert isinstance(result, StaminaBlocked)
+    assert result.failure == EatFailure.HIDDEN
+    rt.press_key.assert_not_called()
+    assert rt.now == pytest.approx(13.2)
+    assert [call.args[0] for call in rt.diagnostic.call_args_list] == ["pre_eat_timeout", "pre_eat_failed"]
+
+    final_reason = rt.diagnostic.call_args_list[-1].args[1]
+    assert f"触发来源：{expected_label}" in final_reason
+
+    final_details = rt.diagnostic.call_args_list[-1].kwargs["details"]
+    assert final_details["source"] == expected_source
+    assert final_details["sent"] == 0
+    assert final_details["hud_visible"] is False
+    assert final_details["tool_idle"] is True
+    probe = final_details["hud_probe"]
+    assert probe["ready"] is True
+    assert probe["z_cc"] < probe["z_cc_thr"]
+    assert probe["z_cc_thr"] == 0.80
+    assert probe["z_sq_thr"] == 0.78
+    assert probe["h_scale"] == 1.0
+    assert len(probe["z_roi"]) == 4
+    # Must stay within diagnostics.brief's 24-key cap so hud_probe is never truncated.
+    briefed = diagnostics.brief(final_details)
+    assert "hud_probe" in briefed
+
+
+def test_portable_food_autohide_records_portable_source_and_hud_probe(monkeypatch):
+    rt = RuntimeStub()
+    rt.capture_horizontal_scale = 1.0
+    monkeypatch.setattr(task_time, "monotonic", lambda: rt.now)
+    vision = FoodVision(runtime=rt)
+    low_frame_1 = _make_hud_frame(vision, with_z=True, digit=6)
+    low_frame_2 = _make_hud_frame(vision, with_z=True, digit=6)
+    hidden = _make_hud_frame(vision, with_z=False)
+
+    rt.capture.return_value = hidden
+    service = StaminaService(rt, vision)
+    policy = ToolIdlePolicy(is_idle=lambda _: True, label="测试巡回")
+
+    rt.now = 1.0
+    assert service.try_portable_food(low_frame_1, policy=policy, allow_eat=False) is None
+    rt.now = 1.2
+    result = service.try_portable_food(low_frame_2, policy=policy, allow_eat=True)
+
+    assert isinstance(result, StaminaBlocked)
+    assert result.failure == EatFailure.HIDDEN
+    rt.press_key.assert_not_called()
+    assert [call.args[0] for call in rt.diagnostic.call_args_list] == ["pre_eat_timeout", "pre_eat_failed"]
+    final_reason = rt.diagnostic.call_args_list[-1].args[1]
+    assert "触发来源：便携低体力读数" in final_reason
+    assert "力气不足提示" not in final_reason
+    final_details = rt.diagnostic.call_args_list[-1].kwargs["details"]
+    assert final_details["source"] == "portable_gauge"
+    assert final_details["hud_probe"]["ready"] is True
+    assert final_details["hud_probe"]["z_cc"] < 0.80
+
+
+def test_ensure_handles_portable_trigger_explicitly(monkeypatch):
+    rt = RuntimeStub()
+    rt.capture_horizontal_scale = 1.0
+    monkeypatch.setattr(task_time, "monotonic", lambda: rt.now)
+    vision = FoodVision(runtime=rt)
+    low_1 = _make_hud_frame(vision, with_z=True, digit=6)
+    low_2 = _make_hud_frame(vision, with_z=True, digit=6)
+    restored = _make_hud_frame(vision, with_z=True, digit=9)
+
+    eaten = {"done": False}
+    rt.press_key.side_effect = lambda *_a, **_kw: eaten.__setitem__("done", True) or True
+    rt.capture.side_effect = lambda: restored.copy() if eaten["done"] else low_2.copy()
+
+    service = StaminaService(rt, vision)
+    policy = ToolIdlePolicy(is_idle=lambda _: True, label="测试巡回")
+
+    rt.now = 1.0
+    first = service.ensure(low_1, policy=policy, trigger=StaminaTrigger.PORTABLE)
+    assert isinstance(first, StaminaReady) and first.eats_added == 0
+    rt.now = 1.2
+    second = service.ensure(low_2, policy=policy, trigger=StaminaTrigger.PORTABLE)
+    assert isinstance(second, StaminaReady) and second.eats_added == 1
+
+
+def test_food_vision_diagnose_hud_edge_inputs_and_ultrawide(tmp_path):
+    vision = FoodVision()
+    visible = _make_hud_frame(vision, with_z=True)
+    hidden = _make_hud_frame(vision, with_z=False)
+
+    vis_probe = vision.diagnose_hud(visible)
+    hid_probe = vision.diagnose_hud(hidden)
+    assert vis_probe["ready"] is True
+    assert vis_probe["z_cc"] >= 0.80
+    assert vis_probe["z_sq"] >= 0.78
+    assert hid_probe["ready"] is True
+    assert hid_probe["z_cc"] < 0.80
+
+    # Unready detector without templates reports ready=False cleanly.
+    unready = FoodVision(image_root=tmp_path)
+    assert unready.diagnose_hud(visible) == {"ready": False, "h_scale": 1.0}
+
+    # Malformed / non-BGR / non-uint8 inputs must never raise cv2.error.
+    for bad in (
+        None,
+        np.zeros((0, 0, 3), dtype=np.uint8),
+        np.zeros((100, 100, 3), dtype=np.uint8),
+        np.zeros((720, 1280, 4), dtype=np.uint8),
+        np.zeros((720, 1280, 3), dtype=np.float32),
+    ):
+        assert vision.diagnose_hud(bad) == {"ready": True, "h_scale": 1.0}  # type: ignore[arg-type]
+
+    # Ultrawide horizontal scale must report squeezed ROI and 3-decimal h_scale consistently.
+    uw_vision = FoodVision(horizontal_scale_fn=lambda: 0.74444)
+    uw_probe = uw_vision.diagnose_hud(hidden)
+    uw_bad_probe = uw_vision.diagnose_hud(np.zeros((100, 100, 3), dtype=np.uint8))
+    assert uw_probe["h_scale"] == 0.744
+    assert uw_bad_probe["h_scale"] == 0.744
+    assert uw_probe["z_roi"] != vis_probe["z_roi"]
+
+
+@pytest.mark.parametrize("err", [
+    RuntimeError("cv2 glitch"),
+    ValueError("bad shape"),
+    TypeError("bad frame"),
+    AttributeError("missing attr"),
+    cv2.error("opencv failure"),
+])
+def test_hud_probe_catches_narrow_diagnostic_errors(monkeypatch, err):
+    from maapetit.agent.stamina.recovery import RecoveryGuard
+
+    rt = RuntimeStub()
+    vision = FoodVision(runtime=rt)
+    guard = RecoveryGuard(rt, vision, ToolIdlePolicy())
+
+    monkeypatch.setattr(vision, "diagnose_hud", Mock(side_effect=err))
+    assert guard._hud_probe(rt.frame) is None
+
+
+@pytest.mark.parametrize("exc_factory", [
+    lambda: __import__("maapetit.agent.task_control", fromlist=["TaskStopped"]).TaskStopped("stopped"),
+    lambda: __import__("maapetit.agent.task_control", fromlist=["FocusLost"]).FocusLost(),
+    lambda: __import__("maapetit.agent.navigation.models", fromlist=["GameWindowClosed"]).GameWindowClosed("closed"),
+])
+def test_hud_probe_propagates_control_flow_errors(monkeypatch, exc_factory):
+    from maapetit.agent.stamina.recovery import RecoveryGuard
+
+    rt = RuntimeStub()
+    vision = FoodVision(runtime=rt)
+    guard = RecoveryGuard(rt, vision, ToolIdlePolicy())
+    exc = exc_factory()
+
+    monkeypatch.setattr(vision, "diagnose_hud", Mock(side_effect=exc))
+    with pytest.raises(type(exc)):
+        guard._hud_probe(rt.frame)
+
+
+def test_hud_probe_handles_duck_typed_vision_and_non_dict_return():
+    from maapetit.agent.stamina.recovery import RecoveryGuard
+
+    rt = RuntimeStub()
+    duck_bad = SimpleNamespace(
+        ready=True, toast_ready=False,
+        inspect=lambda _: FoodStatus(False, False, False),
+        is_hud_visible=lambda _: False,
+        eat_rejected=lambda _: False,
+        diagnose_hud=lambda _: "not-a-dict",
+    )
+    assert RecoveryGuard(rt, duck_bad, ToolIdlePolicy())._hud_probe(rt.frame) is None
+
+    duck_ok = SimpleNamespace(
+        ready=True, toast_ready=False,
+        inspect=lambda _: FoodStatus(False, False, False),
+        is_hud_visible=lambda _: False,
+        eat_rejected=lambda _: False,
+        diagnose_hud=lambda _: {"ready": True, "z_cc": 0.41},
+    )
+    assert RecoveryGuard(rt, duck_ok, ToolIdlePolicy())._hud_probe(rt.frame) == {"ready": True, "z_cc": 0.41}

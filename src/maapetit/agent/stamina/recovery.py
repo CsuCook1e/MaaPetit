@@ -4,13 +4,28 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import cast
+
+import cv2
 
 from maapetit.agent import ui_overlays as overlays
 from maapetit.agent.img_types import Frame
+from maapetit.agent.navigation.models import GameWindowClosed
 from maapetit.agent.protocols import FoodVisionProtocol, RuntimeProtocol
+from maapetit.agent.task_control import FocusLost, TaskStopped
 
 from . import engine
-from .models import EatDiagnostics, EatFailure, EatMetrics, PreEatTimeout, ToolIdlePolicy
+from .models import EatDiagnostics, EatFailure, EatMetrics, PreEatTimeout, StaminaTrigger, ToolIdlePolicy
+from .vision import FoodVision
+
+_CONTROL_FLOW_ERRORS = (TaskStopped, FocusLost, GameWindowClosed)
+_DIAGNOSTIC_ERRORS = (cv2.error, ValueError, TypeError, AttributeError, RuntimeError)
+
+_TRIGGER_LABELS: dict[str, str] = {
+    StaminaTrigger.HUNGER.value: "体力归零",
+    StaminaTrigger.TOAST.value: "力气不足提示",
+    StaminaTrigger.PORTABLE.value: "便携低体力读数",
+}
 
 
 def _eat_blocker_code(checks: dict[str, bool | None]) -> EatFailure:
@@ -72,21 +87,45 @@ class RecoveryGuard:
             "hunger_zero": slot.hunger_zero if slot.hud_visible else None,
         }
 
+    def _hud_probe(self, img: Frame) -> dict[str, object] | None:
+        try:
+            if isinstance(self.food_vision, FoodVision):
+                return self.food_vision.diagnose_hud(img)
+            diagnose = getattr(self.food_vision, "diagnose_hud", None)
+            if not callable(diagnose):
+                return None
+            probe = diagnose(img)
+        except _CONTROL_FLOW_ERRORS:
+            raise
+        except _DIAGNOSTIC_ERRORS:
+            return None
+        if not isinstance(probe, dict):
+            return None
+        return {str(k): cast(object, v) for k, v in probe.items()}
+
     def save_evidence(
         self, img: Frame, event: PreEatTimeout, reason: str, checks: dict[str, bool | None],
     ) -> None:
+        details: dict[str, object] = {
+            **checks,
+            "task": self.policy.label,
+            "cast_strategy": self.policy.strategy or None,
+            "source": event.trigger_source,
+            "attempt": event.attempt,
+            "retries": event.retries,
+            "sent": event.sent,
+            "elapsed_s": event.elapsed_s,
+        }
+        probe = self._hud_probe(img)
+        if probe is not None:
+            details["hud_probe"] = probe
         self.runtime.diagnostic(
             "pre_eat_failed" if event.final else "pre_eat_timeout", reason, image=img,
-            details={
-                **checks, "task": self.policy.label, "cast_strategy": self.policy.strategy or None,
-                "source": "toast" if event.from_toast else "hunger_zero",
-                "attempt": event.attempt, "retries": event.retries, "sent": event.sent,
-                "elapsed_s": event.elapsed_s,
-            },
+            details=details,
         )
 
     def recover(self, event: PreEatTimeout, checks: dict[str, bool | None]) -> None:
-        if event.retries == 1:
+        if event.retries >= 1:
             if checks["rod_active"] or checks["tool_idle"] is False:
                 self.policy.release_controls()
             return
@@ -111,7 +150,10 @@ class RecoveryGuard:
 
     def on_timeout(self, img: Frame, event: PreEatTimeout) -> str:
         reason, checks = self.inspect_blockers(img, event.blocked)
-        trigger = "力气不足提示" if event.from_toast else "体力归零"
+        trigger = _TRIGGER_LABELS.get(
+            event.trigger_source,
+            "力气不足提示" if event.from_toast else "体力归零",
+        )
         if not checks["hud_visible"]:
             slot = "快捷栏不可见，食物和零值未知"
         else:

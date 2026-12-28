@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import cached_property
 
 from maapetit.agent import ui_overlays
@@ -18,6 +19,17 @@ from .portable import PortableGauge, read_digit
 from .recovery import recover_stamina
 from .vision import FoodVision
 from .resident import ResidentState, ResidentTick
+
+
+@dataclass(frozen=True)
+class _TaggedPendingCheck:
+    """Wrap a post-eat pending predicate with its originating trigger source."""
+
+    check: Callable[[Frame], bool]
+    trigger_source: str
+
+    def __call__(self, frame: Frame) -> bool:
+        return self.check(frame)
 
 
 class StaminaService:
@@ -72,7 +84,12 @@ class StaminaService:
             return not self.portable.restored(img, anchor, vision.horizontal_scale(), task_time.monotonic())
 
         try:
-            return self._eat(frame, policy, True, recovery_pending=still_low)
+            return self._eat(
+                frame,
+                policy,
+                True,
+                recovery_pending=_TaggedPendingCheck(still_low, StaminaTrigger.PORTABLE.value),
+            )
         finally:
             self.portable.sample = None
 
@@ -95,6 +112,9 @@ class StaminaService:
         if trigger == StaminaTrigger.VITALITY:
             policy.release_controls()
             return StaminaDepleted(frame, "联机生机值已耗尽")
+        if trigger == StaminaTrigger.PORTABLE:
+            outcome = self.try_portable_food(frame, policy=policy, allow_eat=True)
+            return outcome if outcome is not None else StaminaReady(frame)
         forced = force_eat or trigger == StaminaTrigger.TOAST
         if not forced:
             if not self.vision.ready or task_time.monotonic() < self.metrics.grace_until:
