@@ -113,21 +113,36 @@ STAIRCASE_STEER_DEADBAND_DEG: float = 6.0
 STAIRCASE_DIRECT_TURN_FRACTION: float = 0.92
 # Walk straight on to a sharp corner (`white_line_corner_ahead_px`) and turn in place there. Turning as soon as the
 # point ahead swung past 58 deg started the turn ~40-70 px (screen) short of the corner, and the character then
-# walked the next leg on the grass inside the bend (issue #619). It goes on in standing `W` taps, which move
-# ~300 px/s for at least ~0.12 s (tree chopping's `STAND_W_TAP_MIN_PX`), so it stops within about half a tap of the
-# corner. Still walking from the frame before, it lets go first: the frame lags the character, which glides on.
+# walked the next leg on the grass inside the bend (issue #619). It goes on in standing `W` taps, accounting for
+# release glide (`CORNER_TAP_GLIDE_PX`) and the shortest valid tap (`CORNER_TAP_MIN_S`, aligned with tree chopping's
+# `WALK_DEAD_S`) so `ahead` in the 26-50 px window does not shoot past the 90° vertex onto outer grass (issue #1482).
+# Still walking from the frame before, it lets go first: the frame lags the character, which glides on.
 # Farther than `CORNER_MAX_AHEAD_PX` the near point may still be on the leg walked, which reads ~209 px wherever
 # the corner is.
 CORNER_TAP_PX_PER_S: float = 300.0
 CORNER_TAP_PX_PER_S_MIN: float = 150.0
 CORNER_TAP_PX_PER_S_MAX: float = 450.0
-CORNER_TAP_MIN_S: float = 0.12
+CORNER_TAP_MIN_S: float = 0.08
+CORNER_TAP_GLIDE_PX: float = 12.0
+# Upper clamp on observed minimum-tap displacement so a noisy misread frame cannot permanently lock out short taps.
+CORNER_MIN_TAP_MAX_PX: float = 56.0
 # One tap goes ~100 px at most and the rest is measured again: in one longer tap, a reading taken just after letting
 # go (the character still gliding) or a speed learned low walked 35-55 px past the corner.
 CORNER_TAP_MAX_S: float = 0.30
-# The shortest tap goes ~40-55 px with its glide: closer than about half that, turn where it stands (from 17-23 px
-# one more tap ended 23-33 px past the corner).
+# Closer than this before the corner, turn where it stands rather than risk tapping past the vertex.
 CORNER_ARRIVED_PX: float = 25.0
+# Past the corner by more than this (`ahead < -CORNER_OVERSHOOT_BACK_PX`), recover backward onto the vertex before
+# pivoting instead of turning in place on the outer grass (issue #1482). On a clipped horizontal ribbon, true
+# -24..-30 px overshoot reads around -15..-18 px, while normal arrivals stay >= -12 px.
+CORNER_OVERSHOOT_BACK_PX: float = 15.0
+# Fallback reverse distance when a corner tap overshoots past `rear_y` into a synthetic ±92° side-arm plan.
+CORNER_OVERSHOOT_SIDE_ARM_BACK_PX: float = 35.0
+# Standing `S` from a forward-facing stance first turns ~180 deg in place (`line_route.BACKWARD_TURN_S`).
+CORNER_BACK_TURN_S: float = 0.135
+CORNER_BACK_MIN_S: float = 0.14
+CORNER_BACK_MAX_S: float = 0.35
+# Strict bound on reverse recovery steps per corner approach so forward/backward oscillation is impossible.
+CORNER_MAX_BACK_STEPS: int = 2
 CORNER_SETTLE_S: float = 0.10
 CORNER_TAP_FRESH_S: float = 1.5
 # Patrol steps this far apart had a pause between them (a cast, a popup). The character often does not take the first

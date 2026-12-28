@@ -103,8 +103,16 @@ from .settings import (
     CORNER_TAP_PX_PER_S_MIN,
     CORNER_TAP_PX_PER_S_MAX,
     CORNER_TAP_MIN_S,
+    CORNER_TAP_GLIDE_PX,
+    CORNER_MIN_TAP_MAX_PX,
     CORNER_TAP_MAX_S,
     CORNER_ARRIVED_PX,
+    CORNER_OVERSHOOT_BACK_PX,
+    CORNER_OVERSHOOT_SIDE_ARM_BACK_PX,
+    CORNER_BACK_TURN_S,
+    CORNER_BACK_MIN_S,
+    CORNER_BACK_MAX_S,
+    CORNER_MAX_BACK_STEPS,
     CORNER_SETTLE_S,
     CORNER_TAP_FRESH_S,
     CORNER_PAUSE_S,
@@ -332,7 +340,9 @@ class _ContinuousLinePatrol:
         # the camera last moved, whether to leave this corner to the usual steering, and whether the character
         # stands at it.
         self._corner_tap_px_per_s: float = CORNER_TAP_PX_PER_S
+        self._corner_min_tap_px: float | None = None
         self._corner_steps: int = 0
+        self._corner_back_steps: int = 0
         self._corner_last_tap: tuple[float, float, float, bool] | None = None
         self._corner_stalls: int = 0
         self._bank_rejoin: bool = False
@@ -343,9 +353,12 @@ class _ContinuousLinePatrol:
         self._corner_skip: bool = False
         self.at_corner: bool = False
         self._corner_turn_deg: float | None = None
-        # When the last step began, and whether this one follows a pause (`CORNER_PAUSE_S`).
+        # When the last step began, how long that step itself spent holding/settling, and whether this one follows a
+        # pause (`CORNER_PAUSE_S`).
         self._last_step_at: float | None = None
+        self._last_step_cost_s: float = 0.0
         self._after_pause: bool = False
+        self._pause_reset_corner: bool = False
         self.turn_hint_sign: int = 0
         self._turn_hint_ticks: int = 0
         self._last_seen_straight: bool = False
@@ -499,6 +512,81 @@ class _ContinuousLinePatrol:
         self._corner_turn_deg = None
         self._corner_last_tap = None
         self._corner_slopes.clear()
+        self._corner_back_steps = 0
+
+    def _learn_corner_tap(self, moved: float, held_s: float, *, learn_min_tap: bool = True) -> None:
+        """Update standing forward tap speed and observed minimum-tap displacement."""
+        sample = max(CORNER_TAP_PX_PER_S_MIN, min(CORNER_TAP_PX_PER_S_MAX, moved / held_s))
+        self._corner_tap_px_per_s = 0.5 * (self._corner_tap_px_per_s + sample)
+        if held_s <= CORNER_TAP_MIN_S + 1e-6:
+            if learn_min_tap:
+                step_sample = max(0.0, min(CORNER_MIN_TAP_MAX_PX, float(moved)))
+                self._corner_min_tap_px = (
+                    step_sample
+                    if self._corner_min_tap_px is None
+                    else 0.5 * (self._corner_min_tap_px + step_sample)
+                )
+        elif self._corner_min_tap_px is not None and float(moved) < self._corner_min_tap_px:
+            self._corner_min_tap_px = 0.5 * (self._corner_min_tap_px + max(0.0, float(moved)))
+
+    def _estimate_corner_tap_px(self, held_s: float) -> float:
+        """Expected screen-y displacement (px) of a standing `W` tap held for `held_s`."""
+        if float(held_s) <= CORNER_TAP_MIN_S + 1e-6 and self._corner_min_tap_px is not None:
+            return self._corner_min_tap_px
+        linear_px = float(held_s) * self._corner_tap_px_per_s + CORNER_TAP_GLIDE_PX
+        if self._corner_min_tap_px is not None:
+            return max(linear_px, self._corner_min_tap_px)
+        return linear_px
+
+    def _step_back_to_corner(
+        self,
+        runtime: Runtime,
+        adapter: ForegroundInput,
+        frame: Frame,
+        plan: LineContour2DPlan,
+        *,
+        now: float,
+        overshoot_px: float,
+        slopes: list[float],
+    ) -> tuple[Literal["moved"], float]:
+        """Take one bounded standing `S` tap to recover onto a 90° corner vertex after overshooting."""
+        from .. import inland_lake_fishing as action
+
+        self._corner_slopes = slopes
+        self._bank_rejoin = True
+        self.last_bearing_deg = plan.bearing_deg
+        self._reset_pivot_lock()
+        self.straight_ticks = 0
+        self.sync_sprint(runtime, adapter, frame, now, want=False)
+        if self.walking:
+            self.stop_walk(adapter)
+            self._last_step_cost_s = CORNER_SETTLE_S
+            runtime.sleep(CORNER_SETTLE_S)
+            return ("moved", 30.0)
+        est_px = max(0.0, float(overshoot_px))
+        if self._corner_back_steps == 0:
+            held_s = max(
+                CORNER_BACK_MIN_S,
+                min(CORNER_BACK_MAX_S, CORNER_BACK_TURN_S + est_px / self._corner_tap_px_per_s),
+            )
+            backed_px = max(0.0, held_s - CORNER_BACK_TURN_S) * self._corner_tap_px_per_s
+        else:
+            held_s = max(
+                CORNER_TAP_MIN_S,
+                min(CORNER_BACK_MAX_S, (est_px - CORNER_TAP_GLIDE_PX) / self._corner_tap_px_per_s),
+            )
+            backed_px = held_s * self._corner_tap_px_per_s + CORNER_TAP_GLIDE_PX
+        self._corner_back_steps += 1
+        runtime.log(
+            f"前方白线拐点已越过约 {est_px:.0f}px，先后退补偿（第 {self._corner_back_steps}/{CORNER_MAX_BACK_STEPS} 步，"
+            f"{held_s:.2f}s）再转向。",
+            detail=True,
+        )
+        action._hold_keys_pulse(adapter, ("backward",), held_s)
+        self.walk_seconds += held_s
+        self._last_step_cost_s = held_s + CORNER_SETTLE_S
+        runtime.sleep(CORNER_SETTLE_S)
+        return ("moved", -backed_px)
 
     def _approach_corner(
         self,
@@ -514,6 +602,14 @@ class _ContinuousLinePatrol:
         last_tap, self._corner_last_tap = self._corner_last_tap, None
         self.at_corner = False
         self._corner_turn_deg = None
+        if self._pause_reset_corner:
+            # Fishing or a popup may have repositioned the character near the corner: discard stale
+            # pre-pause skip/step/stall/backup counters only on the pause rising edge so slow ticks
+            # (> CORNER_PAUSE_S) cannot reset `CORNER_MAX_BACK_STEPS` or anti-oscillation state.
+            self._corner_steps = 0
+            self._corner_stalls = 0
+            self._corner_skip = False
+            self._corner_back_steps = 0
         slope = white_line_corner_leg_slope(plan) if (align_camera and not self.pivoting) else None
         # Pale ground beside the line (sand, flowers) pulls a look-ahead point 10-15 px off it in some frames: the next
         # leg then reads tilted, which ~185 px out to the side put the corner 20-50 px off, and one more tap walked past
@@ -524,9 +620,34 @@ class _ContinuousLinePatrol:
         med_slope = statistics.median([*slopes, 0.0])
         ahead = None if slope is None else white_line_corner_ahead_px(plan, leg_slope=med_slope)
         if ahead is None:
+            fresh_tap = last_tap is not None and now - last_tap[2] <= CORNER_TAP_FRESH_S
+            overshot_side_arm = (
+                align_camera
+                and not self.pivoting
+                and plan.found
+                and not plan.at_dead_end
+                and abs(plan.bearing_deg) >= CAM_CALIBRATION_MAX_SYNTH_BEARING_DEG
+                and plan.target_xy == plan.preview_xy
+                and float(plan.target_xy[1]) >= float(PLAYER_TILE_CENTER_XY[1])
+                and (fresh_tap or self._corner_back_steps > 0)
+            )
+            if overshot_side_arm and self._corner_back_steps < CORNER_MAX_BACK_STEPS:
+                if fresh_tap and last_tap is not None and not last_tap[3]:
+                    est_moved = max(0.0, last_tap[0]) + CORNER_OVERSHOOT_SIDE_ARM_BACK_PX
+                    self._learn_corner_tap(est_moved, last_tap[1], learn_min_tap=False)
+                return self._step_back_to_corner(
+                    runtime,
+                    adapter,
+                    frame,
+                    plan,
+                    now=now,
+                    overshoot_px=CORNER_OVERSHOOT_SIDE_ARM_BACK_PX,
+                    slopes=slopes,
+                )
             self._corner_steps = 0
             self._corner_stalls = 0
             self._corner_skip = False
+            self._corner_back_steps = 0
             return None
         # A tap from before a pause (fishing, a popup) says nothing about this frame, nor the first one after a pause
         # about being held up or the speed (`CORNER_PAUSE_S`).
@@ -540,14 +661,68 @@ class _ContinuousLinePatrol:
                     self._corner_skip = True
             else:
                 self._corner_stalls = 0
-                sample = max(CORNER_TAP_PX_PER_S_MIN, min(CORNER_TAP_PX_PER_S_MAX, moved / held_s))
-                self._corner_tap_px_per_s = 0.5 * (self._corner_tap_px_per_s + sample)
+                self._learn_corner_tap(moved, held_s)
         if self._corner_skip or ahead > CORNER_MAX_AHEAD_PX:
+            self._corner_back_steps = 0
             return None
-        # Close enough: one more tap would end farther past the corner than this is short of it.
-        if ahead <= CORNER_ARRIVED_PX:
+        if self.walking:
+            # Still walking since the frame was taken: stop and measure again standing still before deciding
+            # whether to tap forward, back up, or pivot (prevents gliding past the corner before turning).
+            self._corner_slopes = slopes
+            if self._corner_steps == 0:
+                runtime.log("前方白线拐弯，先停步再确认拐点位置。", detail=True)
+            self.last_bearing_deg = plan.bearing_deg
+            self._reset_pivot_lock()
+            self.straight_ticks = 0
+            self.sync_sprint(runtime, adapter, frame, now, want=False)
+            self.stop_walk(adapter)
+            self._last_step_cost_s = CORNER_SETTLE_S
+            runtime.sleep(CORNER_SETTLE_S)
+            return ("moved", 30.0)
+        # Already overshot past the corner vertex: recover backward toward the vertex before pivoting,
+        # strictly capped at `CORNER_MAX_BACK_STEPS` so forward/backward oscillation is impossible.
+        if ahead < -CORNER_OVERSHOOT_BACK_PX:
+            if self._corner_back_steps < CORNER_MAX_BACK_STEPS:
+                return self._step_back_to_corner(
+                    runtime,
+                    adapter,
+                    frame,
+                    plan,
+                    now=now,
+                    overshoot_px=-ahead,
+                    slopes=slopes,
+                )
+            self._bank_rejoin = True
             self.at_corner = True
             self._corner_turn_deg = white_line_corner_turn_deg(plan, leg_slope=med_slope)
+            runtime.log(
+                f"拐点越线后退补偿已达上限（ahead={ahead:+.0f}px），原地转向并在转弯后拉回白线。",
+                detail=True,
+            )
+            return None
+        # Close enough, or already backed up back onto/before the vertex (never forward-tap again after reversing).
+        if self._corner_back_steps > 0 or ahead <= CORNER_ARRIVED_PX:
+            self.at_corner = True
+            self._corner_turn_deg = white_line_corner_turn_deg(plan, leg_slope=med_slope)
+            runtime.log(
+                f"已到达白线拐点（ahead={ahead:+.0f}px，back_steps={self._corner_back_steps}），原地转向。",
+                detail=True,
+            )
+            return None
+        held_s = max(
+            CORNER_TAP_MIN_S,
+            min(CORNER_TAP_MAX_S, (ahead - CORNER_TAP_GLIDE_PX) / self._corner_tap_px_per_s),
+        )
+        est_step_px = self._estimate_corner_tap_px(held_s)
+        # Do not issue a forward tap whose predicted landing would overshoot past `-CORNER_OVERSHOOT_BACK_PX`
+        # onto the outer grass: turning slightly short while still on the white line is strictly safer.
+        if ahead - est_step_px < -CORNER_OVERSHOOT_BACK_PX:
+            self.at_corner = True
+            self._corner_turn_deg = white_line_corner_turn_deg(plan, leg_slope=med_slope)
+            runtime.log(
+                f"距白线拐点 {ahead:.0f}px 小于最小步长预期（约 {est_step_px:.0f}px），提前原地转向避免越线。",
+                detail=True,
+            )
             return None
         self._corner_steps += 1
         if self._corner_steps > CORNER_MAX_STEPS:
@@ -560,19 +735,18 @@ class _ContinuousLinePatrol:
         self._reset_pivot_lock()
         self.straight_ticks = 0
         self.sync_sprint(runtime, adapter, frame, now, want=False)
-        if self.walking:
-            # Still walking since the frame was taken: stop and look again standing still.
-            self.stop_walk(adapter)
-            runtime.sleep(CORNER_SETTLE_S)
-            return ("moved", 30.0)
-        held_s = max(CORNER_TAP_MIN_S, min(CORNER_TAP_MAX_S, ahead / self._corner_tap_px_per_s))
+        runtime.log(
+            f"白线拐点接近：ahead={ahead:+.0f}px，tap={held_s:.2f}s（预期约 {est_step_px:.0f}px）。",
+            detail=True,
+        )
         self.start_walk(adapter)
         adapter.wait(held_s, restore=False)
         self.stop_walk(adapter)
         self.walk_seconds += held_s
         self._corner_last_tap = (ahead, held_s, float(now), self._after_pause)
+        self._last_step_cost_s = held_s + CORNER_SETTLE_S
         runtime.sleep(CORNER_SETTLE_S)  # Let the glide end before the next frame measures it.
-        return ("moved", held_s * self._corner_tap_px_per_s)
+        return ("moved", est_step_px)
 
     def _walk_with_lateral_trim(
         self,
@@ -737,6 +911,12 @@ class _ContinuousLinePatrol:
         back_keys = tuple(_OPPOSITE_MOVE_KEY[k] for k in approach.keys if k in _OPPOSITE_MOVE_KEY)
         back_vx, back_vy = _shore_move_dir_unit(back_keys)
         away_px = approach.cum_dx * back_vx + approach.cum_dy * back_vy / _SHORE_FORESHORTENING_Y
+        in_corner = (
+            self.pivoting
+            or self.at_corner
+            or self._corner_last_tap is not None
+            or self._corner_back_steps > 0
+        )
         # Barely stepped off the white line (e.g. <= 28 px) and the route ahead is clear: skip
         # blind reverse pulses so an upcoming bend/staircase does not push the character off-line.
         if (
@@ -744,17 +924,17 @@ class _ContinuousLinePatrol:
             and math.hypot(approach.cum_dx, approach.cum_dy) <= 32.0
             and plan.found
             and not plan.at_dead_end
-            and not (self.pivoting or self.at_corner or self._corner_last_tap is not None)
+            and not in_corner
         ):
             return
         offset = white_line_rejoin_offset_px(plan)
         # Only peel away from the bank. A line across the water or a turn already in
         # progress needs the original recovery before the normal corner controller runs.
         side = "left" if offset is not None and offset < 0 else "right"
-        if (
-            offset is None or _OPPOSITE_MOVE_KEY[side] not in approach.keys
-            or self.pivoting or self.at_corner or self._corner_last_tap is not None
-        ):
+        if offset is None or _OPPOSITE_MOVE_KEY[side] not in approach.keys or in_corner:
+            if in_corner or white_line_corner_leg_slope(plan) is not None:
+                self._bank_rejoin = True
+            self._corner_last_tap = None
             action._return_to_white_line(
                 runtime, adapter, approach, plan_line_fn=plan_line_fn, skip_zones=skip_zones,
                 observation=(frame, plan),
@@ -975,7 +1155,13 @@ class _ContinuousLinePatrol:
         return (True, "", frame, light)
 
     def _can_jump_on_route(self, plan: LineContour2DPlan) -> bool:
-        if self.pivoting or self.at_corner or self._corner_last_tap is not None or self._missing_search_step:
+        if (
+            self.pivoting
+            or self.at_corner
+            or self._corner_last_tap is not None
+            or self._corner_back_steps > 0
+            or self._missing_search_step
+        ):
             return False
         if plan.at_dead_end:
             return True
@@ -1032,13 +1218,17 @@ class _ContinuousLinePatrol:
         jump_prompt: bool = False,
         tick_s: float = PATROL_TICK_S,
     ) -> tuple[Literal["moved", "pivoted", "jumped", "turned_around", "route_end", "corner_needs_camera", "line_lost"], float]:
-        """Execute one continuous Pure Pursuit step; returns `(status, approx_forward_px)`."""
+        """Execute one continuous Pure Pursuit step; returns `(status, approx_forward_px)` (negative when reversing)."""
         last_pivot, self._last_pivot = self._last_pivot, None
         last_pivot_mode, self._last_pivot_mode = self._last_pivot_mode, "bearing"
         bank_prev, self._bank_prev = self._bank_prev, None
         self._last_pivot_corridor = False
-        self._after_pause = self._last_step_at is not None and float(now) - self._last_step_at > CORNER_PAUSE_S
+        prev_after_pause = self._after_pause
+        gap_s = 0.0 if self._last_step_at is None else (float(now) - self._last_step_at - self._last_step_cost_s)
+        self._after_pause = self._last_step_at is not None and gap_s > CORNER_PAUSE_S
+        self._pause_reset_corner = self._after_pause and not prev_after_pause
         self._last_step_at = float(now)
+        self._last_step_cost_s = 0.0
         if self._after_pause:
             # Fishing or a popup since the last step may have moved the camera or the character: the bearing now is
             # not that step's doing. A turn under way still ends standing, but starts again with the usual step.
@@ -1393,6 +1583,9 @@ class _ContinuousLinePatrol:
             return ("pivoted", 0.0)
 
         self.pivoting = False
+        self.at_corner = False
+        self._corner_turn_deg = None
+        self._corner_back_steps = 0
         self._pivot_ticks = 0
         self._pivot_flip_streak = 0
         self._pivot_last_sign = 0
