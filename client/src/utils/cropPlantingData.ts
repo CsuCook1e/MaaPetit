@@ -1968,7 +1968,9 @@ export const MUTANT_COLOR_TAGS: readonly MutantColorTagInfo[] = [
       "黑绒月季",
       "淡粉小丽花",
       "嫣紫小丽花",
-      "奶桃小丽花"
+      "奶桃小丽花",
+      "炽霞帝王花",
+      "绮霞大花马齿苋"
     ],
     "treesAndBushes": [
       "杜鹃花丛",
@@ -1986,7 +1988,13 @@ export const MUTANT_COLOR_TAGS: readonly MutantColorTagInfo[] = [
       "奇异菠萝",
       "辣椒",
       "丰硕辣椒",
-      "草莓"
+      "草莓",
+      "奇异草莓",
+      "丰硕草莓",
+      "奇异胡萝卜",
+      "火龙果",
+      "丰硕火龙果",
+      "奇异蓝莓"
     ],
     "flowerLinks": [
       {
@@ -2016,6 +2024,14 @@ export const MUTANT_COLOR_TAGS: readonly MutantColorTagInfo[] = [
       {
         "family": "daisy",
         "color": "pastel_pink"
+      },
+      {
+        "family": "king_protea",
+        "color": "sunset"
+      },
+      {
+        "family": "portulaca",
+        "color": "sunset"
       }
     ]
   },
@@ -2039,7 +2055,9 @@ export const MUTANT_COLOR_TAGS: readonly MutantColorTagInfo[] = [
       "橙冰凌花",
       "灿黄百合",
       "奶黄月季",
-      "奶黄小丽花"
+      "奶黄小丽花",
+      "炽霞帝王花",
+      "绮霞大花马齿苋"
     ],
     "treesAndBushes": [
       "银杏树",
@@ -2059,7 +2077,18 @@ export const MUTANT_COLOR_TAGS: readonly MutantColorTagInfo[] = [
       "水稻",
       "丰硕水稻",
       "土豆",
-      "丰硕土豆"
+      "丰硕土豆",
+      "菠萝",
+      "丰硕菠萝",
+      "奇异辣椒",
+      "玉米",
+      "丰硕玉米",
+      "奇异黄瓜",
+      "胡萝卜",
+      "丰硕胡萝卜",
+      "大蒜",
+      "丰硕大蒜",
+      "奇异火龙果"
     ],
     "flowerLinks": [
       {
@@ -2085,6 +2114,14 @@ export const MUTANT_COLOR_TAGS: readonly MutantColorTagInfo[] = [
       {
         "family": "canna",
         "color": "yellow"
+      },
+      {
+        "family": "king_protea",
+        "color": "sunset"
+      },
+      {
+        "family": "portulaca",
+        "color": "sunset"
       }
     ]
   },
@@ -2115,6 +2152,8 @@ export const MUTANT_COLOR_TAGS: readonly MutantColorTagInfo[] = [
       "甜瓜",
       "奇异甜瓜",
       "丰硕甜瓜",
+      "卷心菜",
+      "丰硕卷心菜",
       "黄瓜",
       "丰硕黄瓜"
     ],
@@ -2252,12 +2291,11 @@ export const MUTANT_COLOR_TAGS: readonly MutantColorTagInfo[] = [
       "黑绒百子莲",
       "浅紫矮牵牛"
     ],
-    "treesAndBushes": [
-      "奇异卷心菜丛"
-    ],
+    "treesAndBushes": [],
     "crops": [
       "百香果",
       "丰硕百香果",
+      "奇异卷心菜",
       "奇异玉米",
       "茄子",
       "奇异茄子",

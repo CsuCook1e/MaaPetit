@@ -86,7 +86,7 @@ export interface FertilizerTypeDef {
   priority: number;
 }
 
-/** 核验自 BFertilizerTypeCfg */
+/** 核验自 BFertilizerTypeCfg & BCropGradeCfg / BCropRankCfg */
 export const FERTILIZER_TYPES: readonly FertilizerTypeDef[] = [
   {
     id: 'PROLIFIC',
@@ -99,12 +99,12 @@ export const FERTILIZER_TYPES: readonly FertilizerTypeDef[] = [
     condSummaryZh: '基础权重 50%（不满足提质/速生条件时占比最高）',
     condSummaryEn: 'Base 50% weight (highest when neither Superior nor Fast-Grow threshold triggers)',
     condSummaryVi: 'Trọng số cơ bản 50% (cao nhất khi không kích hoạt ngưỡng Thượng Hạng hoặc Mau Lớn)',
-    effectZh: '产量分 +60，显著提升单株结出多颗果实的概率',
-    effectEn: '+60 quantity score, boosting multi-fruit harvest chance',
-    effectVi: '+60 điểm sản lượng, tăng rõ rệt tỷ lệ một cây ra nhiều quả',
-    pitfallZh: '对「丰硕作物」和「梦幻/焕彩果王」无效（仅产出 1 颗）',
-    pitfallEn: 'No effect on Giant or King crops (always yield 1 fruit)',
-    pitfallVi: 'Không có tác dụng với cây Tươi Tốt và Vua Mộng Ảo / Vua Rực Rỡ (luôn chỉ thu 1 quả)',
+    effectZh: '产量分 +60，提升普通与奇异作物的多果率（期望约 1.33 果/株）；品质分与果王率加成为 0',
+    effectEn: '+60 quantity score for multi-fruit harvests on Normal & Alien crops (~1.33 fruits/plant); 0 quality or King bonus',
+    effectVi: '+60 điểm sản lượng, tăng tỷ lệ ra nhiều quả cho cây Thường và Kỳ Dị (~1,33 quả/cây); cộng 0 điểm phẩm chất và tỷ lệ Quả Vua',
+    pitfallZh: '对「丰硕作物」和「梦幻/焕彩果王」无效（锁定 1 颗），且完全不提升出紫率与果王率（无肥高紫率来自好友浇水 4.17%→12.50%）',
+    pitfallEn: 'No effect on Giant or King crops (locked to 1 fruit) and adds 0 Purple/King rate (friend watering is what lifts unfertilized Purple rate from 4.17% to 12.50%)',
+    pitfallVi: 'Không tác dụng với cây Tươi Tốt và Vua Mộng Ảo / Vua Rực Rỡ (luôn 1 quả), và không tăng tỷ lệ ra Tím hay Quả Vua (tưới nước của bạn bè mới đẩy tỷ lệ Tím không phân từ 4,17% lên 12,50%)',
     priority: 1,
   },
   {
@@ -118,12 +118,12 @@ export const FERTILIZER_TYPES: readonly FertilizerTypeDef[] = [
     condSummaryZh: '隐藏门槛：氮 N ≥ 8 且 钾 K ≥ 2 → 额外 +20%（优先级最高）',
     condSummaryEn: 'Hidden threshold: N ≥ 8 & K ≥ 2 → extra +20% (highest priority)',
     condSummaryVi: 'Ngưỡng ẩn: N ≥ 8 và K ≥ 2 → cộng thêm +20% (ưu tiên cao nhất)',
-    effectZh: '品质分 +100，满浇水时直接把金色 3 星概率从 4% 翻倍到 8%',
-    effectEn: '+100 quality score, doubling Gold 3-star chance from 4% to 8% when watered',
-    effectVi: '+100 điểm phẩm chất; khi tưới đủ nước giúp tăng gấp đôi tỷ lệ 3 sao Vàng từ 4% lên 8%',
-    pitfallZh: '每茬作物全生长周期只能施 1 次肥，冲金星/果王首选',
-    pitfallEn: 'Only 1 fertilizer per crop cycle; best pick for Gold quality & King runs',
-    pitfallVi: 'Mỗi lứa cây chỉ bón được 1 lần trong suốt chu kỳ; lựa chọn hàng đầu khi săn sao Vàng / Quả Vua',
+    effectZh: '品质分 +100，是满浇水时把果王/金色 3 星概率从 4% 翻倍至 8% 的唯一手段（出紫率升至 16.3%）',
+    effectEn: '+100 quality score—the only way to double King/Gold 3-star chance from 4% to 8% when watered (also raises Purple rate to 16.3%)',
+    effectVi: '+100 điểm phẩm chất — cách duy nhất tăng gấp đôi tỷ lệ Quả Vua / 3 sao Vàng từ 4% lên 8% khi tưới đủ nước (đồng thời nâng tỷ lệ Tím lên 16,3%)',
+    pitfallZh: '每茬仅可施 1 次肥；好友浇水仅拉升无肥紫率（4.17%→12.50%）而不提高果王率；另须防虫害（生虫扣 50 分会让果王率从 8% 腰斩回 4%）',
+    pitfallEn: 'Only 1 fertilizer per crop cycle; friend watering boosts unfertilized Purple rate (4.17%→12.50%) but not King rate; avoid pests (-50 score halves King rate back from 8% to 4%)',
+    pitfallVi: 'Mỗi lứa chỉ bón 1 lần; bạn bè tưới nước chỉ tăng tỷ lệ Tím khi không bón phân (4,17%→12,50%), không tăng tỷ lệ Quả Vua; tránh sâu bệnh (bị sâu trừ 50 điểm sẽ giảm nửa tỷ lệ Quả Vua từ 8% về 4%)',
     priority: 3,
   },
   {
@@ -137,12 +137,12 @@ export const FERTILIZER_TYPES: readonly FertilizerTypeDef[] = [
     condSummaryZh: '隐藏门槛：磷 P ≥ 6 且 钾 K ≥ 2 → 额外 +20%（仅未触发提质时生效）',
     condSummaryEn: 'Hidden threshold: P ≥ 6 & K ≥ 2 → extra +20% (when Superior threshold is not triggered)',
     condSummaryVi: 'Ngưỡng ẩn: P ≥ 6 và K ≥ 2 → cộng thêm +20% (chỉ kích hoạt khi chưa chạm ngưỡng Thượng Hạng)',
-    effectZh: '缩短 1 天成熟周期，并自动补齐跳过那一天的 1000 品质分',
-    effectEn: 'Cuts growth time by 1 day and compensates +1000 quality score',
-    effectVi: 'Rút ngắn 1 ngày trưởng thành và tự động bù +1000 điểm phẩm chất cho ngày bỏ qua',
-    pitfallZh: '对 5 种单日成熟作物（小麦/水稻/辣椒/大蒜/火龙果）完全无效',
-    pitfallEn: 'No effect on 1-day crops (Wheat, Rice, Chili, Garlic, Pitaya)',
-    pitfallVi: 'Không có tác dụng với 5 cây chín trong 1 ngày (Lúa Mì, Lúa Nước, Ớt, Tỏi, Thanh Long)',
+    effectZh: '将 2 日熟作物单茬成熟周期从 2 天缩至 1 天，并自动补齐跳过那一天的 1000 品质分',
+    effectEn: 'Cuts a 2-day crop round from 2 days to 1 day and compensates +1000 quality score',
+    effectVi: 'Rút ngắn một lứa cây 2 ngày từ 2 ngày xuống 1 ngày và tự động bù +1000 điểm phẩm chất',
+    pitfallZh: '对 5 种单日熟作物（小麦/水稻/辣椒/大蒜/火龙果）无效；冲果王切勿使用：2 日熟施用后无法再叠提质肥，品质分锁死 2000，令果王率从 8% 腰斩回 4% 并破坏错峰轮作',
+    pitfallEn: 'No effect on 1-day crops (Wheat, Rice, Chili, Garlic, Pitaya). Do NOT use for King runs: on 2-day crops it blocks Superior Fertilizer, locking quality score at 2000—halving King rate from 8% to 4% and breaking staggered rotations',
+    pitfallVi: 'Không tác dụng với 5 cây 1 ngày (Lúa Mì, Lúa Nước, Ớt, Tỏi, Thanh Long). Không dùng khi săn Quả Vua: trên cây 2 ngày sẽ không bón chồng Phân Thượng Hạng được, khóa điểm phẩm chất ở 2000 khiến tỷ lệ Quả Vua giảm một nửa từ 8% xuống 4% và phá nhịp luân canh lệch ngày',
     priority: 2,
   },
 ];

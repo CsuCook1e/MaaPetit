@@ -7,10 +7,10 @@ import { useCropLabels } from './useCropLabels';
 export type FormationId = keyof typeof formations;
 
 const formations = {
-  giant: ['crop', 'crop', 'crop', 'crop', 'center', 'crop', 'crop', 'crop', 'crop'],
-  alien: ['other', 'crop', 'other', 'crop', 'other', 'crop', 'other', 'crop', 'other'],
-  king: ['giant', 'alien', 'empty', 'seed', 'seed', 'empty', 'giant', 'alien', 'empty'],
-  radiant: ['color', 'color', 'color', 'color', 'king', 'giantShort', 'color', 'alienShort', 'color'],
+  giant: ['empty', 'empty', 'empty', 'empty', 'center', 'crop', 'empty', 'crop', 'crop'],
+  alien: ['other', 'other', 'other', 'crop', 'center', 'crop', 'other', 'other', 'other'],
+  king: ['empty', 'empty', 'empty', 'empty', 'seed', 'giant', 'empty', 'alien', 'empty'],
+  radiant: ['color', 'color', 'color', 'color', 'king', 'giantShort', 'color', 'alienShort', 'empty'],
 } as const;
 
 export function FormationGuide({ selectedCrop, selectedMutant, formationId, onSelect }: {

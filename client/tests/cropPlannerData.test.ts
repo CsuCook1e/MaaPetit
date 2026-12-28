@@ -49,11 +49,11 @@ describe('crop planning data', () => {
     }
   });
 
-  it('counts four plots per independent square and only consumes plants on success', () => {
+  it('counts three tilled plots in a 2×2 footprint per independent 2+1 unit and only consumes plants on success', () => {
     expect(MAX_CROP_PLOTS).toBe(90);
     expect(KING_SQUARE).toEqual({
-      plots: 4, seeds: 2, giant: 1, alien: 1,
-      consumedOnSuccess: 4, consumedOnFailure: 0,
+      plots: 3, footprintTiles: 4, seeds: 1, giant: 1, alien: 1,
+      consumedOnSuccess: 3, consumedOnFailure: 0,
     });
   });
 

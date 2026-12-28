@@ -471,7 +471,7 @@ export function RadiantPanel({
                         <span className="font-semibold text-text-primary">
                           {t('cropWorkbench.tagCropsLabel')}：
                         </span>
-                        {info.crops.slice(0, 6).map((item) => localizeCropPlantName(item, lang)).join(itemSeparator)}
+                        {info.crops.map((item) => localizeCropPlantName(item, lang)).join(itemSeparator)}
                       </p>
                     )}
 

@@ -5,14 +5,18 @@ import { CROP_CATALOG } from './cropPlantingData';
 // 玩家确认的可用总地块上限。所有分组共用这份面积。
 export const MAX_CROP_PLOTS = 90;
 
-// 规划器选用互不重叠的 2×2，不把示意图中共享植株的相邻方阵重复计数。
-// 同种成熟亲株各一株，空余两格补种。判定失败不会消耗田里的作物。
+// 规划器采用独立 2+1 单元：每个 2×2 果王框占 4 格地面，但只需 3 块耕地
+// （1 株成熟丰硕 + 1 株成熟奇异 + 1 株同日待熟普通苗），第 4 格必须留空或铺设真·不可种植硬质路面。
+// 同一结算日一对亲本至多锁定 1 株待熟苗（失败也不解锁），因此同日严禁共享亲本；
+// 90 格耕地可摆 30 组 1 日熟 2+1 单元（2 日熟错峰 16 格轮作阵每单元 4 耕地、88 格可摆 22 单元/日）。
+// 成功成王消耗这 3 株作物并占据整个 2×2（4 格），判定失败不会消耗田里的作物。
 export const KING_SQUARE = {
-  plots: 4,
-  seeds: 2,
+  plots: 3,
+  footprintTiles: 4,
+  seeds: 1,
   giant: 1,
   alien: 1,
-  consumedOnSuccess: 4,
+  consumedOnSuccess: 3,
   consumedOnFailure: 0,
 } as const;
 
@@ -43,7 +47,8 @@ export function getPlannerCrop(seedId: number) {
   if (!crop.singleDay && !twoDaySeeds.has(seedId)) {
     throw new RangeError(`Unknown first harvest interval for seed: ${seedId}`);
   }
-  // 首熟、复熟和成王重试均按未使用速生促根肥的自然周期计。该肥对失败后重试间隔的影响待核实。
+  // 首熟、复熟和成王重试均按未使用速生促根肥的自然周期计（2 日熟第 1～3 茬自然熟期均为 2 天）。
+  // 速生促根肥虽可将 2 日熟单茬缩至 1 天，但无法再叠提质肥，会把品质分锁死在 2000，令成王率从 8% 腰斩至 4%。
   const firstHarvestDays = crop.singleDay ? 1 : 2;
   return {
     crop,
@@ -75,7 +80,7 @@ export function cropHarvestDay(seedId: number, startGameDay: string, round = 1):
   return nextMaturityDay(startGameDay, days);
 }
 
-/** 任意一茬成王失败都保留四格作物，等同种作物下个生长周期成熟时再判定。 */
+/** 任意一茬成王失败都保留 2+1 三格作物（亲本当日锁定但不会消耗），等同种作物下个生长周期成熟时再判定。 */
 export function cropKingRetryDay(seedId: number, failedGameDay: string): string {
   return nextMaturityDay(failedGameDay, getPlannerCrop(seedId).kingRetryDays);
 }

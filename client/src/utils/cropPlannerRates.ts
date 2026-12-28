@@ -24,11 +24,32 @@ export interface CropRates {
 
 export const UNKNOWN_CROP_RATES: Readonly<CropRates> = { giant: null, alien: null, king: null };
 
-// 缺少实测依据，三项暂用相同的 10% 做基准试算。各项独立，允许分批校准。
+/**
+ * 核验自静态配置表 BCropRankCfg 及 2,350 株受控实测（正常浇水、0% 虫害）：
+ * - 无提质肥（含自浇、好友浇水、硕果肥或 2 日熟速生肥）：单次成王率 4%
+ * - 精品提质肥（1 日熟 ≥1100 / 2 日熟 ≥2100 分，无虫害）：单次成王率 8%
+ *   （生虫扣 50 分会让提质肥的成王率腰斩回 4%）
+ */
+export const KING_BASE_RATE_PCT = 4;
+export const KING_SUPERIOR_RATE_PCT = 8;
+
+/**
+ * 无果王条件或除王后的紫品质（丰硕 + 奇异合计）理论基准率，核验自 BCropRankCfg：
+ * rank2 / (rank1 + rank2) = 4/96 (自浇无肥)、12/96 (好友满浇无肥)、15/92 (精品提质肥)。
+ */
+export const PURPLE_RATE_PCT = {
+  selfWatered: (4 / 96) * 100,
+  friendWatered: (12 / 96) * 100,
+  superiorFertilized: (15 / 92) * 100,
+} as const;
+
+// 成王率默认使用无提质肥的静表/实测基线 4%（施精品提质肥时调用方可传入 KING_SUPERIOR_RATE_PCT = 8%）。
+// 丰硕与奇异出率取决于浇水、施肥与邻域阵型（紫率 4.17% / 12.50% / 16.30% × 邻域分化占比），
+// 在规划器接入浇水/阵型参数前暂保留 10% 做基准试算，各项独立允许分批校准。
 export const PROVISIONAL_CROP_RATES = {
   giant: { source: 'assumption', percent: 10 },
   alien: { source: 'assumption', percent: 10 },
-  king: { source: 'assumption', percent: 10 },
+  king: { source: 'assumption', percent: KING_BASE_RATE_PCT },
 } as const satisfies CropRates;
 
 // 每个种子 ID 各自对应一组条件。某个作物的观察值不会自动套用到其他作物。

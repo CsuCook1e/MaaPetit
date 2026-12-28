@@ -294,24 +294,65 @@ describe('workbench detail navigation', () => {
     expect(holder.elements('button').filter((entry) => entry.getAttribute('data-collect-icon') !== null).length).toBeGreaterThan(1);
   });
 
-  it('shows the pending explanation on pending seedlings and the radiant formation king', async () => {
+  it('renders legal 2+1 king, empty-4th-tile radiant, and alternating-row alien formations', async () => {
     await render(React.createElement(CropWorkbenchModal, { open: true, onClose }));
-    await click(button(i18n.t('cropWorkbench.formKing')));
-    const pendingCells = dom.document.body.elements('div').filter((entry) => text(entry) === i18n.t('cropWorkbench.cellPending'));
-    expect(pendingCells).toHaveLength(2);
-    expect(pendingCells.every((entry) => entry.getAttribute('data-mp-tooltip') === i18n.t('cropWorkbench.cellPendingTip'))).toBe(true);
     const tooltipCells = () => dom.document.body.elements('div').filter((entry) =>
       entry.getAttribute('data-mp-tooltip') === i18n.t('cropWorkbench.cellPendingTip'),
     );
-    expect(tooltipCells().map(text)).toEqual([i18n.t('cropWorkbench.cellPending'), i18n.t('cropWorkbench.cellPending')]);
-    const nonPendingCells = dom.document.body.elements('div').filter((entry) =>
-      ['cellGiant', 'cellAlien', 'cellEmpty'].some((key) => text(entry) === i18n.t(`cropWorkbench.${key}`)),
-    );
-    expect(nonPendingCells.length).toBeGreaterThan(0);
-    expect(nonPendingCells.every((entry) => entry.getAttribute('data-mp-tooltip') === null)).toBe(true);
+
+    await click(button(i18n.t('cropWorkbench.formKing')));
+    const pendingCells = dom.document.body.elements('div').filter((entry) => text(entry) === i18n.t('cropWorkbench.cellPending'));
+    expect(pendingCells).toHaveLength(1);
+    expect(tooltipCells().map(text)).toEqual([i18n.t('cropWorkbench.cellPending')]);
+    const giantCells = dom.document.body.elements('div').filter((entry) => text(entry) === i18n.t('cropWorkbench.cellGiant'));
+    const alienCells = dom.document.body.elements('div').filter((entry) => text(entry) === i18n.t('cropWorkbench.cellAlien'));
+    const emptyCells = dom.document.body.elements('div').filter((entry) => text(entry) === i18n.t('cropWorkbench.cellEmpty'));
+    expect(giantCells).toHaveLength(1);
+    expect(alienCells).toHaveLength(1);
+    expect(emptyCells).toHaveLength(6);
+    expect([...giantCells, ...alienCells, ...emptyCells].every((entry) => entry.getAttribute('data-mp-tooltip') === null)).toBe(true);
 
     await click(button(i18n.t('cropWorkbench.formRadiant')));
     expect(tooltipCells().map(text)).toEqual([i18n.t('cropWorkbench.cellKingShort')]);
+    const radiantEmpty = dom.document.body.elements('div').filter((entry) => text(entry) === i18n.t('cropWorkbench.cellEmpty'));
+    expect(radiantEmpty).toHaveLength(1);
+    const radiantGrid = radiantEmpty[0].parentNode as WorkbenchElement;
+    const radiantTexts = radiantGrid.elements('div').map(text);
+    expect(radiantTexts).toHaveLength(9);
+    expect(radiantTexts[4]).toBe(i18n.t('cropWorkbench.cellKingShort'));
+    expect(radiantTexts[5]).toBe(i18n.t('cropWorkbench.cellGiantShort'));
+    expect(radiantTexts[7]).toBe(i18n.t('cropWorkbench.cellAlienShort'));
+    expect(radiantTexts[8]).toBe(i18n.t('cropWorkbench.cellEmpty'));
+
+    await click(button(i18n.t('cropWorkbench.formAlien')));
+    const otherCells = dom.document.body.elements('div').filter((entry) => text(entry) === i18n.t('cropWorkbench.otherCropShort'));
+    expect(otherCells).toHaveLength(6);
+    const alienGrid = otherCells[0].parentNode as WorkbenchElement;
+    const alienCellsText = alienGrid.elements('div').map(text);
+    expect(alienCellsText).toHaveLength(9);
+    expect(alienCellsText.slice(0, 3)).toEqual(Array(3).fill(i18n.t('cropWorkbench.otherCropShort')));
+    expect(alienCellsText.slice(6, 9)).toEqual(Array(3).fill(i18n.t('cropWorkbench.otherCropShort')));
+
+    await click(button(i18n.t('cropWorkbench.formGiant')));
+    const giantEmpty = dom.document.body.elements('div').filter((entry) => text(entry) === i18n.t('cropWorkbench.cellEmpty'));
+    expect(giantEmpty).toHaveLength(5);
+    const giantGrid = giantEmpty[0].parentNode as WorkbenchElement;
+    const giantCellsText = giantGrid.elements('div').map(text);
+    expect(giantCellsText).toHaveLength(9);
+    expect(giantCellsText.slice(0, 4)).toEqual(Array(4).fill(i18n.t('cropWorkbench.cellEmpty')));
+    expect(giantCellsText[6]).toBe(i18n.t('cropWorkbench.cellEmpty'));
+  });
+
+  it('shows a legal 2×2 layout with an empty 4th tile in CropHandbookDetail step 2', async () => {
+    await render(React.createElement(CropWorkbenchModal, { open: true, onClose, initialTab: 'handbook' }));
+    await click(button(/^小麦$/));
+    const emptySlots = dom.document.body.elements('div').filter((entry) => entry.getAttribute('data-crop-empty-slot') === 'true');
+    expect(emptySlots).toHaveLength(1);
+    expect(text(emptySlots[0])).toBe(i18n.t('cropWorkbench.cellEmpty'));
+    expect(emptySlots[0].className).toContain('rounded-lg');
+    const grid = emptySlots[0].parentNode as WorkbenchElement;
+    expect(grid.className).toContain('w-fit');
+    expect(grid.className).toContain('grid-cols-2');
   });
 
   it('folds the fruit index and level roadmap into the crop page', async () => {

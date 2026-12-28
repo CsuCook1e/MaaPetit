@@ -17,12 +17,34 @@ interface PlantingItem {
   label: string;
 }
 
-function PlantingGrid({ items, label }: { items: PlantingItem[]; label: string }) {
+function PlantingGrid({
+  items,
+  label,
+  columns = 3,
+  emptyLabel,
+}: {
+  items: ReadonlyArray<PlantingItem | null>;
+  label: string;
+  columns?: 2 | 3;
+  emptyLabel?: string;
+}) {
   return (
     <figure className="w-fit space-y-2 rounded-lg bg-bg-secondary p-3">
       <figcaption className="text-xs font-semibold">{label}</figcaption>
-      <div className="grid grid-cols-3 gap-1">
-        {items.map((item, index) => <HandbookItemIcon key={index} {...item} size={39} />)}
+      <div className={columns === 2 ? 'grid w-fit grid-cols-2 gap-1' : 'grid w-fit grid-cols-3 gap-1'}>
+        {items.map((item, index) => item ? (
+          <HandbookItemIcon key={index} {...item} size={39} />
+        ) : (
+          <div
+            key={index}
+            data-crop-empty-slot="true"
+            data-mp-tooltip={emptyLabel}
+            aria-label={emptyLabel}
+            className="flex h-[39px] w-[39px] items-center justify-center overflow-hidden rounded-lg border border-dashed border-border bg-bg-primary/60 px-0.5 text-micro font-semibold leading-none text-text-secondary"
+          >
+            <span className="truncate">{emptyLabel}</span>
+          </div>
+        ))}
       </div>
     </figure>
   );
@@ -54,7 +76,7 @@ const DREAMCROWN_NOTES_LOCALES: Readonly<Record<NoteLocale, Readonly<Record<stri
     },
     'community-dreamcrown': {
       title: '夢幻果王種植方法',
-      body: '將 1 株同種豐碩與 1 株同種奇異相鄰擺放，周圍補種普通同種幼苗並每日澆水，即有機會長出夢幻果王。成功時佔據 4 格（2×2）並消耗原本的豐碩與奇異植株（部分攻略記載需 2×2 或 2×3 佈局與種植 6 級）。',
+      body: '在 2×2 方格內放入 1 株成熟豐碩、1 株成熟奇異與 1 株同種待熟普通苗（獨立 2+1，僅需 3 塊耕地），第 4 格務必留空或鋪設真·不可種植硬質路面（不可種花，並避開庭院碎石路／公園石板路／簡易花壇路／花野棲居花徑路）。同一結算日一對親本至多鎖定 1 株待熟苗，失敗亦不解鎖，切勿同日共享親本（2 日熟作物可隔日錯峰共用）；每日澆水基礎成王率 4%，精品提質肥可翻倍至 8%，成功後佔 4 格並消耗這 3 株作物（種植 Lv.6 解鎖）。',
     },
     'community-stunted': {
       title: '瘦小作物來源',
@@ -76,7 +98,7 @@ const DREAMCROWN_NOTES_LOCALES: Readonly<Record<NoteLocale, Readonly<Record<stri
     },
     'community-dreamcrown': {
       title: 'Growing Dreamcrown crops',
-      body: 'Place one Plump plant and one Strange plant of the same crop side by side, surround them with normal seedlings of that crop, and water daily for a chance to grow a Dreamcrown crop. It occupies a 2×2 (4-tile) space and consumes the parent Plump and Strange plants (requires Planting Lv. 6; guides note 2×2 or 2×3 layouts).',
+      body: 'Arrange 1 mature Plump, 1 mature Strange, and 1 maturing normal seedling of the same crop in a 2×2 square (independent 2+1, only 3 tilled plots), leaving the 4th tile empty or paved with a true non-plantable hard road (no flowers, and avoid the 4 plantable stone/path roads: Courtyard Gravel, Park Flagstone, Simple Flowerbed, and Floral Path). One parent pair locks to at most 1 seedling maturing on the same day even on failure—do not share parents on the same settlement day (2-day crops may share across staggered alternating days). Daily watering gives a 4% King rate, doubled to 8% with Superior Fertilizer; success consumes the 3 plants and occupies 2×2 (unlocked at Planting Lv. 6).',
     },
     'community-stunted': {
       title: 'How Stunted crops occur',
@@ -98,7 +120,7 @@ const DREAMCROWN_NOTES_LOCALES: Readonly<Record<NoteLocale, Readonly<Record<stri
     },
     'community-dreamcrown': {
       title: '夢幻の王様作物の育て方',
-      body: '同種の「大きな株」と「変わった株」を隣り合わせに配置し、周囲に同じ作物の通常苗を植えて毎日水やりすると、夢幻の王様作物に育つことがあります。成功すると 2×2（4 マス）を占有し元の変異株を消費します（栽培 Lv.6 が必要）。',
+      body: '2×2 マス内に同種の成熟した「大きな株」1 株・「変わった株」1 株・成熟待ちの通常苗 1 株を配置し（独立 2+1・耕地は 3 マスのみ）、4 マス目は空欄または本当に花が生えない硬質舗装にします（花を置くと王様発生率 0%。庭の砂利道・公園の石畳・簡易花壇道・花野の小道など花が生える 4 種の舗装は不可）。同じ決算日に親株ペアがロックできる苗は最大 1 株（失敗しても解除されない）のため、同日に親株を共有しないでください（2 日作物は成熟日を 1 日ずらす交互輪作のみ可）。毎日水やりで基本 4%、上質肥料で 8% に倍増し、成功すると 3 株を消費して 2×2 を占有します（栽培 Lv.6 で解放）。',
     },
     'community-stunted': {
       title: '小さな作物の発生条件',
@@ -120,7 +142,7 @@ const DREAMCROWN_NOTES_LOCALES: Readonly<Record<NoteLocale, Readonly<Record<stri
     },
     'community-dreamcrown': {
       title: '환상 대왕 작물 재배법',
-      body: '같은 작물의 풍성한·특이한 그루를 나란히 두고 주변에 일반 모종을 심어 매일 물을 주면 환상 대왕 작물로 자랄 수 있습니다. 성공 시 2×2(4칸)를 차지하며 기존 변이 그루를 소모합니다(재배 Lv.6 필요).',
+      body: '2×2 칸 안에 같은 작물의 성숙한 풍성한 그루 1개, 성숙한 특이한 그루 1개, 성숙 대기 일반 모종 1개를 두고(독립 2+1, 경작지 3칸), 4번째 칸은 비워 두거나 꽃이 자라지 않는 진짜 경질 포장 도로를 까세요(꽃 배치 시 0%, 정원 자갈길·공원 돌길·간이 화단길·꽃들판 오솔길 등 식재 가능 4종 도로 금지). 같은 정산일에는 부모 쌍 1조당 최대 1그루만 판정하며 실패해도 잠금이 풀리지 않으므로 당일 부모를 공유하지 마세요(2일 작물은 수확일을 하루 엇갈린 교대 윤작 가능). 매일 물주기 기본 4%, 고급 비료로 8%로 2배 상승하며 성공 시 3그루를 소모하고 2×2를 차지합니다(재배 Lv.6 해금).',
     },
     'community-stunted': {
       title: '비실한 작물 발생 원인',
@@ -142,7 +164,7 @@ const DREAMCROWN_NOTES_LOCALES: Readonly<Record<NoteLocale, Readonly<Record<stri
     },
     'community-dreamcrown': {
       title: 'Cách trồng Vua Mộng Ảo',
-      body: 'Ghép 1 cây Tươi Tốt và 1 cây Kỳ Dị cùng loại ở hai ô kề nhau, trồng bổ sung cây giống thường cùng loại xung quanh và tưới nước mỗi ngày để có cơ hội mọc Vua Mộng Ảo. Khi thành công, Vua Mộng Ảo chiếm 4 ô (2×2) và tiêu hao cây Tươi Tốt, Kỳ Dị ban đầu (một số hướng dẫn ghi nhận bố cục 2×2 hoặc 2×3 và yêu cầu Trồng trọt cấp 6).',
+      body: 'Đặt 1 cây Tươi Tốt trưởng thành, 1 cây Kỳ Dị trưởng thành và 1 cây giống thường cùng loại sắp chín trong khu 2×2 (độc lập 2+1, chỉ cần 3 ô đất trồng); ô thứ 4 bắt buộc để trống hoặc lát đường cứng không trồng hoa được (đặt hoa sẽ chặn hẳn 0%; tránh 4 loại đường giả cứng có thể mọc hoa: Đường Sỏi Sân Vườn, Đường Đá Công Viên, Đường Bồn Hoa Đơn Giản, Đường Hoa Dã Ngoại). Trong cùng ngày kết toán, mỗi cặp cây bố mẹ chỉ khóa tối đa 1 cây con (thất bại cũng không mở khóa), nên không dùng chung bố mẹ trong cùng ngày (cây 2 ngày có thể luân phiên lệch ngày chín). Tưới nước mỗi ngày có tỷ lệ 4%, bón Phân Thượng Hạng tăng gấp đôi lên 8%; khi thành công sẽ tiêu hao 3 cây và chiếm trọn 2×2 (mở ở Trồng trọt cấp 6).',
     },
     'community-stunted': {
       title: 'Nguồn gốc cây Nhỏ Còm',
@@ -223,10 +245,17 @@ export function CropHandbookDetail({ crop, owned, onToggle, onRadiant, onRecipe 
           </li>
           <li>
             <h4 className="font-semibold">2. {t('handbook.dreamStepTwo')}</h4>
-            <PlantingGrid label={t('handbook.adjacent')} items={[
-              seed, plantingItem(bountiful?.name ?? crop.name), seed,
-              seed, plantingItem(odd?.name ?? crop.name), seed,
-            ]} />
+            <PlantingGrid
+              columns={2}
+              label={t('handbook.adjacent')}
+              emptyLabel={t('cropWorkbench.cellEmpty')}
+              items={[
+                plantingItem(bountiful?.name ?? crop.name),
+                plantingItem(odd?.name ?? crop.name),
+                seed,
+                null,
+              ]}
+            />
           </li>
           <li>
             <h4 className="font-semibold">3. {t('handbook.dreamStepThree')}</h4>
