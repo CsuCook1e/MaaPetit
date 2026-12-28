@@ -13,6 +13,11 @@ import {
   type Creature,
   type CreatureAreaFilter,
 } from '@/utils/handbookCreatures';
+import {
+  DEFAULT_CREATURE_CONDITION_STATE,
+  type CreatureConditionState,
+} from '@/utils/creatureConditionFilters';
+import { useCreatureConditionControls } from '@/hooks/useCreatureConditionControls';
 import { isletById } from '@/utils/handbookStarsea';
 import {
   buildTargetPlans,
@@ -26,6 +31,7 @@ import {
   type PlanSortMode,
   type PlannerConditionFilter,
 } from '@/utils/creaturePlanner';
+import { CreatureExcludeSection, CreatureExcludeTrigger } from './CreatureExcludeFilter';
 import { HandbookItemIcon } from './HandbookItemIcon';
 import { HandbookChoice, HandbookLink, HandbookSearch, HandbookSection, handbookSelected } from './HandbookUI';
 
@@ -130,20 +136,23 @@ export function CreaturePlannerPanel({
 
   const [targetQuery, setTargetQuery] = useState('');
   const [targetsExpanded, setTargetsExpanded] = useState(false);
-  const [season, setSeason] = useState('any');
-  const [time, setTime] = useState('any');
-  const [weather, setWeather] = useState('any');
+  const [conditions, setConditions] = useState<CreatureConditionState>(DEFAULT_CREATURE_CONDITION_STATE);
+  const { season, time, weather, excludeSeasons, excludeTimes, excludeWeathers } = conditions;
+  const excludeControls = useCreatureConditionControls({
+    state: conditions,
+    setState: setConditions,
+  });
   const [companionScope, setCompanionScope] = useState<CompanionScope>('same-habitat');
   const [sortBy, setSortBy] = useState<PlanSortMode>('coverage');
   const [onlyMissingCompanions, setOnlyMissingCompanions] = useState(false);
   const [expandedPlanIds, setExpandedPlanIds] = useState<Set<string>>(() => new Set());
 
   const conditionFilter = useMemo<PlannerConditionFilter>(
-    () => ({ area, season, time, weather }),
-    [area, season, time, weather],
+    () => ({ area, season, time, weather, excludeSeasons, excludeTimes, excludeWeathers }),
+    [area, season, time, weather, excludeSeasons, excludeTimes, excludeWeathers],
   );
   const hasConditionFilter =
-    area !== 'all' || season !== 'any' || time !== 'any' || weather !== 'any';
+    area !== 'all' || season !== 'any' || time !== 'any' || weather !== 'any' || excludeControls.exclusionCount > 0;
 
   const targetIdSet = useMemo(() => new Set(targetIds), [targetIds]);
   const matchedTargetIds = useMemo(
@@ -202,11 +211,26 @@ export function CreaturePlannerPanel({
       season,
       time,
       weather,
+      excludeSeasons,
+      excludeTimes,
+      excludeWeathers,
       companionScope,
       sortBy,
       maxPlans: 24,
     }),
-    [matchedTargetIds, owned, area, season, time, weather, companionScope, sortBy],
+    [
+      matchedTargetIds,
+      owned,
+      area,
+      season,
+      time,
+      weather,
+      excludeSeasons,
+      excludeTimes,
+      excludeWeathers,
+      companionScope,
+      sortBy,
+    ],
   );
 
   const livePinnedPlans = useMemo(
@@ -292,7 +316,7 @@ export function CreaturePlannerPanel({
             <SelectDropdown
               ariaLabel={label('season')}
               value={season}
-              onChange={setSeason}
+              onChange={(val) => excludeControls.selectCondition('season', val)}
               align="start"
               minMenuWidth={132}
               triggerClassName={SELECT_CLASS}
@@ -304,7 +328,7 @@ export function CreaturePlannerPanel({
             <SelectDropdown
               ariaLabel={label('time')}
               value={time}
-              onChange={setTime}
+              onChange={(val) => excludeControls.selectCondition('time', val)}
               align="start"
               minMenuWidth={132}
               triggerClassName={SELECT_CLASS}
@@ -316,7 +340,7 @@ export function CreaturePlannerPanel({
             <SelectDropdown
               ariaLabel={label('weather')}
               value={weather}
-              onChange={setWeather}
+              onChange={(val) => excludeControls.selectCondition('weather', val)}
               align="start"
               minMenuWidth={132}
               triggerClassName={SELECT_CLASS}
@@ -325,7 +349,20 @@ export function CreaturePlannerPanel({
                 label: value === 'any' ? `${label('weather')}：${label(value)}` : label(value),
               }))}
             />
+            <CreatureExcludeTrigger
+              open={excludeControls.excludeOpen}
+              count={excludeControls.exclusionCount}
+              onToggleOpen={excludeControls.toggleExcludeOpen}
+            />
           </div>
+          <CreatureExcludeSection
+            open={excludeControls.excludeOpen}
+            exclusions={excludeControls.activeExclusions}
+            dimensions={excludeControls.dimensions}
+            onToggle={excludeControls.toggleExclude}
+            onClear={excludeControls.clearExclusions}
+            variant="planner"
+          />
           {targetIds.length > 0 && (
             <p className="text-xs text-text-muted">
               {t('handbook.plannerTargetFilterSummary', {

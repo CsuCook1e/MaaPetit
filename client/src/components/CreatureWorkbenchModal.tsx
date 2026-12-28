@@ -36,6 +36,8 @@ import {
   type CreatureMatchMode,
   type CreatureSortMode,
 } from '@/utils/handbookCreatures';
+import { BROWSE_EXCLUDE_DIMENSIONS } from '@/utils/creatureConditionFilters';
+import { useCreatureConditionControls } from '@/hooks/useCreatureConditionControls';
 import { creatureGiftReactions, usesWikiCreatures } from '@/utils/handbookNeighborGifts';
 import { neighbors } from '@/utils/handbookNeighbors';
 import { countGifts, EMPTY_NEIGHBOR_GIFT_FILTER, matchesGiftFilter } from '@/utils/neighborGifts';
@@ -46,6 +48,7 @@ import {
   type FarmingPlan,
 } from '@/utils/creaturePlanner';
 import { DialogFrame } from './ui/DialogFrame';
+import { CreatureExcludeSection, CreatureExcludeTrigger } from './handbook/CreatureExcludeFilter';
 import { CreaturePlannerPanel } from './handbook/CreaturePlannerPanel';
 import { HandbookItemIcon } from './handbook/HandbookItemIcon';
 import { NeighborGiftSelect } from './handbook/NeighborGiftSelect';
@@ -333,6 +336,13 @@ export function CreatureWorkbenchModal({
     [pinnedPlans, currentScenarioPlan.id],
   );
 
+  const excludeControls = useCreatureConditionControls({
+    state: selectedFilters,
+    setState: setFilters,
+    dimensions: BROWSE_EXCLUDE_DIMENSIONS,
+    onMutate: () => setPage(0),
+  });
+
   const hasNonDefaultFilters =
     filters.area !== 'all' ||
     filters.kind !== 'all' ||
@@ -340,6 +350,7 @@ export function CreatureWorkbenchModal({
     filters.progress !== 'all' ||
     filters.time !== 'any' ||
     filters.weather !== 'any' ||
+    excludeControls.exclusionCount > 0 ||
     filters.rank !== 'any' ||
     (filters.habitat ?? 'any') !== 'any' ||
     (filters.starseaScope ?? 'any') !== 'any' ||
@@ -361,6 +372,10 @@ export function CreatureWorkbenchModal({
   const isCreatureTargeted = creature ? targetIds.includes(creature.id) : false;
 
   function change<K extends keyof CreatureFilters>(key: K, value: CreatureFilters[K]) {
+    if (key === 'time' || key === 'weather') {
+      excludeControls.selectCondition(key, value as string);
+      return;
+    }
     setFilters((previous) => {
       const next: CreatureFilters = { ...previous, [key]: value };
       if (key === 'kind') {
@@ -886,6 +901,12 @@ export function CreatureWorkbenchModal({
                     <span className="text-caption opacity-75">{label(liveTime)}</span>
                   </button>
 
+                  <CreatureExcludeTrigger
+                    open={excludeControls.excludeOpen}
+                    count={excludeControls.exclusionCount}
+                    onToggleOpen={excludeControls.toggleExcludeOpen}
+                  />
+
                   {hasNonDefaultFilters && (
                     <button
                       type="button"
@@ -897,6 +918,15 @@ export function CreatureWorkbenchModal({
                     </button>
                   )}
                 </div>
+
+                <CreatureExcludeSection
+                  open={excludeControls.excludeOpen}
+                  exclusions={excludeControls.activeExclusions}
+                  dimensions={excludeControls.dimensions}
+                  onToggle={excludeControls.toggleExclude}
+                  onClear={excludeControls.clearExclusions}
+                  variant="browse"
+                />
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-text-secondary tabular-nums">

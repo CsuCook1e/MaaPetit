@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CONCRETE_SEASONS,
+  CONCRETE_TIMES,
+  CONCRETE_WEATHERS,
   creatureById,
   creatureTimeOfDay,
   creatures,
   createDefaultCreatureFilters,
   filterCreatures,
   getHabitatsForKind,
+  matchesCreatureSeason,
+  matchesCreatureTime,
+  matchesCreatureWeather,
+  type Creature,
 } from '@/utils/handbookCreatures';
 import {
   buildPlanFromFilters,
@@ -17,6 +24,16 @@ import {
   refreshPlanOwnedStats,
   summarizeCreaturePool,
 } from '@/utils/creaturePlanner';
+import {
+  ALL_EXCLUDE_DIMENSIONS,
+  BROWSE_EXCLUDE_DIMENSIONS,
+  DEFAULT_CREATURE_CONDITION_STATE,
+  applyConditionExclusionToggle,
+  applyConditionSelection,
+  clearConditionExclusions,
+  countCreatureExclusions,
+  getCreatureExclusions,
+} from '@/utils/creatureConditionFilters';
 import { getIsletCreatureIds, isletById } from '@/utils/handbookStarsea';
 
 describe('enhanced creature condition filters', () => {
@@ -246,5 +263,319 @@ describe('creature farming planner and comparison', () => {
     expect(refreshed.missingCount).toBe(planA.totalCount - 3);
     expect(refreshed.coveredTargetIds).toEqual([planA.poolIds[0]]);
     expect(refreshed.companionMissingCount).toBe(planA.totalCount - 3);
+  });
+});
+
+describe('creature condition exclusion filters and planner linkage (#1726)', () => {
+  it('hides only creatures exclusively bound to excluded weather, time, or seasons', () => {
+    const base = createDefaultCreatureFilters('all');
+    const rainOnlyCount = creatures.filter((item) => item.weather === 'rain').length;
+    const snowOnlyCount = creatures.filter((item) => item.weather === 'snow').length;
+    expect(rainOnlyCount).toBeGreaterThan(0);
+    expect(snowOnlyCount).toBeGreaterThan(0);
+
+    // Exclude rain: hides rain-only, keeps all-weather and snow-only
+    const noRain = filterCreatures({ ...base, excludeWeathers: ['rain'] }, new Set());
+    expect(noRain).toHaveLength(creatures.length - rainOnlyCount);
+    expect(noRain.some((item) => item.weather === 'rain')).toBe(false);
+    expect(noRain.some((item) => item.weather === 'snow')).toBe(true);
+    expect(noRain.some((item) => item.weather === 'all')).toBe(true);
+
+    // Stacked exclude rain + snow: leaves only all-weather creatures
+    const noRainNoSnow = filterCreatures({ ...base, excludeWeathers: ['rain', 'snow'] }, new Set());
+    expect(noRainNoSnow).toHaveLength(creatures.length - rainOnlyCount - snowOnlyCount);
+    expect(noRainNoSnow.every((item) => item.weather === 'all')).toBe(true);
+
+    // Exclude clear on synthetic clear-only vs all-weather creatures
+    const clearOnlyCreature: Creature = { ...creatures[0], id: 'synthetic-clear', weather: 'clear' };
+    const allWeatherCreature: Creature = { ...creatures[0], id: 'synthetic-all', weather: 'all' };
+    expect(matchesCreatureWeather(clearOnlyCreature, 'any', 'pool', ['clear'])).toBe(false);
+    expect(matchesCreatureWeather(allWeatherCreature, 'any', 'pool', ['clear'])).toBe(true);
+
+    // Exclude time: night hides night-only while retaining day and all-day
+    const nightOnlyCount = creatures.filter((item) => item.time === 'night').length;
+    const noNight = filterCreatures({ ...base, excludeTimes: ['night'] }, new Set());
+    expect(noNight).toHaveLength(creatures.length - nightOnlyCount);
+    expect(noNight.some((item) => item.time === 'night')).toBe(false);
+    expect(noNight.some((item) => item.time === 'day')).toBe(true);
+    expect(noNight.some((item) => item.time === 'all')).toBe(true);
+    expect(matchesCreatureTime(creatures.find((item) => item.time === 'day')!, 'any', 'pool', ['day'])).toBe(false);
+
+    // Multi-season creatures: ['winter', 'spring'] survives excluding winter alone, hidden when both excluded
+    const winterOnly = creatures.find((item) => item.seasons.length === 1 && item.seasons[0] === 'winter')!;
+    const winterSpring = creatures.find((item) => item.seasons.includes('winter') && item.seasons.includes('spring'))!;
+    const springSummer = creatures.find((item) => item.seasons.includes('spring') && item.seasons.includes('summer'))!;
+    const yearRound = creatures.find((item) => item.seasons.length === 0)!;
+
+    expect(matchesCreatureSeason(winterOnly, 'any', 'pool', ['winter'])).toBe(false);
+    expect(matchesCreatureSeason(winterSpring, 'any', 'pool', ['winter'])).toBe(true);
+    expect(matchesCreatureSeason(yearRound, 'any', 'pool', ['winter'])).toBe(true);
+
+    expect(matchesCreatureSeason(winterSpring, 'any', 'pool', ['winter', 'spring'])).toBe(false);
+    expect(matchesCreatureSeason(springSummer, 'any', 'pool', ['winter', 'spring'])).toBe(true);
+    expect(matchesCreatureSeason(yearRound, 'any', 'pool', ['winter', 'spring'])).toBe(true);
+  });
+
+  it('composes positive filters with exclusions and handles contradictory or all-excluded dimensions safely', () => {
+    const base = createDefaultCreatureFilters('all');
+
+    // Positive season=winter + exclude rain: winter-compatible and not rain-only
+    const winterNoRain = filterCreatures(
+      { ...base, season: 'winter', excludeWeathers: ['rain'] },
+      new Set(),
+    );
+    expect(winterNoRain.length).toBeGreaterThan(0);
+    expect(winterNoRain.every((item) =>
+      (item.seasons.length === 0 || item.seasons.includes('winter')) && item.weather !== 'rain',
+    )).toBe(true);
+
+    // Positive + matchMode=exclusive + stacked exclusions across dimensions
+    const winterExclusiveNoRainNoNight = filterCreatures(
+      {
+        ...base,
+        season: 'winter',
+        matchMode: 'exclusive',
+        excludeWeathers: ['rain'],
+        excludeTimes: ['night'],
+      },
+      new Set(),
+    );
+    expect(winterExclusiveNoRainNoNight.length).toBeGreaterThan(0);
+    expect(winterExclusiveNoRainNoNight.every((item) =>
+      item.seasons.includes('winter') && item.weather !== 'rain' && item.time !== 'night',
+    )).toBe(true);
+
+    // Contradictory positive include + same value exclude -> clean empty set
+    expect(filterCreatures({ ...base, weather: 'rain', excludeWeathers: ['rain'] }, new Set())).toEqual([]);
+    expect(filterCreatures({ ...base, time: 'night', excludeTimes: ['night'] }, new Set())).toEqual([]);
+    expect(filterCreatures({ ...base, season: 'winter', excludeSeasons: ['winter'] }, new Set())).toEqual([]);
+
+    // Excluding every concrete value of any dimension -> clean empty set with zero throws/NaNs
+    const allWeatherExcluded = filterCreatures({ ...base, excludeWeathers: [...CONCRETE_WEATHERS] }, new Set());
+    expect(allWeatherExcluded).toEqual([]);
+    expect(summarizeCreaturePool(allWeatherExcluded, new Set())).toEqual({
+      totalCount: 0,
+      missingCount: 0,
+      rareCount: 0,
+      avgPrice: 0,
+      byKind: { fish: 0, shore: 0, insect: 0 },
+    });
+    expect(filterCreatures({ ...base, excludeTimes: [...CONCRETE_TIMES] }, new Set())).toEqual([]);
+    expect(filterCreatures({ ...base, excludeSeasons: [...CONCRETE_SEASONS] }, new Set())).toEqual([]);
+  });
+
+  it('prevents home and starsea planner scenarios from generating excluded weather, time, or season options', () => {
+    // Pick an all-weather home fish so plans could otherwise generate rain/snow/clear
+    const riverFish = creatures.find(
+      (item) => item.kind === 'fish' && item.habitat === 'river' && item.where === 'home' && item.weather === 'all' && item.time === 'all',
+    )!;
+
+    const noRainPlans = buildTargetPlans({
+      targetIds: [riverFish.id],
+      owned: new Set(),
+      area: 'hexia',
+      excludeWeathers: ['rain'],
+      companionScope: 'same-habitat',
+    });
+    expect(noRainPlans.length).toBeGreaterThan(0);
+    for (const plan of noRainPlans) {
+      expect(plan.weathers).not.toContain('rain');
+      expect(plan.weathers).not.toContain('all');
+      expect(plan.weathers.every((w) => w === 'clear' || w === 'snow')).toBe(true);
+    }
+
+    const clearDayOnlyPlans = buildTargetPlans({
+      targetIds: [riverFish.id],
+      owned: new Set(),
+      area: 'hexia',
+      excludeWeathers: ['rain', 'snow'],
+      excludeTimes: ['night'],
+      excludeSeasons: ['winter'],
+      companionScope: 'same-habitat',
+    });
+    expect(clearDayOnlyPlans.length).toBeGreaterThan(0);
+    for (const plan of clearDayOnlyPlans) {
+      expect(plan.weathers).toEqual(['clear']);
+      expect(plan.times).toEqual(['day']);
+      expect(plan.seasons.length).toBeGreaterThan(0);
+      expect(plan.seasons).not.toContain('winter');
+    }
+
+    // Starsea islet plans also respect exclusions
+    const starseaTarget = creatures.find((item) => item.where === 'starsea-hexia' && item.weather === 'all')!;
+    const starseaNoRainNoNight = buildTargetPlans({
+      targetIds: [starseaTarget.id],
+      owned: new Set(),
+      area: 'starsea',
+      excludeWeathers: ['rain'],
+      excludeTimes: ['night'],
+    });
+    expect(starseaNoRainNoNight.length).toBeGreaterThan(0);
+    for (const plan of starseaNoRainNoNight) {
+      expect(plan.source).toBe('starsea-islet');
+      expect(plan.weathers).not.toContain('rain');
+      expect(plan.weathers).not.toContain('all');
+      expect(plan.times).toEqual(['day']);
+    }
+
+    // Excluding all options in any dimension produces zero plans cleanly
+    expect(buildTargetPlans({
+      targetIds: [riverFish.id],
+      owned: new Set(),
+      excludeWeathers: [...CONCRETE_WEATHERS],
+    })).toEqual([]);
+    expect(buildTargetPlans({
+      targetIds: [riverFish.id],
+      owned: new Set(),
+      excludeTimes: [...CONCRETE_TIMES],
+    })).toEqual([]);
+    expect(buildTargetPlans({
+      targetIds: [riverFish.id],
+      owned: new Set(),
+      excludeSeasons: [...CONCRETE_SEASONS],
+    })).toEqual([]);
+  });
+
+  it('keeps target filtering, unowned import, recommended plans, and pinned comparisons on the same target set (#1474)', () => {
+    const rainTarget = creatures.find((item) => item.weather === 'rain' && item.where !== 'starsea')!;
+    const allWeatherTarget = creatures.find((item) => item.weather === 'all' && item.where === 'home' && item.kind === 'fish')!;
+    const snowTarget = creatures.find((item) => item.weather === 'snow')!;
+    const allTargets = [rainTarget.id, allWeatherTarget.id, snowTarget.id];
+
+    const filter = { excludeWeathers: ['rain'] as const };
+    const matchedTargets = filterCreatureIdsByConditions(allTargets, filter);
+    expect(matchedTargets).toEqual([allWeatherTarget.id, snowTarget.id]);
+    expect(matchedTargets).not.toContain(rainTarget.id);
+
+    const unownedNoRain = collectUnownedCreatureIds(new Set(), filter);
+    expect(unownedNoRain).not.toContain(rainTarget.id);
+    expect(unownedNoRain).toContain(allWeatherTarget.id);
+    expect(unownedNoRain).toContain(snowTarget.id);
+
+    // Pinned plan that originally covered rainTarget + allWeatherTarget refreshes to the filtered target set
+    const pinnedRainyPlan = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), weather: 'rain' },
+      new Set(),
+      { targetIds: allTargets },
+    );
+    expect(pinnedRainyPlan.coveredTargetIds).toContain(rainTarget.id);
+    const refreshed = refreshPlanOwnedStats(pinnedRainyPlan, new Set(), matchedTargets);
+    expect(refreshed.coveredTargetIds).not.toContain(rainTarget.id);
+    expect(refreshed.coveredTargetIds).toContain(allWeatherTarget.id);
+
+    // Custom filter snapshots canonicalize IDs so equivalent conditions cannot pin twice
+    const basePlan = buildPlanFromFilters(createDefaultCreatureFilters('all'), new Set());
+    const excludedPlan = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), excludeWeathers: ['rain'] },
+      new Set(),
+    );
+    expect(excludedPlan.id).not.toBe(basePlan.id);
+    expect(excludedPlan.weathers).toEqual(['clear', 'snow']);
+    expect(excludedPlan.poolIds).not.toContain(rainTarget.id);
+    expect(excludedPlan.poolIds).toContain(allWeatherTarget.id);
+    expect(excludedPlan.poolIds).toContain(snowTarget.id);
+
+    const clearPlain = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), weather: 'clear', excludeWeathers: [] },
+      new Set(),
+    );
+    const clearWithRedundantExclude = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), weather: 'clear', excludeWeathers: ['rain'] },
+      new Set(),
+    );
+    const clearViaExcludes = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), weather: 'any', excludeWeathers: ['rain', 'snow'] },
+      new Set(),
+    );
+    expect(clearWithRedundantExclude.id).toBe(clearPlain.id);
+    expect(clearViaExcludes.id).toBe(clearPlain.id);
+    expect(clearViaExcludes.poolIds).toEqual(clearPlain.poolIds);
+
+    const winterPlain = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), season: 'winter', excludeSeasons: [] },
+      new Set(),
+    );
+    const winterWithRedundantExclude = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), season: 'winter', excludeSeasons: ['spring'] },
+      new Set(),
+    );
+    expect(winterWithRedundantExclude.id).toBe(winterPlain.id);
+
+    // Exclusive mode keeps distinct IDs when positive-exclusive vs exclude-all-others yield different pools
+    const winterExclusive = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), season: 'winter', matchMode: 'exclusive' },
+      new Set(),
+    );
+    const winterOnlyViaExcludesInExclusiveMode = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), season: 'any', excludeSeasons: ['spring', 'summer', 'autumn'], matchMode: 'exclusive' },
+      new Set(),
+    );
+    expect(winterOnlyViaExcludesInExclusiveMode.id).not.toBe(winterExclusive.id);
+    expect(winterOnlyViaExcludesInExclusiveMode.poolIds.length).toBeGreaterThan(winterExclusive.poolIds.length);
+
+    // Programmatic empty-allowed snapshot returns clean empty stats with zero NaNs
+    const allWeatherExcludedPlan = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), excludeWeathers: [...CONCRETE_WEATHERS] },
+      new Set(),
+    );
+    const contradictoryWeatherPlan = buildPlanFromFilters(
+      { ...createDefaultCreatureFilters('all'), weather: 'rain', excludeWeathers: ['rain'] },
+      new Set(),
+    );
+    expect(allWeatherExcludedPlan.id).toBe(contradictoryWeatherPlan.id);
+    expect(allWeatherExcludedPlan.poolIds).toEqual([]);
+    expect(allWeatherExcludedPlan.totalCount).toBe(0);
+    expect(allWeatherExcludedPlan.weathers).toEqual([]);
+    expect(allWeatherExcludedPlan.avgPrice).toBe(0);
+    expect(allWeatherExcludedPlan.targetHitRatio).toBe(0);
+  });
+
+  it('reconciles positive selections, exclusions, and dimension scopes via shared condition helpers', () => {
+    // Selecting positive condition removes conflicting exclusion while keeping non-conflicting exclusions
+    let state = applyConditionExclusionToggle(DEFAULT_CREATURE_CONDITION_STATE, 'weather', 'rain');
+    state = applyConditionExclusionToggle(state, 'weather', 'snow');
+    expect(state.excludeWeathers).toEqual(['rain', 'snow']);
+
+    state = applyConditionSelection(state, 'weather', 'rain');
+    expect(state.weather).toBe('rain');
+    expect(state.excludeWeathers).toEqual(['snow']);
+
+    // Selecting 'any' preserves existing exclusions
+    state = applyConditionSelection(state, 'weather', 'any');
+    expect(state.weather).toBe('any');
+    expect(state.excludeWeathers).toEqual(['snow']);
+
+    // Re-excluding the active positive season resets positive season to 'any'
+    state = applyConditionSelection(state, 'season', 'winter');
+    state = applyConditionExclusionToggle(state, 'season', 'winter');
+    expect(state.season).toBe('any');
+    expect(state.excludeSeasons).toEqual(['winter']);
+
+    // Selecting live 'current' time clears ALL excludeTimes; excluding ANY time clears 'current'
+    state = applyConditionExclusionToggle(state, 'time', 'night');
+    state = applyConditionSelection(state, 'time', 'current');
+    expect(state.time).toBe('current');
+    expect(state.excludeTimes).toEqual([]);
+
+    state = applyConditionExclusionToggle(state, 'time', 'day');
+    expect(state.time).toBe('any');
+    expect(state.excludeTimes).toEqual(['day']);
+
+    // Dimension-scoped exclusion projection hides season exclusions for Browse while keeping all for Planner
+    const browseExclusions = getCreatureExclusions(state, BROWSE_EXCLUDE_DIMENSIONS);
+    expect(browseExclusions).toEqual({ seasons: [], times: ['day'], weathers: ['snow'] });
+    expect(countCreatureExclusions(browseExclusions)).toBe(2);
+
+    const plannerExclusions = getCreatureExclusions(state, ALL_EXCLUDE_DIMENSIONS);
+    expect(plannerExclusions).toEqual({ seasons: ['winter'], times: ['day'], weathers: ['snow'] });
+    expect(countCreatureExclusions(plannerExclusions)).toBe(3);
+
+    // Clear resets all exclusion arrays without disturbing positive selections
+    state = applyConditionSelection(state, 'season', 'spring');
+    const cleared = clearConditionExclusions(state);
+    expect(cleared.season).toBe('spring');
+    expect(cleared.excludeSeasons).toEqual([]);
+    expect(cleared.excludeTimes).toEqual([]);
+    expect(cleared.excludeWeathers).toEqual([]);
   });
 });

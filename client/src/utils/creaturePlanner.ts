@@ -1,4 +1,7 @@
 import {
+  CONCRETE_SEASONS,
+  CONCRETE_TIMES,
+  CONCRETE_WEATHERS,
   creatureById,
   creatureInArea,
   creatures,
@@ -6,8 +9,10 @@ import {
   matchesCreatureSeason,
   matchesCreatureTime,
   matchesCreatureWeather,
+  resolveAllowedConditionValues,
   type Creature,
   type CreatureAreaFilter,
+  type CreatureExclusions,
   type CreatureFilters,
   type CreatureKind,
 } from './handbookCreatures';
@@ -16,10 +21,6 @@ import { getIsletCreatureIds, isletById, islets } from './handbookStarsea';
 export type PlanSourceKind = 'home' | 'starsea-islet' | 'custom-filter';
 export type PlanSortMode = 'coverage' | 'missing' | 'focused' | 'rare';
 export type CompanionScope = 'same-habitat' | 'all-kinds';
-
-export const CONCRETE_SEASONS = ['spring', 'summer', 'autumn', 'winter'] as const;
-export const CONCRETE_TIMES = ['day', 'night'] as const;
-export const CONCRETE_WEATHERS = ['clear', 'rain', 'snow'] as const;
 
 export interface FarmingPlan {
   id: string;
@@ -45,7 +46,7 @@ export interface FarmingPlan {
   targetHitRatio: number;
 }
 
-export interface TargetPlannerOptions {
+export interface TargetPlannerOptions extends CreatureExclusions {
   targetIds: readonly string[];
   owned: ReadonlySet<string>;
   area?: CreatureAreaFilter;
@@ -105,7 +106,7 @@ export function summarizeCreaturePool(
   };
 }
 
-export interface PlannerConditionFilter {
+export interface PlannerConditionFilter extends CreatureExclusions {
   area?: CreatureAreaFilter;
   season?: string;
   time?: string;
@@ -117,9 +118,9 @@ export function matchesPlannerConditionFilter(
   filter: PlannerConditionFilter = {},
 ): boolean {
   return creatureInArea(creature, filter.area ?? 'all') &&
-    matchesCreatureSeason(creature, filter.season ?? 'any', 'pool') &&
-    matchesCreatureTime(creature, filter.time ?? 'any', 'pool') &&
-    matchesCreatureWeather(creature, filter.weather ?? 'any', 'pool');
+    matchesCreatureSeason(creature, filter.season ?? 'any', 'pool', filter.excludeSeasons) &&
+    matchesCreatureTime(creature, filter.time ?? 'any', 'pool', filter.excludeTimes) &&
+    matchesCreatureWeather(creature, filter.weather ?? 'any', 'pool', filter.excludeWeathers);
 }
 
 export function filterCreatureIdsByConditions(
@@ -402,9 +403,13 @@ export function buildTargetPlans(options: TargetPlannerOptions): FarmingPlan[] {
   const sortBy = options.sortBy ?? 'coverage';
   const maxPlans = options.maxPlans ?? 24;
 
-  const candidateSeasons = seasonFilter === 'any' ? [...CONCRETE_SEASONS] : [seasonFilter];
-  const candidateTimes = timeFilter === 'any' ? [...CONCRETE_TIMES] : [timeFilter];
-  const candidateWeathers = weatherFilter === 'any' ? [...CONCRETE_WEATHERS] : [weatherFilter];
+  const candidateSeasons = resolveAllowedConditionValues(seasonFilter, options.excludeSeasons, CONCRETE_SEASONS);
+  const candidateTimes = resolveAllowedConditionValues(timeFilter, options.excludeTimes, CONCRETE_TIMES);
+  const candidateWeathers = resolveAllowedConditionValues(weatherFilter, options.excludeWeathers, CONCRETE_WEATHERS);
+
+  if (candidateSeasons.length === 0 || candidateTimes.length === 0 || candidateWeathers.length === 0) {
+    return [];
+  }
 
   const homeRawPlans: FarmingPlan[] = [];
   const homePlanets: Array<'hexia' | 'tafa'> =
@@ -601,17 +606,33 @@ export function buildPlanFromFilters(
   const coveredTargetIds = (options?.targetIds ?? []).filter((id) => poolSet.has(id));
   const habitat = filters.habitat ?? 'any';
 
+  const matchMode = filters.matchMode ?? 'pool';
+  const allowedSeasons = resolveAllowedConditionValues(filters.season, filters.excludeSeasons, CONCRETE_SEASONS);
+  const allowedTimes = resolveAllowedConditionValues(filters.time, filters.excludeTimes, CONCRETE_TIMES);
+  const allowedWeathers = resolveAllowedConditionValues(filters.weather, filters.excludeWeathers, CONCRETE_WEATHERS);
+
+  const canonicalDimension = (
+    selected: string,
+    allowed: readonly string[],
+    concreteValues: readonly string[],
+  ): string => {
+    if (allowed.length === 0) return 'none';
+    if (allowed.length === concreteValues.length) return 'any';
+    const base = allowed.join(',');
+    return matchMode === 'exclusive' && selected !== 'any' ? `${base}~exclusive` : base;
+  };
+
   const id = [
     'custom',
     islet ? `islet-${islet.id}` : filters.area,
     filters.starseaScope ?? 'any',
     filters.kind,
     habitat,
-    filters.season,
-    filters.time,
-    filters.weather,
+    canonicalDimension(filters.season, allowedSeasons, CONCRETE_SEASONS),
+    canonicalDimension(filters.time, allowedTimes, CONCRETE_TIMES),
+    canonicalDimension(filters.weather, allowedWeathers, CONCRETE_WEATHERS),
     filters.rank,
-    filters.matchMode ?? 'pool',
+    matchMode,
   ].join(':');
 
   return buildPlanRecord({
@@ -623,9 +644,15 @@ export function buildPlanFromFilters(
     starseaScope: filters.area === 'starsea' ? filters.starseaScope : undefined,
     kind: filters.kind,
     habitat,
-    seasons: filters.season === 'any' ? [] : [filters.season],
-    times: filters.time === 'any' ? ['all'] : [filters.time],
-    weathers: filters.weather === 'any' ? ['all'] : [filters.weather],
+    seasons: allowedSeasons.length > 0
+      ? normalizeMergedDimension(allowedSeasons, CONCRETE_SEASONS, null)
+      : [],
+    times: allowedTimes.length > 0
+      ? normalizeMergedDimension(allowedTimes, CONCRETE_TIMES, 'all')
+      : [],
+    weathers: allowedWeathers.length > 0
+      ? normalizeMergedDimension(allowedWeathers, CONCRETE_WEATHERS, 'all')
+      : [],
     coveredTargetIds,
     poolIds,
     owned,
