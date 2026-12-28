@@ -1,25 +1,94 @@
 /**
  * 《星布谷地》（Petit Planet）花朵杂交数据、路线反查、网格判定与最优阵型计算引擎。
  *
- * 排阵模型：
- * - 每株花可与周围 8 格（含斜角）的同花系亲本配对，每个符合配方的邻株对应一次判定。
- * - 出苗优先使用上下左右 4 格空位；当上下左右全部被占据或受阻时，兜底使用四个斜角空位。
- *   仅当周围 8 格均无有效空位时，本株才记为受阻（不发起判定，但仍可作为邻株的配对亲本）。
+ * 模型来源与版本：
+ * - 实测模型来源：社区研究仓库 kazari-qwp/petit-planet-flower-breeding（截至 2026-12-26/27，171 块田 / 890 株子代）。
+ * - M3（默认实测模型 · 发起花锁定）：全田花株按随机顺位依次行动；每株至多主动发起 1 次，在周围 8 格
+ *   未锁定的同花系邻株中均匀随机选 1 株（含无配方的同花系邻株，因而无效同种邻株会抢占配对机会）。
+ *   配方无效或判定失败时仅锁定发起花，成功时锁定双方并落苗（满 4 访客浇水单次产出率 ≈ 40.6%，
+ *   其中新色占比 q_new ≈ 28.09%、亲本复制占比 ≈ 71.91%）。
+ * - M1（候选对照模型 · 双亲锁定）：同 M3 的随机顺位与同花系随机选邻，但配方无效或失败时双方同时锁定
+ *   （满 4 访客浇水单次产出率 ≈ 60.4%）。M1 与 M3 仍待社区 #12 受控实验进一步区分，并非已确认游戏源码。
+ * - 空间与出苗规则（保留 #948 / #965 修正）：
+ *   八方向配对；出苗优先使用上下左右 4 格空位，四向全堵时兜底使用四个斜角空位；
+ *   仅当周围 8 格均无有效空位时本株才记为受阻（不发起判定，但仍可作为邻株的配对亲本）。
  * - 浇水加成（核验自客户端官方配置表 BFlowerGuestWaterParticipCfg / BFlowerNpcWaterParticipCfg）：
  *   好友帮浇水 1~4 次：+10% / +25% / +35% / +45%
  *   友邻(NPC)帮浇水 1~4 次：+15% / +25% / +35% / +50%
  */
 
 import {
-  computeExactSlotTargetProb,
-  slotMissProbability,
-  computeMutuallyExclusiveYieldDistribution,
+  DEFAULT_BREEDING_MODEL,
+  EMPIRICAL_HISTORICAL_PER_NEIGHBOR,
+  EMPIRICAL_NEW_COLOR_SHARE,
+  MODEL_DEFAULT_BASE_RATE_PCT,
+  QUALITY_GRADE_NAMES,
+  computeEmpiricalYieldDistribution,
+  type BreedingModel,
+  type EmpiricalNeighborEdge,
+  type EmpiricalPlantInput,
+  type QualityGradeName,
+  type QualityYieldBreakdown,
   type YieldDistributionOptions,
   type YieldEstimationMethod,
-  type YieldPlantInput,
 } from './flowerYield';
 
-export type { YieldDistributionOptions, YieldEstimationMethod };
+export {
+  DEFAULT_BREEDING_MODEL,
+  EMPIRICAL_HISTORICAL_PER_NEIGHBOR,
+  EMPIRICAL_NEW_COLOR_SHARE,
+  MODEL_DEFAULT_BASE_RATE_PCT,
+  QUALITY_GRADE_NAMES,
+};
+export type {
+  BreedingModel,
+  QualityGradeName,
+  QualityYieldBreakdown,
+  YieldDistributionOptions,
+  YieldEstimationMethod,
+};
+
+import {
+  DIAG_SPAWN_DIRS,
+  EXPANDED_SEARCH_SIDE,
+  FlowerSearchInterrupted,
+  NEIGHBOR_DC8,
+  NEIGHBOR_DR8,
+  PAIR_DIRS,
+  SPAWN_COUNT,
+  SPAWN_DIRS,
+  createFastEvalContext,
+  createScoringContext,
+  fastEvaluateGrid,
+  fastEvaluateMultiGrid,
+  isBetterScore,
+  preferredSpawnMask,
+  resolveSpawnMask,
+  scanPaddedFlower,
+  type CandidateScore,
+  type FastMultiEvalContext,
+} from './flowerEmpiricalEval';
+import { solveOptimalPairLayout } from './flowerPairSolver';
+import {
+  MULTI_SEARCH_SIDE,
+  assignStarSecondaryColors,
+  cropUnboundedMultiGrid,
+  solveMultiColorOnCanvas,
+} from './flowerMultiSolver';
+
+export {
+  EXPANDED_SEARCH_SIDE,
+  FlowerSearchInterrupted,
+  SPAWN_COUNT,
+  createFastEvalContext,
+  fastEvaluateGrid,
+  fastEvaluateMultiGrid,
+  isBetterScore,
+  preferredSpawnMask,
+  resolveSpawnMask,
+  scanPaddedFlower,
+};
+export type { CandidateScore, FastMultiEvalContext };
 
 export type FlowerCategoryId = 'permanent' | 'starsea' | 'seasonal';
 
@@ -122,6 +191,8 @@ export interface CellEvalResult {
   judgments: number;
   targetJudgments: number;
   byproductJudgments: number;
+  /** 周围 8 格中无配方的同花系邻株数（在 M1/M3 实测模型下会抢占本株的随机配对机会）。 */
+  invalidNeighbors: number;
   /** 实际生效的出苗空位数（优先上下左右 1～4 格；四向全堵时兜底统计斜角 1～4 格；全堵为 0）。 */
   openNeighborCount: number;
   /** 是否因上下左右四向全被遮挡而启用了斜角出苗兜底。 */
@@ -138,12 +209,15 @@ export interface GardenEvaluationOptions {
   targetColor?: FlowerColorId;
   /** 多配方混种时可同时指定多个目标产出花色（优先级高于 targetColor） */
   targetColors?: ReadonlyArray<FlowerColorId>;
+  breedingModel?: BreedingModel;
 }
 
 export interface GardenEvaluation {
   totalJudgments: number;
   targetJudgments: number;
   byproductJudgments: number;
+  /** 全盘活跃花株指向无配方同花系邻株的有向邻接总数（反映无效同种干扰强度）。 */
+  invalidNeighborPairs: number;
   plantedCount: number;
   blockedCount: number;
   obstacleCount: number;
@@ -175,13 +249,18 @@ export interface PerTargetYield {
 }
 
 export interface YieldEstimate {
+  breedingModel: BreedingModel;
+  newColorShare: number;
   baseRate: number;
   guestBonusPct: number;
   npcBonusPct: number;
   effectiveRate: number;
+  effectiveTargetAttempts: number;
   rawExpectedTarget: number;
   expectedTargetYield: number;
-  collisionLoss: number;
+  expectedByproductYield: number;
+  expectedCloneYield: number;
+  expectedTotalOffspring: number;
   atLeastOneProb: number;
   activeSpawnSlots: number;
   maxPossibleYield: number;
@@ -190,6 +269,8 @@ export interface YieldEstimate {
   pmf: number[];
   distribution: YieldDistributionBin[];
   perTargetYields: PerTargetYield[];
+  /** M1/M3 实测模型下的分品质（白/蓝/紫/金）新色与亲本复制联合分布，用于共享每日限额试算。 */
+  byQuality: QualityYieldBreakdown[];
 }
 
 export interface SolveLayoutParams {
@@ -209,6 +290,7 @@ export interface SolveLayoutParams {
   strictNoByproduct: boolean;
   objective: SolveObjective;
   effectiveRate: number;
+  breedingModel?: BreedingModel;
 }
 
 export interface SolveLayoutResult {
@@ -250,6 +332,7 @@ export interface SolveMultiRecipeParams {
   strictNoByproduct: boolean;
   objective: SolveObjective;
   effectiveRate: number;
+  breedingModel?: BreedingModel;
 }
 
 export interface SolveMultiRecipeResult {
@@ -635,13 +718,33 @@ export function getWaterBonusPct(type: 'guest' | 'npc', count: number): number {
   return WATER_BONUS_INFO[type][clamped - 1].percent;
 }
 
+const qualityIndexCache = new Map<FlowerFamilyId, Map<FlowerColorId, 0 | 1 | 2 | 3>>();
+
+/** 获取花色品质索引（0=白 1=蓝 2=紫 3=金），与全 93 色图鉴品质一致且不依赖 handbookFlowers 避免循环导入。 */
+export function getFlowerQualityIndex(
+  family: FlowerFamilyId,
+  color: FlowerColorId,
+): 0 | 1 | 2 | 3 {
+  if (family === 'petunia' && color === 'light_blue') return 2;
+  let famMap = qualityIndexCache.get(family);
+  if (!famMap) {
+    famMap = new Map();
+    for (const tier of getFamilyColorTiers(family)) {
+      const idx = Math.max(0, Math.min(3, tier.generation)) as 0 | 1 | 2 | 3;
+      famMap.set(tier.color, idx);
+    }
+    qualityIndexCache.set(family, famMap);
+  }
+  return famMap.get(color) ?? 0;
+}
+
 /** 结合可调基础参考概率与官方浇水倍率，计算单次判定参考成功率 */
 export function computeEffectiveBreedingRate(
   baseRate: number,
   guestWaterCount: number,
   npcWaterCount: number,
 ): number {
-  const safeBase = Math.max(0.005, Math.min(0.5, baseRate));
+  const safeBase = Math.max(0.005, Math.min(0.95, baseRate));
   const guestPct = getWaterBonusPct('guest', guestWaterCount);
   const npcPct = getWaterBonusPct('npc', npcWaterCount);
   return Math.min(0.95, safeBase * (1 + (guestPct + npcPct) / 100));
@@ -677,12 +780,6 @@ export function getRecipeByproductColors(
   return Array.from(colors);
 }
 
-const SPAWN_DIRS = [[-1, 0], [0, -1], [0, 1], [1, 0]] as const;
-const DIAG_SPAWN_DIRS = [[-1, -1], [-1, 1], [1, -1], [1, 1]] as const;
-// 快速评分在一次遍历中检查配对和空位：前四个方向优先出苗，四向全堵时后四个斜角方向兜底出苗。
-const PAIR_DIRS = [...SPAWN_DIRS, ...DIAG_SPAWN_DIRS] as const;
-const NEIGHBOR_DR8 = new Int8Array(PAIR_DIRS.map(([dr]) => dr));
-const NEIGHBOR_DC8 = new Int8Array(PAIR_DIRS.map(([, dc]) => dc));
 
 /** 计算整块花田的杂交判定次数、串色副产物与产出分布。 */
 export function evaluateGarden(
@@ -707,6 +804,7 @@ export function evaluateGarden(
   let totalJudgments = 0;
   let targetJudgments = 0;
   let byproductJudgments = 0;
+  let invalidNeighborPairs = 0;
   let plantedCount = 0;
   let blockedCount = 0;
   let obstacleCount = 0;
@@ -736,6 +834,7 @@ export function evaluateGarden(
         judgments: 0,
         targetJudgments: 0,
         byproductJudgments: 0,
+        invalidNeighbors: 0,
         openNeighborCount: 0,
         diagonalFallback: false,
         blocked: false,
@@ -749,6 +848,7 @@ export function evaluateGarden(
         judgments: 0,
         targetJudgments: 0,
         byproductJudgments: 0,
+        invalidNeighbors: 0,
         openNeighborCount: 0,
         diagonalFallback: false,
         blocked: false,
@@ -777,6 +877,7 @@ export function evaluateGarden(
         judgments: 0,
         targetJudgments: 0,
         byproductJudgments: 0,
+        invalidNeighbors: 0,
         openNeighborCount: 0,
         diagonalFallback: false,
         blocked: true,
@@ -788,6 +889,7 @@ export function evaluateGarden(
     let count = 0;
     let cellTarget = 0;
     let cellByproduct = 0;
+    let cellInvalid = 0;
     const produced = new Set<FlowerColorId>();
 
     for (const [dr, dc] of PAIR_DIRS) {
@@ -799,7 +901,13 @@ export function evaluateGarden(
       const neighbor = cells[nIdx];
       if (!neighbor) continue;
       const matches = findMatchingRecipes(plant, neighbor, options.trialRoute);
-      if (matches.length === 0) continue;
+      if (matches.length === 0) {
+        if (neighbor.family === plant.family) {
+          cellInvalid++;
+          invalidNeighborPairs++;
+        }
+        continue;
+      }
       count++;
       totalJudgments++;
       let matchedTarget = false;
@@ -842,6 +950,7 @@ export function evaluateGarden(
       judgments: count,
       targetJudgments: cellTarget,
       byproductJudgments: cellByproduct,
+      invalidNeighbors: cellInvalid,
       openNeighborCount: openNeighborCoords.length,
       diagonalFallback,
       blocked: false,
@@ -858,6 +967,7 @@ export function evaluateGarden(
     totalJudgments,
     targetJudgments: hasTarget ? targetJudgments : totalJudgments,
     byproductJudgments: hasTarget ? byproductJudgments : 0,
+    invalidNeighborPairs,
     plantedCount,
     blockedCount,
     obstacleCount,
@@ -871,9 +981,33 @@ export function evaluateGarden(
   };
 }
 
+/** 将离散 PMF 合并为柱状展示桶：0, 1, ..., maxExplicit (超出时合并为 maxExplicit+)。 */
+function buildYieldDistributionBins(pmf: readonly number[]): YieldDistributionBin[] {
+  const maxYield = Math.max(0, pmf.length - 1);
+  const maxExplicit = Math.min(5, maxYield);
+  const distribution: YieldDistributionBin[] = [];
+  for (let k = 0; k < maxExplicit; k++) {
+    distribution.push({
+      count: k,
+      label: `${k}`,
+      prob: pmf[k] ?? 0,
+    });
+  }
+  let tailProb = 0;
+  for (let k = maxExplicit; k < pmf.length; k++) {
+    tailProb += pmf[k];
+  }
+  distribution.push({
+    count: maxExplicit,
+    label: maxYield > maxExplicit ? `${maxExplicit}+` : `${maxExplicit}`,
+    prob: tailProb,
+  });
+  return distribution;
+}
+
 /**
- * 基于互斥单次判定模型（连通分量 + 精确前沿 DP / 固定种子确定性蒙特卡洛抽样），
- * 估算当前阵型在给定参考概率与浇水加成下的次日目标花色产出期望与概率分布。
+ * 估算当前阵型在指定杂交模型、参考概率与浇水加成下的次日目标花色产出期望与概率分布：
+ * - breedingModel = 'm3' / 'm1'：按社区实测逐株选邻锁定模型（含无效同种邻株抢占与亲本复制分品质统计）；
  */
 export function estimateYieldDistribution(
   rows: number,
@@ -884,8 +1018,10 @@ export function estimateYieldDistribution(
       baseRate: number;
       guestWaterCount: number;
       npcWaterCount: number;
+      newColorShare?: number;
     },
 ): YieldEstimate {
+  const breedingModel: BreedingModel = options.breedingModel ?? 'm3';
   const boundaryMode: BoundaryMode = options.boundaryMode ?? 'walled';
   const obstacles = options.obstacles;
   const guestBonusPct = getWaterBonusPct('guest', options.guestWaterCount);
@@ -918,1176 +1054,141 @@ export function estimateYieldDistribution(
     targetKeyToIdx.set(flowerKey(targetOutcomes[i].family, targetOutcomes[i].color), i);
   }
 
-  const slotKeyToId = new Map<string, number>();
-  const yieldPlants: YieldPlantInput[] = [];
-
-  for (let i = 0; i < rows * cols; i++) {
-    const info = evalResult.perCell[i];
-    if (!info || info.blocked || info.judgments <= 0 || info.openNeighborCount <= 0) continue;
-    const plant = cells[i];
-    if (!plant) continue;
-    const r = Math.floor(i / cols);
-    const c = i % cols;
-
-    // 优先收集上下左右空位；四向全堵时收集斜角兜底空位
-    const mask = resolveSpawnMask(r, c, isEmpty);
-    const plantSlots: number[] = [];
-    for (let di = 0; di < PAIR_DIRS.length; di++) {
-      if (!(mask & (1 << di))) continue;
-      const er = r + NEIGHBOR_DR8[di];
-      const ec = c + NEIGHBOR_DC8[di];
-      const key = `${er},${ec}`;
-      let slotId = slotKeyToId.get(key);
-      if (slotId === undefined) {
-        slotId = slotKeyToId.size;
-        slotKeyToId.set(key, slotId);
-      }
-      plantSlots.push(slotId);
+    const newColorShare = Math.max(
+      0,
+      Math.min(1, options.newColorShare ?? EMPIRICAL_NEW_COLOR_SHARE),
+    );
+    const totalCells = rows * cols;
+    const cellToPlantIdx = new Int32Array(totalCells).fill(-1);
+    const plantedIndices: number[] = [];
+    for (let i = 0; i < totalCells; i++) {
+      if (obstacles?.[i] || !cells[i]) continue;
+      cellToPlantIdx[i] = plantedIndices.length;
+      plantedIndices.push(i);
     }
-    if (plantSlots.length === 0) continue;
 
-    // 统计本株对各目标花色的判定次数
-    const targetCheckCounts = new Map<number, number>();
-    if (info.targetJudgments > 0) {
+    const slotKeyToId = new Map<string, number>();
+    const getSlotId = (er: number, ec: number): number => {
+      const key = `${er},${ec}`;
+      let id = slotKeyToId.get(key);
+      if (id === undefined) {
+        id = slotKeyToId.size;
+        slotKeyToId.set(key, id);
+      }
+      return id;
+    };
+
+    const empPlants: EmpiricalPlantInput[] = plantedIndices.map((cellIdx) => {
+      const plant = cells[cellIdx]!;
+      const r = Math.floor(cellIdx / cols);
+      const c = cellIdx % cols;
+      const orthoSlots: number[] = [];
+      const diagSlots: number[] = [];
+      for (let di = 0; di < SPAWN_DIRS.length; di++) {
+        const er = r + SPAWN_DIRS[di][0];
+        const ec = c + SPAWN_DIRS[di][1];
+        if (isEmpty(er, ec)) orthoSlots.push(getSlotId(er, ec));
+      }
+      for (let di = 0; di < DIAG_SPAWN_DIRS.length; di++) {
+        const er = r + DIAG_SPAWN_DIRS[di][0];
+        const ec = c + DIAG_SPAWN_DIRS[di][1];
+        if (isEmpty(er, ec)) diagSlots.push(getSlotId(er, ec));
+      }
+
+      const neighbors: EmpiricalNeighborEdge[] = [];
       for (const [dr, dc] of PAIR_DIRS) {
         const nr = r + dr;
         const nc = c + dc;
         if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
         const nIdx = nr * cols + nc;
-        if (obstacles?.[nIdx]) continue;
-        const neighbor = cells[nIdx];
-        if (!neighbor) continue;
+        const neighborPlantIdx = cellToPlantIdx[nIdx];
+        if (neighborPlantIdx === -1) continue;
+        const neighbor = cells[nIdx]!;
+        if (neighbor.family !== plant.family) continue;
+
         const matches = findMatchingRecipes(plant, neighbor, options.trialRoute);
-        for (const m of matches) {
-          const isT =
-            !hasTarget ||
-            (m.family === options.targetFamily && (targetColorSet?.has(m.result) ?? false));
-          if (!isT) continue;
-          const tk = flowerKey(m.family, m.result);
-          const idx = targetKeyToIdx.get(tk);
-          if (idx === undefined) continue;
-          targetCheckCounts.set(idx, (targetCheckCounts.get(idx) ?? 0) + 1);
+        if (matches.length === 0) {
+          neighbors.push({
+            neighborIdx: neighborPlantIdx,
+            recipeKind: 0,
+            targetIdx: -1,
+            resultQuality: 0,
+          });
+          continue;
         }
-      }
-    }
-
-    const targetChecks: Array<{ targetIdx: number; count: number }> = [];
-    for (const [targetIdx, count] of targetCheckCounts) {
-      targetChecks.push({ targetIdx, count });
-    }
-
-    yieldPlants.push({
-      slots: plantSlots,
-      targetChecks,
-      totalTargetChecks: info.targetJudgments,
-      byproductChecks: info.byproductJudgments,
-    });
-  }
-
-  const distRes = computeMutuallyExclusiveYieldDistribution(
-    yieldPlants,
-    slotKeyToId.size,
-    targetOutcomes.length,
-    effectiveRate,
-    { seed: options.seed, sampleCount: options.sampleCount },
-  );
-
-  const expectedTargetYield = distRes.expectedTargetYield;
-  const rawExpectedTarget = evalResult.targetJudgments * effectiveRate;
-  const collisionLoss = Math.max(0, rawExpectedTarget - expectedTargetYield);
-  const atLeastOneProb = distRes.atLeastOneProb;
-  const pmf = distRes.pmf;
-
-  // 合并展示柱状桶：0, 1, 2, ..., maxExplicit (超出时合并为 maxExplicit+)
-  const maxYield = Math.max(0, pmf.length - 1);
-  const maxExplicit = Math.min(5, maxYield);
-  const distribution: YieldDistributionBin[] = [];
-  for (let k = 0; k < maxExplicit; k++) {
-    distribution.push({
-      count: k,
-      label: `${k}`,
-      prob: pmf[k] ?? 0,
-    });
-  }
-  let tailProb = 0;
-  for (let k = maxExplicit; k < pmf.length; k++) {
-    tailProb += pmf[k];
-  }
-  distribution.push({
-    count: maxExplicit,
-    label: maxYield > maxExplicit ? `${maxExplicit}+` : `${maxExplicit}`,
-    prob: tailProb,
-  });
-
-  const perTargetYields: PerTargetYield[] = targetOutcomes.map((o, idx) => ({
-    family: o.family,
-    color: o.color,
-    judgments: o.judgments,
-    expectedYield: distRes.perTargetExpected[idx] ?? 0,
-  }));
-
-  return {
-    baseRate: options.baseRate,
-    guestBonusPct,
-    npcBonusPct,
-    effectiveRate,
-    rawExpectedTarget,
-    expectedTargetYield,
-    collisionLoss,
-    atLeastOneProb,
-    activeSpawnSlots: evalResult.activeSpawnSlots,
-    maxPossibleYield: distRes.maxPossibleYield,
-    estimationMethod: distRes.estimationMethod,
-    ...(distRes.sampleCount !== undefined ? { sampleCount: distRes.sampleCount } : {}),
-    pmf,
-    distribution,
-    perTargetYields,
-  };
-}
-
-export interface CandidateScore {
-  targetJudgments: number;
-  checksByRank?: number[];
-  byproductJudgments: number;
-  expectedYield: number;
-  planted: number;
-  bboxArea: number;
-  bboxPerim: number;
-}
-
-/** 判断两个候选阵型谁更优（支持最高判定 / 最高期望，严格防串色，以及同分避串色/少撞格/少废株/紧凑度排序） */
-export function isBetterScore(
-  a: CandidateScore,
-  b: CandidateScore,
-  strictNoByproduct: boolean,
-  objective: SolveObjective,
-): boolean {
-  if (strictNoByproduct) {
-    const aValid = a.byproductJudgments === 0;
-    const bValid = b.byproductJudgments === 0;
-    if (aValid !== bValid) return aValid;
-    if (!aValid && a.byproductJudgments !== b.byproductJudgments) {
-      return a.byproductJudgments < b.byproductJudgments;
-    }
-  }
-
-  const differentYield = Math.abs(a.expectedYield - b.expectedYield) > 1e-6;
-  if (objective === 'max_expected' && differentYield) return a.expectedYield > b.expectedYield;
-  if (a.targetJudgments !== b.targetJudgments) return a.targetJudgments > b.targetJudgments;
-  if (a.byproductJudgments !== b.byproductJudgments) {
-    return a.byproductJudgments < b.byproductJudgments;
-  }
-  // 链式混种不能任意互换亲本。同等总判定和串色下，按目标优先级逐档比较。
-  if (a.checksByRank && b.checksByRank) {
-    for (let i = a.checksByRank.length - 1; i > 0; i--) {
-      if (a.checksByRank[i] !== b.checksByRank[i]) return a.checksByRank[i] > b.checksByRank[i];
-    }
-  }
-  if (differentYield) return a.expectedYield > b.expectedYield;
-
-  if (a.planted !== b.planted) return a.planted < b.planted;
-  if (a.bboxArea !== b.bboxArea) return a.bboxArea < b.bboxArea;
-  if (a.bboxPerim !== b.bboxPerim) return a.bboxPerim < b.bboxPerim;
-  return false;
-}
-
-// PAIR_DIRS 的低四位为正交方向，高四位为斜角。快速评估在扫描配对时同时收集空位。
-export function preferredSpawnMask(empty: number): number {
-  return (empty & 15) || empty;
-}
-
-function resolveSpawnMask(r: number, c: number, isEmpty: (r: number, c: number) => boolean): number {
-  let mask = 0;
-  for (let di = 0; di < PAIR_DIRS.length; di++) {
-    if (isEmpty(r + NEIGHBOR_DR8[di], c + NEIGHBOR_DC8[di])) mask |= 1 << di;
-  }
-  return preferredSpawnMask(mask);
-}
-
-export const SPAWN_COUNT = new Uint8Array(256);
-for (let mask = 1; mask < 256; mask++) SPAWN_COUNT[mask] = SPAWN_COUNT[mask >> 1] + (mask & 1);
-
-// 一个空位至多被 8 株邻花各判定 7 次。每种出苗度数用 6 位计数，四组共 24 位。
-function createSlotBuffer(size: number, effectiveRate: number) {
-  const rate = Math.max(0.005, Math.min(0.95, effectiveRate));
-  const miss = new Float64Array(4 * 64);
-  for (let i = 0; i < miss.length; i++) miss[i] = slotMissProbability(rate, (i >> 6) + 1, i & 63);
-  return {
-    rate, miss,
-    total: new Uint32Array(size),
-    target: new Uint32Array(size),
-    byColor: new Uint32Array(0),
-    touched: new Int32Array(size),
-    totalByDegree: new Int32Array(5),
-    targetByDegree: new Int32Array(5),
-    dp: new Float64Array(57),
-    reduced: new Int32Array(5),
-    cache: new Map<number, number>(),
-  };
-}
-
-type SlotBuffer = ReturnType<typeof createSlotBuffer>;
-
-/** 既可计算全部目标胜出率，也可只传入一种目标色的计数，其他颜色同样参与竞争。 */
-export function packedSlotProbability(buf: SlotBuffer, total: number, target: number): number {
-  if (!target) return 0;
-  if (total === target) {
-    const m = buf.miss;
-    return 1 - m[total & 63] * m[64 + ((total >>> 6) & 63)] *
-      m[128 + ((total >>> 12) & 63)] * m[192 + (total >>> 18)];
-  }
-  // 目标与副产物或多色竞争仍按命中来源等概率分配。48 位组合键可用双精度无损表示。
-  const key = total * 2 ** 24 + target;
-  let prob = buf.cache.get(key);
-  if (prob === undefined) {
-    for (let d = 1; d <= 4; d++) {
-      buf.totalByDegree[d] = (total >>> (6 * (d - 1))) & 63;
-      buf.targetByDegree[d] = (target >>> (6 * (d - 1))) & 63;
-    }
-    prob = computeExactSlotTargetProb(buf.totalByDegree, buf.targetByDegree, buf.rate, buf.dp, buf.reduced);
-    if (buf.cache.size < 8192) buf.cache.set(key, prob);
-  }
-  return prob;
-}
-
-function createScoringContext(
-  rows: number, cols: number, openGrass: boolean, effectiveRate: number,
-  stride: number, pairRel: Int8Array, targetCount: number, pairTargets: Int8Array, rankCount: number,
-  pairRanks: Uint8Array,
-) {
-  const padCols = cols + 2;
-  const paddedGrid = new Int8Array((rows + 2) * padCols);
-  if (!openGrass) paddedGrid.fill(-1);
-  const neighborOffsets = Int32Array.from(PAIR_DIRS, ([r, c]) => r * padCols + c);
-  // 每行左侧多留一项，邻位取值 -1（墙）、0（空）或正数（亲本）均可直接查表。
-  // 八项之和的低 4 位为目标判定，次 4 位为副产物判定，高位为邻花数。
-  const contributions = new Uint16Array((stride + 1) * stride);
-  for (let a = 1; a < stride; a++) {
-    for (let b = 1; b < stride; b++) {
-      const rel = pairRel[a * stride + b];
-      contributions[a * (stride + 1) + b] = 256 + (rel === 1 ? 1 : rel === 2 ? 16 : 0);
-    }
-  }
-  return {
-    rows, cols, openGrass, numColors: stride - 1, stride, pairRel, pairRanks, rankCount,
-    targetCount, pairTargets, neighborRanks: new Uint8Array(8), neighborTargets: new Uint8Array(8),
-    padCols, paddedGrid, neighborOffsets, contributions, slots: createSlotBuffer(paddedGrid.length, effectiveRate),
-    source: { mask: 0, targets: 0, others: 0, neighbors: 0 },
-    stop: undefined as (() => boolean) | undefined, evaluations: 0,
-  };
-}
-
-export type FastMultiEvalContext = ReturnType<typeof createScoringContext>;
-
-export function createFastEvalContext(
-  rows: number,
-  cols: number,
-  openGrass: boolean,
-  selfCross: boolean,
-  aByproduct: boolean,
-  bByproduct: boolean,
-  effectiveRate: number,
-): FastMultiEvalContext {
-  const pairRel = selfCross
-    ? new Int8Array([0, 0, 0, 0, 1, 0, 0, 1, 0])
-    : new Int8Array([0, 0, 0, 0, aByproduct ? 2 : 0, 1, 0, 1, bByproduct ? 2 : 0]);
-  return createScoringContext(rows, cols, openGrass, effectiveRate, 3, pairRel, 1,
-    pairRel.map(rel => rel === 1 ? 0 : -1), 1, new Uint8Array(9));
-}
-
-/** 填满模式只尝试清理周围八格均无出苗位的花。是否保留还要比较移除前后的配对收益。 */
-function hasSpawnSlot(grid: Int8Array, idx: number, ctx: FastMultiEvalContext): boolean {
-  const { rows, cols, openGrass } = ctx;
-  const r = Math.floor(idx / cols);
-  const c = idx % cols;
-  return resolveSpawnMask(r, c, (nr, nc) => {
-    if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) return openGrass;
-    return grid[nr * cols + nc] === 0;
-  }) !== 0;
-}
-
-/** 在带外圈的画布上扫描一株。返回值及分色、分档暂存数组只在下次扫描前有效。 */
-export function scanPaddedFlower(ctx: FastMultiEvalContext, i: number, details = true) {
-  const { paddedGrid: g, padCols: w, contributions: pairs, source } = ctx;
-  const up = g[i - w], left = g[i - 1], right = g[i + 1], down = g[i + w];
-  const ul = g[i - w - 1], ur = g[i - w + 1], dl = g[i + w - 1], dr = g[i + w + 1];
-  const orthogonal = Number(up === 0) | (Number(left === 0) << 1) |
-    (Number(right === 0) << 2) | (Number(down === 0) << 3);
-  source.mask = orthogonal || (Number(ul === 0) << 4) | (Number(ur === 0) << 5) |
-    (Number(dl === 0) << 6) | (Number(dr === 0) << 7);
-  const base = g[i] * (ctx.stride + 1);
-  const sum = pairs[base + up] + pairs[base + left] + pairs[base + right] + pairs[base + down] +
-    pairs[base + ul] + pairs[base + ur] + pairs[base + dl] + pairs[base + dr];
-  source.neighbors = sum >> 8;
-  source.targets = source.mask ? sum & 15 : 0;
-  source.others = source.mask ? (sum >> 4) & 15 : 0;
-  if (details && source.targets) {
-    const offset = g[i] * ctx.stride;
-    let count = 0;
-    for (let di = 0; di < 8; di++) {
-      const neighbor = g[i + ctx.neighborOffsets[di]];
-      if (neighbor <= 0) continue;
-      const pair = offset + neighbor;
-      if (ctx.pairRel[pair] !== 1) continue;
-      ctx.neighborRanks[count] = ctx.pairRanks[pair];
-      ctx.neighborTargets[count++] = ctx.pairTargets[pair];
-    }
-  }
-  return source;
-}
-
-/** 高速评估（grid: -1=障碍, 0=空位, 1=A, 2=B）。 */
-export function fastEvaluateGrid(grid: Int8Array, ctx: FastMultiEvalContext): CandidateScore {
-  return evaluatePaddedGrid(grid, ctx);
-}
-
-/** 原求解路径未完整结束。限时调用方应保留原阵，不能将中途的局部最优作为保护基线。 */
-export class FlowerSearchInterrupted extends Error {}
-
-function evaluatePaddedGrid(
-  grid: Int8Array, ctx: FastMultiEvalContext, checksByRank?: number[], expectedByTarget?: number[],
-  checksByTarget?: number[],
-): CandidateScore {
-  // 单配方、星形和通用混种的配比探测、种子评分与局部搜索均经过这里。
-  if (ctx.stop && (ctx.evaluations++ & 63) === 0 && ctx.stop()) throw new FlowerSearchInterrupted();
-  const { rows, cols, padCols, paddedGrid, slots, targetCount } = ctx;
-  const byColor = expectedByTarget !== undefined && targetCount > 1;
-  if (byColor && !slots.byColor.length) slots.byColor = new Uint32Array(slots.total.length * targetCount);
-  const details = byColor || checksByRank !== undefined || checksByTarget !== undefined;
-  let targetJudgments = 0;
-  let byproductJudgments = 0;
-  let planted = 0;
-  let minR = rows, maxR = -1, minC = cols, maxC = -1;
-  let touchedCount = 0;
-
-  for (let r = 0, k = 0; r < rows; r++) {
-    const start = (r + 1) * padCols + 1;
-    for (let c = 0; c < cols; c++) paddedGrid[start + c] = grid[k++];
-  }
-
-  for (let r = 0; r < rows; r++) {
-    const start = (r + 1) * padCols + 1;
-    for (let c = 0; c < cols; c++) {
-      const i = start + c;
-      if (paddedGrid[i] <= 0) continue;
-      planted++;
-      if (r < minR) minR = r;
-      if (r > maxR) maxR = r;
-      if (c < minC) minC = c;
-      if (c > maxC) maxC = c;
-
-      const { targets, others, mask } = scanPaddedFlower(ctx, i, details);
-      if (!targets && !others) continue;
-      targetJudgments += targets;
-      byproductJudgments += others;
-      if (checksByRank) {
-        for (let k = 0; k < targets; k++) checksByRank[ctx.neighborRanks[k]]++;
-      }
-      if (checksByTarget) {
-        for (let k = 0; k < targets; k++) checksByTarget[ctx.neighborTargets[k]]++;
-      }
-      const shift = (SPAWN_COUNT[mask] - 1) * 6;
-      // 保持方向和首次访问落点的次序，避免累加顺序改变退火路径。
-      for (let bits = mask; bits; bits &= bits - 1) {
-        const index = i + ctx.neighborOffsets[31 - Math.clz32(bits & -bits)];
-        if (!slots.total[index]) slots.touched[touchedCount++] = index;
-        slots.total[index] += (targets + others) << shift;
-        slots.target[index] += targets << shift;
-        if (byColor) {
-          for (let k = 0; k < targets; k++) slots.byColor[index * targetCount + ctx.neighborTargets[k]] += 1 << shift;
-        }
-      }
-    }
-  }
-
-  let expectedYield = 0;
-  for (let k = 0; k < touchedCount; k++) {
-    const index = slots.touched[k];
-    const total = slots.total[index];
-    expectedYield += packedSlotProbability(slots, total, slots.target[index]);
-    slots.total[index] = slots.target[index] = 0;
-    if (byColor && expectedByTarget) {
-      for (let t = 0; t < targetCount; t++) {
-        const pos = index * targetCount + t;
-        expectedByTarget[t] += packedSlotProbability(slots, total, slots.byColor[pos]);
-        slots.byColor[pos] = 0;
-      }
-    }
-  }
-  if (expectedByTarget && targetCount === 1) expectedByTarget[0] = expectedYield;
-  const bboxRows = maxR >= minR ? maxR - minR + 1 : 0;
-  const bboxCols = maxC >= minC ? maxC - minC + 1 : 0;
-  return {
-    targetJudgments, byproductJudgments, expectedYield, planted,
-    bboxArea: bboxRows * bboxCols, bboxPerim: bboxRows + bboxCols,
-  };
-}
-
-const PAIR_SEARCH_SIDE = 32;
-const MULTI_SEARCH_SIDE = 28;
-export const EXPANDED_SEARCH_SIDE = 48;
-const customSide = (side: number) => Math.max(3, Math.min(CUSTOM_GARDEN_MAX_SIZE, side));
-
-// 每次候选评分扫描整张画布。大田按每个起点的候选数估算开销，
-// 在由中心到边缘的序列上分层取样，两轮使用不同偏移，避免只调整中心。
-function sampleLargeGarden(
-  indices: number[],
-  area: number,
-  trialsPerCell: number,
-  pass: number,
-): number[] {
-  const limit = Math.max(1, Math.floor(1_200_000 / (area * trialsPerCell)));
-  if (indices.length <= limit) return indices;
-  const step = indices.length / limit;
-  const offset = pass % 2 === 0 ? 0.25 : 0.75;
-  return Array.from({ length: limit }, (_, i) => indices[Math.floor((i + offset) * step)]);
-}
-
-/** 在指定画布与数量预算 (maxA, maxB) 内求解最优阵型（核心底层求解器） */
-function solveOnCanvas(
-  rows: number,
-  cols: number,
-  obstacles: ReadonlyArray<boolean>,
-  openGrass: boolean,
-  selfCross: boolean,
-  aByproduct: boolean,
-  bByproduct: boolean,
-  maxA: number,
-  maxB: number,
-  unlimitedQuantity: boolean,
-  strictNoByproduct: boolean,
-  objective: SolveObjective,
-  effectiveRate: number,
-  expanded: boolean,
-  fastProbe = false,
-  stop?: () => boolean,
-): { grid: Int8Array; score: CandidateScore; usedA: number; usedB: number } {
-  const total = rows * cols;
-  const ctx = createFastEvalContext(
-    rows,
-    cols,
-    openGrass,
-    selfCross,
-    aByproduct,
-    bByproduct,
-    effectiveRate,
-  );
-  ctx.stop = stop;
-
-  const playable: number[] = [];
-  for (let i = 0; i < total; i++) {
-    if (!obstacles[i]) playable.push(i);
-  }
-
-  const baseGrid = new Int8Array(total);
-  for (let i = 0; i < total; i++) {
-    if (obstacles[i]) baseGrid[i] = -1;
-  }
-
-  const effMaxA = unlimitedQuantity ? playable.length : Math.min(playable.length, Math.max(0, maxA));
-  const effMaxB = selfCross
-    ? 0
-    : unlimitedQuantity
-      ? playable.length
-      : Math.min(playable.length, Math.max(0, maxB));
-
-  if (playable.length === 0 || (effMaxA === 0 && effMaxB === 0)) {
-    return { grid: baseGrid, score: fastEvaluateGrid(baseGrid, ctx), usedA: 0, usedB: 0 };
-  }
-
-  // 计算可种区域重心，用于居中构造
-  let centerR = 0;
-  let centerC = 0;
-  for (const idx of playable) {
-    centerR += Math.floor(idx / cols);
-    centerC += idx % cols;
-  }
-  centerR /= playable.length;
-  centerC /= playable.length;
-
-  const orderFrom = (row: number, col: number) => {
-    const distance = (idx: number) => Math.hypot(Math.floor(idx / cols) - row, (idx % cols) - col);
-    return [...playable].sort((a, b) => distance(a) - distance(b));
-  };
-  const playableSortedCenter = orderFrom(centerR, centerC);
-
-  const countColors = (g: Int8Array): [number, number] => {
-    let a = 0;
-    let b = 0;
-    for (let i = 0; i < total; i++) {
-      if (g[i] === 1) a++;
-      else if (g[i] === 2) b++;
-    }
-    return [a, b];
-  };
-
-  /** 将任意初始晶格修剪到 (effMaxA, effMaxB) 预算内 */
-  const fitToBudget = (raw: Int8Array, centerOrder = playableSortedCenter): Int8Array => {
-    const g = new Int8Array(raw);
-    let [ua, ub] = countColors(g);
-    const excess = Math.max(0, ua - effMaxA) + Math.max(0, ub - effMaxB);
-    if (excess === 0) return g;
-
-    // 大画布或超额较多时保留紧凑核心；若两色配比偏斜，优先保留紧邻稀缺色的另一色以避免外围孤立废株
-    if (playable.length > 64 || excess > 16) {
-      if (!selfCross && effMaxA !== effMaxB && effMaxA > 0 && effMaxB > 0) {
-        const scarceCol = effMaxA < effMaxB ? 1 : 2;
-        const abundCol = scarceCol === 1 ? 2 : 1;
-        const maxScarce = Math.min(effMaxA, effMaxB);
-        const maxAbund = Math.max(effMaxA, effMaxB);
-
-        let keptScarce = 0;
-        const abundCandidates: Array<{ idx: number; adj: number; rank: number }> = [];
-        for (let rank = 0; rank < centerOrder.length; rank++) {
-          const idx = centerOrder[rank];
-          const v = g[idx];
-          if (v === scarceCol) {
-            if (keptScarce < maxScarce) keptScarce++;
-            else g[idx] = 0;
-          } else if (v === abundCol) {
-            abundCandidates.push({ idx, adj: 0, rank });
-          }
-        }
-        if (abundCandidates.length > maxAbund) {
-          for (const item of abundCandidates) {
-            const r = Math.floor(item.idx / cols);
-            const c = item.idx % cols;
-            let adj = 0;
-            for (let di = 0; di < PAIR_DIRS.length; di++) {
-              const nr = r + NEIGHBOR_DR8[di];
-              const nc = c + NEIGHBOR_DC8[di];
-              if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && g[nr * cols + nc] === scarceCol) {
-                adj++;
-              }
-            }
-            item.adj = adj;
-          }
-          abundCandidates.sort((x, y) => (y.adj !== x.adj ? y.adj - x.adj : x.rank - y.rank));
-          for (let i = maxAbund; i < abundCandidates.length; i++) {
-            g[abundCandidates[i].idx] = 0;
-          }
-        }
-        return g;
-      }
-
-      let keptA = 0;
-      let keptB = 0;
-      for (const idx of playableSortedCenter) {
-        const v = g[idx];
-        if (v === 1) {
-          if (keptA < effMaxA) keptA++;
-          else g[idx] = 0;
-        } else if (v === 2) {
-          if (keptB < effMaxB) keptB++;
-          else g[idx] = 0;
-        }
-      }
-      return g;
-    }
-
-    // 小画布小超额时贪心删掉边际贡献最小的对应花色
-    while (ua > effMaxA || ub > effMaxB) {
-      const targetColor = ua > effMaxA ? 1 : 2;
-      let bestIdx = -1;
-      let bestSc: CandidateScore | null = null;
-      for (const idx of playable) {
-        if (g[idx] !== targetColor) continue;
-        g[idx] = 0;
-        const sc = fastEvaluateGrid(g, ctx);
-        g[idx] = targetColor;
-        if (!bestSc || isBetterScore(sc, bestSc, strictNoByproduct, objective)) {
-          bestSc = sc;
-          bestIdx = idx;
-        }
-      }
-      if (bestIdx === -1) break;
-      g[bestIdx] = 0;
-      if (targetColor === 1) ua--;
-      else ub--;
-    }
-    return g;
-  };
-
-  /** 从空画布贪心生长构造（覆盖 1A+7B 环形、不规则地形、紧凑团块等各种非对称场景） */
-  const buildGreedySeed = (
-    startIdx: number,
-    preferOpposite: boolean,
-    stepObjective: SolveObjective = objective,
-  ): Int8Array => {
-    const g = new Int8Array(baseGrid);
-    let ua = 0;
-    let ub = 0;
-
-    // 先放第一株花（异色时优先放稀缺的那一色到中心）
-    const firstColor = selfCross ? 1 : effMaxA <= effMaxB && effMaxA > 0 ? 1 : effMaxB > 0 ? 2 : 1;
-    g[startIdx] = firstColor;
-    if (firstColor === 1) ua++;
-    else ub++;
-
-    let bestGrid = new Int8Array(g);
-    let bestScore = fastEvaluateGrid(g, ctx);
-    const nearMark = new Uint8Array(total);
-    const markNear = (idx: number) => {
-      const r = Math.floor(idx / cols);
-      const c = idx % cols;
-      const r0 = Math.max(0, r - 2);
-      const r1 = Math.min(rows - 1, r + 2);
-      const c0 = Math.max(0, c - 2);
-      const c1 = Math.min(cols - 1, c + 2);
-      for (let nr = r0; nr <= r1; nr++) {
-        const rowOff = nr * cols;
-        for (let nc = c0; nc <= c1; nc++) {
-          nearMark[rowOff + nc] = 1;
-        }
-      }
-    };
-    markNear(startIdx);
-
-    const maxSteps = Math.min(playable.length, effMaxA + effMaxB);
-    for (let step = 1; step < maxSteps; step++) {
-      const tryColors: number[] = [];
-      if (selfCross) {
-        if (ua < effMaxA) tryColors.push(1);
-      } else {
-        if (ua < effMaxA) tryColors.push(1);
-        if (ub < effMaxB) tryColors.push(2);
-      }
-      if (tryColors.length === 0) break;
-
-      // 只考虑已有花朵的 2 格邻域内空位，若全为空则考虑全部可种位
-      const candidateCells: number[] = [];
-      for (const idx of playableSortedCenter) {
-        if (g[idx] === 0 && nearMark[idx] === 1) {
-          candidateCells.push(idx);
-        }
-      }
-      const pool = candidateCells.length > 0 ? candidateCells : playableSortedCenter;
-
-      let chosenIdx = -1;
-      let chosenColor = 0;
-      let chosenScore: CandidateScore | null = null;
-      let chosenDist = Infinity;
-
-      for (const idx of pool) {
-        if (g[idx] !== 0) continue;
-        const dist = Math.hypot(Math.floor(idx / cols) - centerR, (idx % cols) - centerC);
-        for (const col of tryColors) {
-          g[idx] = col;
-          const sc = fastEvaluateGrid(g, ctx);
-          g[idx] = 0;
-
-          let better = false;
-          if (!chosenScore) {
-            better = true;
-          } else if (isBetterScore(sc, chosenScore, strictNoByproduct, stepObjective)) {
-            better = true;
-          } else if (
-            !isBetterScore(chosenScore, sc, strictNoByproduct, stepObjective) &&
-            (preferOpposite
-              ? col !== firstColor && chosenColor === firstColor
-              : dist < chosenDist)
-          ) {
-            better = true;
-          }
-
-          if (better) {
-            chosenScore = sc;
-            chosenIdx = idx;
-            chosenColor = col;
-            chosenDist = dist;
-          }
-        }
-      }
-
-      if (chosenIdx === -1 || !chosenScore) break;
-      g[chosenIdx] = chosenColor;
-      markNear(chosenIdx);
-      if (chosenColor === 1) ua++;
-      else ub++;
-
-      if (isBetterScore(chosenScore, bestScore, strictNoByproduct, objective)) {
-        bestScore = chosenScore;
-        bestGrid = new Int8Array(g);
-      }
-    }
-
-    return bestGrid;
-  };
-
-  // 构建多起点候选集合
-  const candidates: Int8Array[] = [];
-  const makeLatticeSeed = (
-    isEmptyFn: (r: number, c: number) => boolean,
-    colorFn: (r: number, c: number) => number,
-    centerOrder?: number[],
-  ) => {
-    const g = new Int8Array(baseGrid);
-    for (const idx of playable) {
-      const r = Math.floor(idx / cols);
-      const c = idx % cols;
-      g[idx] = isEmptyFn(r, c) ? 0 : selfCross ? 1 : colorFn(r, c);
-    }
-    candidates.push(unlimitedQuantity ? g : fitToBudget(g, centerOrder));
-  };
-
-  const budgetTotal = selfCross ? effMaxA : effMaxA + effMaxB;
-  const effBudget = Math.min(playable.length, budgetTotal);
-  const hasObstacles = playable.length < total;
-  const skewedSmall = !selfCross && Math.min(effMaxA, effMaxB) <= 6 && budgetTotal <= 60;
-  const scarceColor = selfCross ? 1 : effMaxA <= effMaxB ? 1 : 2;
-  const abundColor = scarceColor === 1 ? 2 : 1;
-
-  // 起点 1：贪心生长（中小株数、偏斜配比或含地形障碍时效果最佳；期望目标下额外构造紧凑高判定贪心核以防拉出细长单链）
-  if (!fastProbe && (budgetTotal <= 36 || skewedSmall || (hasObstacles && playable.length <= 121))) {
-    candidates.push(buildGreedySeed(playableSortedCenter[0], true, objective));
-    if (objective === 'max_expected' && budgetTotal <= 36) {
-      candidates.push(buildGreedySeed(playableSortedCenter[0], true, 'max_judgments'));
-    }
-    if (playableSortedCenter.length > 2 && budgetTotal <= 28) {
-      candidates.push(buildGreedySeed(playableSortedCenter[0], false, objective));
-    }
-  } else if (fastProbe && (budgetTotal <= 24 || skewedSmall)) {
-    candidates.push(buildGreedySeed(playableSortedCenter[0], true, objective));
-  }
-
-  // 起点 2：开放草地下高效的 2 行 / 2 列紧凑条带（保持行列转置对称）
-  if (openGrass && rows >= 2 && cols >= 2) {
-    if (budgetTotal <= cols * 2) {
-      const startR = Math.max(0, Math.floor((rows - 2) / 2));
-      const stripCols = Math.min(cols, Math.max(2, Math.ceil(budgetTotal / 2)));
-      const startC = Math.max(0, Math.floor((cols - stripCols) / 2));
-      const inRowStrip = (r: number, c: number) =>
-        r >= startR && r < startR + 2 && c >= startC && c < startC + stripCols;
-      makeLatticeSeed((r, c) => !inRowStrip(r, c), (r) => ((r - startR) % 2 === 0 ? 1 : 2));
-      makeLatticeSeed((r, c) => !inRowStrip(r, c), (r, c) => ((r + c) % 2 === 0 ? 1 : 2));
-    }
-    if (budgetTotal <= rows * 2) {
-      const startC = Math.max(0, Math.floor((cols - 2) / 2));
-      const stripRows = Math.min(rows, Math.max(2, Math.ceil(budgetTotal / 2)));
-      const startR = Math.max(0, Math.floor((rows - stripRows) / 2));
-      const inColStrip = (r: number, c: number) =>
-        r >= startR && r < startR + stripRows && c >= startC && c < startC + 2;
-      makeLatticeSeed((r, c) => !inColStrip(r, c), (_, c) => ((c - startC) % 2 === 0 ? 1 : 2));
-      makeLatticeSeed((r, c) => !inColStrip(r, c), (r, c) => ((r + c) % 2 === 0 ? 1 : 2));
-    }
-  }
-
-  // 起点 3：两格宽的对角带。更宽的连续花带会堵住中间花株的四向出苗位。
-  if (rows >= 3 && cols >= 3) {
-    for (const sign of [-1, 1]) {
-      const offset = Math.floor(centerC + sign * centerR - 0.5);
-      makeLatticeSeed(
-        (r, c) => {
-          const d = c + sign * r - offset;
-          return d < 0 || d > 1;
-        },
-        (r) => (r % 2 === 0 ? 1 : 2),
-      );
-      makeLatticeSeed((r, c) => (c + sign * r - offset + 1) % 3 === 0, (r) => (r % 2 === 0 ? 1 : 2));
-    }
-
-    // 交错留空的行列。封闭边界不能借用田外空位，边缘也需要间隔。
-    if (!selfCross && !openGrass) {
-      for (const phase of [0, 1]) {
-        const gap = (r: number, c: number) => r % 2 === phase && (Math.floor(r / 2) % 2 + c) % 3 === 1;
-        makeLatticeSeed(gap, (r) => (r % 2 === phase ? scarceColor : abundColor));
-        makeLatticeSeed((r, c) => gap(c, r), (_, c) => (c % 2 === phase ? scarceColor : abundColor));
-      }
-    }
-
-    if (!selfCross && effMaxA !== effMaxB) {
-      // 隔行错开稀缺色，为中间一排留出上下空位。裁剪时分别对齐到整行和整列。
-      const rowOrder = orderFrom(Math.floor(centerR), centerC);
-      const colOrder = orderFrom(centerR, Math.floor(centerC));
-      for (const phase of [0, 1]) {
-        const gap = (r: number, c: number) => r % 2 === phase && (r + c) % 4 >= 2;
-        makeLatticeSeed(gap, (r) => (r % 2 === phase ? scarceColor : abundColor), rowOrder);
-        makeLatticeSeed((r, c) => gap(c, r), (_, c) => (c % 2 === phase ? scarceColor : abundColor), colOrder);
-      }
-
-      // 约 1:3 / 1:4 的配比：稀缺色位于三行带的中间，横向留空，外侧两排向带外出苗。
-      if (Math.max(effMaxA, effMaxB) >= 3 * Math.min(effMaxA, effMaxB)) {
-        for (const period of [2, 3]) {
-          for (let phase = 0; phase < 4; phase++) {
-            const middle = (r: number) => (r + 2) % 4 === phase;
-            const gap = (r: number, c: number) => r % 4 === phase || (middle(r) && c % period === 0);
-            makeLatticeSeed(gap, (r) => (middle(r) ? scarceColor : abundColor));
-            makeLatticeSeed((r, c) => gap(c, r), (_, c) => (middle(c) ? scarceColor : abundColor));
-          }
-        }
-      }
-    }
-  }
-
-  // 起点 4：每五格留一空位。在无障碍的内部区域，每株都能从四向接触到其中一个空位。
-  for (let shift = 0; shift < 5; shift += 2) {
-    const isEmpty = (r: number, c: number) => (r + 2 * c) % 5 === shift;
-    makeLatticeSeed(isEmpty, (r, c) => ((r + c) % 2 === 0 ? 1 : 2));
-    if (!selfCross) {
-      makeLatticeSeed(isEmpty, (r) => (r % 2 === 0 ? 1 : 2));
-      makeLatticeSeed(isEmpty, (_, c) => (c % 2 === 0 ? 1 : 2));
-    }
-  }
-
-  // 起点 5：3 行/列空位通道 + 全相位棋盘格（适合封闭边界与严格防串色，消除画布奇偶相位偏差）
-  for (let shift = 0; shift < 3; shift++) {
-    makeLatticeSeed((r) => r % 3 === shift, (r, c) => ((r + c) % 2 === 0 ? 1 : 2));
-    makeLatticeSeed((_, c) => c % 3 === shift, (r, c) => ((r + c) % 2 === 0 ? 1 : 2));
-  }
-  for (const emptyParity of [0, 1] as const) {
-    makeLatticeSeed((r, c) => (r + c) % 2 === emptyParity, (r) => (r % 2 === 0 ? 1 : 2));
-    if (!selfCross) {
-      makeLatticeSeed((r, c) => (r + c) % 2 === emptyParity, (r) => (r % 2 === 1 ? 1 : 2));
-      makeLatticeSeed((r, c) => (r + c) % 2 === emptyParity, (_, c) => (c % 2 === 0 ? 1 : 2));
-      makeLatticeSeed((r, c) => (r + c) % 2 === emptyParity, (_, c) => (c % 2 === 1 ? 1 : 2));
-    }
-  }
-
-  // 按实际种植规模而非空白画布面积决定起点数与迭代轮次，避免画布扩大反而降低搜索深度
-  // 大总量的自动配比先快速比较各个比例，选中的比例仍会完整求解。
-  const largeProbe = fastProbe && budgetTotal > 300;
-  const probeDepth = largeProbe ? 1 : 2;
-  const maxSeeds = fastProbe ? probeDepth : effBudget <= 48 ? 4 : effBudget <= 120 ? 3 : 2;
-  const maxPasses = fastProbe ? probeDepth : effBudget <= 48 ? 5 : effBudget <= 120 ? 3 : 2;
-  const scoredSeeds = candidates
-    .map((g) => ({ g, sc: fastEvaluateGrid(g, ctx) }))
-    .sort((x, y) => (isBetterScore(x.sc, y.sc, strictNoByproduct, objective) ? -1 : 1));
-
-  const seenKeys = new Set<string>();
-  const topSeeds: Array<{ g: Int8Array; sc: CandidateScore }> = [];
-  for (const item of scoredSeeds) {
-    const key = item.g.join(',');
-    if (seenKeys.has(key)) continue;
-    seenKeys.add(key);
-    topSeeds.push(item);
-    if (topSeeds.length >= maxSeeds) break;
-  }
-
-  let globalBestGrid = topSeeds[0].g;
-  let globalBestScore = topSeeds[0].sc;
-
-  const singleValues: number[] = selfCross ? [0, 1] : [0, 1, 2];
-  const activeMark = new Uint8Array(total);
-
-  for (const seed of topSeeds) {
-    const cur = new Int8Array(seed.g);
-    let curScore = seed.sc;
-    // 大画布只抽样编辑部分格子。先一次性释放裁剪晶格后落在外围的孤株，
-    // 避免它们占满配比预算或在每个试探比例上逐株搜索整张画布。
-    if (largeProbe || total > PAIR_SEARCH_SIDE ** 2) {
-      for (const idx of playableSortedCenter) {
-        if (cur[idx] === 0) continue;
-        const row = Math.floor(idx / cols);
-        const col = idx % cols;
-        const connected = PAIR_DIRS.some(([dr, dc]) => {
-          const r = row + dr;
-          const c = col + dc;
-          return r >= 0 && r < rows && c >= 0 && c < cols && cur[r * cols + c] > 0;
+        // Each canonical (family, parentA, parentB) pair in FLOWER_RECIPES has a unique result
+        // (and trialRoute substitutes that single outcome); prefer a target-matching recipe defensively
+        // if multiple outcomes are ever registered for the same parent pair.
+        const m =
+          matches.find(
+            (r) =>
+              !hasTarget ||
+              (r.family === options.targetFamily && (targetColorSet?.has(r.result) ?? false)),
+          ) ?? matches[0];
+        const isT =
+          !hasTarget ||
+          (m.family === options.targetFamily && (targetColorSet?.has(m.result) ?? false));
+        const tk = flowerKey(m.family, m.result);
+        const tIdx = isT ? (targetKeyToIdx.get(tk) ?? -1) : -1;
+        neighbors.push({
+          neighborIdx: neighborPlantIdx,
+          recipeKind: isT && tIdx !== -1 ? 1 : 2,
+          targetIdx: tIdx,
+          resultQuality: getFlowerQualityIndex(m.family, m.result),
         });
-        if (!connected) cur[idx] = 0;
-      }
-      curScore = fastEvaluateGrid(cur, ctx);
-    }
-    let [ua, ub] = countColors(cur);
-
-    for (let pass = 0; pass < maxPasses; pass++) {
-      let improved = false;
-
-      // 移动 1：单格调整（在预算允许范围内删除、添加或变色）
-      const edits = total > PAIR_SEARCH_SIDE ** 2 || largeProbe
-        ? sampleLargeGarden(playableSortedCenter, total, singleValues.length - 1, pass)
-        : playableSortedCenter;
-      for (const idx of edits) {
-        const orig = cur[idx];
-        let bestVal = orig;
-        let localBest = curScore;
-
-        for (const v of singleValues) {
-          if (v === orig) continue;
-          const nextUa = ua - (orig === 1 ? 1 : 0) + (v === 1 ? 1 : 0);
-          const nextUb = ub - (orig === 2 ? 1 : 0) + (v === 2 ? 1 : 0);
-          if (nextUa > effMaxA || nextUb > effMaxB) continue;
-
-          cur[idx] = v;
-          const sc = fastEvaluateGrid(cur, ctx);
-          if (isBetterScore(sc, localBest, strictNoByproduct, objective)) {
-            localBest = sc;
-            bestVal = v;
-          }
-        }
-        cur[idx] = bestVal;
-        if (bestVal !== orig) {
-          ua = ua - (orig === 1 ? 1 : 0) + (bestVal === 1 ? 1 : 0);
-          ub = ub - (orig === 2 ? 1 : 0) + (bestVal === 2 ? 1 : 0);
-          curScore = localBest;
-          improved = true;
-        }
       }
 
-      // 移动 2：固定数量下的位置挪动（按已种株数与活跃空位决定搜索范围，不再因画布总格数大而关闭）
-      if (!unlimitedQuantity) {
-        const plantedList: number[] = [];
-        activeMark.fill(0);
-        for (const idx of playableSortedCenter) {
-          if (cur[idx] > 0) {
-            plantedList.push(idx);
-            const pr = Math.floor(idx / cols);
-            const pc = idx % cols;
-            const r0 = Math.max(0, pr - 2);
-            const r1 = Math.min(rows - 1, pr + 2);
-            const c0 = Math.max(0, pc - 2);
-            const c1 = Math.min(cols - 1, pc + 2);
-            for (let nr = r0; nr <= r1; nr++) {
-              const rowOff = nr * cols;
-              for (let nc = c0; nc <= c1; nc++) {
-                activeMark[rowOff + nc] = 1;
-              }
-            }
-          }
-        }
-
-        const activeEmpties: number[] = [];
-        for (const idx of playableSortedCenter) {
-          if (cur[idx] === 0 && activeMark[idx] === 1) {
-            activeEmpties.push(idx);
-          }
-        }
-
-        const useGlobalRelocate = plantedList.length * activeEmpties.length <= 2200;
-        if (useGlobalRelocate) {
-          for (const fromIdx of plantedList) {
-            const col = cur[fromIdx];
-            if (col <= 0) continue;
-            let bestTo = -1;
-            let localBest = curScore;
-            cur[fromIdx] = 0;
-            for (const toIdx of activeEmpties) {
-              if (cur[toIdx] !== 0) continue;
-              cur[toIdx] = col;
-              const sc = fastEvaluateGrid(cur, ctx);
-              cur[toIdx] = 0;
-              if (isBetterScore(sc, localBest, strictNoByproduct, objective)) {
-                localBest = sc;
-                bestTo = toIdx;
-              }
-            }
-            if (bestTo !== -1) {
-              cur[bestTo] = col;
-              curScore = localBest;
-              improved = true;
-            } else {
-              cur[fromIdx] = col;
-            }
-          }
-        } else if (plantedList.length <= 160 || (expanded && !fastProbe)) {
-          const allowFringeGlobal = plantedList.length <= 160 && activeEmpties.length <= 160;
-          const strictSparseHollow =
-            objective === 'max_expected' &&
-            strictNoByproduct &&
-            (aByproduct || bByproduct) &&
-            allowFringeGlobal;
-          const origins = plantedList.length <= 160 ? plantedList : sampleLargeGarden(plantedList, total, 24, pass);
-          for (const fromIdx of origins) {
-            const col = cur[fromIdx];
-            if (col <= 0) continue;
-            const fr = Math.floor(fromIdx / cols);
-            const fc = fromIdx % cols;
-            let wantTargetNeighbors = 0;
-            if (allowFringeGlobal) {
-              const wantCol = selfCross ? 1 : col === 1 ? 2 : 1;
-              for (let di = 0; di < PAIR_DIRS.length; di++) {
-                const nr = fr + NEIGHBOR_DR8[di];
-                const nc = fc + NEIGHBOR_DC8[di];
-                if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && cur[nr * cols + nc] === wantCol) {
-                  wantTargetNeighbors++;
-                }
-              }
-            }
-
-            let bestTo = -1;
-            let localBest = curScore;
-            cur[fromIdx] = 0;
-            if (
-              (allowFringeGlobal && wantTargetNeighbors <= 1) ||
-              (strictSparseHollow && col === scarceColor)
-            ) {
-              for (const toIdx of activeEmpties) {
-                if (toIdx === fromIdx || cur[toIdx] !== 0) continue;
-                cur[toIdx] = col;
-                const sc = fastEvaluateGrid(cur, ctx);
-                cur[toIdx] = 0;
-                if (isBetterScore(sc, localBest, strictNoByproduct, objective)) {
-                  localBest = sc;
-                  bestTo = toIdx;
-                }
-              }
-            } else {
-              const r0 = Math.max(0, fr - 2);
-              const r1 = Math.min(rows - 1, fr + 2);
-              const c0 = Math.max(0, fc - 2);
-              const c1 = Math.min(cols - 1, fc + 2);
-              for (let nr = r0; nr <= r1; nr++) {
-                const rowOff = nr * cols;
-                for (let nc = c0; nc <= c1; nc++) {
-                  const toIdx = rowOff + nc;
-                  if (toIdx === fromIdx || cur[toIdx] !== 0) continue;
-                  cur[toIdx] = col;
-                  const sc = fastEvaluateGrid(cur, ctx);
-                  cur[toIdx] = 0;
-                  if (isBetterScore(sc, localBest, strictNoByproduct, objective)) {
-                    localBest = sc;
-                    bestTo = toIdx;
-                  }
-                }
-              }
-            }
-            if (bestTo !== -1) {
-              cur[bestTo] = col;
-              curScore = localBest;
-              improved = true;
-            } else {
-              cur[fromIdx] = col;
-            }
-          }
-        }
-      }
-
-      // 移动 3：异色 A/B 互换位置（不改变总株数，专治配色局部极值；大株数时退化为邻域互换而不跳过）
-      if (!selfCross) {
-        const aList: number[] = [];
-        const bList: number[] = [];
-        for (const idx of playableSortedCenter) {
-          if (cur[idx] === 1) aList.push(idx);
-          else if (cur[idx] === 2) bList.push(idx);
-        }
-        const pairCount = aList.length * bList.length;
-        const largeSwap = aList.length > 120 || bList.length > 120;
-        if (pairCount > 0 && pairCount <= 500) {
-          for (const ai of aList) {
-            if (cur[ai] !== 1) continue;
-            let bestBi = -1;
-            let localBest = curScore;
-            for (const bi of bList) {
-              if (cur[bi] !== 2) continue;
-              cur[ai] = 2;
-              cur[bi] = 1;
-              const sc = fastEvaluateGrid(cur, ctx);
-              cur[ai] = 1;
-              cur[bi] = 2;
-              if (isBetterScore(sc, localBest, strictNoByproduct, objective)) {
-                localBest = sc;
-                bestBi = bi;
-              }
-            }
-            if (bestBi !== -1) {
-              cur[ai] = 2;
-              cur[bestBi] = 1;
-              curScore = localBest;
-              improved = true;
-            }
-          }
-        } else if (pairCount > 500 && (!largeSwap || (expanded && !fastProbe))) {
-          const origins = largeSwap ? sampleLargeGarden(aList, total, 48, pass) : aList;
-          for (const ai of origins) {
-            if (cur[ai] !== 1) continue;
-            const ar = Math.floor(ai / cols);
-            const ac = ai % cols;
-            const r0 = Math.max(0, ar - 3);
-            const r1 = Math.min(rows - 1, ar + 3);
-            const c0 = Math.max(0, ac - 3);
-            const c1 = Math.min(cols - 1, ac + 3);
-            let bestBi = -1;
-            let localBest = curScore;
-            for (let nr = r0; nr <= r1; nr++) {
-              const rowOff = nr * cols;
-              for (let nc = c0; nc <= c1; nc++) {
-                const bi = rowOff + nc;
-                if (cur[bi] !== 2) continue;
-                cur[ai] = 2;
-                cur[bi] = 1;
-                const sc = fastEvaluateGrid(cur, ctx);
-                cur[ai] = 1;
-                cur[bi] = 2;
-                if (isBetterScore(sc, localBest, strictNoByproduct, objective)) {
-                  localBest = sc;
-                  bestBi = bi;
-                }
-              }
-            }
-            if (bestBi !== -1) {
-              cur[ai] = 2;
-              cur[bestBi] = 1;
-              curScore = localBest;
-              improved = true;
-            }
-          }
-        }
-      }
-
-      if (!improved) break;
-    }
-
-    // 填满模式兜底清障
-    if (unlimitedQuantity) {
-      for (const idx of playableSortedCenter) {
-        const orig = cur[idx];
-        if (orig <= 0) continue;
-        if (!hasSpawnSlot(cur, idx, ctx)) {
-          cur[idx] = 0;
-          const sc = fastEvaluateGrid(cur, ctx);
-          if (isBetterScore(sc, curScore, strictNoByproduct, objective)) {
-            curScore = sc;
-          } else {
-            cur[idx] = orig;
-          }
-        }
-      }
-    }
-
-    if (isBetterScore(curScore, globalBestScore, strictNoByproduct, objective)) {
-      globalBestScore = curScore;
-      globalBestGrid = new Int8Array(cur);
-    }
-  }
-
-  // 最后一轮挪动或换色后，重新检查当前阵型。只处理八邻域无花的孤株，
-  // 避免误删自身没有判定、但仍可作为邻株亲本的花。
-  const hasNeighbor = (idx: number, color?: number) => {
-    const r = Math.floor(idx / cols);
-    const c = idx % cols;
-    return PAIR_DIRS.some(([dr, dc]) => {
-      const nr = r + dr;
-      const nc = c + dc;
-      if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) return false;
-      const neighbor = globalBestGrid[nr * cols + nc];
-      return color === undefined ? neighbor > 0 : neighbor === color;
+      return {
+        quality: getFlowerQualityIndex(plant.family, plant.color),
+        orthoSlots,
+        diagSlots,
+        neighbors,
+      };
     });
-  };
-  for (const from of playableSortedCenter) {
-    const color = globalBestGrid[from];
-    if (color <= 0 || hasNeighbor(from)) continue;
 
-    // 移除孤株不影响其他花的判定或出苗空位。同分时省下一株，增益时再放回。
-    globalBestGrid[from] = 0;
-    globalBestScore = fastEvaluateGrid(globalBestGrid, ctx);
-    const partner = selfCross ? 1 : color === 1 ? 2 : 1;
-    let bestTo = -1;
-    for (const to of playableSortedCenter) {
-      if (globalBestGrid[to] !== 0 || !hasNeighbor(to, partner)) continue;
-      globalBestGrid[to] = color;
-      const score = fastEvaluateGrid(globalBestGrid, ctx);
-      globalBestGrid[to] = 0;
-      if (isBetterScore(score, globalBestScore, strictNoByproduct, objective)) {
-        globalBestScore = score;
-        bestTo = to;
-      }
-    }
-    if (bestTo !== -1) globalBestGrid[bestTo] = color;
-  }
+    const empRes = computeEmpiricalYieldDistribution(
+      empPlants,
+      slotKeyToId.size,
+      targetOutcomes.length,
+      breedingModel,
+      effectiveRate,
+      { seed: options.seed, sampleCount: options.sampleCount, newColorShare },
+    );
 
-  const [usedA, usedB] = countColors(globalBestGrid);
-  return { grid: globalBestGrid, score: globalBestScore, usedA, usedB };
+    const rawExpectedTarget = empRes.effectiveTargetAttempts * effectiveRate * newColorShare;
+    const perTargetYields: PerTargetYield[] = targetOutcomes.map((o, idx) => ({
+      family: o.family,
+      color: o.color,
+      judgments: o.judgments,
+      expectedYield: empRes.perTargetExpected[idx] ?? 0,
+    }));
+
+    return {
+      breedingModel,
+      newColorShare,
+      baseRate: options.baseRate,
+      guestBonusPct,
+      npcBonusPct,
+      effectiveRate,
+      effectiveTargetAttempts: empRes.effectiveTargetAttempts,
+      rawExpectedTarget,
+      expectedTargetYield: empRes.expectedTargetYield,
+      expectedByproductYield: empRes.expectedByproductYield,
+      expectedCloneYield: empRes.expectedCloneYield,
+      expectedTotalOffspring: empRes.expectedTotalOffspring,
+      atLeastOneProb: empRes.atLeastOneProb,
+      activeSpawnSlots: evalResult.activeSpawnSlots,
+      maxPossibleYield: empRes.maxPossibleYield,
+      estimationMethod: empRes.estimationMethod,
+      ...(empRes.sampleCount !== undefined ? { sampleCount: empRes.sampleCount } : {}),
+      pmf: empRes.pmf,
+      distribution: buildYieldDistributionBins(empRes.pmf),
+      perTargetYields,
+      byQuality: empRes.byQuality,
+    };
 }
+
+const customSide = (side: number) => Math.max(3, Math.min(CUSTOM_GARDEN_MAX_SIZE, side));
 
 /**
  * 空间 + 数量双约束最优杂交阵型求解器。
@@ -2095,7 +1196,9 @@ function solveOnCanvas(
  * 指定亲本数量、按总株数自动配比 A:B、避串色/严格防串色，以及最高判定 / 最高期望双目标。
  */
 export function solveOptimalFlowerLayout(
-  params: SolveLayoutParams, expanded = false, stop?: () => boolean,
+  params: SolveLayoutParams,
+  expanded = false,
+  stop?: () => boolean,
 ): SolveLayoutResult {
   const selfCross = params.parentA === params.parentB;
   const aByproduct =
@@ -2116,225 +1219,7 @@ export function solveOptimalFlowerLayout(
         r.parentB === params.parentB &&
         r.result !== params.targetColor,
     );
-
-  const unbounded = params.spaceMode === 'unbounded';
-  const effectiveQuantityMode: QuantityMode =
-    unbounded && params.quantityMode === 'unlimited' ? 'fixed_pair' : params.quantityMode;
-  const openGrass = unbounded ? true : params.boundaryMode === 'open_grass';
-
-  const targetTotal =
-    effectiveQuantityMode === 'auto_split'
-      ? Math.max(2, params.totalCount)
-      : selfCross
-        ? Math.max(1, params.countA)
-        : Math.max(1, params.countA) + Math.max(1, params.countB);
-
-  const needsSparse = params.strictNoByproduct && (aByproduct || bByproduct);
-  const areaFactor = needsSparse ? 2.6 : params.objective === 'max_expected' ? 2.2 : 1.8;
-  const maxSide = expanded ? EXPANDED_SEARCH_SIDE : PAIR_SEARCH_SIDE;
-  const baseSide = Math.min(maxSide, Math.ceil(Math.sqrt(targetTotal * areaFactor)) + 3);
-  const workRows = unbounded ? Math.max(6, baseSide) : customSide(params.rows);
-  const workCols = unbounded
-    ? targetTotal <= 22
-      ? Math.max(7, Math.min(14, Math.max(workRows, Math.ceil(targetTotal / 2) + 2)))
-      : Math.max(7, baseSide)
-    : customSide(params.cols);
-  const workObstacles = unbounded
-    ? new Array<boolean>(workRows * workCols).fill(false)
-    : Array.from({ length: workRows * workCols }, (_, i) => Boolean(params.obstacles?.[i]));
-
-  let bestSolution: {
-    grid: Int8Array;
-    score: CandidateScore;
-    usedA: number;
-    usedB: number;
-    reqA: number;
-    reqB: number;
-  } | null = null;
-
-  if (!selfCross && effectiveQuantityMode === 'auto_split') {
-    const N = Math.max(2, params.totalCount);
-    const minA = Math.max(1, Math.floor(N / 3));
-    const maxA = aByproduct === bByproduct ? Math.floor(N / 2) : N - minA;
-    const tested = new Set<number>();
-
-    const trySplit = (ca: number, fastProbe = false) => {
-      const cb = N - ca;
-      if (ca < minA || ca > maxA || cb < 1) return;
-      if (fastProbe && tested.has(ca)) return;
-      tested.add(ca);
-      const sol = solveOnCanvas(
-        workRows,
-        workCols,
-        workObstacles,
-        openGrass,
-        false,
-        aByproduct,
-        bByproduct,
-        ca,
-        cb,
-        false,
-        params.strictNoByproduct,
-        params.objective,
-        params.effectiveRate,
-        expanded,
-        fastProbe,
-        stop,
-      );
-      if (
-        !bestSolution ||
-        isBetterScore(sol.score, bestSolution.score, params.strictNoByproduct, params.objective)
-      ) {
-        bestSolution = { ...sol, reqA: ca, reqB: cb };
-      }
-    };
-
-    if (maxA - minA <= 6) {
-      for (let ca = minA; ca <= maxA; ca++) {
-        trySplit(ca, maxA - minA > 3);
-      }
-      if (maxA - minA > 3 && bestSolution) {
-        const peakA = (bestSolution as { reqA: number }).reqA;
-        trySplit(peakA, false);
-      }
-    } else {
-      const coarse = new Set<number>([minA, maxA, Math.floor(N / 2)]);
-      const midCeil = Math.ceil(N / 2);
-      if (midCeil >= minA && midCeil <= maxA) coarse.add(midCeil);
-      const probes = 5;
-      for (let k = 1; k < probes; k++) {
-        coarse.add(Math.round(minA + ((maxA - minA) * k) / probes));
-      }
-      for (const ca of coarse) {
-        trySplit(ca, true);
-      }
-      const peakA = (bestSolution as { reqA: number } | null)?.reqA ?? Math.floor(N / 2);
-      for (let delta = -2; delta <= 2; delta++) {
-        trySplit(peakA + delta, delta !== 0);
-      }
-      const finalPeakA = (bestSolution as { reqA: number } | null)?.reqA ?? peakA;
-      trySplit(finalPeakA, false);
-    }
-  } else {
-    const reqA = Math.max(0, params.countA);
-    const reqB = selfCross ? 0 : Math.max(0, params.countB);
-    const sol = solveOnCanvas(
-      workRows,
-      workCols,
-      workObstacles,
-      openGrass,
-      selfCross,
-      aByproduct,
-      bByproduct,
-      reqA,
-      reqB,
-      effectiveQuantityMode === 'unlimited',
-      params.strictNoByproduct,
-      params.objective,
-      params.effectiveRate,
-      expanded,
-      false,
-      stop,
-    );
-    bestSolution = { ...sol, reqA, reqB };
-  }
-
-  if (!bestSolution) {
-    return {
-      rows: workRows,
-      cols: workCols,
-      cells: new Array(workRows * workCols).fill(null),
-      obstacles: workObstacles,
-      boundaryMode: openGrass ? 'open_grass' : 'walled',
-      usedA: 0,
-      usedB: 0,
-      unusedA: 0,
-      unusedB: 0,
-    };
-  }
-
-  // 不限空间模式：自动紧凑裁剪到花朵外接矩形（最小 3×3）
-  if (unbounded) {
-    let minR = workRows;
-    let maxR = -1;
-    let minC = workCols;
-    let maxC = -1;
-    for (let r = 0; r < workRows; r++) {
-      for (let c = 0; c < workCols; c++) {
-        if (bestSolution.grid[r * workCols + c] > 0) {
-          if (r < minR) minR = r;
-          if (r > maxR) maxR = r;
-          if (c < minC) minC = c;
-          if (c > maxC) maxC = c;
-        }
-      }
-    }
-    const rawR = maxR >= minR ? maxR - minR + 1 : 3;
-    const rawC = maxC >= minC ? maxC - minC + 1 : 3;
-    const outRows = Math.max(2, rawR);
-    const outCols = Math.max(2, rawC);
-    const padTop = Math.floor((outRows - rawR) / 2);
-    const padLeft = Math.floor((outCols - rawC) / 2);
-    const outCells = new Array<FlowerPlantCell | null>(outRows * outCols).fill(null);
-
-    if (maxR >= minR) {
-      for (let r = minR; r <= maxR; r++) {
-        for (let c = minC; c <= maxC; c++) {
-          const v = bestSolution.grid[r * workCols + c];
-          if (v > 0) {
-            const nr = r - minR + padTop;
-            const nc = c - minC + padLeft;
-            outCells[nr * outCols + nc] = {
-              family: params.family,
-              color: v === 1 ? params.parentA : params.parentB,
-            };
-          }
-        }
-      }
-    }
-
-    return {
-      rows: outRows,
-      cols: outCols,
-      cells: outCells,
-      obstacles: new Array<boolean>(outRows * outCols).fill(false),
-      boundaryMode: 'open_grass',
-      usedA: bestSolution.usedA,
-      usedB: bestSolution.usedB,
-      unusedA: Math.max(0, bestSolution.reqA - bestSolution.usedA),
-      unusedB: Math.max(0, bestSolution.reqB - bestSolution.usedB),
-      bestSplit:
-        !selfCross && effectiveQuantityMode === 'auto_split'
-          ? { countA: bestSolution.reqA, countB: bestSolution.reqB }
-          : undefined,
-    };
-  }
-
-  const outCells = Array.from(bestSolution.grid, (v) =>
-    v <= 0 ? null : { family: params.family, color: v === 1 ? params.parentA : params.parentB },
-  );
-
-  return {
-    rows: workRows,
-    cols: workCols,
-    cells: outCells,
-    obstacles: workObstacles,
-    boundaryMode: openGrass ? 'open_grass' : 'walled',
-    usedA: bestSolution.usedA,
-    usedB: bestSolution.usedB,
-    unusedA:
-      effectiveQuantityMode === 'unlimited'
-        ? 0
-        : Math.max(0, bestSolution.reqA - bestSolution.usedA),
-    unusedB:
-      effectiveQuantityMode === 'unlimited'
-        ? 0
-        : Math.max(0, bestSolution.reqB - bestSolution.usedB),
-    bestSplit:
-      !selfCross && effectiveQuantityMode === 'auto_split'
-        ? { countA: bestSolution.reqA, countB: bestSolution.reqB }
-        : undefined,
-  };
+  return solveOptimalPairLayout(params, aByproduct, bByproduct, expanded, stop);
 }
 
 /** 分析同一花系下多条目标配方的亲本连接拓扑（单配方 / 共享亲本星形 / 链式或复合连通 / 非连通） */
@@ -2349,7 +1234,6 @@ export function getMultiRecipeTopology(recipes: ReadonlyArray<FlowerRecipe>): Mu
     return { kind: 'single', parentColors: parents, targetColors };
   }
 
-  // 统计各亲本出现次数（度）与无向邻接表
   const degree = new Map<FlowerColorId, number>();
   const adj = new Map<FlowerColorId, Set<FlowerColorId>>();
   const addNode = (c: FlowerColorId) => {
@@ -2365,10 +1249,7 @@ export function getMultiRecipeTopology(recipes: ReadonlyArray<FlowerRecipe>): Mu
     }
   }
 
-  // 按参与配方数降序排列亲本（公共亲本排在最前，便于 UI 展示）
   const parentColors = Array.from(adj.keys()).sort((a, b) => (degree.get(b) ?? 0) - (degree.get(a) ?? 0));
-
-  // 检查是否所有非自交配方共享同一个公共亲本（星形）
   const hasSelfCross = recipes.some((r) => r.parentA === r.parentB);
   if (!hasSelfCross) {
     for (const candidateHub of parentColors) {
@@ -2383,7 +1264,6 @@ export function getMultiRecipeTopology(recipes: ReadonlyArray<FlowerRecipe>): Mu
     }
   }
 
-  // BFS 检查亲本图是否连通
   const visited = new Set<FlowerColorId>();
   const queue: FlowerColorId[] = [parentColors[0]];
   visited.add(parentColors[0]);
@@ -2412,7 +1292,6 @@ export function canToggleMultiRecipe(
   if (selectedRecipes.length === 0) return true;
   if (selectedRecipes.some((r) => r.id === candidate.id)) {
     if (selectedRecipes.length <= 1) return false;
-    // 移除后剩余配方需保持连通
     const remaining = selectedRecipes.filter((r) => r.id !== candidate.id);
     return getMultiRecipeTopology(remaining).kind !== 'disconnected';
   }
@@ -2426,7 +1305,10 @@ export function canToggleMultiRecipe(
 }
 
 /** 检查多配方混种组合中，已选亲本两两组合是否会触发目标集合之外的串色副产物 */
-export function getMultiRecipeByproductColors(recipes: ReadonlyArray<FlowerRecipe>, trialRoute?: string): FlowerColorId[] {
+export function getMultiRecipeByproductColors(
+  recipes: ReadonlyArray<FlowerRecipe>,
+  trialRoute?: string,
+): FlowerColorId[] {
   if (recipes.length === 0) return [];
   const family = recipes[0].family;
   const targetSet = new Set<FlowerColorId>(recipes.map((r) => r.result));
@@ -2438,11 +1320,20 @@ export function getMultiRecipeByproductColors(recipes: ReadonlyArray<FlowerRecip
   const parents = Array.from(parentSet);
   const byproducts = new Set<FlowerColorId>();
   const candidate = trialRecipe(trialRoute);
-  const possible = candidate?.family === family
-    ? [...FLOWER_RECIPES.filter(r => !(r.family === family &&
-      ((r.parentA === candidate.parentA && r.parentB === candidate.parentB) ||
-       (r.parentA === candidate.parentB && r.parentB === candidate.parentA)))), candidate]
-    : FLOWER_RECIPES;
+  const possible =
+    candidate?.family === family
+      ? [
+          ...FLOWER_RECIPES.filter(
+            (r) =>
+              !(
+                r.family === family &&
+                ((r.parentA === candidate.parentA && r.parentB === candidate.parentB) ||
+                  (r.parentA === candidate.parentB && r.parentB === candidate.parentA))
+              ),
+          ),
+          candidate,
+        ]
+      : FLOWER_RECIPES;
   for (let i = 0; i < parents.length; i++) {
     for (let j = i; j < parents.length; j++) {
       const c1 = parents[i];
@@ -2471,6 +1362,7 @@ export function createFastMultiEvalContext(
   effectiveRate: number,
   targetRanks: SolveMultiRecipeParams['targetRanks'],
   trialRoute?: string,
+  breedingModel: BreedingModel = 'm3',
 ): FastMultiEvalContext {
   const numColors = parentColors.length;
   const stride = numColors + 1;
@@ -2478,7 +1370,7 @@ export function createFastMultiEvalContext(
   const pairRanks = new Uint8Array(pairRel.length);
   const pairTargets = new Int8Array(pairRel.length).fill(-1);
   const targets = [...targetColorSet];
-  const levels = [...new Set(targets.map(c => targetRanks?.[c] ?? 0))].sort((a, b) => a - b);
+  const levels = [...new Set(targets.map((c) => targetRanks?.[c] ?? 0))].sort((a, b) => a - b);
   const trial = trialRecipe(trialRoute);
   const famRecipes = getFamilyRecipes(family);
   if (trial?.family === family) famRecipes.unshift(trial);
@@ -2502,701 +1394,10 @@ export function createFastMultiEvalContext(
       }
     }
   }
-  return createScoringContext(rows, cols, openGrass, effectiveRate, stride, pairRel, targets.length,
-    pairTargets, levels.length, pairRanks);
-}
-
-/** 通用 K 色高速评估。可选输出数组按建上下文时目标集合的迭代顺序回填逐色解析期望。 */
-export function fastEvaluateMultiGrid(
-  grid: Int8Array,
-  ctx: FastMultiEvalContext,
-  checksByRank = ctx.rankCount > 1 ? new Array<number>(ctx.rankCount) : undefined,
-  expectedByTarget?: number[],
-  checksByTarget?: number[],
-): CandidateScore {
-  checksByRank?.fill(0);
-  if (expectedByTarget) {
-    expectedByTarget.length = ctx.targetCount;
-    expectedByTarget.fill(0);
-  }
-  if (checksByTarget) {
-    checksByTarget.length = ctx.targetCount;
-    checksByTarget.fill(0);
-  }
-  const score = evaluatePaddedGrid(grid, ctx, checksByRank, expectedByTarget, checksByTarget);
-  score.checksByRank = checksByRank;
-  return score;
-}
-
-/** 通用 K 色（链式 / 含串色风险星形 / 复合多配方）花田阵型求解器 */
-function solveMultiColorOnCanvas(
-  ctx: FastMultiEvalContext,
-  obstacles: ReadonlyArray<boolean>,
-  quantityMode: QuantityMode,
-  perColorBudget: Int32Array,
-  totalBudget: number,
-  strictNoByproduct: boolean,
-  objective: SolveObjective,
-  expanded: boolean,
-  balancedGrid?: Int8Array,
-): { grid: Int8Array; score: CandidateScore; counts: Int32Array } {
-  const { rows, cols, numColors: K, pairRel, stride } = ctx;
-  const total = rows * cols;
-
-  // 局部搜索复用分档计数，只为保留的候选复制快照，避免后续试探改写已有分数。
-  const trialChecks = ctx.rankCount > 1 ? new Array<number>(ctx.rankCount) : undefined;
-  const improvedScore = (grid: Int8Array, best: CandidateScore | null, goal = objective) => {
-    const score = fastEvaluateMultiGrid(grid, ctx, trialChecks);
-    if (best && !isBetterScore(score, best, strictNoByproduct, goal)) return null;
-    if (trialChecks) score.checksByRank = trialChecks.slice();
-    return score;
-  };
-
-  const playable: number[] = [];
-  for (let i = 0; i < total; i++) {
-    if (!obstacles[i]) playable.push(i);
-  }
-  const baseGrid = new Int8Array(total);
-  for (let i = 0; i < total; i++) {
-    if (obstacles[i]) baseGrid[i] = -1;
-  }
-
-  const isUnlimited = quantityMode === 'unlimited';
-  const isAutoSplit = quantityMode === 'auto_split';
-  const effMaxTotal = isUnlimited
-    ? playable.length
-    : isAutoSplit
-      ? Math.min(playable.length, Math.max(K, totalBudget))
-      : Math.min(
-          playable.length,
-          perColorBudget.reduce((s, v) => s + Math.max(0, v), 0),
-        );
-
-  const minPerColor = new Int32Array(K + 1);
-  const maxPerColor = new Int32Array(K + 1);
-  if (isUnlimited) {
-    const floorEach = playable.length >= K * 3 ? Math.max(1, Math.floor(playable.length / (K * 3))) : 0;
-    for (let c = 1; c <= K; c++) {
-      minPerColor[c] = floorEach;
-      maxPerColor[c] = playable.length;
-    }
-  } else if (isAutoSplit) {
-    const floorEach = effMaxTotal >= K ? Math.max(1, Math.floor(effMaxTotal / (K * 2))) : 0;
-    const capEach = Math.max(1, effMaxTotal - floorEach * (K - 1));
-    for (let c = 1; c <= K; c++) {
-      minPerColor[c] = floorEach;
-      maxPerColor[c] = capEach;
-    }
-  } else {
-    for (let c = 1; c <= K; c++) {
-      minPerColor[c] = 0;
-      maxPerColor[c] = Math.min(playable.length, Math.max(0, perColorBudget[c - 1] ?? 0));
-    }
-  }
-
-  if (playable.length === 0 || effMaxTotal === 0) {
-    return {
-      grid: baseGrid,
-      score: fastEvaluateMultiGrid(baseGrid, ctx),
-      counts: new Int32Array(K + 1),
-    };
-  }
-
-  let centerR = 0;
-  let centerC = 0;
-  for (const idx of playable) {
-    centerR += Math.floor(idx / cols);
-    centerC += idx % cols;
-  }
-  centerR /= playable.length;
-  centerC /= playable.length;
-
-  const playableSortedCenter = [...playable].sort((ia, ib) => {
-    const da = Math.hypot(Math.floor(ia / cols) - centerR, (ia % cols) - centerC);
-    const db = Math.hypot(Math.floor(ib / cols) - centerR, (ib % cols) - centerC);
-    return da - db;
-  });
-
-  const countAll = (g: Int8Array): [Int32Array, number] => {
-    const cnt = new Int32Array(K + 1);
-    let sum = 0;
-    for (let i = 0; i < total; i++) {
-      const v = g[i];
-      if (v > 0 && v <= K) {
-        cnt[v]++;
-        sum++;
-      }
-    }
-    return [cnt, sum];
-  };
-
-  // BFS 二分染色目标配方图：将链式/树形 K 色拆成两组 (side0, side1)，并保持链上拓扑顺序
-  const targetDeg = new Int32Array(K + 1);
-  for (let c1 = 1; c1 <= K; c1++) {
-    for (let c2 = 1; c2 <= K; c2++) {
-      if (c1 !== c2 && pairRel[c1 * stride + c2] === 1) targetDeg[c1]++;
-    }
-  }
-  let bfsRoot = 1;
-  for (let c = 1; c <= K; c++) {
-    if (targetDeg[c] === 1) {
-      bfsRoot = c;
-      break;
-    }
-  }
-  const sideOf = new Int8Array(K + 1);
-  sideOf.fill(-1);
-  const side0: number[] = [];
-  const side1: number[] = [];
-  for (let start = 0; start <= K; start++) {
-    const root = start === 0 ? bfsRoot : start;
-    if (root < 1 || root > K || sideOf[root] !== -1) continue;
-    sideOf[root] = 0;
-    side0.push(root);
-    const q = [root];
-    while (q.length > 0) {
-      const u = q.shift()!;
-      for (let v = 1; v <= K; v++) {
-        if (v === u || pairRel[u * stride + v] !== 1 || sideOf[v] !== -1) continue;
-        sideOf[v] = sideOf[u] === 0 ? 1 : 0;
-        if (sideOf[v] === 0) side0.push(v);
-        else side1.push(v);
-        q.push(v);
-      }
-    }
-  }
-  if (side1.length === 0 && side0.length > 1) {
-    side1.push(side0.pop()!);
-  }
-
-  // 计算每色用于构造初始种子的目标配额（固定配比用给定预算；自动配比/填满按配方度数加权）
-  const seedTargetBudget = new Int32Array(K + 1);
-  if (isAutoSplit || isUnlimited) {
-    let weightSum = 0;
-    const weights = new Float64Array(K + 1);
-    for (let c = 1; c <= K; c++) {
-      weights[c] = Math.max(1, targetDeg[c] + (pairRel[c * stride + c] === 1 ? 1 : 0));
-      weightSum += weights[c];
-    }
-    let assigned = 0;
-    for (let c = 1; c <= K; c++) {
-      const share = Math.max(minPerColor[c], Math.floor((effMaxTotal * weights[c]) / weightSum));
-      seedTargetBudget[c] = share;
-      assigned += share;
-    }
-    let idxC = 1;
-    while (assigned < effMaxTotal) {
-      seedTargetBudget[idxC]++;
-      assigned++;
-      idxC = (idxC % K) + 1;
-    }
-    while (assigned > effMaxTotal) {
-      let bestC = -1;
-      for (let c = 1; c <= K; c++) {
-        if (seedTargetBudget[c] > minPerColor[c] && (bestC === -1 || seedTargetBudget[c] > seedTargetBudget[bestC])) {
-          bestC = c;
-        }
-      }
-      if (bestC === -1) break;
-      seedTargetBudget[bestC]--;
-      assigned--;
-    }
-  } else {
-    for (let c = 1; c <= K; c++) seedTargetBudget[c] = maxPerColor[c];
-  }
-
-  const side0Budget = side0.reduce((s, c) => s + seedTargetBudget[c], 0);
-  const side1Budget = side1.reduce((s, c) => s + seedTargetBudget[c], 0);
-
-  /** 将二值骨架 (1=side0, 2=side1) 按空间渐变（链式分段）或交替轮询（防自交串色）映射为 K 色 */
-  const mapBinarySkeletonToMulti = (
-    isEmptyFn: (r: number, c: number) => boolean,
-    groupFn: (r: number, c: number) => 1 | 2,
-    axisMode: 'col' | 'row' | 'diag' | 'interleave',
-  ): Int8Array => {
-    const g = new Int8Array(baseGrid);
-    const cells0: number[] = [];
-    const cells1: number[] = [];
-    for (const idx of playableSortedCenter) {
-      const r = Math.floor(idx / cols);
-      const c = idx % cols;
-      if (isEmptyFn(r, c)) continue;
-      if (groupFn(r, c) === 1) cells0.push(idx);
-      else cells1.push(idx);
-    }
-
-    const kept0 = isUnlimited ? cells0 : cells0.slice(0, side0Budget);
-    const kept1 = isUnlimited ? cells1 : cells1.slice(0, side1Budget);
-
-    const assignGroup = (cells: number[], colors: number[]) => {
-      if (cells.length === 0 || colors.length === 0) return;
-      if (colors.length === 1) {
-        const col = colors[0];
-        const limit = isUnlimited ? cells.length : Math.min(cells.length, seedTargetBudget[col]);
-        for (let i = 0; i < limit; i++) g[cells[i]] = col;
-        return;
-      }
-
-      const ordered = [...cells];
-      if (axisMode !== 'interleave') {
-        ordered.sort((ia, ib) => {
-          const ra = Math.floor(ia / cols);
-          const ca = ia % cols;
-          const rb = Math.floor(ib / cols);
-          const cb = ib % cols;
-          const ka = axisMode === 'col' ? ca * rows + ra : axisMode === 'row' ? ia : (ra + ca) * cols + ca;
-          const kb = axisMode === 'col' ? cb * rows + rb : axisMode === 'row' ? ib : (rb + cb) * cols + cb;
-          return ka - kb;
-        });
-      }
-
-      const totalDesired = colors.reduce((s, col) => s + seedTargetBudget[col], 0);
-      if (axisMode === 'interleave') {
-        const rem = new Map<number, number>();
-        for (const col of colors) {
-          rem.set(
-            col,
-            isUnlimited
-              ? Math.max(1, Math.round((cells.length * seedTargetBudget[col]) / Math.max(1, totalDesired)))
-              : seedTargetBudget[col],
-          );
-        }
-        let cursor = 0;
-        for (const idx of ordered) {
-          let chosen = 0;
-          for (let tries = 0; tries < colors.length; tries++) {
-            const col = colors[(cursor + tries) % colors.length];
-            if ((rem.get(col) ?? 0) > 0) {
-              chosen = col;
-              rem.set(col, (rem.get(col) ?? 0) - 1);
-              cursor = (cursor + tries + 1) % colors.length;
-              break;
-            }
-          }
-          if (chosen === 0) chosen = colors[cursor++ % colors.length];
-          g[idx] = chosen;
-        }
-      } else {
-        let offset = 0;
-        for (let ci = 0; ci < colors.length; ci++) {
-          const col = colors[ci];
-          const quota =
-            ci === colors.length - 1
-              ? ordered.length - offset
-              : isUnlimited
-                ? Math.round((ordered.length * seedTargetBudget[col]) / Math.max(1, totalDesired))
-                : Math.min(seedTargetBudget[col], ordered.length - offset);
-          const take = Math.max(0, Math.min(quota, ordered.length - offset));
-          for (let k = 0; k < take; k++) {
-            g[ordered[offset + k]] = col;
-          }
-          offset += take;
-        }
-      }
-    };
-
-    assignGroup(kept0, side0);
-    assignGroup(kept1, side1);
-    return g;
-  };
-
-  /** K 色贪心生长种子（从度数最高的核心亲本开始逐步扩张） */
-  const buildMultiGreedySeed = (stepObjective: SolveObjective): Int8Array => {
-    const g = new Int8Array(baseGrid);
-    const cnt = new Int32Array(K + 1);
-    let planted = 0;
-    let firstCol = 1;
-    for (let c = 1; c <= K; c++) {
-      if (seedTargetBudget[c] > 0 && (targetDeg[c] > targetDeg[firstCol] || seedTargetBudget[firstCol] === 0)) {
-        firstCol = c;
-      }
-    }
-    const startIdx = playableSortedCenter[0];
-    g[startIdx] = firstCol;
-    cnt[firstCol] = 1;
-    planted = 1;
-
-    let bestGrid = new Int8Array(g);
-    let bestScore = fastEvaluateMultiGrid(g, ctx);
-    const nearMark = new Uint8Array(total);
-    const markNear = (idx: number) => {
-      const r = Math.floor(idx / cols);
-      const c = idx % cols;
-      const r0 = Math.max(0, r - 2);
-      const r1 = Math.min(rows - 1, r + 2);
-      const c0 = Math.max(0, c - 2);
-      const c1 = Math.min(cols - 1, c + 2);
-      for (let nr = r0; nr <= r1; nr++) {
-        const ro = nr * cols;
-        for (let nc = c0; nc <= c1; nc++) nearMark[ro + nc] = 1;
-      }
-    };
-    markNear(startIdx);
-
-    const maxSteps = Math.min(playable.length, effMaxTotal);
-    for (let step = 1; step < maxSteps; step++) {
-      const tryColors: number[] = [];
-      for (let c = 1; c <= K; c++) {
-        const lim = isAutoSplit ? seedTargetBudget[c] : maxPerColor[c];
-        if (cnt[c] < lim) tryColors.push(c);
-      }
-      if (tryColors.length === 0 || planted >= effMaxTotal) break;
-
-      const pool: number[] = [];
-      for (const idx of playableSortedCenter) {
-        if (g[idx] === 0 && nearMark[idx] === 1) pool.push(idx);
-      }
-      const cellsToTry = pool.length > 0 ? pool : playableSortedCenter;
-
-      let chosenIdx = -1;
-      let chosenCol = 0;
-      let chosenSc: CandidateScore | null = null;
-      for (const idx of cellsToTry) {
-        if (g[idx] !== 0) continue;
-        for (const col of tryColors) {
-          g[idx] = col;
-          const sc = improvedScore(g, chosenSc, stepObjective);
-          g[idx] = 0;
-          if (sc) {
-            chosenSc = sc;
-            chosenIdx = idx;
-            chosenCol = col;
-          }
-        }
-      }
-      if (chosenIdx === -1 || !chosenSc) break;
-      g[chosenIdx] = chosenCol;
-      cnt[chosenCol]++;
-      planted++;
-      markNear(chosenIdx);
-      if (isBetterScore(chosenSc, bestScore, strictNoByproduct, objective)) {
-        bestScore = chosenSc;
-        bestGrid = new Int8Array(g);
-      }
-    }
-    return bestGrid;
-  };
-
-  // 构建多色候选起点集
-  const candidates: Int8Array[] = balancedGrid ? [balancedGrid] : [];
-  if (!isUnlimited && effMaxTotal <= 36) {
-    candidates.push(buildMultiGreedySeed(objective));
-    if (objective === 'max_expected') {
-      candidates.push(buildMultiGreedySeed('max_judgments'));
-    }
-  }
-
-  const mainOff = Math.floor(centerC - centerR - 0.5);
-  const skeletons: Array<{
-    isEmpty: (r: number, c: number) => boolean;
-    group: (r: number, c: number) => 1 | 2;
-    axes: ReadonlyArray<'col' | 'row' | 'diag' | 'interleave'>;
-  }> = [
-    // 两格宽的单条对角带和周期平行带
-    {
-      isEmpty: (r, c) => {
-        const d = c - r - mainOff;
-        return d < 0 || d > 1;
-      },
-      group: (r) => (r % 2 === 0 ? 1 : 2),
-      axes: ['diag', 'interleave'],
-    },
-    {
-      isEmpty: (r, c) => (c - r - mainOff + 1) % 3 === 0,
-      group: (r) => (r % 2 === 0 ? 1 : 2),
-      axes: ['col', 'diag', 'interleave'],
-    },
-    // 两个方向的错位空格
-    {
-      isEmpty: (r, c) => (2 * r + c) % 5 === 0,
-      group: (_, c) => (c % 2 === 0 ? 1 : 2),
-      axes: ['col', 'row', 'interleave'],
-    },
-    {
-      isEmpty: (r, c) => (r + 2 * c) % 5 === 0,
-      group: (r) => (r % 2 === 0 ? 1 : 2),
-      axes: ['col', 'row', 'interleave'],
-    },
-    // 双相位棋盘格（适合严格防串色）
-    {
-      isEmpty: (r, c) => (r + c) % 2 === 0,
-      group: (r) => (r % 2 === 0 ? 1 : 2),
-      axes: ['col', 'row', 'interleave'],
-    },
-    {
-      isEmpty: (r, c) => (r + c) % 2 === 1,
-      group: (r) => (r % 2 === 0 ? 1 : 2),
-      axes: ['col', 'interleave'],
-    },
-  ];
-
-  for (const sk of skeletons) {
-    for (const ax of sk.axes) {
-      candidates.push(mapBinarySkeletonToMulti(sk.isEmpty, sk.group, ax));
-    }
-  }
-
-  // 小规模混种多保留几种起点，避免初始空位充足的稀疏阵型挤掉可继续优化的紧凑阵型。
-  const maxSeeds = effMaxTotal <= 36 ? 8 : effMaxTotal <= 48 ? 4 : effMaxTotal <= 120 ? 3 : 2;
-  const maxPasses = effMaxTotal <= 48 ? 5 : effMaxTotal <= 120 ? 3 : 2;
-  const scoredSeeds = candidates
-    .map((g) => ({ g, sc: fastEvaluateMultiGrid(g, ctx) }))
-    .sort((x, y) => (isBetterScore(x.sc, y.sc, strictNoByproduct, objective) ? -1 : 1));
-
-  const seenKeys = new Set<string>();
-  const topSeeds: Array<{ g: Int8Array; sc: CandidateScore }> = [];
-  for (const item of scoredSeeds) {
-    const key = item.g.join(',');
-    if (seenKeys.has(key)) continue;
-    seenKeys.add(key);
-    topSeeds.push(item);
-    if (topSeeds.length >= maxSeeds) break;
-  }
-
-  let globalBestGrid = topSeeds[0].g;
-  let globalBestScore = topSeeds[0].sc;
-  const activeMark = new Uint8Array(total);
-
-  for (const seed of topSeeds) {
-    const cur = new Int8Array(seed.g);
-    let curScore = seed.sc;
-    const [cnt, initSum] = countAll(cur);
-    let curTotal = initSum;
-
-    for (let pass = 0; pass < maxPasses; pass++) {
-      let improved = false;
-
-      // 移动 1：单格添加 / 删除 / 换色（自动配比与填满模式下同时优化 K 色比例）
-      const edits = total > MULTI_SEARCH_SIDE ** 2
-        ? sampleLargeGarden(playableSortedCenter, total, K, pass)
-        : playableSortedCenter;
-      for (const idx of edits) {
-        const orig = cur[idx];
-        let bestVal = orig;
-        let localBest = curScore;
-
-        for (let v = 0; v <= K; v++) {
-          if (v === orig) continue;
-          if (orig > 0 && cnt[orig] - 1 < minPerColor[orig]) continue;
-          if (v > 0 && cnt[v] + 1 > maxPerColor[v]) continue;
-          const nextTotal = curTotal - (orig > 0 ? 1 : 0) + (v > 0 ? 1 : 0);
-          if (nextTotal > effMaxTotal) continue;
-
-          cur[idx] = v;
-          const sc = improvedScore(cur, localBest);
-          if (sc) {
-            localBest = sc;
-            bestVal = v;
-          }
-        }
-        cur[idx] = bestVal;
-        if (bestVal !== orig) {
-          if (orig > 0) {
-            cnt[orig]--;
-            curTotal--;
-          }
-          if (bestVal > 0) {
-            cnt[bestVal]++;
-            curTotal++;
-          }
-          curScore = localBest;
-          improved = true;
-        }
-      }
-
-      // 移动 2：固定数量 / 自动配比下的位置挪动
-      if (!isUnlimited) {
-        const plantedList: number[] = [];
-        activeMark.fill(0);
-        for (const idx of playableSortedCenter) {
-          if (cur[idx] > 0) {
-            plantedList.push(idx);
-            const pr = Math.floor(idx / cols);
-            const pc = idx % cols;
-            const r0 = Math.max(0, pr - 2);
-            const r1 = Math.min(rows - 1, pr + 2);
-            const c0 = Math.max(0, pc - 2);
-            const c1 = Math.min(cols - 1, pc + 2);
-            for (let nr = r0; nr <= r1; nr++) {
-              const ro = nr * cols;
-              for (let nc = c0; nc <= c1; nc++) activeMark[ro + nc] = 1;
-            }
-          }
-        }
-        const activeEmpties: number[] = [];
-        for (const idx of playableSortedCenter) {
-          if (cur[idx] === 0 && activeMark[idx] === 1) activeEmpties.push(idx);
-        }
-
-        const useGlobal = plantedList.length * activeEmpties.length <= 2000;
-        if (useGlobal) {
-          for (const fromIdx of plantedList) {
-            const col = cur[fromIdx];
-            if (col <= 0) continue;
-            let bestTo = -1;
-            let localBest = curScore;
-            cur[fromIdx] = 0;
-            for (const toIdx of activeEmpties) {
-              if (cur[toIdx] !== 0) continue;
-              cur[toIdx] = col;
-              const sc = improvedScore(cur, localBest);
-              cur[toIdx] = 0;
-              if (sc) {
-                localBest = sc;
-                bestTo = toIdx;
-              }
-            }
-            if (bestTo !== -1) {
-              cur[bestTo] = col;
-              curScore = localBest;
-              improved = true;
-            } else {
-              cur[fromIdx] = col;
-            }
-          }
-        } else if (plantedList.length <= 160 || expanded) {
-          const origins = plantedList.length <= 160 ? plantedList : sampleLargeGarden(plantedList, total, 24, pass);
-          for (const fromIdx of origins) {
-            const col = cur[fromIdx];
-            if (col <= 0) continue;
-            const fr = Math.floor(fromIdx / cols);
-            const fc = fromIdx % cols;
-            const r0 = Math.max(0, fr - 2);
-            const r1 = Math.min(rows - 1, fr + 2);
-            const c0 = Math.max(0, fc - 2);
-            const c1 = Math.min(cols - 1, fc + 2);
-            let bestTo = -1;
-            let localBest = curScore;
-            cur[fromIdx] = 0;
-            for (let nr = r0; nr <= r1; nr++) {
-              const ro = nr * cols;
-              for (let nc = c0; nc <= c1; nc++) {
-                const toIdx = ro + nc;
-                if (toIdx === fromIdx || cur[toIdx] !== 0) continue;
-                cur[toIdx] = col;
-                const sc = improvedScore(cur, localBest);
-                cur[toIdx] = 0;
-                if (sc) {
-                  localBest = sc;
-                  bestTo = toIdx;
-                }
-              }
-            }
-            if (bestTo !== -1) {
-              cur[bestTo] = col;
-              curScore = localBest;
-              improved = true;
-            } else {
-              cur[fromIdx] = col;
-            }
-          }
-        }
-      }
-
-      // 移动 3：任意两株不同色花朵互换位置（专治链式边界与配色局部极值）
-      const plantedAll: number[] = [];
-      for (const idx of playableSortedCenter) {
-        if (cur[idx] > 0) plantedAll.push(idx);
-      }
-      if (plantedAll.length * plantedAll.length <= 1200) {
-        for (let i = 0; i < plantedAll.length; i++) {
-          const i1 = plantedAll[i];
-          const c1 = cur[i1];
-          if (c1 <= 0) continue;
-          let bestJ = -1;
-          let localBest = curScore;
-          for (let j = i + 1; j < plantedAll.length; j++) {
-            const i2 = plantedAll[j];
-            const c2 = cur[i2];
-            if (c2 <= 0 || c2 === c1) continue;
-            cur[i1] = c2;
-            cur[i2] = c1;
-            const sc = improvedScore(cur, localBest);
-            cur[i1] = c1;
-            cur[i2] = c2;
-            if (sc) {
-              localBest = sc;
-              bestJ = i2;
-            }
-          }
-          if (bestJ !== -1) {
-            const c2 = cur[bestJ];
-            cur[i1] = c2;
-            cur[bestJ] = c1;
-            curScore = localBest;
-            improved = true;
-          }
-        }
-      } else if (plantedAll.length <= 160 || expanded) {
-        const origins = plantedAll.length <= 160 ? plantedAll : sampleLargeGarden(plantedAll, total, 48, pass);
-        for (const i1 of origins) {
-          const c1 = cur[i1];
-          if (c1 <= 0) continue;
-          const r1c = Math.floor(i1 / cols);
-          const c1c = i1 % cols;
-          const r0 = Math.max(0, r1c - 3);
-          const r1 = Math.min(rows - 1, r1c + 3);
-          const c0 = Math.max(0, c1c - 3);
-          const c1m = Math.min(cols - 1, c1c + 3);
-          let bestJ = -1;
-          let localBest = curScore;
-          for (let nr = r0; nr <= r1; nr++) {
-            const ro = nr * cols;
-            for (let nc = c0; nc <= c1m; nc++) {
-              const i2 = ro + nc;
-              const c2 = cur[i2];
-              if (i2 <= i1 || c2 <= 0 || c2 === c1) continue;
-              cur[i1] = c2;
-              cur[i2] = c1;
-              const sc = improvedScore(cur, localBest);
-              cur[i1] = c1;
-              cur[i2] = c2;
-              if (sc) {
-                localBest = sc;
-                bestJ = i2;
-              }
-            }
-          }
-          if (bestJ !== -1) {
-            const c2 = cur[bestJ];
-            cur[i1] = c2;
-            cur[bestJ] = c1;
-            curScore = localBest;
-            improved = true;
-          }
-        }
-      }
-
-      if (!improved) break;
-    }
-
-    // 填满模式兜底清障
-    if (isUnlimited) {
-      for (const idx of playableSortedCenter) {
-        const orig = cur[idx];
-        if (orig <= 0 || cnt[orig] - 1 < minPerColor[orig]) continue;
-        if (!hasSpawnSlot(cur, idx, ctx)) {
-          cur[idx] = 0;
-          const sc = improvedScore(cur, curScore);
-          if (sc) {
-            curScore = sc;
-            cnt[orig]--;
-            curTotal--;
-          } else {
-            cur[idx] = orig;
-          }
-        }
-      }
-    }
-
-    if (isBetterScore(curScore, globalBestScore, strictNoByproduct, objective)) {
-      globalBestScore = curScore;
-      globalBestGrid = new Int8Array(cur);
-    }
-  }
-
-  const [finalCounts] = countAll(globalBestGrid);
-  return { grid: globalBestGrid, score: globalBestScore, counts: finalCounts };
+  return createScoringContext(
+    rows, cols, openGrass, effectiveRate, stride, pairRel, targets.length,
+    pairTargets, levels.length, pairRanks, breedingModel,
+  );
 }
 
 /** 同色亲本可跨配方共享，自交颜色需额外保留一株。 */
@@ -3213,23 +1414,32 @@ export function minimumFlowerParents(recipes: readonly FlowerRecipe[]): number {
 
 /** 各求解路径共用同一预算。未传数量时沿用默认值，显式零库存不得补足。 */
 export function flowerBudget(params: SolveMultiRecipeParams) {
-  const quantityMode = params.spaceMode === 'unbounded' && params.quantityMode === 'unlimited'
-    ? 'fixed_pair' : params.quantityMode;
-  const count = (n: number) => Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
+  const quantityMode =
+    params.spaceMode === 'unbounded' && params.quantityMode === 'unlimited'
+      ? 'fixed_pair'
+      : params.quantityMode;
+  const count = (n: number) => (Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0);
   const totalCount = count(params.totalCount);
   const { parentColors } = getMultiRecipeTopology(params.recipes);
   const colorCounts: SolveMultiRecipeParams['colorCounts'] = {};
   for (const color of parentColors) colorCounts[color] = count(params.colorCounts[color] ?? 4);
-  const recipes = quantityMode === 'fixed_pair'
-    ? params.recipes.filter(({ parentA, parentB }) =>
-        parentA === parentB ? colorCounts[parentA]! >= 2 : colorCounts[parentA]! > 0 && colorCounts[parentB]! > 0)
-    : params.recipes;
+  const recipes =
+    quantityMode === 'fixed_pair'
+      ? params.recipes.filter(({ parentA, parentB }) =>
+          parentA === parentB
+            ? colorCounts[parentA]! >= 2
+            : colorCounts[parentA]! > 0 && colorCounts[parentB]! > 0,
+        )
+      : params.recipes;
   const insufficient = quantityMode === 'auto_split' && totalCount < minimumFlowerParents(recipes);
   return { ...params, quantityMode, totalCount, colorCounts, recipes, insufficient };
 }
 
 /** 按最终阵型统计。自动配比的预算属于整阵，未用株数不预分配给具体花色。 */
-export function summarizeFlowerLayout(params: SolveMultiRecipeParams, cells: SolveMultiRecipeResult['cells']) {
+export function summarizeFlowerLayout(
+  params: SolveMultiRecipeParams,
+  cells: SolveMultiRecipeResult['cells'],
+) {
   const { parentColors } = getMultiRecipeTopology(params.recipes);
   const usedByColor: SolveMultiRecipeResult['usedByColor'] = {};
   const unusedByColor: SolveMultiRecipeResult['unusedByColor'] = {};
@@ -3243,24 +1453,152 @@ export function summarizeFlowerLayout(params: SolveMultiRecipeParams, cells: Sol
   const auto = params.quantityMode === 'auto_split';
   let totalUnused = auto ? params.totalCount - totalUsed : 0;
   for (const color of parentColors) {
-    const remaining = params.quantityMode === 'fixed_pair'
-      ? (params.colorCounts[color] ?? 4) - usedByColor[color]! : 0;
+    const remaining =
+      params.quantityMode === 'fixed_pair'
+        ? (params.colorCounts[color] ?? 4) - usedByColor[color]!
+        : 0;
     unusedByColor[color] = remaining;
     totalUnused += remaining;
   }
   return {
-    parentColors, usedByColor, unusedByColor, totalUsed, totalUnused,
+    parentColors,
+    usedByColor,
+    unusedByColor,
+    totalUsed,
+    totalUnused,
     bestSplitByColor: auto ? { ...usedByColor } : undefined,
+  };
+}
+
+function checkStarFastPath(
+  family: FlowerFamilyId,
+  topology: MultiRecipeTopology,
+  targetColorSet: ReadonlySet<FlowerColorId>,
+): { canUse: boolean; hubHasSelfByproduct: boolean } {
+  if (topology.kind !== 'star' || !topology.hubColor) {
+    return { canUse: false, hubHasSelfByproduct: false };
+  }
+  const famRecipes = getFamilyRecipes(family);
+  const hub = topology.hubColor;
+  const secondaries = topology.parentColors.slice(1);
+  let hubHasSelfByproduct = false;
+
+  for (const r of famRecipes) {
+    if (r.parentA === hub && r.parentB === hub) {
+      if (targetColorSet.has(r.result)) return { canUse: false, hubHasSelfByproduct: false };
+      hubHasSelfByproduct = true;
+    }
+  }
+  for (let i = 0; i < secondaries.length; i++) {
+    for (let j = i; j < secondaries.length; j++) {
+      const s1 = secondaries[i];
+      const s2 = secondaries[j];
+      if (famRecipes.some((r) => (r.parentA === s1 && r.parentB === s2) || (r.parentA === s2 && r.parentB === s1))) {
+        return { canUse: false, hubHasSelfByproduct: false };
+      }
+    }
+  }
+  return { canUse: true, hubHasSelfByproduct };
+}
+
+function solveStarFastPath(
+  params: SolveMultiRecipeParams,
+  budget: ReturnType<typeof flowerBudget>,
+  topology: MultiRecipeTopology,
+  hubHasSelfByproduct: boolean,
+  expanded: boolean,
+  stop?: () => boolean,
+): SolveMultiRecipeResult {
+  const { recipes, quantityMode: effectiveQuantityMode, totalCount, colorCounts } = budget;
+  const hub = topology.hubColor!;
+  const secondaries = topology.parentColors.slice(1);
+  const rankOf = (color: FlowerColorId) => {
+    const recipe = recipes.find((r) => r.parentA === color || r.parentB === color);
+    return recipe ? (params.targetRanks?.[recipe.result] ?? 0) : 0;
+  };
+  secondaries.sort((a, b) => rankOf(b) - rankOf(a));
+  const ranks = secondaries.map(rankOf);
+  const reqHub = colorCounts[hub]!;
+  const reqSecs = secondaries.map((c) => colorCounts[c]!);
+  const sumReqSecs = reqSecs.reduce((s, v) => s + v, 0);
+  const repSec = secondaries[0];
+  const repRecipe =
+    recipes.find((r) => (r.parentA === hub && r.parentB === repSec) || (r.parentA === repSec && r.parentB === hub)) ??
+    recipes[0];
+  const basePairParams = {
+    family: params.family,
+    parentA: hub,
+    parentB: repSec,
+    targetColor: repRecipe.result,
+    spaceMode: params.spaceMode,
+    rows: params.rows,
+    cols: params.cols,
+    obstacles: params.obstacles,
+    boundaryMode: params.boundaryMode,
+    totalCount,
+    strictNoByproduct: params.strictNoByproduct && hubHasSelfByproduct,
+    objective: params.objective,
+    effectiveRate: params.effectiveRate,
+    breedingModel: params.breedingModel,
+  };
+
+  let baseRes = solveOptimalFlowerLayout(
+    { ...basePairParams, quantityMode: effectiveQuantityMode, countA: reqHub, countB: sumReqSecs },
+    expanded,
+    stop,
+  );
+  if (effectiveQuantityMode === 'auto_split' && baseRes.usedB < secondaries.length) {
+    baseRes = solveOptimalFlowerLayout(
+      {
+        ...basePairParams,
+        quantityMode: 'fixed_pair',
+        countA: totalCount - secondaries.length,
+        countB: secondaries.length,
+      },
+      expanded,
+      stop,
+    );
+  }
+
+  const { perCell } = evaluateGarden(baseRes.rows, baseRes.cols, baseRes.cells, {
+    obstacles: baseRes.obstacles,
+    boundaryMode: baseRes.boundaryMode,
+    targetFamily: params.family,
+    targetColor: repRecipe.result,
+  });
+  const outCells = assignStarSecondaryColors({
+    family: params.family,
+    hub,
+    secondaries,
+    ranks,
+    reqSecs,
+    effectiveQuantityMode,
+    baseRes,
+    effectiveRate: params.effectiveRate,
+    hubHasSelfByproduct,
+    breedingModel: params.breedingModel ?? 'm3',
+    perCell,
+  });
+
+  return {
+    rows: baseRes.rows,
+    cols: baseRes.cols,
+    cells: outCells,
+    obstacles: baseRes.obstacles,
+    boundaryMode: baseRes.boundaryMode,
+    ...summarizeFlowerLayout(budget, outCells),
   };
 }
 
 /**
  * 多配方 / 多色杂交阵型统一求解器（自动兼容单配方 2 色、共享亲本星形 3~5 色，以及链式混种）。
- * - 共享亲本无副产物星形：先求二色布局，再按目标优先级分配高判定位置，同级均衡；
- * - 链式混种或含副产物风险的多配方组合：走通用 K 色拓扑分段 + 局部搜索引擎。
+ * - 共享亲本无副产物星形：先求二色布局，再按实测等效尝试贡献与目标优先级分配优质格位；
+ * - 链式混种或含副产物风险的多配方组合：走通用 K 色拓扑分段、局部搜索与自同构对齐引擎。
  */
 export function solveMultiRecipeFlowerLayout(
-  params: SolveMultiRecipeParams, expanded = false, stop?: () => boolean,
+  params: SolveMultiRecipeParams,
+  expanded = false,
+  stop?: () => boolean,
 ): SolveMultiRecipeResult {
   if (stop?.()) throw new FlowerSearchInterrupted();
   const budget = flowerBudget(params);
@@ -3287,30 +1625,34 @@ export function solveMultiRecipeFlowerLayout(
   const targetColorSet = new Set<FlowerColorId>(topology.targetColors);
   const unbounded = params.spaceMode === 'unbounded';
 
-  // 单配方：直接委托成熟的二色求解器
   if (recipes.length === 1) {
     const r0 = recipes[0];
     const selfCross = r0.parentA === r0.parentB;
     const reqA = selfCross && effectiveQuantityMode === 'auto_split' ? totalCount : colorCounts[r0.parentA]!;
     const reqB = selfCross ? 0 : colorCounts[r0.parentB]!;
-    const res = solveOptimalFlowerLayout({
-      family: params.family,
-      parentA: r0.parentA,
-      parentB: r0.parentB,
-      targetColor: r0.result,
-      spaceMode: params.spaceMode,
-      rows: params.rows,
-      cols: params.cols,
-      obstacles: params.obstacles,
-      boundaryMode: params.boundaryMode,
-      quantityMode: effectiveQuantityMode,
-      countA: reqA,
-      countB: reqB,
-      totalCount,
-      strictNoByproduct: params.strictNoByproduct,
-      objective: params.objective,
-      effectiveRate: params.effectiveRate,
-    }, expanded, stop);
+    const res = solveOptimalFlowerLayout(
+      {
+        family: params.family,
+        parentA: r0.parentA,
+        parentB: r0.parentB,
+        targetColor: r0.result,
+        spaceMode: params.spaceMode,
+        rows: params.rows,
+        cols: params.cols,
+        obstacles: params.obstacles,
+        boundaryMode: params.boundaryMode,
+        quantityMode: effectiveQuantityMode,
+        countA: reqA,
+        countB: reqB,
+        totalCount,
+        strictNoByproduct: params.strictNoByproduct,
+        objective: params.objective,
+        effectiveRate: params.effectiveRate,
+        breedingModel: params.breedingModel,
+      },
+      expanded,
+      stop,
+    );
     return {
       rows: res.rows,
       cols: res.cols,
@@ -3321,203 +1663,11 @@ export function solveMultiRecipeFlowerLayout(
     };
   }
 
-  // 检查是否满足「纯星形二部图归约」条件：共享中心亲本 H，且任意副亲本两两/自交均无配方
-  const famRecipes = getFamilyRecipes(params.family);
-  let canUseStarFastPath = topology.kind === 'star' && topology.hubColor !== undefined;
-  let hubHasSelfByproduct = false;
-  if (canUseStarFastPath && topology.hubColor) {
-    const hub = topology.hubColor;
-    const secondaries = parentColors.slice(1);
-    for (const r of famRecipes) {
-      if (r.parentA === hub && r.parentB === hub) {
-        if (targetColorSet.has(r.result)) {
-          canUseStarFastPath = false;
-          break;
-        } else {
-          hubHasSelfByproduct = true;
-        }
-      }
-    }
-    if (canUseStarFastPath) {
-      for (let i = 0; i < secondaries.length && canUseStarFastPath; i++) {
-        for (let j = i; j < secondaries.length; j++) {
-          const s1 = secondaries[i];
-          const s2 = secondaries[j];
-          if (
-            famRecipes.some(
-              (r) =>
-                (r.parentA === s1 && r.parentB === s2) || (r.parentA === s2 && r.parentB === s1),
-            )
-          ) {
-            canUseStarFastPath = false;
-            break;
-          }
-        }
-      }
-    }
+  const star = checkStarFastPath(params.family, topology, targetColorSet);
+  if (star.canUse) {
+    return solveStarFastPath(params, budget, topology, star.hubHasSelfByproduct, expanded, stop);
   }
 
-  if (canUseStarFastPath && topology.hubColor) {
-    const hub = topology.hubColor;
-    const secondaries = parentColors.slice(1);
-    const rankOf = (color: FlowerColorId) => {
-      const recipe = recipes.find(r => r.parentA === color || r.parentB === color);
-      return recipe ? params.targetRanks?.[recipe.result] ?? 0 : 0;
-    };
-    secondaries.sort((a, b) => rankOf(b) - rankOf(a));
-    const ranks = secondaries.map(rankOf);
-    const reqHub = colorCounts[hub]!;
-    const reqSecs = secondaries.map((c) => colorCounts[c]!);
-    const sumReqSecs = reqSecs.reduce((s, v) => s + v, 0);
-
-    // 复用二色最优求解器求 (hub, 副亲本合集) 骨架
-    const repSec = secondaries[0];
-    const repRecipe =
-      recipes.find(
-        (r) => (r.parentA === hub && r.parentB === repSec) || (r.parentA === repSec && r.parentB === hub),
-      ) ?? recipes[0];
-
-    let baseRes = solveOptimalFlowerLayout({
-      family: params.family,
-      parentA: hub,
-      parentB: repSec,
-      targetColor: repRecipe.result,
-      spaceMode: params.spaceMode,
-      rows: params.rows,
-      cols: params.cols,
-      obstacles: params.obstacles,
-      boundaryMode: params.boundaryMode,
-      quantityMode: effectiveQuantityMode,
-      countA: reqHub,
-      countB: sumReqSecs,
-      totalCount,
-      strictNoByproduct: params.strictNoByproduct && hubHasSelfByproduct,
-      objective: params.objective,
-      effectiveRate: params.effectiveRate,
-    }, expanded, stop);
-    if (effectiveQuantityMode === 'auto_split' && baseRes.usedB < secondaries.length) {
-      baseRes = solveOptimalFlowerLayout({
-        family: params.family,
-        parentA: hub,
-        parentB: repSec,
-        targetColor: repRecipe.result,
-        spaceMode: params.spaceMode,
-        rows: params.rows,
-        cols: params.cols,
-        obstacles: params.obstacles,
-        boundaryMode: params.boundaryMode,
-        quantityMode: 'fixed_pair',
-        countA: totalCount - secondaries.length,
-        countB: secondaries.length,
-        totalCount,
-        strictNoByproduct: params.strictNoByproduct && hubHasSelfByproduct,
-        objective: params.objective,
-        effectiveRate: params.effectiveRate,
-      }, expanded, stop);
-    }
-
-    // 副亲本贡献包括自身发起的判定和相邻公共亲本发起的判定。受阻只影响发起方。
-    const prioritized = ranks[0] !== ranks[ranks.length - 1];
-    const { perCell } = evaluateGarden(baseRes.rows, baseRes.cols, baseRes.cells, {
-      obstacles: baseRes.obstacles, boundaryMode: baseRes.boundaryMode,
-      targetFamily: params.family, targetColor: repRecipe.result,
-    });
-    const secCells: Array<{ idx: number; checks: number }> = [];
-    for (let i = 0; i < baseRes.cells.length; i++) {
-      const cell = baseRes.cells[i];
-      if (!cell || cell.color === hub) continue;
-      const r = Math.floor(i / baseRes.cols);
-      const c = i % baseRes.cols;
-      let checks = perCell[i].targetJudgments;
-      for (const [dr, dc] of PAIR_DIRS) {
-        const nr = r + dr;
-        const nc = c + dc;
-        if (nr < 0 || nr >= baseRes.rows || nc < 0 || nc >= baseRes.cols) continue;
-        const neighbor = nr * baseRes.cols + nc;
-        if (baseRes.cells[neighbor]?.color === hub && !perCell[neighbor].blocked) checks++;
-      }
-      secCells.push({ idx: i, checks });
-    }
-    secCells.sort((a, b) => b.checks - a.checks);
-
-    // 确定每个副亲本最终分配上限与目标权重
-    const totalSecPlaced = secCells.length;
-    const secQuota = new Int32Array(secondaries.length);
-    if (effectiveQuantityMode === 'fixed_pair') {
-      if (totalSecPlaced >= sumReqSecs) {
-        secQuota.set(reqSecs);
-      } else if (prioritized) {
-        // 先按优先级为每个目标留一株，余位从高到低补齐，同级均分。
-        secQuota.fill(1, 0, totalSecPlaced);
-        for (let n = secondaries.length; n < totalSecPlaced; n++) {
-          let next = -1;
-          for (let k = 0; k < secondaries.length; k++) {
-            if (next !== -1 && ranks[k] < ranks[next]) break;
-            if (secQuota[k] >= reqSecs[k]) continue;
-            if (next === -1 || secQuota[k] < secQuota[next]) next = k;
-          }
-          if (next === -1) break;
-          secQuota[next]++;
-        }
-      } else {
-        // 空间受限时按原配比等比缩减，确保不超预算且总和等于 totalSecPlaced
-        let sumAlloc = 0;
-        for (let k = 0; k < secondaries.length; k++) {
-          secQuota[k] = Math.min(reqSecs[k], Math.floor((totalSecPlaced * reqSecs[k]) / Math.max(1, sumReqSecs)));
-          sumAlloc += secQuota[k];
-        }
-        let cursor = 0;
-        while (sumAlloc < totalSecPlaced) {
-          if (secQuota[cursor] < reqSecs[cursor]) {
-            secQuota[cursor]++;
-            sumAlloc++;
-          }
-          cursor = (cursor + 1) % secondaries.length;
-        }
-      }
-    } else {
-      // auto_split / unlimited：将副亲本总数均匀分给各个副色
-      const baseEach = Math.floor(totalSecPlaced / secondaries.length);
-      let rem = totalSecPlaced - baseEach * secondaries.length;
-      for (let k = 0; k < secondaries.length; k++) {
-        secQuota[k] = baseEach + (rem > 0 ? 1 : 0);
-        if (rem > 0) rem--;
-      }
-    }
-
-    const assignedCnt = new Int32Array(secondaries.length);
-    const assignedChecks = new Float64Array(secondaries.length);
-    const outCells = baseRes.cells.map((cell) => (cell ? { ...cell } : null));
-
-    for (const sc of secCells) {
-      let bestK = -1;
-      let bestRatio = Infinity;
-      for (let k = 0; k < secondaries.length; k++) {
-        if (assignedCnt[k] >= secQuota[k]) continue;
-        if (bestK !== -1 && ranks[k] < ranks[bestK]) break;
-        const ratio = assignedChecks[k] / Math.max(1, secQuota[k]);
-        if (ratio < bestRatio - 1e-9 || (Math.abs(ratio - bestRatio) <= 1e-9 && assignedCnt[k] < assignedCnt[bestK])) {
-          bestRatio = ratio;
-          bestK = k;
-        }
-      }
-      if (bestK === -1) bestK = 0;
-      outCells[sc.idx] = { family: params.family, color: secondaries[bestK] };
-      assignedCnt[bestK]++;
-      assignedChecks[bestK] += sc.checks;
-    }
-
-    return {
-      rows: baseRes.rows,
-      cols: baseRes.cols,
-      cells: outCells,
-      obstacles: baseRes.obstacles,
-      boundaryMode: baseRes.boundaryMode,
-      ...summarizeFlowerLayout(budget, outCells),
-    };
-  }
-
-  // 链式混种或含副产物风险的多色组合：走通用 K 色求解器
   const perColorBudget = new Int32Array(parentColors.length);
   let targetTotal = 0;
   for (let i = 0; i < parentColors.length; i++) {
@@ -3525,14 +1675,11 @@ export function solveMultiRecipeFlowerLayout(
     perColorBudget[i] = v;
     targetTotal += v;
   }
-  if (effectiveQuantityMode === 'auto_split') {
-    targetTotal = totalCount;
-  }
+  if (effectiveQuantityMode === 'auto_split') targetTotal = totalCount;
 
   const openGrass = unbounded ? true : params.boundaryMode === 'open_grass';
-  const byproductRisks = getMultiRecipeByproductColors(recipes);
-  const needsSparse = params.strictNoByproduct && byproductRisks.length > 0;
-  const areaFactor = needsSparse ? 2.6 : params.objective === 'max_expected' ? 2.2 : 1.8;
+  const needsSparse = params.strictNoByproduct && getMultiRecipeByproductColors(recipes).length > 0;
+  const areaFactor = targetTotal <= 60 ? 3.2 : needsSparse ? 2.6 : 2.2;
   const maxSide = expanded ? EXPANDED_SEARCH_SIDE : MULTI_SEARCH_SIDE;
   const baseSide = Math.min(maxSide, Math.ceil(Math.sqrt(targetTotal * areaFactor)) + 3);
   const workRows = unbounded ? Math.max(6, baseSide) : customSide(params.rows);
@@ -3542,97 +1689,49 @@ export function solveMultiRecipeFlowerLayout(
     : Array.from({ length: workRows * workCols }, (_, i) => Boolean(params.obstacles?.[i]));
 
   const ctx = createFastMultiEvalContext(
-    workRows,
-    workCols,
-    openGrass,
-    params.family,
-    parentColors,
-    targetColorSet,
-    params.effectiveRate,
-    params.targetRanks,
+    workRows, workCols, openGrass, params.family, parentColors, targetColorSet,
+    params.effectiveRate, params.targetRanks, undefined, params.breedingModel,
   );
   ctx.stop = stop;
-  const solve = (context: FastMultiEvalContext, balancedGrid?: Int8Array) => solveMultiColorOnCanvas(
-    context,
-    workObstacles,
-    effectiveQuantityMode,
-    perColorBudget,
-    targetTotal,
-    params.strictNoByproduct,
-    params.objective,
-    expanded,
-    balancedGrid,
-  );
-  // 同分时的优先级会改变局部搜索路径。保留均衡解作为候选，避免降低首要目标。
+  const solve = (context: FastMultiEvalContext, balancedGrid?: Int8Array) =>
+    solveMultiColorOnCanvas(
+      context, workObstacles, effectiveQuantityMode, perColorBudget, targetTotal,
+      params.strictNoByproduct, params.objective, expanded, balancedGrid,
+    );
   const balancedGrid = ctx.rankCount > 1 ? solve({ ...ctx, rankCount: 1 }).grid : undefined;
   const sol = solve(ctx, balancedGrid);
 
-  let outRows = workRows;
-  let outCols = workCols;
-  let outCells: Array<FlowerPlantCell | null>;
-  let outObstacles = workObstacles;
-
-  if (unbounded) {
-    let minR = workRows;
-    let maxR = -1;
-    let minC = workCols;
-    let maxC = -1;
-    for (let r = 0; r < workRows; r++) {
-      for (let c = 0; c < workCols; c++) {
-        if (sol.grid[r * workCols + c] > 0) {
-          if (r < minR) minR = r;
-          if (r > maxR) maxR = r;
-          if (c < minC) minC = c;
-          if (c > maxC) maxC = c;
-        }
-      }
-    }
-    const rawR = maxR >= minR ? maxR - minR + 1 : 3;
-    const rawC = maxC >= minC ? maxC - minC + 1 : 3;
-    outRows = Math.max(2, rawR);
-    outCols = Math.max(2, rawC);
-    const padTop = Math.floor((outRows - rawR) / 2);
-    const padLeft = Math.floor((outCols - rawC) / 2);
-    outCells = new Array<FlowerPlantCell | null>(outRows * outCols).fill(null);
-    outObstacles = new Array<boolean>(outRows * outCols).fill(false);
-    if (maxR >= minR) {
-      for (let r = minR; r <= maxR; r++) {
-        for (let c = minC; c <= maxC; c++) {
-          const v = sol.grid[r * workCols + c];
-          if (v > 0 && v <= parentColors.length) {
-            outCells[(r - minR + padTop) * outCols + (c - minC + padLeft)] = {
-              family: params.family,
-              color: parentColors[v - 1],
-            };
-          }
-        }
-      }
-    }
-  } else {
-    outCells = Array.from(sol.grid, (v) =>
-      v > 0 && v <= parentColors.length
-        ? { family: params.family, color: parentColors[v - 1] }
-        : null,
-    );
-  }
+  const output = unbounded
+    ? cropUnboundedMultiGrid(params.family, parentColors, workRows, workCols, sol.grid)
+    : {
+        rows: workRows,
+        cols: workCols,
+        cells: Array.from(sol.grid, (v) =>
+          v > 0 && v <= parentColors.length ? { family: params.family, color: parentColors[v - 1] } : null,
+        ),
+        obstacles: workObstacles,
+      };
 
   return {
-    rows: outRows,
-    cols: outCols,
-    cells: outCells,
-    obstacles: outObstacles,
+    ...output,
     boundaryMode: openGrass ? 'open_grass' : 'walled',
-    ...summarizeFlowerLayout(budget, outCells),
+    ...summarizeFlowerLayout(budget, output.cells),
   };
 }
 
 /** 找出当前已解锁花色中「可直接一步杂交出、但尚未解锁」的新花配方 */
 export function getNextUnlockableRecipes(ownedKeys: ReadonlySet<string>): FlowerRecipe[] {
   const seen = new Set<string>();
-  return [...FLOWER_RECIPES, ...TRIAL_RECIPES].filter(r => {
+  return [...FLOWER_RECIPES, ...TRIAL_RECIPES].filter((r) => {
     const key = flowerKey(r.family, r.result);
-    if (seen.has(key) || ownedKeys.has(key) || !ownedKeys.has(flowerKey(r.family, r.parentA)) ||
-      !ownedKeys.has(flowerKey(r.family, r.parentB))) return false;
+    if (
+      seen.has(key) ||
+      ownedKeys.has(key) ||
+      !ownedKeys.has(flowerKey(r.family, r.parentA)) ||
+      !ownedKeys.has(flowerKey(r.family, r.parentB))
+    ) {
+      return false;
+    }
     seen.add(key);
     return true;
   });
@@ -3643,9 +1742,7 @@ export function getAllBaseFlowerKeys(): string[] {
   const keys: string[] = [];
   for (const fam of FLOWER_FAMILIES) {
     for (const tier of getFamilyColorTiers(fam.id)) {
-      if (tier.generation === 0) {
-        keys.push(flowerKey(fam.id, tier.color));
-      }
+      if (tier.generation === 0) keys.push(flowerKey(fam.id, tier.color));
     }
   }
   return keys;

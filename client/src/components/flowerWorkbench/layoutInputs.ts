@@ -32,7 +32,7 @@ export function getRecipeSelection(
 
 type LayoutSettings = Pick<FlowerPlan,
   'simFamily' | 'spaceMode' | 'customRows' | 'customCols' | 'customObstacles' | 'boundaryMode' |
-  'quantityMode' | 'totalCount' | 'strictNoByproduct' | 'objective' |
+  'quantityMode' | 'totalCount' | 'strictNoByproduct' | 'breedingModel' | 'objective' |
   'baseRatePct' | 'guestWaterCount' | 'npcWaterCount'
 >;
 
@@ -47,7 +47,7 @@ export function getLayoutInputs(
 ) {
   const {
     simFamily, spaceMode, customRows, customCols, customObstacles, boundaryMode,
-    quantityMode, totalCount, strictNoByproduct, objective, baseRatePct, guestWaterCount, npcWaterCount,
+    quantityMode, totalCount, strictNoByproduct, breedingModel, objective, baseRatePct, guestWaterCount, npcWaterCount,
   } = settings;
   const effectiveQuantityMode: QuantityMode =
     (spaceMode === 'unbounded' && quantityMode === 'unlimited') ||
@@ -75,6 +75,7 @@ export function getLayoutInputs(
     colorCounts: fixed ? inputs.colorCounts : {},
     totalCount: effTotalCount,
     strictNoByproduct,
+    breedingModel,
     objective,
     effectiveRate,
   };

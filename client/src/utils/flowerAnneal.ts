@@ -8,7 +8,6 @@ import {
   type SolveMultiRecipeParams,
   type SolveMultiRecipeResult,
 } from './flowerHybrid';
-import { createIncrementalScorer } from './flowerIncremental';
 import { rearrangeFlowerNeighborhood } from './flowerNeighborhood';
 
 const INCREMENTAL_THRESHOLD = 260;
@@ -77,16 +76,17 @@ function scalarEnergy(
   const excessByproduct = Math.max(0, score.byproductJudgments - maxByproduct);
   const byproductPenalty = strictNoByproduct ? 25 : 0.5;
   const excessPenalty = excessByproduct * 25;
+  const attempts = score.effectiveAttempts ?? score.targetJudgments;
   if (objective === 'max_expected') {
     return (
       score.expectedYield * 10
-      + score.targetJudgments * 0.01
+      + attempts * 0.01
       - score.byproductJudgments * byproductPenalty
       - excessPenalty
     );
   }
   return (
-    score.targetJudgments
+    attempts
     + score.expectedYield * 0.05
     - score.byproductJudgments * byproductPenalty
     - excessPenalty
@@ -132,9 +132,6 @@ function runAnneal(
   if ((!batch && large) || !parentColors.length) return true;
 
   const { targetColors } = getMultiRecipeTopology(params.recipes);
-  // 混种逐色计数的全盘成本较高，实测中等密度的 8×8 田已适合增量评估。
-  // 仍按原画布规模调度重排频率，仅在扩展搜索中提前切换评分方式。
-  const useIncremental = large || (!!batch && targetColors.length > 1 && cellCount >= 64 && field.totalUsed >= 36);
   const context = createFastMultiEvalContext(
     rows,
     cols,
@@ -144,6 +141,7 @@ function runAnneal(
     new Set(targetColors),
     params.effectiveRate,
     params.targetRanks, params.recipes[0]?.id,
+    params.breedingModel,
   );
 
   const grid = Int8Array.from(field.cells, (cell, i) =>
@@ -168,20 +166,17 @@ function runAnneal(
   const trialChecks = !batch && context.rankCount > 1 ? new Array<number>(context.rankCount) : undefined;
   const minChecks = batch?.minChecks;
   const floors = targetColors.map(c => batch?.minimums?.[c] ?? 0);
-  // 大田若仅靠逐色判定上界已无法筛掉试探，沿用增量器维护各色期望，避免逐步全盘重算。
   const observe = large && targetColors.length > 1 && batch?.observeFloors?.every((n, i) =>
     n <= (minChecks?.[i] ?? 0) * context.slots.rate + 1e-8);
   const expected: number[] | undefined = observe || floors.some(v => v > 0) ? [] : undefined;
-  const checks: number[] | undefined = minChecks && targetColors.length > 1 && !useIncremental ? [] : undefined;
+  const checks: number[] | undefined = minChecks && targetColors.length > 1 ? [] : undefined;
   const fullScore = () => fastEvaluateMultiGrid(grid, context, trialChecks, expected, checks);
   let bestScore = fullScore();
   if (trialChecks) bestScore.checksByRank = trialChecks.slice();
   let maxByproduct = batch && params.strictNoByproduct ? 0 : batch?.maxByproduct ?? bestScore.byproductJudgments;
-  let incremental = useIncremental ? createIncrementalScorer(grid, context, expected) : undefined;
-  const evaluate = (changed: number[]) => incremental ? incremental.evaluate(changed) : fullScore();
 
   // 允许搜索链暂时损失某一色，用短缺调整转移概率。正式接纳由调用者按固定基线复核。
-  const shortage = (score: CandidateScore, byTarget = incremental?.checksByTarget ?? checks) => {
+  const shortage = (score: CandidateScore, byTarget = checks) => {
     let missing = 0;
     if (minChecks) {
       for (let t = 0; t < minChecks.length; t++) {
@@ -255,7 +250,7 @@ function runAnneal(
     // 仍保存符合约束的改进。临时的副产物减少也不改变下一步的保护门槛。
     let save = false;
     if (batch) {
-      save = !missing && onImprove(grid, nextScore, incremental?.checksByTarget ?? checks, expected);
+      save = !missing && onImprove(grid, nextScore, checks, expected);
     } else if (take && isBetterScore(nextScore, bestScore, params.strictNoByproduct, params.objective)) {
       if (trialChecks) nextScore.checksByRank = trialChecks.slice();
       if (!onImprove(grid, nextScore)) return false;
@@ -273,10 +268,9 @@ function runAnneal(
     return take;
   };
 
-  const tryAccept = (changed: number[], revert: () => void): void => {
-    if (transition(evaluate(changed))) return;
+  const tryAccept = (_changed: number[], revert: () => void): void => {
+    if (transition(fullScore())) return;
     revert();
-    incremental?.rollback();
   };
   const restart = (seed?: NearSeed) => {
     grid.set(seed?.grid ?? bestGrid);
@@ -293,7 +287,6 @@ function runAnneal(
       }
       curEnergy = energy(seed.score, seed.missing);
     }
-    if (useIncremental) incremental = createIncrementalScorer(grid, context, expected);
   };
 
   for (let cycle = 0; cycle <= cycles; cycle++) {
@@ -377,10 +370,10 @@ function runAnneal(
   const critical = [false, ...parentColors.map(c => params.recipes.some(r =>
     (batch.minimums?.[r.result] ?? 0) > 0 && (r.parentA === c || r.parentB === c)))];
   const complete = rearrangeFlowerNeighborhood(params, field, grid, free, remaining, spare, critical, rand, batch.stop,
-    changed => {
-      const score = evaluate(changed);
+    () => {
+      const score = fullScore();
       if (score.byproductJudgments <= maxByproduct && !trackShortage(score)) {
-        onImprove(grid, score, incremental?.checksByTarget ?? checks, expected);
+        onImprove(grid, score, checks, expected);
       }
     });
   return finish(complete);

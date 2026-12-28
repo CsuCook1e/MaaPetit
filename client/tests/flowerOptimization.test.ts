@@ -149,7 +149,7 @@ it('distinguishes a shortfall from proven infeasibility and removes stale proof 
 });
 
 it.each([null, 'infeasible'] as const)('keeps a layout meeting the yield floor when replacements fail extra safeguards (%s)', proof => {
-  act(() => inputs('minimum')[0].input('1.38'));
+  act(() => inputs('minimum')[0].input('0.33'));
   act(() => button('optimizeLayout')!.click());
   const job = worker.last;
   if (job.mode !== 'deep') throw new Error('Expected manual optimization');
@@ -164,7 +164,7 @@ it.each([null, 'infeasible'] as const)('keeps a layout meeting the yield floor w
   expect(text).toContain(`${getColorName('winter_adonis', 'cream')} ≥ 22`);
   expect(text).toContain(`${getColorName('winter_adonis', 'blush')} ≥ 14`);
   expect(text).toContain(i18n.t('flowerWorkbench.deep.caps', { blocked: 1, isolated: 0, byproducts: 2 }));
-  expect(text).toContain(`${i18n.t('flowerWorkbench.targetJudgments')} ≥ 34`);
+  expect(text).toContain(`${i18n.t('flowerWorkbench.deep.daily')} ≥ 0.5635`);
 });
 
 function improvedReply() {
@@ -367,37 +367,115 @@ it('discards a search on leaving the workbench even when it reopens with the sam
 });
 
 it('shows a drop in one color even when both check counts are unchanged and another color meets its floor', () => {
-  act(() => inputs('minimum')[0].input('1.39'));
+  act(() => inputs('minimum')[0].input('0.33'));
   act(() => button('optimizeLayout')!.click());
-  worker.send(improvedReply());
+  const reply = improvedReply();
+  const after = inspectFlowerLayout(worker.last.params, reply.result.layout);
+  worker.send(reply);
   const table = dom.document.body.elements('table').find(el => el.textContent.includes(i18n.t('flowerWorkbench.deep.comparison')))!;
   const rows = table.elements('tr');
-  expect(rows[2].elements('td').map(el => el.textContent)).toEqual(['20 → 20', '1.3887 → 1.3918']);
-  expect(rows[3].elements('td').map(el => el.textContent)).toEqual(['14 → 14', '0.9594 → 0.9563']);
-  expect(rows[3].elements('strong')[1].className).toContain('text-warning');
+  expect(rows[2].elements('td').map(el => el.textContent)).toEqual(['20 → 20', '0.3340 → 0.3298']);
+  expect(rows[3].elements('td').map(el => el.textContent)).toEqual(['14 → 14', `0.2295 → ${after.expected[1].toFixed(4)}`]);
+  expect(after.expected[1]).toBeGreaterThan(0.2295);
+  expect(rows[2].elements('strong')[1].className).toContain('text-warning');
   expect(button('deep.resume')).toBeDefined();
   expect(dom.document.body.textContent).not.toContain(i18n.t('flowerWorkbench.deep.optimal'));
 });
 
 it.each(['cancel', 'minimum'])('ignores a queued completion when %s changes before React commits', action => {
-  act(() => inputs('minimum')[0].input('1.39'));
+  act(() => inputs('minimum')[0].input('0.33'));
   act(() => button('optimizeLayout')!.click());
   const reply = improvedReply();
   act(() => {
     // The worker finished, but the user can still act on the previous frame.
     worker.onmessage({ data: reply });
     if (action === 'cancel') button('cancelOptimization')!.click();
-    else inputs('minimum')[1].input('0.959');
+    else inputs('minimum')[1].input('0.229');
   });
   expect(button('optimizeLayout')).toBeDefined();
   expect(dom.document.body.textContent).not.toContain(i18n.t('flowerWorkbench.optimizationApplied'));
-  expect(dom.document.body.textContent).toContain(i18n.t('flowerWorkbench.deep.useCurrent', { value: '0.9594' }));
+  expect(dom.document.body.textContent).toContain(i18n.t('flowerWorkbench.deep.useCurrent', { value: '0.2295' }));
   act(() => button('optimizeLayout')!.click());
   expect(worker.last).toMatchObject({
     baseline: reply.result.resume.baseline,
-    minimums: action === 'cancel' ? { cream: 1.39 } : { cream: 1.39, blush: 0.959 },
+    minimums: action === 'cancel' ? { cream: 0.33 } : { cream: 0.33, blush: 0.229 },
     resume: undefined,
   });
+});
+
+it('switches between empirical M3/M1 models and renders shared daily caps', () => {
+  expect(worker.last.params.breedingModel).toBe('m3');
+  expect(dom.document.body.textContent).toContain(i18n.t('flowerWorkbench.empiricalModelNoticeM3'));
+  expect(dom.document.body.textContent).toContain('40.6%');
+  expect(dom.document.body.textContent).toContain('28%');
+
+  act(() => button('modelM1')!.click());
+  act(() => vi.advanceTimersByTime(75));
+  expect(worker.last.params.breedingModel).toBe('m1');
+  expect(dom.document.body.textContent).toContain(i18n.t('flowerWorkbench.empiricalModelNoticeM1'));
+  expect(dom.document.body.textContent).toContain('60.5%');
+  expect(dom.document.body.textContent).toContain('41.7%');
+
+  act(() => button('modelM3')!.click());
+  sendQuickLayout();
+  expect(worker.last.params.breedingModel).toBe('m3');
+
+  // Enable tentative shared daily caps in FlowerInsights and verify both Blue targets AND White clone-only tier render.
+  vi.stubGlobal('getComputedStyle', () => ({ getPropertyValue: () => '' }));
+  Object.assign(dom.document.defaultView, { innerWidth: 1280, innerHeight: 800 });
+  const proto = WorkbenchElement.prototype as unknown as { querySelector?: () => null };
+  const hadQuerySelector = 'querySelector' in proto;
+  proto.querySelector = () => null;
+  try {
+    const capTrigger = dom.document.body.elements('button')
+      .find(el => el.textContent.includes(i18n.t('flowerWorkbench.copy.uncapped_default')));
+    expect(capTrigger).toBeDefined();
+    Object.assign(capTrigger!, {
+      getBoundingClientRect: () => ({ top: 100, bottom: 130, left: 20, right: 200, width: 180, height: 30 }),
+    });
+    act(() => capTrigger!.click());
+    const communityOption = dom.document.body.elements('button')
+      .find(el => el.textContent.includes(i18n.t('flowerWorkbench.copy.taptap_assumption_blue_10_purple_8_gold_6')));
+    expect(communityOption).toBeDefined();
+    act(() => communityOption!.click());
+    const capText = dom.document.body.textContent;
+    expect(capText).toContain(i18n.t('handbook.labels.common'));
+    expect(capText).toContain(i18n.t('handbook.labels.blue'));
+    expect(capText).toContain(i18n.t('flowerWorkbench.sharedCapEstNote'));
+    // White (common) clones on a Blue-target garden render with cap=10 and tier summary.
+    expect(capText).toContain(i18n.t('flowerWorkbench.sharedCapTierSummary', {
+      clones: '', uncapped: '', capped: '', hit: '',
+    }).slice(0, 6));
+  } finally {
+    if (!hadQuerySelector) delete proto.querySelector;
+  }
+});
+
+it('displays effectiveAttempts instead of raw targetJudgments in FlowerOptimization under M3/M1', () => {
+  // Switch to max_judgments under M3 so keepOriginal safeguard & comparison table both display effectiveAttemptsLabel.
+  act(() => button('objectiveJudgments')!.click());
+  sendQuickLayout();
+  act(() => inputs('minimum')[0].input('0.30'));
+  act(() => button('optimizeLayout')!.click());
+  const job = worker.last;
+  if (job.mode !== 'deep') throw new Error('Expected manual optimization');
+  const protection = { checks: [1, 1], blocked: 0, isolated: 0, byproducts: 0, keepOriginal: true };
+  const progress = { phase: 'exact', rounds: 0, feasible: false, baselineReady: true, timedOut: false, protection, proof: 'infeasible' } as const;
+  worker.send({ id: job.id, inputKey: job.inputKey, sequence: 1, kind: 'complete', result: { layout: job.baseline, progress } });
+  const eff = inspectFlowerLayout(job.params, job.baseline).score.effectiveAttempts!;
+  expect(dom.document.body.textContent).toContain(`${i18n.t('flowerWorkbench.effectiveAttemptsLabel')} ≥ ${eff.toFixed(2)}`);
+
+  // Comparison table under M3 also displays effectiveAttemptsLabel in header and decimal total row.
+  act(() => inputs('minimum')[0].input(''));
+  act(() => button('optimizeLayout')!.click());
+  const reply = improvedReply();
+  const beforeEff = inspectFlowerLayout(worker.last.params, reply.result.resume.baseline).score.effectiveAttempts!;
+  const afterEff = inspectFlowerLayout(worker.last.params, reply.result.layout).score.effectiveAttempts!;
+  worker.send(reply);
+  const table = dom.document.body.elements('table')
+    .find(el => el.textContent.includes(i18n.t('flowerWorkbench.deep.comparison')))!;
+  expect(table.textContent).toContain(i18n.t('flowerWorkbench.effectiveAttemptsLabel'));
+  expect(table.elements('tr')[1].elements('td')[0].textContent).toBe(`${beforeEff.toFixed(2)} → ${afterEff.toFixed(2)}`);
 });
 
 it.each(['clearGarden', 'qtyModeAutoSplit'])('discards a queued completion when the user selects %s', action => {

@@ -1,12 +1,24 @@
+/**
+ * 杂交排阵计划与本地持久化配置。
+ *
+ * 默认杂交模型依据社区实测研究（kazari-qwp/petit-planet-flower-breeding，
+ * 2026-12-26/27，171 地块 / 890 株后代）：
+ * - 默认采用 M3（发起锁）实测模型、最高日产期望目标、4 好友浇水（+45%）与基础概率 28%（满浇水 40.6%）；
+ * - 可在 M3（发起锁，默认实测模型）与 M1（双亲锁候选，基础 41.7% → 满浇水 ~60.5%）间切换；
+ * - 旧版无 breedingModel 字段的本地存档在 loadFlowerPlan() 中平滑迁移至 M3 默认口径。
+ */
 import {
+  DEFAULT_BREEDING_MODEL,
   FLOWER_FAMILIES,
   CUSTOM_GARDEN_MAX_SIZE,
   MAX_PLACEMENT_SIDE,
+  MODEL_DEFAULT_BASE_RATE_PCT,
   canTrimForPlacement,
   getFamilyRecipes, flowerRoutes, trialRecipe,
   getFlowerIconName,
   getMultiRecipeTopology,
   type BoundaryMode,
+  type BreedingModel,
   type FlowerColorId,
   type FlowerFamilyId,
   type FlowerPlantCell,
@@ -100,6 +112,7 @@ export interface FlowerPlan extends FlowerSelection {
   colorCounts: Partial<Record<FlowerColorId, number>>;
   totalCount: number;
   strictNoByproduct: boolean;
+  breedingModel: BreedingModel;
   objective: SolveObjective;
   guestWaterCount: number;
   npcWaterCount: number;
@@ -114,14 +127,22 @@ export interface FlowerPlan extends FlowerSelection {
   manualCells: Array<FlowerPlantCell | null> | null;
 }
 
-/** 只保存配方、优先级和地形。库存从看板读取，试算和手动摆花仅在本次使用。 */
+/** 只保存配方、优先级、杂交模型和地形。库存从看板读取，试算和手动摆花仅在本次使用。 */
 export function flowerPlanSettings({
-  simFamily, activeTargets, trialRoute, priorityMode, customOrder, otherFamilies, objective,
+  simFamily, activeTargets, trialRoute, priorityMode, customOrder, otherFamilies, breedingModel, objective,
   spaceMode, customRows, customCols, customObstacles, boundaryMode,
 }: FlowerPlan) {
   return {
-    simFamily, activeTargets, trialRoute, priorityMode, customOrder, otherFamilies, objective,
+    simFamily, activeTargets, trialRoute, priorityMode, customOrder, otherFamilies, breedingModel, objective,
     spaceMode, customRows, customCols, customObstacles, boundaryMode,
+  };
+}
+
+/** 切换杂交模型时同步填入对应模型的实测校准基础概率（保留当前浇水与手绘布局）。 */
+export function switchBreedingModel(breedingModel: BreedingModel): Pick<FlowerPlan, 'breedingModel' | 'baseRatePct'> {
+  return {
+    breedingModel,
+    baseRatePct: MODEL_DEFAULT_BASE_RATE_PCT[breedingModel],
   };
 }
 
@@ -159,10 +180,11 @@ export function defaultFlowerPlan(): FlowerPlan {
     otherFamilies: {},
     ...defaultFlowerTrial(first.brushColor),
     strictNoByproduct: false,
-    objective: 'max_judgments',
-    guestWaterCount: 0,
+    breedingModel: DEFAULT_BREEDING_MODEL,
+    objective: 'max_expected',
+    guestWaterCount: 4,
     npcWaterCount: 0,
-    baseRatePct: 8,
+    baseRatePct: MODEL_DEFAULT_BASE_RATE_PCT[DEFAULT_BREEDING_MODEL],
     spaceMode: 'unbounded',
     customRows: 7,
     customCols: 7,
@@ -271,10 +293,19 @@ export function loadFlowerPlan() {
       return fallback;
     }
 
+    const breedingModel: BreedingModel =
+      plan.breedingModel === 'm3' || plan.breedingModel === 'm1'
+        ? plan.breedingModel
+        : DEFAULT_BREEDING_MODEL;
+
     return {
       plan: {
-        ...fallback.plan, ...flowerPlanSettings(plan), trialRoute: undefined,
-        ...familySettings(plan.simFamily, current), otherFamilies,
+        ...fallback.plan,
+        ...flowerPlanSettings({ ...plan, breedingModel }),
+        baseRatePct: MODEL_DEFAULT_BASE_RATE_PCT[breedingModel],
+        trialRoute: undefined,
+        ...familySettings(plan.simFamily, current),
+        otherFamilies,
       },
       showSimulator: showSimulator === true,
     };

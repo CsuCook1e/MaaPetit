@@ -53,6 +53,7 @@ function exactSpace(params: SolveMultiRecipeParams, limit: number) {
   const ctx = createFastMultiEvalContext(
     rows, cols, params.boundaryMode === 'open_grass', family, parentColors,
     new Set(targetColors), params.effectiveRate, params.targetRanks, params.recipes[0]?.id,
+    params.breedingModel,
   );
   return { grid, free, parentColors, caps, total, ctx, states };
 }
@@ -81,7 +82,8 @@ export function exactFlowerCandidate(
     if (stop && (visited++ & 63) === 0 && stop()) return false;
     if (planted >= 2) {
       const score = fastEvaluateMultiGrid(grid, ctx, trialChecks);
-      upper = Math.max(upper, objective === 'max_expected' ? score.expectedYield : score.targetJudgments);
+      upper = Math.max(upper, objective === 'max_expected'
+        ? score.expectedYield : (score.effectiveAttempts ?? score.targetJudgments));
       // 同分阵型可能覆盖不同目标。先按原阵约束筛选，不能只在枚举结束后拒绝第一名。
       if (isBetterScore(score, bestScore, strictNoByproduct, objective) && (!accept || accept(grid, score))) {
         if (trialChecks) score.checksByRank = trialChecks.slice();
@@ -133,54 +135,70 @@ export function createFlowerBound(ctx: FastMultiEvalContext, free: number[]) {
   }
   const order = free.slice().sort((a, b) => neighbors[b].length - neighbors[a].length);
   order.forEach((i, k) => { position[i] = k; });
-  const counts = new Uint16Array(8);
   const rate = ctx.slots.rate;
-  const logMiss = Math.log1p(-rate);
   const outer = openGrass ? 2 * (rows + cols) + 4 : 0;
 
   function upperBound(grid: Int8Array, depth: number, remaining: number) {
-    counts.fill(0);
-    let judgments = 0;
     let forcedByproducts = 0;
+    let planted = 0;
+    let activePlanted = 0;
     let slots = outer + order.length;
+    let plantedRawCap = 0;
+    const avail = Math.min(remaining, order.length - depth);
     for (const i of order) {
       const v = grid[i];
-      if (!v && (position[i] < depth || !remaining)) continue;
-      if (v) slots--;
+      if (!v && (position[i] < depth || !avail)) continue;
+      if (v) {
+        planted++;
+        slots--;
+      }
       // 未确定的邻株均按可配对估计，受阻邻株仍可作为配偶。发起者必须能留出
       // 至少一个邻位，不预先排除斜角（后续可能填满正交格）。
       let vacancy = edge[i] !== 0;
       let possible = 0;
-      let matched = 0;
       let byproducts = 0;
       for (const j of neighbors[i]) {
         const w = grid[j];
         if (w) {
           const relation = pairRel[v * stride + w];
-          if (!v || relation === 1) matched++;
-          else if (relation === 2) byproducts++;
+          if (v && relation === 2) byproducts++;
         } else if (position[j] < depth) vacancy = true;
         else possible++;
       }
       // 两株均已种下，且无论如何也堵不住发起者时，已有副产物判定无法消除。
-      if (vacancy || possible > remaining) forcedByproducts += byproducts;
-      if (!vacancy && !possible) continue;
-      const partners = Math.min(possible - Number(!vacancy), remaining - Number(!v));
-      const checks = Math.min(7, matched + partners);
-      if (v) judgments += checks;
-      else counts[checks]++;
+      if (vacancy || possible > avail) forcedByproducts += byproducts;
+      if (v && (vacancy || possible > 0)) {
+        activePlanted++;
+        plantedRawCap += neighbors[i].length;
+      }
     }
-    // 未种的位置中最多只有 remaining 个可以发起判定。
-    for (let n = 7; n > 0 && remaining; n--) {
-      const take = Math.min(counts[n], remaining);
-      judgments += n * take;
-      remaining -= take;
+    const maxPlanted = planted + avail;
+    const maxInitiators = activePlanted + avail;
+    if (maxPlanted < 2 || maxInitiators === 0 || slots === 0) {
+      return { judgments: 0, expectedYield: 0, forcedByproducts, maxRawChecks: 0 };
     }
-    // 忽略副产物。一次判定在 d 个位置的未命中率乘积 (1-p/d)^d >= 1-p。
-    // 对全部 S 个位置用算术-几何平均不等式，得到 S * (1 - (1-p)^(U/S))。
-    const expectedYield = slots === 0 || judgments === 0 ? 0 :
-      Math.min(rate * judgments, -slots * Math.expm1(logMiss * judgments / slots));
-    return { judgments, expectedYield, forcedByproducts };
+    const degLimit = maxPlanted - 1;
+    let futureRawCap = 0;
+    for (let k = 0; k < avail; k++) {
+      futureRawCap += Math.min(neighbors[order[depth + k]].length, degLimit);
+    }
+    const maxRawChecks = Math.min(maxPlanted * degLimit, plantedRawCap + futureRawCap);
+    const maxPairs = maxPlanted / 2;
+    const qNew = ctx.newColorShare;
+    if (ctx.breedingModel === 'm1') {
+      return {
+        judgments: Math.min(maxPairs, maxInitiators),
+        expectedYield: Math.min(slots, maxPairs * rate, maxInitiators * rate) * qNew,
+        forcedByproducts,
+        maxRawChecks,
+      };
+    }
+    return {
+      judgments: Math.min(maxInitiators, rate > 0 ? maxPairs / rate : maxInitiators),
+      expectedYield: Math.min(slots, maxPairs, maxInitiators * rate) * qNew,
+      forcedByproducts,
+      maxRawChecks,
+    };
   }
   return { order, upperBound };
 }
@@ -236,20 +254,24 @@ export function searchFlowerExact(
   }
   const allowed = params.strictNoByproduct ? 0 : maxByproduct;
   const checkProducts = Number.isFinite(allowed) && ctx.pairRel.includes(2);
-  // 每次判定只能产出一种目标色，且最终胜出概率至多为 p。逐色向上取整后
-  // 再相加，保留比验收更宽的浮点余量，避免剪掉贴近下限的解。
-  let requiredChecks = 0;
-  for (let t = 0; t < ctx.targetCount; t++) {
-    const floor = minimums[t] ?? 0;
-    requiredChecks += Math.max(minChecks[t] ?? 0, Math.ceil((floor - 1e-8) / ctx.slots.rate));
+  const neededYield = Math.max(minimumYield, minimums.reduce((sum, n) => sum + Math.max(0, n), 0));
+  let neededRawChecks = 0;
+  const targetLen = Math.max(minChecks.length, minimums.length);
+  for (let t = 0; t < targetLen; t++) {
+    const floorChecks = minChecks[t] ?? 0;
+    const minFromYield = (minimums[t] ?? 0) > 0 ? 1 : 0;
+    neededRawChecks += Math.max(floorChecks, minFromYield);
   }
   const cannotTie = () => {
     const bound = lowerBound();
-    if (!(bound > 0) && !minimumYield && !requiredChecks && !checkProducts) return false;
-    const { judgments, expectedYield, forcedByproducts } = upperBound(grid, depth, remaining);
+    if (!(bound > 0) && !neededYield && !neededRawChecks && !checkProducts) return false;
+    const { judgments, expectedYield, forcedByproducts, maxRawChecks } = upperBound(grid, depth, remaining);
     // 保留同档候选，另留浮点上界舍入余量。
-    if (judgments < requiredChecks || forcedByproducts > allowed || expectedYield + 1e-8 < minimumYield) return true;
-    return params.objective === 'max_expected' ? expectedYield + 1e-6 + 1e-8 < bound : judgments < bound;
+    if (forcedByproducts > allowed || expectedYield + 1e-8 < neededYield || maxRawChecks < neededRawChecks) {
+      return true;
+    }
+    const tol = 1e-6 + 1e-8;
+    return params.objective === 'max_expected' ? expectedYield + 1e-6 + 1e-8 < bound : judgments + tol < bound;
   };
   const cursor = { depth, choices };
   const paused = () => {

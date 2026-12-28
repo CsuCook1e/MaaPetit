@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { reconcileStockNotes, availableStock, cappedYield, compactGarden, padSnapshotForManualLayout, parentNeeds, requirements, summarizeJournal,
   validSnapshot, unlockStages, type GardenSnapshot, type Observation } from '../src/utils/flowerJournal';
-import { estimateYieldDistribution, flowerRoutes, getFamilyRecipes, getNextUnlockableRecipes,
+import { EMPIRICAL_NEW_COLOR_SHARE, estimateYieldDistribution, flowerRoutes, getFamilyRecipes, getNextUnlockableRecipes,
   TRIAL_RECIPES, FLOWER_RECIPES, getMultiRecipeByproductColors, evaluateGarden, createFastMultiEvalContext, fastEvaluateMultiGrid } from '../src/utils/flowerHybrid';
 import { buildFamilyTree } from '../src/components/FlowerBreedingChart';
 
@@ -40,11 +40,12 @@ describe('flower route and stock', () => {
     const options = { targetFamily: family, targetColor: result, baseRate: 0.25, guestWaterCount: 0, npcWaterCount: 0 };
     expect(evaluateGarden(3, 4, cells, options).targetJudgments).toBe(0);
     const prediction = estimateYieldDistribution(3, 4, cells, { ...options, trialRoute: id });
-    expect(prediction.expectedTargetYield).toBeCloseTo(0.5);
+    const expectedIsolated = 0.25 * EMPIRICAL_NEW_COLOR_SHARE;
+    expect(prediction.expectedTargetYield).toBeCloseTo(expectedIsolated, 6);
     const parents = [...new Set([parentA, parentB])];
     const ctx = createFastMultiEvalContext(3, 4, false, family, parents, new Set([result]), 0.25, undefined, id);
     const grid = Int8Array.from(cells, c => c ? parents.indexOf(c.color) + 1 : 0);
-    expect(fastEvaluateMultiGrid(grid, ctx).expectedYield).toBeCloseTo(0.5);
+    expect(fastEvaluateMultiGrid(grid, ctx).expectedYield).toBeCloseTo(expectedIsolated, 6);
   });
 
   it('counts the same result once even when both routes are known', () => {
@@ -96,11 +97,14 @@ describe('flower statistics', () => {
     expect(padded.obstacles[4]).toBe(true);
     expect(validSnapshot(padded)).toBe(true);
   });
-  it('retains observed zero and excludes failures and other plots', () => {
+  it('retains observed zero, excludes failures/interference, and keeps untagged historical rows out of M1/M3 calibration groups', () => {
     const row: Observation = { garden, day: '2026-01-01', actual: [0,0,0,0], predicted: 1, interference: false,
-      byproducts: 0, version: '', weather: '', stage: '', guest: 0, npc: 0, watered: false, rate: 0.08 };
-    const stats = summarizeJournal([row, { ...row, actual: null }, { ...row, interference: true }]);
-    expect(stats.days).toEqual([[row.day, 0]]);
-    expect(stats.groups[0]).toMatchObject({ n: 1, delta: -1 });
+      byproducts: 0, version: '', weather: '', stage: '', guest: 0, npc: 0, watered: false, rate: 0.406, model: 'm3' };
+    const historicalUntagged: Observation = { ...row, day: '2025-12-31', actual: [1, 0, 0, 0], model: undefined };
+    const stats = summarizeJournal([row, historicalUntagged, { ...row, actual: null }, { ...row, interference: true }]);
+    expect(stats.days).toEqual([['2025-12-31', 1], [row.day, 0]]);
+    expect(stats.totals).toEqual([1, 0, 0, 0]);
+    expect(stats.groups).toHaveLength(1);
+    expect(stats.groups[0]).toMatchObject({ model: 'm3', n: 1, delta: -1 });
   });
 });

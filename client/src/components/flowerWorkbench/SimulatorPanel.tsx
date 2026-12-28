@@ -157,7 +157,10 @@ export function SimulatorPanel({ model, garden, stock, solver }: SimulatorProps)
     plan, insufficient, trial, solveParams,
     updatePlan, reSolve, handleResizeCustomGarden, handleEnterCustomFromSolved, requiredParents,
   } = model;
-  const { spaceMode, customRows, customCols, customTool, boundaryMode, baseRatePct, guestWaterCount, npcWaterCount } = plan;
+  const {
+    spaceMode, customRows, customCols, customTool, boundaryMode,
+    breedingModel, baseRatePct, guestWaterCount, npcWaterCount,
+  } = plan;
   const {
     displayRows, displayCols, displayCells, displayObstacles, displayBoundary,
     evaluation, isManualOverride, tooLargeToEdit,
@@ -459,7 +462,7 @@ export function SimulatorPanel({ model, garden, stock, solver }: SimulatorProps)
         <YieldPanel
           rows={displayRows} cols={displayCols} cells={displayCells} obstacles={displayObstacles}
           boundaryMode={displayBoundary} evaluation={evaluation} activeRecipe={model.activeRecipe}
-          targetColors={model.targetColors} baseRatePct={baseRatePct}
+          targetColors={model.targetColors} breedingModel={breedingModel} baseRatePct={baseRatePct}
           guestWaterCount={guestWaterCount} npcWaterCount={npcWaterCount}
           available={stock.available} computing={computing} updatePlan={updatePlan} restore={model.restoreGarden}
         />

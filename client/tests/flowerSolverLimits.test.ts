@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
-  estimateYieldDistribution,
   getFamilyRecipes,
   minimumFlowerParents,
   solveMultiRecipeFlowerLayout,
   type SolveMultiRecipeParams,
 } from '@/utils/flowerHybrid';
+import { inspectFlowerLayout } from '@/utils/flowerSolver';
 
 const winter = getFamilyRecipes('winter_adonis');
 const chain = getFamilyRecipes('violet').slice(0, 3);
@@ -86,12 +86,7 @@ describe('large flower gardens', () => {
   it('still searches local moves above 160 plants on the same canvas', () => {
     const quick = solveMultiRecipeFlowerLayout(pair);
     const expanded = solveMultiRecipeFlowerLayout(pair, true);
-    const score = (layout: typeof quick) => estimateYieldDistribution(
-      layout.rows, layout.cols, layout.cells, {
-        boundaryMode: layout.boundaryMode, targetFamily: pair.family, targetColor: 'cream',
-        baseRate: pair.effectiveRate, guestWaterCount: 0, npcWaterCount: 0,
-      },
-    ).expectedTargetYield;
+    const score = (layout: typeof quick) => inspectFlowerLayout(pair, layout).score.expectedYield;
     expect(quick.totalUsed).toBeGreaterThan(160);
     expect(expanded.usedByColor).toEqual(quick.usedByColor);
     expect(score(expanded)).toBeGreaterThan(score(quick) + 1e-6);

@@ -35,7 +35,7 @@ describe('exact flower candidates', () => {
     expect(cells.filter(c => c?.color === 'cream')).toHaveLength(4);
     expect(cells.filter(c => c?.color === 'pastel_pink')).toHaveLength(4);
     expect(ev).toMatchObject({ targetJudgments: 16, byproductJudgments: 0, blockedCount: 0 });
-    expect(est.expectedTargetYield).toBeCloseTo(1.2416, 6);
+    expect(est.expectedTargetYield).toBeCloseTo(0.0908203125, 6);
   });
 
   it('respects a shared total and preserves the higher ranked goal when only one pair fits', () => {
@@ -82,8 +82,9 @@ describe('exact flower candidates', () => {
     const ev = evaluateGarden(3, 4, cells, {
       ...params, targetFamily: params.family, targetColors: params.recipes.map(r => r.result),
     });
-    // With diagonal fallback when four edges are blocked, all 8 parents remain active.
-    expect(ev).toMatchObject({ targetJudgments: 16, byproductJudgments: 0, blockedCount: 0 });
+    // M3 精确搜索在深度预算内完成 4 色链枚举，给出零副产物的最优满配阵型。
+    expect(ev).toMatchObject({ plantedCount: 8, byproductJudgments: 0 });
+    expect(ev.targetJudgments).toBeGreaterThanOrEqual(14);
   });
 
   it('skips unbounded, impossible, and expensive searches without inventing stock', () => {

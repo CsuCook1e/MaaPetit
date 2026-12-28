@@ -9,7 +9,6 @@ import {
 } from './flowerHybrid';
 import { flowerPatterns } from './flowerPatterns';
 import { repairFlowerBatch } from './flowerRepair';
-import { flowerRowInfeasible } from './flowerRowBound';
 import { polishFlowerLayout, refinePairs, solveFlowerPlan } from './flowerSolver';
 import { DEFAULT_FLOWER_SECONDS, flowerInputKey } from './flowerTimeBudget';
 
@@ -33,7 +32,6 @@ export interface FlowerResume {
   baseline: Layout;
   fork?: Layout;
   cursor?: FlowerExactCursor;
-  rowBoundDone?: boolean;
   rounds: number;
   nextSeed: number;
   repairRound?: number;
@@ -158,7 +156,6 @@ export function searchFlowerPlan(input: Params, initial: Layout, options: Search
     if (seeds.length > 5) seeds.shift();
   };
   let cursor = saved?.cursor;
-  let rowBoundDone = saved?.rowBoundDone ?? false;
   let nextSeed = saved?.nextSeed ?? 0;
   let repairRound = saved?.repairRound ?? 0;
   let patternIndex = saved?.patternIndex ?? 0;
@@ -180,7 +177,7 @@ export function searchFlowerPlan(input: Params, initial: Layout, options: Search
     resume: progress.proof ? undefined : {
       key, layoutKey: layoutKey(pool.best?.layout ?? initial), baseline, fork,
       rounds: progress.rounds, nextSeed, repairRound, patternIndex, peak: pool.peak, ties: pool.ties, seeds: seeds.slice(),
-      rowBoundDone, cursor: cursor && { depth: cursor.depth, choices: cursor.choices.slice() },
+      cursor: cursor && { depth: cursor.depth, choices: cursor.choices.slice() },
       near: !pool.best && near.length ? near.slice() : undefined,
       alternate: !pool.best && alternate?.best ? {
         best: alternate.best.layout, peak: alternate.peak, ties: alternate.ties,
@@ -207,18 +204,6 @@ export function searchFlowerPlan(input: Params, initial: Layout, options: Search
 
   if (progress.phase === 'exact') {
     const terrain = { ...params, rows: baseline.rows, cols: baseline.cols, obstacles: baseline.obstacles };
-    if (!rowBoundDone && !pool.best && pool.protection) {
-      if (flowerRowInfeasible(terrain, pool.minChecks, pool.minTotal, pool.protection.blocked, stop)) {
-        progress.proof = 'infeasible';
-        return snapshot();
-      }
-      // 限时中断没有排除任何阵型。下次重试这一短步骤，已完成的探测则不再重复。
-      if (stop()) {
-        progress.timedOut = true;
-        return snapshot();
-      }
-      rowBoundDone = true;
-    }
     // 旧枚举的无约束上界仅在已达到时足以证明，否则按现在的保护条件重新定界。
     const exact = pool.lowerBound() >= upper - 1e-10 ? { status: 'complete' as const } :
       searchFlowerExact(terrain, {

@@ -1,57 +1,59 @@
 import {
-  EXPANDED_SEARCH_SIDE, getMultiRecipeByproductColors, getRecipeByproductColors, summarizeFlowerLayout,
+  EXPANDED_SEARCH_SIDE, getMultiRecipeByproductColors, summarizeFlowerLayout,
   type FlowerColorId, type FlowerRecipe, type SolveMultiRecipeParams as Params, type SolveMultiRecipeResult as Layout,
 } from './flowerHybrid';
 
-// 库存悬殊时，每株稀有亲本独占一个 3×3 区块。先种互不相邻的四角，再向边上补种，
-// 至少留一格供中心出苗。区块间优先空两格。只能空一格时，共享落点由整盘评分处理。
-function* surroundMinority(params: Params, recipe: FlowerRecipe, side: number): Generator<Layout> {
-  if (params.quantityMode !== 'fixed_pair' || recipe.parentA === recipe.parentB) return;
-  const { unusedByColor } = summarizeFlowerLayout(params, []);
-  const { parentA, parentB, result } = recipe;
-  const a = unusedByColor[parentA]!;
-  const b = unusedByColor[parentB]!;
-  const count = Math.min(a, b);
-  const stock = Math.max(a, b);
-  if (!count || count > Math.floor((side + 1) / 4) ** 2) return;
-  const [center, outer] = a < b ? [parentA, parentB] : [parentB, parentA];
-  const separate = getRecipeByproductColors(params.family, outer, outer, result).length > 0;
-  if (stock < (separate ? 4 : 5) * count) return;
-  const height = Math.ceil(Math.sqrt(count));
-  const width = Math.ceil(count / height);
-  const dx = width * 5 - 2 <= side ? 5 : 4;
-  const dy = height * 5 - 2 <= side ? 5 : 4;
-  const rows = (height - 1) * dy + 3;
-  const cols = (width - 1) * dx + 3;
+/**
+ * 异色单配方的孤立 1+1 对阵型（已退役旧攻略 7+1 / 7包1 围心构造）。
+ * 优先对间留 2 格空位（dx=4, dy=3），既避免同种非配方邻株抢占单株唯一配对权，
+ * 也避免相邻花对争抢出苗空位；空间不足时退化为留 1 格隔离（dx=3, dy=2）。
+ */
+function isolatedPairs(params: Params, recipe: FlowerRecipe, side: number): Layout | undefined {
+  if (recipe.parentA === recipe.parentB) return;
+  const budget = summarizeFlowerLayout(params, []);
+  const { parentA, parentB } = recipe;
+  const pairs = params.quantityMode === 'auto_split'
+    ? Math.floor(budget.totalUnused / 2)
+    : Math.min(budget.unusedByColor[parentA]!, budget.unusedByColor[parentB]!);
+  if (pairs < 1) return;
 
-  // 先用外沿区块，再交错填内圈，让缺口分散到更多共享落点附近。
-  const blocks = Array.from({ length: width * height }, (_, i) => {
-    const r = Math.floor(i / width);
-    const c = i % width;
-    const edges = Number(!r || r === height - 1) + Number(!c || c === width - 1);
-    return { start: r * dy * cols + c * dx, edges, parity: (r + c) % 2 };
-  }).sort((x, y) => y.edges - x.edges || x.parity - y.parity);
-  const offsets = [0, 2, 2 * cols, 2 * cols + 2, 1, cols, cols + 2];
-  // 较高成功率下，给中心留两个正交落点可能胜过多一对判定。至多生成两阵。
-  const full = Math.min(stock, count * (separate ? 4 : 7));
-  for (const total of full > 6 * count ? [full, 6 * count] : [full]) {
-    const cells: Layout['cells'] = Array(rows * cols).fill(null);
-    for (let i = 0; i < count; i++) {
-      const { start } = blocks[i];
-      cells[start + cols + 1] = { family: params.family, color: center };
-      const neighbors = Math.floor(total / count) + Number(i < total % count);
-      for (let k = 0; k < neighbors; k++) cells[start + offsets[k]] = { family: params.family, color: outer };
-    }
-    yield {
-      rows, cols, cells, obstacles: Array(cells.length).fill(false), boundaryMode: 'open_grass',
-      ...summarizeFlowerLayout(params, cells),
-    };
+  // 优先两格完全无干扰间距；放不下时改用一格无干扰间距（仅偶有边缘共享空位）。
+  let dx = 4;
+  let dy = 3;
+  let maxCols = Math.floor((side - 2) / dx) + 1;
+  let maxRows = Math.floor((side - 1) / dy) + 1;
+  if (maxCols * maxRows < pairs) {
+    dx = 3;
+    dy = 2;
+    maxCols = Math.floor((side - 2) / dx) + 1;
+    maxRows = Math.floor((side - 1) / dy) + 1;
   }
+  const count = Math.min(pairs, maxCols * maxRows);
+  if (count < 1) return;
+
+  const gridCols = Math.min(maxCols, Math.ceil(Math.sqrt(count)));
+  const gridRows = Math.ceil(count / gridCols);
+  const rows = Math.max(2, (gridRows - 1) * dy + 1);
+  const cols = Math.max(2, (gridCols - 1) * dx + 2);
+  if (rows > side || cols > side) return;
+
+  const cells: Layout['cells'] = Array(rows * cols).fill(null);
+  for (let i = 0; i < count; i++) {
+    const r = Math.floor(i / gridCols) * dy;
+    const c = (i % gridCols) * dx;
+    cells[r * cols + c] = { family: params.family, color: parentA };
+    cells[r * cols + c + 1] = { family: params.family, color: parentB };
+  }
+  return {
+    rows, cols, cells, obstacles: Array(cells.length).fill(false), boundaryMode: 'open_grass',
+    ...summarizeFlowerLayout(params, cells),
+  };
 }
 
 /**
  * 不限空间的构造起点。相隔两格的区块不会配对，也不会争用同一落点。
- * 单配方尝试整阵重排，混种只在原阵外补种。逐色门槛和优劣仍由调用方全盘复核。
+ * 单配方按 M1/M3 实测共识生成孤立 1+1 对、2×n 交错 ABAB/BABA 条带与 2×2 自交块（不再生成 7+1 围心阵）；
+ * 混种只在原阵外补种。逐色门槛和优劣仍由调用方全盘复核。
  */
 export function* flowerPatterns(params: Params, field: Layout, maxSide: number): Generator<Layout> {
   if (params.spaceMode !== 'unbounded' || field.boundaryMode !== 'open_grass' || field.obstacles.some(Boolean)) return;
@@ -67,8 +69,9 @@ export function* flowerPatterns(params: Params, field: Layout, maxSide: number):
     const self = parentA === parentB;
     const a = budget.unusedByColor[parentA]!;
     const b = budget.unusedByColor[parentB]!;
+    // 异色条带只按可成对亲本排布，避免多挂一株同色余株引入无效邻株抢占。
     let left = params.quantityMode === 'auto_split' ? budget.totalUnused :
-      self ? a : 2 * Math.min(a, b) + Number(a !== b);
+      self ? a : 2 * Math.min(a, b);
     if (left < 2) return;
 
     // 某亲本自交会串色时，亲本对之间空一列，避免同色相邻。
@@ -88,15 +91,19 @@ export function* flowerPatterns(params: Params, field: Layout, maxSide: number):
     };
     const blocks = mode === 'blocks';
     const span = blocks ? Math.min(side, Math.ceil(Math.sqrt(left / 4)) * 4 - 2) : side;
+    const primary = a >= b ? parentA : parentB;
+    const secondary = a >= b ? parentB : parentA;
     const strip = (offset: number, length: number, vertical: boolean) => {
       for (let i = 0; i < length && left; i += separate ? 2 : 1) {
         if (blocks && i % 4 >= 2) continue;
-        // 奇数余量只能接在已有配对旁，不能单独起一块。
+        // 奇数余量只能接在已有配对旁，不能单独起一块（单配方异色 fixed_pair 已在上方对齐为偶数对）。
         if (left === 1 && (separate || i === 0 || (blocks && i % 4 === 0))) break;
         const row = vertical ? i : offset;
         const col = vertical ? offset : i;
-        plant(row, col, a >= b ? parentA : parentB);
-        if (left) plant(row + Number(!vertical), col + Number(vertical), a >= b ? parentB : parentA);
+        // 异色紧密条带逐列交错为 2×n ABAB/BABA，提升紧致空间下的异色邻接比例。
+        const flip = !self && !separate && (i & 1) === 1;
+        plant(row, col, flip ? secondary : primary);
+        if (left) plant(row + Number(!vertical), col + Number(vertical), flip ? primary : secondary);
       }
     };
     const before = left;
@@ -117,10 +124,12 @@ export function* flowerPatterns(params: Params, field: Layout, maxSide: number):
     if (first.parentA === first.parentB) {
       const blocks = build(first, 'blocks');
       if (blocks) yield blocks;
+    } else {
+      const pairs = isolatedPairs(params, first, side);
+      if (pairs) yield pairs;
     }
     const strips = build(first, 'strips');
     if (strips) yield strips;
-    yield* surroundMinority(params, first, side);
   }
   if (stock.totalUnused < 2) return;
   // 自交带通常能获得更多配对。同类候选先尝试用户优先的目标。

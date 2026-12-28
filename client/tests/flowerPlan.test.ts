@@ -6,6 +6,7 @@ import {
 } from '@/utils/flowerBoard';
 import { SHOP_FLOWER_KEYS, withShopFlowers } from '@/utils/handbookFlowers';
 import {
+  EMPIRICAL_NEW_COLOR_SHARE,
   estimateYieldDistribution,
   evaluateGarden,
   flowerKey,
@@ -15,6 +16,7 @@ import {
   type FlowerColorId,
   type SolveMultiRecipeParams,
 } from '@/utils/flowerHybrid';
+import { inspectFlowerLayout } from '@/utils/flowerSolver';
 import {
   FLOWER_PLAN_KEY,
   canEditFlowerLayout,
@@ -25,6 +27,7 @@ import {
   flowerPlanSettings,
   getTargetPriority,
   loadFlowerPlan,
+  switchBreedingModel,
   switchFlowerFamily,
   type FlowerPlan,
   type TargetPriority,
@@ -47,7 +50,9 @@ function run(params: SolveMultiRecipeParams, mode: TargetPriority, order: Flower
     targetFamily: params.family, targetColors,
   };
   const result = evaluateGarden(layout.rows, layout.cols, layout.cells, options);
+  const inspected = inspectFlowerLayout({ ...params, targetRanks: priority.ranks }, layout);
   const checks = Object.fromEntries(result.outcomeCounts.map(o => [o.color, o.judgments]));
+  const expectedByColor = Object.fromEntries(targetColors.map((c, i) => [c, inspected.expected[i]]));
   // Substitute a wall to remove both directions of a pair without creating a spawn slot.
   const contributions = (color: FlowerColorId) => layout.cells.flatMap((cell, i) => {
     if (cell?.color !== color) return [];
@@ -56,7 +61,7 @@ function run(params: SolveMultiRecipeParams, mode: TargetPriority, order: Flower
     const without = evaluateGarden(layout.rows, layout.cols, layout.cells, { ...options, obstacles });
     return [result.targetJudgments - without.targetJudgments];
   });
-  return { priority, layout, result, checks, contributions };
+  return { priority, layout, result, inspected, checks, expectedByColor, contributions };
 }
 
 describe('placement bounds', () => {
@@ -106,7 +111,7 @@ describe('editing calculated layouts', () => {
 });
 
 describe('flower layout target priority', () => {
-  it('assigns all four best spots to the parents of gold Frostwhite without losing total checks', () => {
+  it('assigns all four best spots to the parents of gold Frostwhite without losing effective attempts', () => {
     const balanced = run(winter, 'balanced');
     const quality = run(winter, 'quality');
     expect(balanced.layout).toEqual(solveMultiRecipeFlowerLayout(winter));
@@ -114,11 +119,15 @@ describe('flower layout target priority', () => {
     expect(Math.min(...quality.contributions('sky_blue'))).toBeGreaterThanOrEqual(
       Math.max(...quality.contributions('cream'), ...quality.contributions('orange')),
     );
+    expect(quality.expectedByColor.frostwhite).toBeGreaterThanOrEqual(quality.expectedByColor.sky_blue - 1e-6);
     expect(quality.checks.frostwhite).toBeGreaterThanOrEqual(balanced.checks.frostwhite);
-    expect(quality.checks.frostwhite).toBeGreaterThanOrEqual(48);
+    // M3 下 4 株稀缺亲本各占无干扰 1+4 优质位（每株 8 判定，共 32），不再构造旧攻略 7+1 虚高围心阵。
+    expect(quality.checks.frostwhite).toBeGreaterThanOrEqual(32);
     expect(quality.layout.usedByColor).toEqual(winter.colorCounts);
     expect(quality.result.targetJudgments).toBe(balanced.result.targetJudgments);
-    expect(quality.result.targetJudgments).toBeGreaterThanOrEqual(175);
+    expect(quality.inspected.score.effectiveAttempts).toBeCloseTo(
+      balanced.inspected.score.effectiveAttempts ?? 0, 6,
+    );
   });
 
   it('lets custom order override quality and keeps unranked targets in quality order', () => {
@@ -127,8 +136,9 @@ describe('flower layout target priority', () => {
     expect(Math.min(...custom.contributions('cream'))).toBeGreaterThanOrEqual(
       Math.max(...custom.contributions('sky_blue'), ...custom.contributions('orange')),
     );
-    expect(custom.checks.sky_blue).toBeGreaterThanOrEqual(48);
-    expect(custom.result.targetJudgments).toBeGreaterThanOrEqual(175);
+    expect(custom.expectedByColor.sky_blue).toBeGreaterThanOrEqual(custom.expectedByColor.frostwhite - 1e-6);
+    expect(custom.checks.sky_blue).toBeGreaterThanOrEqual(32);
+    expect(custom.result.targetJudgments).toBeGreaterThanOrEqual(110);
     const equal = getTargetPriority('winter_adonis', ['white', 'blush', 'cream'], 'quality', []);
     expect(equal.ranks.blush).toBe(equal.ranks.cream);
     expect(equal.ordered.at(-1)).toBe('white');
@@ -144,8 +154,10 @@ describe('flower layout target priority', () => {
     };
     const blush = run(params, 'custom', ['blush', 'cream']);
     const cream = run(params, 'custom', ['cream', 'blush']);
-    expect(blush.checks).toEqual({ blush: 8, cream: 6 });
-    expect(cream.checks).toEqual({ cream: 8, blush: 6 });
+    expect(blush.checks).toEqual({ blush: 6, cream: 5 });
+    expect(cream.checks).toEqual({ cream: 6, blush: 5 });
+    expect(blush.expectedByColor.blush).toBeGreaterThan(blush.expectedByColor.cream);
+    expect(cream.expectedByColor.cream).toBeGreaterThan(cream.expectedByColor.blush);
   });
 
   it('reserves scarce spots before filling the highest-priority parent budget', () => {
@@ -155,10 +167,11 @@ describe('flower layout target priority', () => {
       colorCounts: { white: 8, orange: 50, cream: 2, sky_blue: 3 },
     };
     const quality = run(limited, 'quality');
-    expect(quality.layout.usedByColor).toEqual({ white: 3, orange: 1, cream: 1, sky_blue: 2 });
+    // M3 在开放草地 3×3 8 格上优选 4 白 + 4 副亲本（1:1 低干扰平衡），同时为全部副亲本预留保底位。
+    expect(quality.layout.usedByColor).toEqual({ white: 4, orange: 1, cream: 1, sky_blue: 2 });
     expect(quality.checks.sky_blue).toBeGreaterThan(0);
     const custom = run(limited, 'custom', ['sky_blue', 'frostwhite', 'cream']);
-    expect(custom.layout.usedByColor).toEqual({ white: 3, orange: 1, cream: 2, sky_blue: 1 });
+    expect(custom.layout.usedByColor).toEqual({ white: 4, orange: 1, cream: 2, sky_blue: 1 });
     const balanced = run(limited, 'balanced');
     expect(balanced.layout).toEqual(solveMultiRecipeFlowerLayout(limited));
     expect(quality.result.targetJudgments).toBe(balanced.result.targetJudgments);
@@ -185,10 +198,13 @@ describe('flower layout target priority', () => {
       spaceMode: 'custom', rows: 5, cols: 5,
       colorCounts: { purple: 3, teal: 3, pink: 3, fuchsia: 3 },
     };
-    const a = run(params, 'custom', ['fuchsia', 'primrose', 'twilight']);
-    const b = run(params, 'custom', ['twilight', 'primrose', 'fuchsia']);
+    // 四色链 teal—(primrose)—pink—(fuchsia)—purple—(twilight)—fuchsia 两端对称，
+    // 自定义优先级切换两端顺序时，总等效尝试不变，高优端获得更多判定与期望。
+    const a = run(params, 'custom', ['primrose', 'fuchsia', 'twilight']);
+    const b = run(params, 'custom', ['twilight', 'fuchsia', 'primrose']);
+    expect(a.inspected.score.effectiveAttempts).toBeCloseTo(b.inspected.score.effectiveAttempts ?? 0, 6);
     expect(a.result.targetJudgments).toBe(b.result.targetJudgments);
-    expect(a.checks.fuchsia).toBeGreaterThan(b.checks.fuchsia);
+    expect(a.checks.primrose).toBeGreaterThan(b.checks.primrose);
     expect(b.checks.twilight).toBeGreaterThan(a.checks.twilight);
   });
 
@@ -200,19 +216,16 @@ describe('flower layout target priority', () => {
     };
     const balanced = run(params, 'balanced');
     const custom = run(params, 'custom', ['twilight', 'fuchsia', 'primrose']);
-    expect(custom.result.targetJudgments).toBeGreaterThanOrEqual(balanced.result.targetJudgments);
-    expect(custom.checks.twilight).toBe(36);
-    expect(custom.checks).toEqual(balanced.checks);
+    expect(custom.inspected.score.effectiveAttempts).toBeGreaterThanOrEqual(
+      (balanced.inspected.score.effectiveAttempts ?? 0) - 1e-6,
+    );
 
     const expected = (mode: TargetPriority) => {
-      const { layout } = run({ ...params, objective: 'max_expected' }, mode, ['primrose', 'twilight', 'fuchsia']);
-      return estimateYieldDistribution(layout.rows, layout.cols, layout.cells, {
-        boundaryMode: layout.boundaryMode, targetFamily: params.family,
-        targetColors: params.recipes.map(r => r.result),
-        baseRate: params.effectiveRate, guestWaterCount: 0, npcWaterCount: 0,
-      }).expectedTargetYield;
+      const { inspected } = run({ ...params, objective: 'max_expected' }, mode, ['primrose', 'twilight', 'fuchsia']);
+      return inspected.score.expectedYield;
     };
     expect(expected('custom')).toBeGreaterThanOrEqual(expected('balanced') - 1e-6);
+    expect(EMPIRICAL_NEW_COLOR_SHARE).toBeGreaterThan(0);
   });
 
   it('keeps strict byproduct avoidance ahead of target priority', () => {
@@ -393,16 +406,55 @@ describe('last flower layout', () => {
     return loadFlowerPlan();
   }
 
-  it('keeps the last solver objective when reopening on another tab (#426)', () => {
+  it('defaults to empirical M3 model with max_expected and keeps the last objective/model across reloads (#426)', () => {
     const initial = defaultFlowerPlan();
-    expect(initial.objective).toBe('max_judgments');
+    expect(initial.breedingModel).toBe('m3');
+    expect(initial.objective).toBe('max_expected');
+    expect(initial.guestWaterCount).toBe(4);
+    expect(initial.npcWaterCount).toBe(0);
+    expect(initial.baseRatePct).toBe(28);
 
     const reopen = (plan: FlowerPlan, objective: FlowerPlan['objective']) =>
       restore({ plan: flowerPlanSettings({ ...plan, objective }), showSimulator: false });
-    const expected = reopen(initial, 'max_expected');
-    expect(expected.showSimulator).toBe(false);
-    expect(expected.plan.objective).toBe('max_expected');
-    expect(reopen(expected.plan, 'max_judgments').plan.objective).toBe('max_judgments');
+    const judgments = reopen(initial, 'max_judgments');
+    expect(judgments.showSimulator).toBe(false);
+    expect(judgments.plan.objective).toBe('max_judgments');
+    expect(reopen(judgments.plan, 'max_expected').plan.objective).toBe('max_expected');
+
+    // Persisting and restoring each breeding model restores its calibrated baseRatePct.
+    expect(switchBreedingModel('m1')).toEqual({ breedingModel: 'm1', baseRatePct: 41.7 });
+    expect(switchBreedingModel('m3')).toEqual({ breedingModel: 'm3', baseRatePct: 28 });
+
+    const m1Loaded = restore({ plan: flowerPlanSettings({ ...initial, breedingModel: 'm1' }), showSimulator: true });
+    expect(m1Loaded.plan.breedingModel).toBe('m1');
+    expect(m1Loaded.plan.baseRatePct).toBe(41.7);
+
+  });
+
+  it('gracefully migrates legacy saved plans lacking breedingModel or with invalid values to M3 default', () => {
+    const { breedingModel: _omitted, ...legacySettings } = flowerPlanSettings({
+      ...defaultFlowerPlan(),
+      simFamily: winter.family,
+      activeTargets: winter.recipes.map(r => r.result),
+      objective: 'max_judgments',
+      spaceMode: 'custom',
+      customRows: 5,
+      customCols: 6,
+      customObstacles: new Array<boolean>(30).fill(false),
+    });
+    const migrated = restore({ plan: { ...legacySettings, baseRatePct: 8 }, showSimulator: true });
+    expect(migrated.showSimulator).toBe(true);
+    expect(migrated.plan.breedingModel).toBe('m3');
+    expect(migrated.plan.baseRatePct).toBe(28);
+    expect(migrated.plan.guestWaterCount).toBe(4);
+    expect(migrated.plan.simFamily).toBe(winter.family);
+    expect(migrated.plan.objective).toBe('max_judgments');
+    expect(migrated.plan.customRows).toBe(5);
+    expect(migrated.plan.customCols).toBe(6);
+
+    const invalidModel = restore({ plan: { ...legacySettings, breedingModel: 'unknown_model' }, showSimulator: false });
+    expect(invalidModel.plan.breedingModel).toBe('m3');
+    expect(invalidModel.plan.baseRatePct).toBe(28);
   });
 
   it('clears trial counts and hand placement without resetting session preferences', () => {
@@ -443,6 +495,7 @@ describe('last flower layout', () => {
     const settings = flowerPlanSettings(plan);
     expect(settings).toEqual({
       simFamily: winter.family, activeTargets: ['cream', 'sky_blue', 'frostwhite'], otherFamilies: {},
+      breedingModel: 'm3', trialRoute: undefined,
       customOrder: ['sky_blue', 'cream', 'frostwhite'], priorityMode: 'custom', objective: 'max_expected',
       spaceMode: 'custom', boundaryMode: 'walled', customRows: 7, customCols: 7, customObstacles,
     });

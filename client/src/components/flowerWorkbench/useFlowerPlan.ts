@@ -46,7 +46,7 @@ export function useFlowerPlan(
   const {
     simFamily, trialRoute, activeTargets, priorityMode, customOrder, colorCounts,
     spaceMode, customRows, customCols, customObstacles, boundaryMode,
-    quantityMode, totalCount, strictNoByproduct, objective, baseRatePct, guestWaterCount, npcWaterCount,
+    quantityMode, totalCount, strictNoByproduct, breedingModel, objective, baseRatePct, guestWaterCount, npcWaterCount,
   } = plan;
   const updatePlan = useCallback((changes: Partial<FlowerPlan>) => {
     setPlan(prev => ({ ...prev, ...changes }));
@@ -94,10 +94,10 @@ export function useFlowerPlan(
   const showingSimulator = open && showSimulator;
   const layout = useMemo(() => getLayoutInputs({
     simFamily, spaceMode, customRows, customCols, customObstacles, boundaryMode,
-    quantityMode, totalCount, strictNoByproduct, objective, baseRatePct, guestWaterCount, npcWaterCount,
+    quantityMode, totalCount, strictNoByproduct, breedingModel, objective, baseRatePct, guestWaterCount, npcWaterCount,
   }, selection, inputs, priority.ranks, maxFlowerCount, showingSimulator), [
     simFamily, spaceMode, customRows, customCols, customObstacles, boundaryMode,
-    quantityMode, totalCount, strictNoByproduct, objective, baseRatePct, guestWaterCount, npcWaterCount,
+    quantityMode, totalCount, strictNoByproduct, breedingModel, objective, baseRatePct, guestWaterCount, npcWaterCount,
     selection, inputs, priority, maxFlowerCount, showingSimulator,
   ]);
 

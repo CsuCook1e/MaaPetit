@@ -35,6 +35,8 @@ export const GardenDiagnostics = memo(function GardenDiagnostics({ garden }: Gar
         {displayObstacles[inspected] ? t('flowerWorkbench.obstacleBadge') : displayCells[inspected]
           ? [t('flowerWorkbench.targetRecipeTitle')+' ×'+evaluation.perCell[inspected].targetJudgments,
             l('byproduct')+' ×'+evaluation.perCell[inspected].byproductJudgments,
+            evaluation.perCell[inspected].invalidNeighbors > 0
+              ? l('invalid_neighbors')+' ×'+evaluation.perCell[inspected].invalidNeighbors : '',
             l('spawn_slots')+' ×'+evaluation.perCell[inspected].openNeighborCount,
             evaluation.perCell[inspected].diagonalFallback ? l('diagonal') : ''].filter(Boolean).join(' · ')
           : l('competing_checks')+evaluation.spawnCompetition[inspected]}

@@ -17,82 +17,86 @@ const rose: Params = {
 
 const winter: Params = {
   ...rose, family: 'winter_adonis', recipes: getFamilyRecipes('winter_adonis').filter(r => r.result === 'cream'),
-  colorCounts: { orange: 14, white: 99 }, totalCount: 113, effectiveRate: 0.08, strictNoByproduct: true,
+  colorCounts: { orange: 14, white: 99 }, totalCount: 113, effectiveRate: 0.406,
+  strictNoByproduct: true, breedingModel: 'm3',
 };
 
 describe('unbounded flower patterns', () => {
-  it('meets a skewed-stock floor before extra annealing and resumes after the saved pattern', () => {
+  it('retires 7+1 surround blocks and generates isolated 1+1 pairs and 2×n staggered ABAB/BABA strips', () => {
     const quick = solveFlowerPlan(winter, 'quick');
-    const minimums = { cream: 13.5 };
+    const maxSide = Math.max(15, quick.rows, quick.cols);
+    const patterns = [...flowerPatterns(winter, quick, maxSide)];
+    expect(patterns.length).toBeGreaterThanOrEqual(2);
+    const [pairs, strips] = patterns;
+    // Never surrounds 14 rare parents with 98 common parents (7+1 retired).
+    for (const candidate of patterns) {
+      expect(candidate.usedByColor).toEqual({ orange: 14, white: 14 });
+      expect(candidate.totalUsed).toBe(28);
+      expect(Math.max(candidate.rows, candidate.cols)).toBeLessThanOrEqual(15);
+    }
+    // Isolated 1+1 pattern has zero invalid same-species neighbors and 14 disjoint pairs.
+    const checkedPairs = inspectFlowerLayout(winter, pairs);
+    expect(checkedPairs).toMatchObject({ blocked: 0, isolated: [], score: { targetJudgments: 28, byproductJudgments: 0 } });
+    // Staggered 2×n ABAB/BABA strip alternates parent colors across columns.
+    const checkedStrips = inspectFlowerLayout(winter, strips);
+    expect(checkedStrips).toMatchObject({ blocked: 0, isolated: [], score: { byproductJudgments: 0 } });
+    expect(strips.rows).toBe(2);
+    expect(strips.cells[0]?.color).not.toBe(strips.cells[1]?.color);
+    expect(strips.cells[0]?.color).not.toBe(strips.cells[strips.cols]?.color);
+  });
+
+  it('meets an empirical yield floor from isolated 1+1 patterns and resumes cleanly after patternIndex', () => {
+    const p: Params = { ...winter, colorCounts: { orange: 8, white: 56 }, totalCount: 64 };
+    const quick = solveFlowerPlan(p, 'quick');
+    const [pairs] = flowerPatterns(p, quick, 15);
+    const expectedPairs = inspectFlowerLayout(p, pairs).expected[0];
+    const minimums = { cream: expectedPairs - 1e-4 };
     let now = 0;
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now += 0.1);
     try {
-      const result = searchFlowerPlan(winter, quick, {
+      const result = searchFlowerPlan(p, quick, {
         deadline: 1000, quick, minimums, onCandidate: () => { now = 1000; },
       });
-      expect(result.progress).toMatchObject({ feasible: true, timedOut: true, rounds: 0, proof: null });
-      expect(result.layout).toMatchObject({ rows: 15, cols: 15, usedByColor: { orange: 14, white: 98 } });
-      const checked = inspectFlowerLayout(winter, result.layout);
-      expect(checked).toMatchObject({ blocked: 0, isolated: [], score: { targetJudgments: 196, byproductJudgments: 0 } });
-      expect(checked.expected[0]).toBeCloseTo(13.60769714989, 8);
+      expect(result.progress.feasible).toBe(true);
+      expect(inspectFlowerLayout(p, result.layout).expected[0]).toBeGreaterThanOrEqual(minimums.cream - 1e-6);
       clock.mockImplementation(() => now += 10);
-      const next = searchFlowerPlan(winter, result.layout, {
+      const next = searchFlowerPlan(p, result.layout, {
         deadline: 2000, quick, minimums, resume: result.resume,
       });
       expect(next.progress.feasible).toBe(true);
-      expect(next.resume!.patternIndex!).toBeGreaterThan(result.resume!.patternIndex!);
-      expect(inspectFlowerLayout(winter, next.layout).expected[0]).toBeGreaterThanOrEqual(checked.expected[0] - 1e-6);
+      expect(inspectFlowerLayout(p, next.layout).expected[0]).toBeGreaterThanOrEqual(
+        inspectFlowerLayout(p, result.layout).expected[0] - 1e-6,
+      );
     } finally {
       clock.mockRestore();
     }
   });
 
-  it('keeps both six- and seven-neighbor options for the selected objective at high rates', () => {
-    const p = { ...winter, effectiveRate: 0.4, colorCounts: { orange: 99, white: 14 } };
-    const base = solveFlowerPlan(p, 'deep');
-    const patterns = [...flowerPatterns(p, base, 15)];
-    for (const objective of ['max_expected', 'max_judgments'] as const) {
-      const pool = flowerCandidates({ ...p, objective }, base, base, {});
-      for (const layout of patterns) pool.save(pool.verify(layout)!);
-      const best = pool.best!;
-      expect(best.layout.usedByColor).toEqual({ orange: objective === 'max_expected' ? 84 : 98, white: 14 });
-      expect(best.expected[0]).toBeCloseTo(objective === 'max_expected' ? 48.701442 : 47.003410, 5);
-    }
-  });
-
-  it('shares odd stock across blocks and leaves the original path alone when blocks do not fit', () => {
-    const p = { ...winter, colorCounts: { orange: 16, white: 99 }, totalCount: 115 };
-    const base = solveFlowerPlan(p, 'quick');
-    const [, blocks] = flowerPatterns(p, base, 15);
-    expect(blocks.usedByColor).toEqual(p.colorCounts);
-    expect(inspectFlowerLayout(p, blocks)).toMatchObject({ blocked: 0, isolated: [], score: { targetJudgments: 198 } });
-    const larger = { ...winter, colorCounts: { orange: 17, white: 99 }, totalCount: 116 };
-    const quick = solveFlowerPlan(larger, 'quick');
-    expect([...flowerPatterns(larger, quick, 15)].map(field => field.totalUsed)).toEqual([35]);
-  });
-
-  it('uses separated corners only when the abundant parent produces a byproduct on self-cross', () => {
-    for (const [cream, pink, checks] of [[3, 12, 24], [21, 3, 42]]) {
+  it('avoids same-color adjacency when a parent self-cross produces a byproduct', () => {
+    for (const [cream, pink] of [[3, 12], [21, 3]]) {
       const p: Params = {
         ...winter, family: 'dahlia', recipes: getFamilyRecipes('dahlia').filter(r => r.result === 'blush'),
         colorCounts: { cream, pastel_pink: pink }, totalCount: cream + pink,
       };
       const base = solveFlowerPlan(p, 'quick');
-      const [, blocks] = flowerPatterns(p, base, 15);
-      expect(blocks.usedByColor).toEqual(p.colorCounts);
-      expect(inspectFlowerLayout(p, blocks)).toMatchObject({
-        blocked: 0, isolated: [], score: { targetJudgments: checks, byproductJudgments: 0 },
-      });
+      const patterns = [...flowerPatterns(p, base, 15)];
+      expect(patterns.length).toBeGreaterThanOrEqual(2);
+      for (const layout of patterns) {
+        expect(layout.usedByColor).toEqual({ cream: 3, pastel_pink: 3 });
+        expect(inspectFlowerLayout(p, layout)).toMatchObject({
+          blocked: 0, isolated: [], score: { targetJudgments: 6, byproductJudgments: 0 },
+        });
+      }
     }
   });
 
   it('finds separated self-cross blocks under a high yield floor within automatic placement bounds', () => {
     const base = solveFlowerPlan(rose, 'deep');
-    const pool = flowerCandidates(rose, base, base, { cream: 72 });
+    const pool = flowerCandidates(rose, base, base, { cream: 5.1 });
     const [blocks] = flowerPatterns(rose, base, pool.maxSide);
     expect(blocks).toMatchObject({ rows: 14, cols: 14, totalUsed: 64, totalUnused: 0 });
     const checked = pool.verify(blocks)!;
-    expect(checked.score.expectedYield).toBeCloseTo(72.63871875, 8);
+    expect(checked.score.expectedYield).toBeCloseTo(5.11576998, 6);
     expect(checked).toMatchObject({ blocked: 0, isolated: [], score: { byproductJudgments: 0 } });
   });
 
@@ -120,7 +124,7 @@ describe('unbounded flower patterns', () => {
       const checked = pool.verify(field)!;
       expect(checked.expected.every((n, i) => n >= reference.expected[i] - 1e-9)).toBe(true);
     }
-    expect(pool.verify(patterns[0])!.score.expectedYield).toBeGreaterThan(395);
+    expect(pool.verify(patterns[0])!.score.expectedYield).toBeGreaterThan(20);
   }, 20_000);
 
   it('honors fixed stock, odd tails and forbidden self-cross byproducts', () => {

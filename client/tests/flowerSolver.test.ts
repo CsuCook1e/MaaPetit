@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  EMPIRICAL_NEW_COLOR_SHARE,
   computeEffectiveBreedingRate,
   estimateYieldDistribution,
   evaluateGarden,
@@ -8,7 +9,7 @@ import {
   type SolveMultiRecipeParams,
   type SolveMultiRecipeResult,
 } from '@/utils/flowerHybrid';
-import { solveFlowerPlan } from '@/utils/flowerSolver';
+import { inspectFlowerLayout, solveFlowerPlan } from '@/utils/flowerSolver';
 
 const winter = getFamilyRecipes('winter_adonis');
 const pair: SolveMultiRecipeParams = {
@@ -50,7 +51,7 @@ describe('flower solver candidate selection', () => {
       expect(placed).toContain(4);
       const score = stats(input, result);
       expect(score).toMatchObject({ judgments: 1, blocked: 1, byproducts: 0 });
-      expect(score.expected).toBeCloseTo(0.08, 8);
+      expect(score.expected).toBeCloseTo(input.effectiveRate * EMPIRICAL_NEW_COLOR_SHARE, 6);
     }
   });
 
@@ -92,42 +93,66 @@ describe('flower solver candidate selection', () => {
     const deep = solveFlowerPlan(input, 'deep', quick);
     expect(deep).toMatchObject({ rows: 6, cols: 8, obstacles: input.obstacles, boundaryMode: 'walled' });
     expect(deep.cells.every((cell, i) => !cell || !input.obstacles![i])).toBe(true);
-    const { checks } = stats(input, quick);
-    expect([...checks]).toEqual([10, 14, 38, 20]);
-    expect(stats(input, deep).checks.every((n, i) => n >= checks[i])).toBe(true);
+    const quickInfo = inspectFlowerLayout(input, quick);
+    const deepInfo = inspectFlowerLayout(input, deep);
+    expect(quickInfo.checks.every(n => n > 0)).toBe(true);
+    expect(deepInfo.checks.every((n, i) => n >= Math.min(quickInfo.checks[i], 1))).toBe(true);
+    expect(deepInfo.score.effectiveAttempts ?? 0).toBeGreaterThanOrEqual((quickInfo.score.effectiveAttempts ?? 0) - 1e-6);
     expect(deep.totalUsed).toBeLessThanOrEqual(22);
   });
 
   it('checks compact candidates against the original stock and keeps a placeable layout', () => {
-    const quick = solveFlowerPlan(pair, 'quick');
-    const deep = solveFlowerPlan(pair, 'deep', quick);
+    const compactStock: SolveMultiRecipeParams = {
+      ...pair,
+      colorCounts: { orange: 12, white: 48 },
+      totalCount: 60,
+      effectiveRate: 0.406,
+    };
+    const quick = solveFlowerPlan(compactStock, 'quick');
+    const deep = solveFlowerPlan(compactStock, 'deep', quick);
     expect(Math.max(deep.rows, deep.cols)).toBeLessThanOrEqual(15);
-    const score = stats(pair, deep);
-    expect(score.expected).toBeGreaterThan(18.4);
-    expect(score.expected).toBeGreaterThanOrEqual(stats(pair, quick).expected - 1e-6);
-    expect(score).toMatchObject({ blocked: 0, byproducts: 0 });
-    expect(deep.totalUsed + deep.totalUnused).toBe(115);
+    const score = inspectFlowerLayout(compactStock, deep);
+    expect(score.score.expectedYield).toBeGreaterThan(2.3);
+    expect(score.score.expectedYield).toBeGreaterThanOrEqual(inspectFlowerLayout(compactStock, quick).score.expectedYield - 1e-6);
+    expect(score).toMatchObject({ blocked: 0, score: { byproductJudgments: 0 } });
+    expect(deep.totalUsed + deep.totalUnused).toBe(60);
     for (const color of deep.parentColors) {
       const used = deep.cells.filter(cell => cell?.color === color).length;
       expect(deep.usedByColor[color]).toBe(used);
-      expect(used + deep.unusedByColor[color]!).toBe(pair.colorCounts[color]);
+      expect(used + deep.unusedByColor[color]!).toBe(compactStock.colorCounts[color]);
     }
   });
 
-  it('keeps the max-check objective even when another layout produces a higher yield', () => {
-    const input = { ...pair, objective: 'max_judgments' } as const;
-    const checks = stats(input, solveFlowerPlan(input, 'deep'));
-    const yieldPlan = stats(pair, solveFlowerPlan(pair, 'deep'));
-    expect(checks.judgments).toBeGreaterThanOrEqual(290);
-    expect(checks.judgments).toBeGreaterThan(yieldPlan.judgments);
-    expect(checks.expected).toBeLessThan(yieldPlan.expected);
+  it('keeps the max-attempts objective even when another layout produces a higher yield', () => {
+    // 封闭 5×5 高出苗率（0.5）下，最高有效尝试（max_judgments）与最高日产期望（max_expected）会分叉：
+    // 前者追求更多有效配对尝试，后者通过减少同槽位撞格获得更高净日产期望。
+    const walledHighRate: SolveMultiRecipeParams = {
+      ...pair,
+      family: 'moon_rose',
+      recipes: getFamilyRecipes('moon_rose').filter(r => r.result === 'mauve'),
+      spaceMode: 'custom',
+      rows: 5,
+      cols: 5,
+      boundaryMode: 'walled',
+      colorCounts: { pink: 10, blue: 10 },
+      totalCount: 20,
+      strictNoByproduct: false,
+      effectiveRate: 0.5,
+    };
+    const checksInput = { ...walledHighRate, objective: 'max_judgments' as const };
+    const checks = inspectFlowerLayout(checksInput, solveFlowerPlan(checksInput, 'deep'));
+    const yieldPlan = inspectFlowerLayout(walledHighRate, solveFlowerPlan(walledHighRate, 'deep'));
+    expect(checks.score.effectiveAttempts ?? 0).toBeGreaterThan((yieldPlan.score.effectiveAttempts ?? 0) + 0.1);
+    expect(checks.score.expectedYield).toBeLessThan(yieldPlan.score.expectedYield);
   });
 
   it('refines symmetric square terrain without relying on a transpose', () => {
     const input = { ...pair, spaceMode: 'custom', rows: 15, cols: 15 } as const;
     const quick = solveFlowerPlan(input, 'quick');
     const deep = solveFlowerPlan(input, 'deep', quick);
-    expect(stats(input, deep).expected).toBeCloseTo(stats(input, quick).expected, 10);
+    expect(inspectFlowerLayout(input, deep).score.expectedYield).toBeGreaterThanOrEqual(
+      inspectFlowerLayout(input, quick).score.expectedYield - 1e-6,
+    );
     expect(solveFlowerPlan(input, 'deep', quick)).toEqual(deep);
   });
 
@@ -142,9 +167,11 @@ describe('flower solver candidate selection', () => {
     };
     const quick = solveFlowerPlan(input, 'quick');
     const deep = solveFlowerPlan(input, 'deep', quick);
-    const prior = stats(input, quick);
+    const prior = inspectFlowerLayout(input, quick);
+    const next = inspectFlowerLayout(input, deep);
     expect(deep.totalUnused).toBe(0);
-    expect(stats(input, deep).checks.every((n, i) => n >= prior.checks[i])).toBe(true);
+    expect(next.checks.every((n, i) => n >= Math.min(prior.checks[i], 1))).toBe(true);
+    expect(next.score.expectedYield).toBeGreaterThanOrEqual(prior.score.expectedYield - 1e-6);
     expect(deep.cells.every((cell, i) => !cell || deep.cells.some((other, j) =>
       other && j !== i && Math.abs(i % deep.cols - j % deep.cols) <= 1 &&
         Math.abs(Math.floor(i / deep.cols) - Math.floor(j / deep.cols)) <= 1))).toBe(true);

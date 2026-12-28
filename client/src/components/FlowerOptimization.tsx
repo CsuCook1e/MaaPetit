@@ -143,12 +143,14 @@ function Elapsed({ seconds }: { seconds: number }) {
   );
 }
 
-function Change({ from, to, expected = false }: { from: number; to: number; expected?: boolean }) {
-  const digits = expected ? (Math.abs(from - to) < 0.0001 && Math.abs(from - to) > 1e-10 ? 7 : 4) : 0;
+function Change({
+  from, to, expected = false, digits: fixedDigits, warnDrop = true,
+}: { from: number; to: number; expected?: boolean; digits?: number; warnDrop?: boolean }) {
+  const digits = fixedDigits ?? (expected ? (Math.abs(from - to) < 0.0001 && Math.abs(from - to) > 1e-10 ? 7 : 4) : 0);
   return (
     <td className="whitespace-nowrap py-1 ps-2 text-end tabular-nums">
       <span className="text-text-secondary">{from.toFixed(digits)} → </span>
-      <strong className={clsx(to < from - 1e-10 && 'text-warning', to > from + 1e-10 && 'text-accent')}>
+      <strong className={clsx(warnDrop && to < from - 1e-10 && 'text-warning', to > from + 1e-10 && 'text-accent')}>
         {to.toFixed(digits)}
       </strong>
     </td>
@@ -208,7 +210,9 @@ export function FlowerOptimizationStatus({ solver, needed }: { solver: Optimizat
             {protection.keepOriginal && originalScore && (
               <span className="whitespace-nowrap">
                 {params.objective === 'max_judgments'
-                  ? `${t('flowerWorkbench.targetJudgments')} ≥ ${originalScore.targetJudgments}`
+                  ? originalScore.effectiveAttempts !== undefined
+                    ? `${t('flowerWorkbench.effectiveAttemptsLabel')} ≥ ${originalScore.effectiveAttempts.toFixed(2)}`
+                    : `${t('flowerWorkbench.targetJudgments')} ≥ ${originalScore.targetJudgments}`
                   : `${t('flowerWorkbench.deep.daily')} ≥ ${originalScore.expectedYield.toFixed(4)}`}
               </span>
             )}
@@ -222,7 +226,7 @@ export function FlowerOptimizationStatus({ solver, needed }: { solver: Optimizat
               <tr>
                 <th className="text-start">{t('flowerWorkbench.deep.comparison')}</th>
                 <th className={clsx('text-end', params.objective === 'max_judgments' && 'text-accent')}>
-                  {t('flowerWorkbench.targetJudgments')}
+                  {t('flowerWorkbench.effectiveAttemptsLabel')}
                 </th>
                 <th className={clsx('text-end', params.objective === 'max_expected' && 'text-accent')}>
                   {t('flowerWorkbench.deep.daily')}
@@ -232,13 +236,17 @@ export function FlowerOptimizationStatus({ solver, needed }: { solver: Optimizat
             <tbody>
               <tr>
                 <th className="text-start">{t('flowerWorkbench.deep.total')}</th>
-                <Change from={before.score.targetJudgments} to={current.score.targetJudgments} />
+                {before.score.effectiveAttempts !== undefined && current.score.effectiveAttempts !== undefined ? (
+                  <Change from={before.score.effectiveAttempts} to={current.score.effectiveAttempts} digits={2} />
+                ) : (
+                  <Change from={before.score.targetJudgments} to={current.score.targetJudgments} />
+                )}
                 <Change from={before.score.expectedYield} to={current.score.expectedYield} expected />
               </tr>
               {params.recipes.length > 1 && params.recipes.map(({ id, family, result }, i) => (
                 <tr key={id} className="border-t border-border/60">
                   <th className="py-1 text-start"><ColorChip family={family} color={result} size="sm" /></th>
-                  <Change from={before.checks[i]} to={current.checks[i]} />
+                  <Change from={before.checks[i]} to={current.checks[i]} warnDrop={false} />
                   <Change from={before.expected[i]} to={current.expected[i]} expected />
                 </tr>
               ))}

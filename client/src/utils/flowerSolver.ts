@@ -29,6 +29,7 @@ function encode(params: Params, field: Field) {
   const context = createFastMultiEvalContext(
     rows, cols, boundaryMode === 'open_grass', params.family, parentColors,
     new Set(targetColors), params.effectiveRate, params.targetRanks, params.recipes[0]?.id,
+    params.breedingModel,
   );
   const grid = Int8Array.from(cells, (cell, i) => obstacles[i] ? -1 : cell ? parentColors.indexOf(cell.color) + 1 : 0);
   return { context, grid };
@@ -74,7 +75,12 @@ function inspect(params: Params, field: Field, score?: CandidateScore) {
 function betterScore(params: Params, next: CandidateScore, prior: CandidateScore) {
   if (next.byproductJudgments > prior.byproductJudgments) return false;
   if (params.objective === 'max_expected' && next.expectedYield < prior.expectedYield - 1e-6) return false;
-  if (params.objective === 'max_judgments' && next.targetJudgments < prior.targetJudgments) return false;
+  if (params.objective === 'max_judgments') {
+    const nextPrimary = next.effectiveAttempts ?? next.targetJudgments;
+    const priorPrimary = prior.effectiveAttempts ?? prior.targetJudgments;
+    const eps = next.effectiveAttempts !== undefined ? 1e-6 : 0;
+    if (nextPrimary < priorPrimary - eps) return false;
+  }
   return isBetterScore(next, prior, params.strictNoByproduct, params.objective);
 }
 
@@ -102,12 +108,16 @@ export function polishFlowerLayout(params: Params, start: Layout, stop?: () => b
   return best;
 }
 
-export function preservesLayout(next: ReturnType<typeof inspect>, prior: ReturnType<typeof inspect>) {
+export function preservesLayout(
+  next: ReturnType<typeof inspect>,
+  prior: ReturnType<typeof inspect>,
+) {
   if (prior.side <= MAX_PLACEMENT_SIDE && next.side > MAX_PLACEMENT_SIDE) return false;
   if (prior.fitsPlacement && !next.fitsPlacement) return false;
   if (next.blocked > prior.blocked || next.isolated.length > prior.isolated.length) return false;
-  // 不用总分掩盖混种中个别目标的损失。同档的目标也逐个保护。
-  return prior.checks.every((n, i) => next.checks[i] >= (prior.checks.length > 1 ? n : Math.min(n, 1)));
+  // M1/M3 实测模型下，原始邻接配对数与产量非单调（拆分拥挤团块可降低邻接数并提升各色期望），
+  // 仅保留各目标不归零（>= 1），避免锁死稠密团块。
+    return prior.checks.every((n, i) => next.checks[i] >= Math.min(n, 1));
 }
 
 // 同时调整两个相邻格，允许单独改一格不能提升的组合。按全盘评分开销分层取样。

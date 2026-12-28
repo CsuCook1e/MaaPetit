@@ -1,4 +1,4 @@
-import { flowerKey, type FlowerColorId, type FlowerFamilyId,
+import { flowerKey, type BreedingModel, type FlowerColorId, type FlowerFamilyId,
   type FlowerPlantCell, type FlowerRecipe, type BoundaryMode } from './flowerHybrid';
 import { KNOWN_FLOWER_KEYS, type FlowerInventory } from './flowerBoard';
 
@@ -64,6 +64,12 @@ export function parentNeeds(recipe: FlowerRecipe, stock: FlowerInventory) {
   });
 }
 
+/**
+ * 社区实测暂定每日品质限额（2026-12-26/27 口径，待进一步核实）：
+ * 普通（白）10 / 蓝 10 / 紫 8 / 金 6；新花色与亲本复制共享对应产出品质的当日限额。
+ */
+export const COMMUNITY_DAILY_CAPS = [10, 10, 8, 6] as const;
+
 export function cappedYield(pmf: number[], limit: number, used: number) {
   const remaining = Math.max(0, Math.floor(limit - used));
   let expected = 0, hit = 0;
@@ -72,6 +78,37 @@ export function cappedYield(pmf: number[], limit: number, used: number) {
     if (k >= remaining) hit += prob;
   });
   return { remaining, expected, hit };
+}
+
+/**
+ * 新花色与亲本复制共享同一品质当日限额时的截断期望估算。
+ * 设该品质总产出分布为 pmfTotal[n]，且在总产出恰好为 n 时的目标新色概率质量之和为 targetMassByTotal[n]：
+ * 随机结算次序下，触顶后剩余名额在 n 株同品质后代中均匀分配，因此
+ *   E[目标_限额后] = Σ_{n>=1} targetMassByTotal[n] * min(1, remaining / n)
+ *   E[总产_限额后] = Σ_{n>=0} pmfTotal[n] * min(n, remaining)
+ */
+export function cappedSharedYield(
+  pmfTotal: readonly number[],
+  targetMassByTotal: readonly number[],
+  limit: number,
+  used: number,
+) {
+  const remaining = Math.max(0, Math.floor(limit - used));
+  let cappedTotal = 0;
+  let cappedTarget = 0;
+  let hit = 0;
+  for (let n = 0; n < pmfTotal.length; n++) {
+    const prob = pmfTotal[n] ?? 0;
+    if (prob > 0) {
+      cappedTotal += prob * Math.min(n, remaining);
+      if (n >= remaining) hit += prob;
+    }
+    const tMass = targetMassByTotal[n] ?? 0;
+    if (n > 0 && tMass > 0 && remaining > 0) {
+      cappedTarget += tMass * Math.min(1, remaining / n);
+    }
+  }
+  return { remaining, cappedTotal, cappedTarget, hit };
 }
 
 export interface GardenSnapshot {
@@ -125,6 +162,7 @@ export interface Observation {
   guest: number;
   npc: number;
   rate: number;
+  model?: BreedingModel;
   garden: GardenSnapshot;
   predicted: number;
   actual: number[] | null;
@@ -140,21 +178,26 @@ export function loadJournal(): Observation[] {
       [r.predicted, r.rate, r.guest, r.npc, r.byproducts].every(Number.isFinite) &&
       (r.actual === null || (Array.isArray(r.actual) && r.actual.length === 4 &&
         r.actual.every(n => Number.isInteger(n) && n >= 0))))
-      .map((r: Observation, index: number) => ({ ...r, id: typeof r.id === 'string' && r.id ? r.id : `legacy-${index}-${r.day}` }));
+      .map((r: Observation, index: number) => ({
+        ...r,
+        id: typeof r.id === 'string' && r.id ? r.id : `legacy-${index}-${r.day}`,
+        model: r.model === 'm3' || r.model === 'm1' ? r.model : undefined,
+      }));
   } catch { return []; }
 }
 
 export function summarizeJournal(rows: Observation[]) {
-  const groups = new Map<string, { garden: GardenSnapshot; n: number; delta: number }>();
+  const groups = new Map<string, { garden: GardenSnapshot; model: BreedingModel; n: number; delta: number }>();
   const totals = grades.map(() => 0);
   const days = new Map<string, number>();
-  for (const { day, actual, garden, predicted, interference } of rows) {
+  for (const { day, actual, garden, predicted, interference, model } of rows) {
     if (!actual || interference) continue;
     const count = actual.reduce((a, b) => a + b, 0);
     actual.forEach((n, i) => { totals[i] += n; });
     days.set(day, (days.get(day) ?? 0) + count);
-    const key = JSON.stringify(garden);
-    const group = groups.get(key) ?? { garden, n: 0, delta: 0 };
+    if (!model) continue;
+    const key = JSON.stringify([model, garden]);
+    const group = groups.get(key) ?? { garden, model, n: 0, delta: 0 };
     group.n++;
     group.delta += count - predicted;
     groups.set(key, group);

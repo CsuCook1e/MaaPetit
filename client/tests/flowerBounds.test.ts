@@ -25,43 +25,48 @@ const mixed: SolveMultiRecipeParams = {
   boundaryMode: 'walled', quantityMode: 'auto_split', totalCount: 3, effectiveRate: 0.005,
 };
 
-// 直接枚举每格留空或种下某亲本，以工作台的普通评估、产量分布为对照。
+// 直接枚举每格留空或种下某亲本，以 M3 确定性解析评分为对照。
 function exhaustive(params: SolveMultiRecipeParams) {
   const { family, rows, cols, recipes, quantityMode } = params;
   const { parentColors, targetColors } = getMultiRecipeTopology(recipes);
-  const cells: Array<FlowerPlantCell | null> = Array(rows * cols).fill(null);
-  const options = {
-    targetFamily: family, targetColors, boundaryMode: params.boundaryMode, obstacles: params.obstacles,
-    trialRoute: recipes[0].id, baseRate: params.effectiveRate, guestWaterCount: 0, npcWaterCount: 0,
-  };
-  let checks = 0;
+  const ctx = createFastMultiEvalContext(
+    rows, cols, params.boundaryMode === 'open_grass', family, parentColors,
+    new Set(targetColors), params.effectiveRate, params.targetRanks, recipes[0].id, params.breedingModel,
+  );
+  const grid = new Int8Array(rows * cols);
+  for (let i = 0; i < grid.length; i++) {
+    if (params.obstacles?.[i]) grid[i] = -1;
+  }
+  const counts = new Int32Array(parentColors.length + 1);
+  let attempts = 0;
   let expected = 0;
   let states = 0;
   function visit(i: number, planted: number) {
-    if (i === cells.length) {
+    if (i === grid.length) {
       states++;
-      const result = evaluateGarden(rows, cols, cells, options);
-      if (params.strictNoByproduct && result.byproductJudgments) return;
-      checks = Math.max(checks, result.targetJudgments);
-      expected = Math.max(expected, estimateYieldDistribution(rows, cols, cells, options).expectedTargetYield);
+      const score = fastEvaluateMultiGrid(grid, ctx);
+      if (params.strictNoByproduct && score.byproductJudgments) return;
+      attempts = Math.max(attempts, score.effectiveAttempts ?? score.targetJudgments);
+      expected = Math.max(expected, score.expectedYield);
       return;
     }
     visit(i + 1, planted);
     if (params.obstacles?.[i] || (quantityMode === 'auto_split' && planted >= params.totalCount)) return;
-    for (const color of parentColors) {
-      if (quantityMode === 'fixed_pair' &&
-          cells.filter(c => c?.color === color).length >= (params.colorCounts[color] ?? 4)) continue;
-      cells[i] = { family, color };
+    for (let c = 0; c < parentColors.length; c++) {
+      if (quantityMode === 'fixed_pair' && counts[c + 1] >= (params.colorCounts[parentColors[c]] ?? 4)) continue;
+      grid[i] = c + 1;
+      counts[c + 1]++;
       visit(i + 1, planted + 1);
-      cells[i] = null;
+      counts[c + 1]--;
+      grid[i] = 0;
     }
   }
   visit(0, 0);
-  return { checks, expected, states };
+  return { attempts, expected, states };
 }
 
 describe('bounded flower search', () => {
-  it('matches exhaustive display scores under all stock modes and trial route overrides', () => {
+  it('matches exhaustive empirical scores under all stock modes and trial route overrides', () => {
     const trial: SolveMultiRecipeParams = {
       ...small, family: TRIAL_RECIPES[2].family, recipes: [TRIAL_RECIPES[2]],
       quantityMode: 'unlimited', strictNoByproduct: false,
@@ -77,12 +82,14 @@ describe('bounded flower search', () => {
           consider: (_, score) => {
             visited++;
             if (params.strictNoByproduct && score.byproductJudgments) return;
-            best = Math.max(best, objective === 'max_expected' ? score.expectedYield : score.targetJudgments);
+            best = Math.max(best, objective === 'max_expected'
+              ? score.expectedYield
+              : (score.effectiveAttempts ?? score.targetJudgments));
           },
         });
         expect(result.status).toBe('complete');
         expect(visited).toBeLessThan(reference.states);
-        expect(best).toBeCloseTo(objective === 'max_expected' ? reference.expected : reference.checks, 10);
+        expect(best).toBeCloseTo(objective === 'max_expected' ? reference.expected : reference.attempts, 10);
       }
     }
   });
@@ -109,13 +116,15 @@ describe('bounded flower search', () => {
       for (let i = 0; i < depth; i++) grid[order[i]] = random(parentColors.length + 1);
       const remaining = random(6);
       const limit = upperBound(grid, depth, remaining);
-      let checks = 0;
+      let attempts = 0;
+      let rawChecks = 0;
       let expected = 0;
       let products = Infinity;
       function finish(i: number, left: number) {
         if (i === order.length || !left) {
           const score = fastEvaluateMultiGrid(grid, context);
-          checks = Math.max(checks, score.targetJudgments);
+          attempts = Math.max(attempts, score.effectiveAttempts ?? score.targetJudgments);
+          rawChecks = Math.max(rawChecks, score.targetJudgments);
           expected = Math.max(expected, score.expectedYield);
           products = Math.min(products, score.byproductJudgments);
           return;
@@ -127,7 +136,8 @@ describe('bounded flower search', () => {
         grid[order[i]] = 0;
       }
       finish(depth, remaining);
-      expect(checks).toBeLessThanOrEqual(limit.judgments);
+      expect(attempts).toBeLessThanOrEqual(limit.judgments + 1e-10);
+      expect(rawChecks).toBeLessThanOrEqual(limit.maxRawChecks);
       expect(expected).toBeLessThanOrEqual(limit.expectedYield + 1e-10);
       expect(products).toBeGreaterThanOrEqual(limit.forcedByproducts);
     }
@@ -200,7 +210,7 @@ describe('bounded flower search', () => {
     const warmStart = vi.fn(() => { timedOut = true; });
     const options = {
       lowerBound: () => -Infinity, stop: () => timedOut, consider: vi.fn(),
-      minimums: [0, 1], minChecks: [20, 14], warmStart,
+      minimums: [0, 0.05], minChecks: [2, 2], warmStart,
     };
     const first = searchFlowerExact(params, options);
     expect(first.status).toBe('interrupted');
@@ -230,7 +240,7 @@ describe('bounded flower search', () => {
       const layouts: string[] = [];
       let count = 0;
       const checks: number[] = [], expected: number[] = [];
-      const minimums = [0, 0.15];
+      const minimums = [0, 0.015];
       searchFlowerExact(params, {
         ...options, minChecks: prune ? [2, 0] : [], minimums: prune ? minimums : [],
         consider: grid => {
@@ -247,9 +257,9 @@ describe('bounded flower search', () => {
     expect(bounded.layouts).toEqual(full.layouts);
     expect(bounded.count).toBeLessThan(full.count);
 
-    // 至多三株，每株最多两次判定。两个目标各要四次时应在根结点剪枝。
+    // 至多三株，每株最多两次判定。两个目标分别要求 4 次判定和正期望时总判定至少需要 5 次（> 上界或期望超限），应在根结点剪枝。
     const consider = vi.fn();
-    searchFlowerExact(params, { ...options, consider, minChecks: [4, 0], minimums: [0, 0.25] });
+    searchFlowerExact(params, { ...options, consider, minChecks: [6, 0], minimums: [0, 0.05] });
     expect(consider).not.toHaveBeenCalled();
   });
 
@@ -259,7 +269,8 @@ describe('bounded flower search', () => {
     expect(exactFlowerCandidate(self, 'deep', undefined, complete, () => ++ticks === 2)).toBeNull();
     expect(complete).not.toHaveBeenCalled();
     expect(exactFlowerCandidate({ ...self, objective: 'max_judgments' }, 'deep', () => false, complete)).toBeNull();
-    expect(complete).toHaveBeenCalledWith(24);
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(complete.mock.calls[0][0]).toBeCloseTo(4.354583282157146, 6);
   });
 
   it('uses playable states for sparse fields and never proves an unbounded window optimal', () => {
