@@ -403,6 +403,9 @@ class LineBranch:
     jog: bool = False
     # As above, but the line runs down the screen from there: a Z bend already passed, it leads back.
     back: bool = False
+    band_rows: int = 0
+    wide_rows: int = 0
+    onward_rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -1255,23 +1258,32 @@ def _find_branches(visible, leg_x, oy: int, sx0: int, sx1: int, sy0: int, sy1: i
             if band and y - band[-1][0] > 4:
                 if len(band) >= BRANCH_MIN_ROWS:
                     ys = [r[0] for r in band]
+                    wide_rows = sum(1 for r in band if r[2])
                     br = LineBranch(side, float(np.mean(ys)) - float(oy), max(r[1] for r in band))
+                    onward_rows = _runs_on_rows(visible, leg_x, oy, br, -1)
                     br = LineBranch(
-                        br.side, br.dy, br.reach_px, _runs_on(visible, leg_x, oy, br, -1), _runs_on(visible, leg_x, oy, br, 1)
+                        br.side,
+                        br.dy,
+                        br.reach_px,
+                        onward_rows >= RESUME_MIN_ROWS,
+                        _runs_on(visible, leg_x, oy, br, 1),
+                        band_rows=len(band),
+                        wide_rows=wide_rows,
+                        onward_rows=onward_rows,
                     )
                     # A narrow piece beside the sprite with no leg going on from it: a task tile's pale edge at
                     # night, say, not a stretch of line.
-                    if br.jog or sum(1 for r in band if r[2]) >= BRANCH_MIN_ROWS:
+                    if br.jog or wide_rows >= BRANCH_MIN_ROWS:
                         out.append(br)
                 band = []
             band.append((y, reach, wide))
     return tuple(sorted(out, key=lambda br: (br.side, br.dy)))
 
 
-def _runs_on(visible: Frame, leg_x, oy: int, br: LineBranch, direction: int) -> bool:
-    """The line runs on up (`-1`) or down (`+1`) the screen from the far end of a one-tile sideways stretch."""
+def _runs_on_rows(visible: Frame, leg_x, oy: int, br: LineBranch, direction: int) -> int:
+    """Count rows where the line runs on up (`-1`) or down (`+1`) from a one-tile sideways stretch."""
     if br.reach_px > JOG_MAX_REACH_PX:
-        return False
+        return 0
     y_br = int(round(oy + br.dy))
     x_leg = leg_x(y_br) if leg_x is not None else float(PLAYER_TILE_CENTER_XY[0])
     x_far = x_leg + (br.reach_px if br.side == "east" else -br.reach_px)
@@ -1283,7 +1295,12 @@ def _runs_on(visible: Frame, leg_x, oy: int, br: LineBranch, direction: int) -> 
             for r0, r1 in _row_runs(visible[y], 0)
         ):
             hits += 1
-    return hits >= RESUME_MIN_ROWS
+    return hits
+
+
+def _runs_on(visible: Frame, leg_x, oy: int, br: LineBranch, direction: int) -> bool:
+    """The line runs on up (`-1`) or down (`+1`) the screen from the far end of a one-tile sideways stretch."""
+    return _runs_on_rows(visible, leg_x, oy, br, direction) >= RESUME_MIN_ROWS
 
 
 def _jog_row_below(

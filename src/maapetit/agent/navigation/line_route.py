@@ -31,6 +31,7 @@ from maapetit.agent.navigation.controller import ForegroundInput
 from maapetit.agent.tree_chopping.line import (
     GAME_DEFAULT_SUNRISE_H,
     GAME_DEFAULT_SUNSET_H,
+    JOG_MAX_REACH_PX,
     LEG_MAX_GAP_ROWS,
     LineBranch,
     LineLight,
@@ -132,6 +133,8 @@ PROGRESS_SAMPLE_MAX_PX: float = 260.0
 WALK_GLIDE_PX: float = 15.0
 CORNER_BEHIND_SEEN_PX: float = CORNER_PASSED_DY_PX + GRID_STEP_Y
 MAX_CONSECUTIVE_TURNAROUNDS: int = 2
+JOG_FALLBACK_RAIL_MAX_PX: float = 85.0
+FAILED_JOG_CLEAR_PX: float = 2.0 * GRID_STEP_Y
 
 
 class RouteView(Protocol):
@@ -709,8 +712,21 @@ def measure_forward_progress(
     return float(np.median(moves)) if moves else None
 
 
-def branch_at_feet(view: LineRouteView, skip_side: str | None = None) -> LineBranch | None:
-    here = [b for b in view.branches if abs(b.dy) <= CORNER_AT_FEET_DY_PX and b.side != skip_side]
+def _skip_side_set(skip_side: str | None, skip_sides: Iterable[str]) -> set[str]:
+    skipped = set(skip_sides)
+    if skip_side is not None:
+        skipped.add(skip_side)
+    return skipped
+
+
+def branch_at_feet(
+    view: LineRouteView,
+    skip_side: str | None = None,
+    *,
+    skip_sides: Iterable[str] = (),
+) -> LineBranch | None:
+    skipped = _skip_side_set(skip_side, skip_sides)
+    here = [b for b in view.branches if abs(b.dy) <= CORNER_AT_FEET_DY_PX and b.side not in skipped]
     return max(here, key=lambda b: b.reach_px) if here else None
 
 
@@ -718,20 +734,35 @@ def track_corner(
     corner: LineBranch | None,
     view: LineRouteView,
     skip_side: str | None = None,
+    *,
+    skip_sides: Iterable[str] = (),
 ) -> LineBranch | None:
     """Keep the nearest turn ahead, refreshed whenever a branch shows near where it is expected."""
-    ahead = [b for b in view.branches if b.dy <= CORNER_AT_FEET_DY_PX and b.side != skip_side]
+    skipped = _skip_side_set(skip_side, skip_sides)
+    ahead = [b for b in view.branches if b.dy <= CORNER_AT_FEET_DY_PX and b.side not in skipped]
+    if corner is not None and corner.side in skipped:
+        corner = None
     if corner is not None:
         same_side = [
             b
             for b in view.branches
-            if b.side == corner.side and b.side != skip_side and b.dy <= CORNER_BEHIND_SEEN_PX
+            if b.side == corner.side and b.side not in skipped and b.dy <= CORNER_BEHIND_SEEN_PX
         ]
         corner_dy = corner.dy
         near = [b for b in same_side if abs(b.dy - corner_dy) <= CORNER_MATCH_PX]
         if near:
             match = min(near, key=lambda b: abs(b.dy - corner_dy))
-            return LineBranch(match.side, match.dy, match.reach_px, match.jog or corner.jog)
+            jog = match.jog or (corner.jog and match.reach_px <= JOG_MAX_REACH_PX)
+            return LineBranch(
+                match.side,
+                match.dy,
+                match.reach_px,
+                jog,
+                back=match.back,
+                band_rows=match.band_rows or corner.band_rows,
+                wide_rows=match.wide_rows or corner.wide_rows,
+                onward_rows=match.onward_rows if not jog else (match.onward_rows or corner.onward_rows),
+            )
         if (
             not same_side
             and view.ahead_px >= LEG_GOES_ON_PX
@@ -743,6 +774,76 @@ def track_corner(
             return None
         return corner
     return max(ahead, key=lambda b: b.dy) if ahead else None
+
+
+def _has_jog_forward_road(
+    view: LineRouteView | None,
+    *,
+    ox: float = float(PLAYER_TILE_CENTER_XY[0]),
+    this_leg: float | None = None,
+    next_leg: float | None = None,
+    est_shift: float = 0.0,
+) -> bool:
+    """True when a Z-bend jog sidestep actually landed on a continuing forward leg."""
+    if view is None:
+        return False
+    if view.resume_ahead_px is not None:
+        return True
+    if not (
+        view.ahead_px >= LEG_GOES_ON_PX
+        and (view.ahead_gap_px <= LEG_MAX_GAP_ROWS or branch_at_feet(view) is None)
+    ):
+        return False
+    # Moving sideways off the old leg unmasks its last < 1 tile stub above the sprite head
+    # (`ahead_px` jumps from 0 to ~42px with long `behind_px`, whether `end_ahead` is True on a
+    # dead-end or False on a 90° corner whose branch sits at `y_top`): never accept an old-leg stub.
+    if view.ahead_px < float(GRID_STEP_Y) and view.behind_px >= float(GRID_STEP_Y):
+        return False
+    if view.rail_x is not None:
+        seen_x = float(view.rail_x)
+        if abs(seen_x - ox) > START_RAIL_MAX_PX:
+            return False
+        # Reject off-center views closer to `this_leg` only when they plausibly belong to the old leg
+        # (long road behind or short road ahead), so a slightly overshot genuine Z-bend (`ahead >= 1.5 tiles`,
+        # `behind < 1 tile`) is still accepted as `"jog"` and recentered normally.
+        looks_like_old_leg = (
+            view.behind_px >= float(GRID_STEP_Y) or view.ahead_px < 1.5 * float(GRID_STEP_Y)
+        )
+        if (
+            looks_like_old_leg
+            and this_leg is not None
+            and next_leg is not None
+            and abs(seen_x - ox) > RAIL_OFF_ROAD_PX
+            and abs(seen_x - (this_leg + est_shift)) < abs(seen_x - (next_leg + est_shift))
+        ):
+            return False
+    return True
+
+
+def _has_corner_continuation(
+    view: LineRouteView | None,
+    ox: float,
+    *,
+    came_from: str | None = None,
+) -> bool:
+    """True when a fallback 90° turn landed facing a continuing road near the feet column."""
+    if view is None:
+        return False
+    if view.resume_ahead_px is not None:
+        return view.rail_x is None or abs(view.rail_x - ox) <= JOG_FALLBACK_RAIL_MAX_PX
+    if view.rail_x is None or abs(view.rail_x - ox) > JOG_FALLBACK_RAIL_MAX_PX:
+        return False
+    if view.ahead_px >= LEG_GOES_ON_PX and (
+        view.ahead_gap_px <= LEG_MAX_GAP_ROWS
+        or (
+            view.ahead_px >= PEEK_LEG_MIN_PX
+            and branch_at_feet(view, skip_side=came_from) is None
+        )
+    ):
+        return True
+    # A short 1-tile continuation ahead (e.g. after sidestepping onto a 2-tile U-turn bridge) can be
+    # hidden behind the player sprite (`ahead_px == 0`) while the next corner branch shows ahead (`dy < -40`).
+    return view.under_feet and any(b.dy < -CORNER_AT_FEET_DY_PX for b in view.branches)
 
 
 def start_quarter_turns(view: LineRouteView, *, back: bool = False) -> int | None:
@@ -831,7 +932,7 @@ def view_log(view: LineRouteView) -> str:
     ox = float(PLAYER_TILE_CENTER_XY[0])
     rail = "-" if view.rail_x is None else f"{view.rail_x - ox:+.0f}"
     skew = "-" if view.skew_deg is None else f"{view.skew_deg:+.1f}°/{view.leg_rows}"
-    branches = [(b.side[0].upper(), round(b.dy)) for b in view.branches]
+    branches = [(f"{b.side[0].upper()}{'J' if b.jog else ''}", round(b.dy)) for b in view.branches]
     flags = ("终点" if view.end_ahead else "") + ("遮挡" if view.hidden_ahead else "")
     return (
         f"rail={rail} 偏角={skew} ahead={view.ahead_px:.0f} behind={view.behind_px:.0f} "
@@ -869,6 +970,7 @@ class LineFrameState:
 AdvanceKind = Literal[
     "corner_align",
     "jog",
+    "jog_reverted",
     "turned_corner",
     "walked",
     "probed",
@@ -935,6 +1037,8 @@ class LineRouteNavigator:
         self.back_steps: int = 0
         self.hidden_on_leg: bool = False
         self.consecutive_turnarounds: int = 0
+        self.failed_jog_sides: set[str] = set()
+        self.failed_jog_dist_px: float = 0.0
         self.yaw_calibration: YawSensitivity = YawSensitivity()
 
     def close(self) -> None:
@@ -954,6 +1058,14 @@ class LineRouteNavigator:
         self.corner_aligns = 0
         self.prev_rail_x = None
         self.lateral_facing = None
+        self.failed_jog_sides.clear()
+        self.failed_jog_dist_px = 0.0
+
+    def note_backward_px(self, back_px: float) -> None:
+        """Keep per-leg turn and failed-jog distance guards consistent after a caller backs up."""
+        dist = max(0.0, float(back_px))
+        self.since_turn_px = max(0.0, self.since_turn_px - dist)
+        self.failed_jog_dist_px -= dist
 
     def reset_after_activity(
         self,
@@ -1238,15 +1350,25 @@ class LineRouteNavigator:
                 self.corner.dy + progress_px,
                 self.corner.reach_px,
                 self.corner.jog,
+                back=self.corner.back,
+                band_rows=self.corner.band_rows,
+                wide_rows=self.corner.wide_rows,
+                onward_rows=self.corner.onward_rows,
             )
         self.since_turn_px += max(0.0, progress_px)
         if not self.since_turn_known:
             self.since_turn_px, self.since_turn_known = float(view.behind_px), True
         if self.since_turn_px >= GRID_STEP_Y:
             self.came_from = None
+        if self.failed_jog_sides:
+            self.failed_jog_dist_px += progress_px
+            if view.ahead_px >= LEG_GOES_ON_PX and self.failed_jog_dist_px >= FAILED_JOG_CLEAR_PX:
+                self.failed_jog_sides.clear()
+                self.failed_jog_dist_px = 0.0
         self.pending_progress_px = 0.0
 
-        self.corner = track_corner(self.corner, view, self.came_from)
+        skip_sides = _skip_side_set(self.came_from, self.failed_jog_sides)
+        self.corner = track_corner(self.corner, view, skip_sides=skip_sides)
         if view.end_ahead and view.ahead_px >= LEG_GOES_ON_PX:
             self.end_dy = -float(view.ahead_px)
             self.end_seen_on_leg = True
@@ -1259,8 +1381,13 @@ class LineRouteNavigator:
             self.back_steps = 0
             self.end_confirmed = False
 
-        br_here = seen_here = branch_at_feet(view, self.came_from)
-        if br_here is None and self.corner is not None and -CORNER_AT_FEET_DY_PX <= self.corner.dy <= CORNER_PASSED_DY_PX:
+        br_here = seen_here = branch_at_feet(view, skip_sides=skip_sides)
+        if (
+            br_here is None
+            and self.corner is not None
+            and self.corner.side not in skip_sides
+            and -CORNER_AT_FEET_DY_PX <= self.corner.dy <= CORNER_PASSED_DY_PX
+        ):
             br_here = self.corner
         # A line ahead that only starts past open ground (not under the sprite) is another stretch beyond the
         # turn (a lane right next to this one), not this leg going on. That takes a turn in sight: one only remembered
@@ -1393,6 +1520,26 @@ class LineRouteNavigator:
             first = off
             recenter_on_rail(runtime, adapter, self._observe_line, min_offset_px=0.5 * RAIL_OFF_ROAD_PX)
 
+    def _abort_unconfirmed_jog(
+        self,
+        runtime: Runtime,
+        br_here: LineBranch,
+        *,
+        east: bool,
+        log_msg: str,
+    ) -> LineAdvanceOutcome:
+        """Protect leg state when frame capture fails after a jog sidestep (`after is None`)."""
+        runtime.log(log_msg, detail=True)
+        self.failed_jog_sides.add(br_here.side)
+        self.failed_jog_dist_px = 0.0
+        self.corner_aligns = 0
+        if self.corner is not None and self.corner.side == br_here.side:
+            self.corner = None
+        self.lateral_facing = "east" if east else "west"
+        self.prev_rail_x = None
+        self.grid_steps += 1
+        return LineAdvanceOutcome("jog_reverted", lateral_shift_px=0.0)
+
     def _advance_corner(
         self,
         runtime: Runtime,
@@ -1427,30 +1574,235 @@ class LineRouteNavigator:
             self.grid_steps += 1
             return LineAdvanceOutcome("corner_align", step_progress_px=step_prog)
 
-        remembered = br_here is self.corner and branch_at_feet(view, self.came_from) is None
+        skip_sides = _skip_side_set(self.came_from, self.failed_jog_sides)
+        remembered = br_here is self.corner and branch_at_feet(view, skip_sides=skip_sides) is None
         if br_here.jog:
             east = br_here.side == "east"
+            jog_diag = (
+                f"reach={br_here.reach_px}px dy={br_here.dy:+.0f} "
+                f"rows={br_here.band_rows}/{br_here.wide_rows} onward={br_here.onward_rows} "
+                f"遮挡={'是' if view.hidden_ahead else '否'} 记忆={'是' if remembered else '否'}"
+            )
             runtime.log(
                 f"白线在脚下向{'右' if east else '左'}错开一格后继续向前（Z 字弯），"
-                f"横移一格接上{'（拐角此刻被挡住，按之前看到的位置）' if remembered else ''}，不转镜头。",
+                f"横移一格接上{'（拐角此刻被挡住，按之前看到的位置）' if remembered else ''}，不转镜头"
+                f"（{jog_diag}）。",
                 detail=True,
             )
             sign = 1.0 if east else -1.0
             next_leg_dx = (float(view.rail_x) - ox if view.rail_x is not None else 0.0) + sign * float(GRID_STEP_X)
             tap_s = max(0.05, min(0.40, (abs(next_leg_dx) - STAND_LATERAL_GLIDE_PX) / STAND_LATERAL_PX_PER_S))
             hold_binding_timed(adapter, "right" if east else "left", tap_s)
+            if runtime.stopped:
+                self.prev_rail_x = None
+                return LineAdvanceOutcome("jog_reverted", lateral_shift_px=0.0)
             runtime.sleep(0.10)
+            if runtime.stopped:
+                self.prev_rail_x = None
+                return LineAdvanceOutcome("jog_reverted", lateral_shift_px=0.0)
             after = settled_line_view(runtime, self._observe_line)
-            shift = -sign * (STAND_LATERAL_GLIDE_PX + STAND_LATERAL_PX_PER_S * tap_s)
-            if after is not None and after.rail_x is not None:
-                this_leg = ox + next_leg_dx - sign * float(GRID_STEP_X)
-                next_leg = ox + next_leg_dx
+            if runtime.stopped:
+                self.prev_rail_x = None
+                return LineAdvanceOutcome("jog_reverted", lateral_shift_px=0.0)
+            if after is None:
+                # Frame capture failed after sidestepping: never assume the jog succeeded or wipe leg state.
+                return self._abort_unconfirmed_jog(
+                    runtime,
+                    br_here,
+                    east=east,
+                    log_msg="Z 字弯横移后抓帧失败，无法确认前方白线，保留原路段状态并暂停对该侧继续横移。",
+                )
+            est_shift = -sign * (STAND_LATERAL_GLIDE_PX + STAND_LATERAL_PX_PER_S * tap_s)
+            this_leg = ox + next_leg_dx - sign * float(GRID_STEP_X)
+            next_leg = ox + next_leg_dx
+            jog_recovered = _has_jog_forward_road(
+                after,
+                ox=ox,
+                this_leg=this_leg,
+                next_leg=next_leg,
+                est_shift=est_shift,
+            )
+            # If the initial sidestep made clear lateral progress toward `next_leg` without being blocked,
+            # but stopped halfway short (still tracking `this_leg` off-center because of turn-in-place lag
+            # or initial rail offset), take one short finishing tap onto `next_leg` before declaring failure.
+            if (
+                not jog_recovered
+                and after.rail_x is not None
+                and abs(float(after.rail_x) - ox) > RAIL_OFF_ROAD_PX
+            ):
+                moved_px = -sign * (float(after.rail_x) - this_leg)
+                rem_px = abs(next_leg_dx) - moved_px
+                if moved_px >= 45.0 and rem_px > 15.0:
+                    tap2_s = max(
+                        0.05,
+                        min(0.25, (rem_px - 0.5 * STAND_LATERAL_GLIDE_PX) / STAND_LATERAL_PX_PER_S),
+                    )
+                    hold_binding_timed(adapter, "right" if east else "left", tap2_s)
+                    if runtime.stopped:
+                        self.prev_rail_x = None
+                        return LineAdvanceOutcome("jog_reverted", lateral_shift_px=0.0)
+                    runtime.sleep(0.10)
+                    if runtime.stopped:
+                        self.prev_rail_x = None
+                        return LineAdvanceOutcome("jog_reverted", lateral_shift_px=0.0)
+                    after = settled_line_view(runtime, self._observe_line)
+                    if runtime.stopped:
+                        self.prev_rail_x = None
+                        return LineAdvanceOutcome("jog_reverted", lateral_shift_px=0.0)
+                    if after is None:
+                        return self._abort_unconfirmed_jog(
+                            runtime,
+                            br_here,
+                            east=east,
+                            log_msg="Z 字弯横移补步后抓帧失败，无法确认前方白线，保留原路段状态并暂停对该侧继续横移。",
+                        )
+                    tap_s = min(0.55, tap_s + tap2_s)
+                    est_shift = -sign * (STAND_LATERAL_GLIDE_PX + STAND_LATERAL_PX_PER_S * tap_s)
+                    jog_recovered = _has_jog_forward_road(
+                        after,
+                        ox=ox,
+                        this_leg=this_leg,
+                        next_leg=next_leg,
+                        est_shift=est_shift,
+                    )
+            shift = est_shift
+            if after.rail_x is not None:
                 seen_x = float(after.rail_x)
-                was = next_leg if abs(seen_x - (next_leg + shift)) <= abs(seen_x - (this_leg + shift)) else this_leg
-                shift = seen_x - was
+                if jog_recovered:
+                    if after.behind_px < float(GRID_STEP_Y) and after.ahead_px >= 1.5 * float(GRID_STEP_Y):
+                        was = next_leg
+                    else:
+                        was = (
+                            next_leg
+                            if abs(seen_x - (next_leg + est_shift)) <= abs(seen_x - (this_leg + est_shift))
+                            else this_leg
+                        )
+                    shift = seen_x - was
+                elif (
+                    abs(seen_x - this_leg) <= 1.5 * float(GRID_STEP_X)
+                    and -sign * (seen_x - this_leg) >= -15.0
+                ):
+                    shift = seen_x - this_leg
+
+            if not jog_recovered:
+                # Sidestep did not recover a forward road (`ahead=0`, no `resume_ahead`):
+                # fall back to checking/taking the 90° camera turn in the original corner direction
+                # instead of letting a misclassified 90° corner end prematurely as `route_end` (#1692).
+                k = -1 if br_here.side == "west" else 1
+                if not align_camera:
+                    self.failed_jog_sides.add(br_here.side)
+                    self.failed_jog_dist_px = 0.0
+                    return LineAdvanceOutcome("corner_needs_camera", lateral_shift_px=shift)
+                runtime.log(
+                    f"Z 字弯横移后前方仍无白线（ahead={after.ahead_px:.0f}），"
+                    f"改向{'左' if k < 0 else '右'}转镜头 90° 尝试接上拐角路段。",
+                    detail=True,
+                )
+                turn_quarter(
+                    runtime,
+                    adapter,
+                    k,
+                    camera_move_fn=self.camera_move_fn,
+                    yaw_calibration=self.yaw_calibration,
+                )
+                if runtime.stopped:
+                    return LineAdvanceOutcome("jog_reverted", lateral_shift_px=shift)
+                post_turn = settled_line_view(runtime, self._observe_line)
+                if (
+                    post_turn is not None
+                    and view.ahead_px < LEG_GOES_ON_PX
+                    and not view.hidden_ahead
+                    and branch_at_feet(view, br_here.side) is None
+                    and _looks_like_corner_180_overshoot(post_turn, k)
+                ):
+                    runtime.log(
+                        "检测到拐角转向过冲为 180° 调头，自动回转 90° 对齐新路段。",
+                        detail=True,
+                    )
+                    self.yaw_calibration.reset()
+                    turn_quarter(
+                        runtime,
+                        adapter,
+                        -k,
+                        camera_move_fn=self.camera_move_fn,
+                        yaw_calibration=self.yaw_calibration,
+                    )
+                    post_turn = settled_line_view(runtime, self._observe_line) if not runtime.stopped else None
+                expected_came_from = "east" if k > 0 else "west"
+                if _has_corner_continuation(post_turn, ox, came_from=expected_came_from):
+                    self.reset_leg()
+                    self.came_from, self.since_turn_px = expected_came_from, 0.0
+                    self.grid_steps += 1
+                    return LineAdvanceOutcome("turned_corner", quarter_turns=k, lateral_shift_px=shift)
+
+                # Neither jog nor 90° turn found a continuing road (genuine dead-end):
+                # restore the original heading and rail, and guard this side against repeat loops.
+                runtime.log(
+                    f"向{'左' if k < 0 else '右'}转 90° 后仍未接上前方白线，回正原朝向并按终点探测继续。",
+                    detail=True,
+                )
+                turn_quarter(
+                    runtime,
+                    adapter,
+                    -k,
+                    camera_move_fn=self.camera_move_fn,
+                    yaw_calibration=self.yaw_calibration,
+                )
+                reverted_rail: float | None = None
+                reverted_facing: str | None = "east" if east else "west"
+                if not runtime.stopped:
+                    reverted = settled_line_view(runtime, self._observe_line)
+                    if reverted is not None and reverted.rail_x is not None:
+                        reverted_rail = float(reverted.rail_x)
+                        if abs(reverted_rail - ox) > RAIL_OFF_ROAD_PX:
+                            recenter_dir = "east" if (reverted_rail - ox) > 0.0 else "west"
+                            reverse_turn_s = (
+                                BACKWARD_TURN_S
+                                if reverted_facing is not None and recenter_dir != reverted_facing
+                                else 0.0
+                            )
+                            final_rail, moved_side = recenter_on_rail(
+                                runtime,
+                                adapter,
+                                self._observe_line,
+                                min_offset_px=RAIL_OFF_ROAD_PX,
+                                first_turn_s=reverse_turn_s,
+                                log_tag="Z 字弯回退后",
+                            )
+                            if final_rail is not None:
+                                reverted_rail = float(final_rail)
+                            if moved_side is not None:
+                                reverted_facing = moved_side
+                        if abs(reverted_rail - this_leg) <= 1.5 * float(GRID_STEP_X):
+                            shift = reverted_rail - this_leg
+                    elif reverted is not None and reverted.rail_x is None:
+                        hold_binding_timed(
+                            adapter,
+                            "left" if east else "right",
+                            min(0.55, tap_s + BACKWARD_TURN_S),
+                        )
+                        runtime.sleep(0.10)
+                        reverted_facing = "west" if east else "east"
+                        back_view = settled_line_view(runtime, self._observe_line)
+                        if back_view is not None and back_view.rail_x is not None:
+                            reverted_rail = float(back_view.rail_x)
+                            if abs(reverted_rail - this_leg) <= 1.5 * float(GRID_STEP_X):
+                                shift = reverted_rail - this_leg
+                        else:
+                            shift = 0.0
+                self.failed_jog_sides.add(br_here.side)
+                self.failed_jog_dist_px = 0.0
+                self.corner_aligns = 0
+                if self.corner is not None and self.corner.side == br_here.side:
+                    self.corner = None
+                self.lateral_facing = reverted_facing
+                self.prev_rail_x = reverted_rail
+                self.grid_steps += 1
+                return LineAdvanceOutcome("jog_reverted", lateral_shift_px=shift)
+
             self.reset_leg()
             self.lateral_facing = "east" if east else "west"
-            self.prev_rail_x = None if after is None or after.rail_x is None else float(after.rail_x)
+            self.prev_rail_x = None if after.rail_x is None else float(after.rail_x)
             self.came_from, self.since_turn_px = ("west" if east else "east"), 0.0
             self.grid_steps += 1
             return LineAdvanceOutcome("jog", lateral_shift_px=shift)
@@ -1573,6 +1925,8 @@ class LineRouteNavigator:
             self.grid_steps += 1
             if view.ahead_px >= LEG_GOES_ON_PX:
                 self.consecutive_turnarounds = 0
+                if self.walk_chain >= 2:
+                    self.corner_aligns = 0
             if align_camera and self.grid_steps % 10 == 0:
                 pitch_to_top_down(runtime, adapter, steps=1, dy_step=140, camera_move_fn=self.camera_move_fn)
             return LineAdvanceOutcome("walked", step_progress_px=step_prog)
@@ -1614,9 +1968,10 @@ class LineRouteNavigator:
         # 4. Last look from the side when a crown hid the line on this leg and its end never showed.
         if align_camera and self.hidden_on_leg and not self.end_seen_on_leg:
             found, shift = 0, 0.0
+            skip_peek = _skip_side_set(self.came_from, self.failed_jog_sides)
             for k in (-1, 1):
-                if self.came_from == ("west" if k < 0 else "east"):
-                    continue  # The line walked before the last turn, not a way on.
+                if ("west" if k < 0 else "east") in skip_peek:
+                    continue  # The line walked before the last turn or already checked via jog fallback.
                 turn_quarter(
                     runtime,
                     adapter,
