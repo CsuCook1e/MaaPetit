@@ -13,6 +13,7 @@ from maapetit.paths import app_root
 
 DATA = app_root() / "resource" / "data"
 FLOWER_TAB_ROI = (25, 536, 495, 610)
+RAISED_PLANT_ROI = (410, 180, 1100, 472)
 HEADER_BOTTOM = 70
 BOTTOM_SHADE_Y = 600  # Inventory gradient in the normalized 720p drag view.
 MIN_GRID_JUNCTIONS = 9
@@ -298,12 +299,26 @@ def _rects(mask):
                   cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0])
 
 
+def _collapse_glyph():
+    """20x20 mask for the raised Items bar's collapse icon (top bar + downward triangle)."""
+    glyph = np.zeros((20, 20), np.uint8)
+    glyph[3:6, 3:16] = 255
+    glyph[3, [3, 4, 14, 15]] = 0
+    triangle = np.array(
+        [[4, 8], [15, 8], [16, 10], [16, 11], [10, 16], [9, 16], [3, 11], [3, 10]],
+        np.int32,
+    )
+    cv2.fillConvexPoly(glyph, triangle, (255,))
+    return glyph
+
+
 class FlowerVision:
     def __init__(self, vertical_scale=1., horizontal_scale=1.):
         self.sy = vertical_scale
         self.sx = horizontal_scale
         with np.load(DATA / "flower_ui.npz") as ui:
             self.ui = dict(ui)
+        self.ui["collapse"] = _collapse_glyph()
         with np.load(DATA / "flower_inventory.npz") as atlas:
             self.names = atlas["names"].tolist()
             self.icons = _features(atlas["icons"])
@@ -358,11 +373,85 @@ class FlowerVision:
                 return True
         return False
 
+    def _match_candidate(
+        self, image, name: str, offset: Point = (0, 0),
+    ) -> tuple[Point, tuple[int, int, int, int], float] | None:
+        target = cv2.resize(self.ui[name], None, fx=self.sx, fy=self.sy, interpolation=cv2.INTER_AREA)
+        h, w = target.shape[:2]
+        if image.shape[0] < h or image.shape[1] < w:
+            return None
+        _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(image, target, cv2.TM_CCOEFF_NORMED))
+        if score >= .74:
+            box = (int(offset[0] + x), int(offset[1] + y), int(w), int(h))
+            return (int(offset[0] + x + w // 2), int(offset[1] + y + h // 2)), box, float(score)
+        return None
+
+    def _match_in_quiet(
+        self, frame, name: str, roi: tuple[int, int, int, int],
+    ) -> tuple[Point, tuple[int, int, int, int], float] | None:
+        x1, y1, x2, y2 = roi
+        if x1 >= x2 or y1 >= y2:
+            return None
+        area = frame[y1:y2, x1:x2]
+        if area.size == 0:
+            return None
+        mask = _mask(area, (160, 200, 210), (255, 255, 255))
+        match = self._match_candidate(mask, name, (x1, y1))
+        if match is None:
+            gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
+            highlights = np.where(area[:, :, 0] >= 160, np.maximum(gray, 190) - 190, 0)
+            match = self._match_candidate(highlights, name, (x1, y1))
+        return match
+
+    def _match_in(self, frame, name: str, roi: tuple[int, int, int, int]) -> Point | None:
+        match = self._match_in_quiet(frame, name, roi)
+        if match is None:
+            return None
+        point, box, score = match
+        video_annotations.publish_frame_boxes(
+            frame, (box,), label=video_annotations.Label.BUTTON, scores=(score,),
+        )
+        return point
+
+    def collapse_button(self, frame) -> Point | None:
+        """Locate the collapse toggle on the right end of a raised Items bottom bar."""
+        if (not self._match_in_quiet(frame, "selector", (1160, 75, 1275, 200))
+                or self._match_in_quiet(frame, "plant", (410, 472, 1100, 590))):
+            return None
+        plant_match = self._match_in_quiet(frame, "plant", RAISED_PLANT_ROI)
+        if not plant_match:
+            return None
+        px, py = plant_match[0]
+        half_h = round(28 * self.sy)
+        x1 = min(frame.shape[1] - 1, px + round(180 * self.sx))
+        y1 = max(0, py - half_h)
+        y2 = min(frame.shape[0], py + half_h)
+        candidate = self._match_in_quiet(frame, "collapse", (x1, y1, min(frame.shape[1], 1275), y2))
+        if not candidate:
+            return None
+        # Confirm the white glyph sits inside its dark circular button surround.
+        point, box, score = candidate
+        cx, cy = point
+        rx, ry = max(1, round(16 * self.sx)), max(1, round(16 * self.sy))
+        pill = frame[max(0, cy - ry):cy + ry, max(0, cx - rx):cx + rx]
+        if pill.size == 0:
+            return None
+        gray = cv2.cvtColor(pill, cv2.COLOR_BGR2GRAY)
+        median = float(np.median(gray))
+        if median >= 150 or float(np.percentile(gray, 95)) - median < 60:
+            return None
+        video_annotations.publish_frame_boxes(
+            frame, (box,), label=video_annotations.Label.BUTTON, scores=(score,),
+        )
+        return point
+
     def menu_stage(self, frame) -> str | None:
         """Recognize construction, Plants and Flowers from their selected controls."""
         plant = self.button(frame, "plant")
-        if not plant or not self.button(frame, "selector"):
+        if not self.button(frame, "selector"):
             return None
+        if not plant:
+            return "raised" if self._match_in(frame, "plant", RAISED_PLANT_ROI) else None
         x, y = plant
         # The selected Plants tab is underlined even when a tooltip obscures the flower.
         underline = frame[y+round(14*self.sy):y+round(23*self.sy), x-13:x+13]

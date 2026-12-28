@@ -293,6 +293,11 @@ class FlowerPlacement:
             point = self.vision.button(frame, name)
             if point and (name != "brush" or self.vision.button(frame, "plant")):
                 return point
+            if point and name == "brush" and self.vision.menu_stage(frame) == "raised":
+                _, collapsed = self.collapse_raised_bar(frame)
+                point = self.vision.button(collapsed, name)
+                if point and self.vision.button(collapsed, "plant"):
+                    return point
         raise PlacementError(error)
 
     def reset_heading(self):
@@ -407,12 +412,32 @@ class FlowerPlacement:
                 break
         raise PlacementError(f"未能打开{label}，请检查游戏界面后重试。")
 
+    def collapse_raised_bar(self, frame):
+        self.log("检测到「物品」底栏已拉高展开，正在收起为单行。")
+        expected = ("items", "plants", "flowers")
+        for attempt in range(MAX_TAB_RETRIES + 1):
+            if self.rt.stopped:
+                raise TaskStopped("已停止收起底栏。")
+            point = self.vision.collapse_button(frame)
+            if not point:
+                raise PlacementError("检测到「物品」底栏已拉高展开，但未识别到右侧收起按钮，请先手动收起底栏恢复单行后重试。")
+            if attempt:
+                self.log(f"底栏仍处于拉高状态，正在重试收起（{attempt}/{MAX_TAB_RETRIES}）。")
+            self.click(point)
+            current, frame = self.current_menu(expected=expected)
+            if current in expected:
+                return current, frame
+            if current != "raised":
+                break
+        raise PlacementError("检测到「物品」底栏已拉高展开，未能自动收起，请先点击底栏右侧收起按钮恢复单行后重试。")
+
     def return_to_items(self, frame):
         """Leave another construction category (e.g. Road) for the Items category."""
         def in_items(current):
             return bool(self.vision.button(current, "items")
                         or self.vision.button(current, "brush")
-                        or self.vision.button(current, "plant"))
+                        or self.vision.button(current, "plant")
+                        or self.vision.menu_stage(current) == "raised")
 
         if in_items(frame):
             return frame
@@ -444,10 +469,15 @@ class FlowerPlacement:
         # Returning from the brush can reset the bottom tabs. Select them only
         # after returning to Items. Inventory-only scans leave the camera alone.
         if reset_heading:
+            if self.vision.menu_stage(frame) == "raised":
+                self.collapse_raised_bar(frame)
             self.reset_heading()
-        stage, frame = self.current_menu()
+        stage, frame = self.current_menu(expected=("raised", "items", "plants", "flowers"))
         while stage != "flowers":
-            stage, frame = self.open_next_tab(stage, frame)
+            if stage == "raised":
+                stage, frame = self.collapse_raised_bar(frame)
+            else:
+                stage, frame = self.open_next_tab(stage, frame)
         self.log("已确认花卉栏。")
         return frame
 

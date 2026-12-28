@@ -870,6 +870,275 @@ def test_stop_during_tab_confirmation_prevents_retry():
     run.rt.click.assert_called_once_with(*items[1], post_delay=.55)
 
 
+@pytest.mark.parametrize(("sy", "sx"), [(1., 1.), (.9, 1.), (1., .744)])
+def test_raised_bottom_bar_detects_stage_and_collapse_button_across_scales(monkeypatch, sy, sx):
+    vision = FlowerVision(sy, sx)
+    publish = Mock()
+    monkeypatch.setattr("maapetit.agent.flower_vision.video_annotations.publish_frame_boxes", publish)
+    frame = np.full((720, 1280, 3), (202, 218, 223), np.uint8)
+    raised_y = 720 - round(450 * sy)
+    plant = (round(797 * sx), raised_y)
+    collapse = (1280 - round(53 * sx), raised_y)
+
+    def draw(canvas, name, point, ink=(217, 250, 255), background=None, *, flip_v=False):
+        glyph = cv2.resize(vision.ui[name], None, fx=sx, fy=sy, interpolation=cv2.INTER_AREA)
+        if flip_v:
+            glyph = glyph[::-1]
+        h, w = glyph.shape
+        x, y = point[0] - w // 2, point[1] - h // 2
+        patch = canvas[y:y+h, x:x+w]
+        if background is not None:
+            patch[:] = background
+        patch[glyph > 127] = ink
+
+    def draw_collapse_pill(canvas, point, *, flip_v=False, pill_bg=(54, 60, 58)):
+        if pill_bg is not None:
+            cv2.ellipse(canvas, point, (round(20 * sx), round(20 * sy)), 0, 0, 360, pill_bg, -1)
+        draw(canvas, "collapse", point, flip_v=flip_v)
+
+    def draw_adjacent_sort_and_filter_pills(canvas, row_y):
+        # Draw bright sort-like lines and a filter-like funnel inside dark circular pills
+        # to the left of the collapse toggle on the same category row.
+        sort_center = (1280 - round(174 * sx), row_y)
+        filter_center = (1280 - round(114 * sx), row_y)
+        for center in (sort_center, filter_center):
+            cv2.ellipse(canvas, center, (round(20 * sx), round(20 * sy)), 0, 0, 360, (54, 60, 58), -1)
+        sx0, sy0 = sort_center
+        for dy, width in ((-6, 12), (-1, 8), (4, 5)):
+            cv2.rectangle(
+                canvas,
+                (sx0 - round(7 * sx), sy0 + round(dy * sy)),
+                (sx0 - round((7 - width) * sx), sy0 + round((dy + 2) * sy)),
+                (217, 250, 255),
+                -1,
+            )
+        fx0, fy0 = filter_center
+        funnel = np.array([
+            [fx0 - round(6 * sx), fy0 - round(7 * sy)],
+            [fx0 + round(6 * sx), fy0 - round(7 * sy)],
+            [fx0 + round(2 * sx), fy0],
+            [fx0 + round(2 * sx), fy0 + round(7 * sy)],
+            [fx0 - round(2 * sx), fy0 + round(7 * sy)],
+            [fx0 - round(2 * sx), fy0],
+        ], np.int32)
+        cv2.fillPoly(canvas, [funnel], (217, 250, 255))
+
+    # Raised "plant" without construction "selector" must not trigger raised-bar detection.
+    draw(frame, "plant", plant)
+    draw_adjacent_sort_and_filter_pills(frame, raised_y)
+    draw_collapse_pill(frame, collapse)
+    assert vision.menu_stage(frame) is None
+    publish.reset_mock()
+    assert vision.collapse_button(frame) is None
+    publish.assert_not_called()
+
+    # With selector present, raised bar is detected regardless of whether "植物" is underlined,
+    # and collapse_button publishes exactly one verified collapse box.
+    draw(frame, "selector", (1280 - round(50 * sx), round(131 * sy)), background=(63, 69, 71))
+    assert vision.button(frame, "plant") is None
+    assert vision.menu_stage(frame) == "raised"
+    publish.reset_mock()
+    found = vision.collapse_button(frame)
+    assert found == pytest.approx(collapse, abs=2)
+    publish.assert_called_once()
+    pub_boxes = publish.call_args.args[1]
+    assert len(pub_boxes) == 1
+    bx, by, bw, bh = pub_boxes[0]
+    assert (bx + bw // 2, by + bh // 2) == found
+
+    with_underline = frame.copy()
+    ux, uy = plant
+    with_underline[uy+round(15*sy):uy+round(21*sy), ux-18:ux+18] = (95, 231, 255)
+    assert vision.menu_stage(with_underline) == "raised"
+    assert vision.collapse_button(with_underline) == pytest.approx(collapse, abs=2)
+    assert vision.menu_stage(cv2.convertScaleAbs(with_underline, alpha=.65, beta=90)) == "raised"
+    assert vision.collapse_button(cv2.convertScaleAbs(with_underline, alpha=.65, beta=90)) == pytest.approx(collapse, abs=2)
+
+    # Adjacent sort/filter pills alone (without collapse icon) must not be falsely selected.
+    sort_filter_only = np.full((720, 1280, 3), (202, 218, 223), np.uint8)
+    draw(sort_filter_only, "selector", (1280 - round(50 * sx), round(131 * sy)), background=(63, 69, 71))
+    draw(sort_filter_only, "plant", plant)
+    draw_adjacent_sort_and_filter_pills(sort_filter_only, raised_y)
+    assert vision.menu_stage(sort_filter_only) == "raised"
+    publish.reset_mock()
+    assert vision.collapse_button(sort_filter_only) is None
+    publish.assert_not_called()
+
+    # An expand-up glyph (vertically flipped) or a glyph without its dark circular pill is rejected
+    # and must not leak any video_annotations boxes.
+    up_only = np.full((720, 1280, 3), (202, 218, 223), np.uint8)
+    draw(up_only, "selector", (1280 - round(50 * sx), round(131 * sy)), background=(63, 69, 71))
+    draw(up_only, "plant", plant)
+    draw_adjacent_sort_and_filter_pills(up_only, raised_y)
+    draw_collapse_pill(up_only, collapse, flip_v=True)
+    assert vision.menu_stage(up_only) == "raised"
+    publish.reset_mock()
+    assert vision.collapse_button(up_only) is None
+    publish.assert_not_called()
+
+    no_pill = np.full((720, 1280, 3), (202, 218, 223), np.uint8)
+    draw(no_pill, "selector", (1280 - round(50 * sx), round(131 * sy)), background=(63, 69, 71))
+    draw(no_pill, "plant", plant)
+    draw_collapse_pill(no_pill, collapse, pill_bg=None)
+    assert vision.menu_stage(no_pill) == "raised"
+    publish.reset_mock()
+    assert vision.collapse_button(no_pill) is None
+    publish.assert_not_called()
+
+    # Normal single-row bar is never misclassified as raised and never exposes collapse_button or publishes boxes.
+    normal = np.full((720, 1280, 3), (202, 218, 223), np.uint8)
+    normal_y = 720 - round(203 * sy)
+    draw(normal, "selector", (1280 - round(50 * sx), round(131 * sy)), background=(63, 69, 71))
+    draw(normal, "plant", (round(797 * sx), normal_y))
+    draw_collapse_pill(normal, (1280 - round(53 * sx), normal_y), flip_v=True)
+    assert vision.menu_stage(normal) == "items"
+    publish.reset_mock()
+    assert vision.collapse_button(normal) is None
+    assert vision._match_in(normal, "collapse", (1275, 100, 1275, 120)) is None
+    publish.assert_not_called()
+
+
+def raised_sequence(frames):
+    rt = Mock(stopped=False)
+    rt.capture.side_effect = frames
+    run = FlowerPlacement(rt)
+    run.vision = Mock()
+    run.vision.menu_stage.side_effect = lambda frame: frame[0]
+    run.vision.button.side_effect = lambda frame, name: (
+        (1230, 131) if name == "selector"
+        else frame[1] if name in ("plant", "flower") and frame[0] != "raised"
+        else None
+    )
+    run.vision.collapse_button.side_effect = lambda frame: frame[1] if frame[0] == "raised" else None
+    return run
+
+
+@pytest.mark.parametrize(("landed", "expected_clicks"), [
+    ("items", [(1227, 270), (797, 560), (265, 578)]),
+    ("plants", [(1227, 270), (265, 578)]),
+    ("flowers", [(1227, 270)]),
+])
+def test_open_flowers_collapses_raised_bar_then_opens_remaining_tabs(landed, expected_clicks):
+    raised = ("raised", (1227, 270))
+    items = ("items", (797, 560))
+    plants = ("plants", (265, 578))
+    flowers = ("flowers", None)
+    seq = {"items": [raised, items, plants, flowers],
+           "plants": [raised, plants, flowers],
+           "flowers": [raised, flowers]}[landed]
+    run = raised_sequence(seq)
+    assert run.open_flowers(raised) == flowers
+    assert [c.args for c in run.rt.click.call_args_list] == expected_clicks
+    run.rt.press_key.assert_not_called()
+
+
+def test_raised_bar_collapse_waits_for_slow_animation_without_reclicking():
+    raised = ("raised", (1227, 270))
+    plants = ("plants", (265, 578))
+    flowers = ("flowers", None)
+    run = raised_sequence([raised, raised, plants, flowers])
+    assert run.open_flowers(raised) == flowers
+    assert [c.args for c in run.rt.click.call_args_list] == [(1227, 270), (265, 578)]
+
+
+def test_raised_bar_collapse_retries_and_reports_clear_errors():
+    raised_a = ("raised", (1227, 270))
+    raised_b = ("raised", (1226, 271))
+    flowers = ("flowers", None)
+    run = raised_sequence([raised_a] * 3 + [raised_b] * 4 + [flowers])
+    assert run.open_flowers(raised_a) == flowers
+    assert [c.args for c in run.rt.click.call_args_list] == [(1227, 270), (1226, 271), (1226, 271)]
+
+    stuck = raised_sequence([raised_a] * 12)
+    with pytest.raises(PlacementError, match="拉高展开.*未能自动收起"):
+        stuck.open_flowers(raised_a)
+    assert [c.args for c in stuck.rt.click.call_args_list] == [(1227, 270)] * 3
+
+    no_button = ("raised", None)
+    obscured = raised_sequence([no_button])
+    with pytest.raises(PlacementError, match="拉高展开.*未识别到右侧收起按钮"):
+        obscured.open_flowers(no_button)
+    obscured.rt.click.assert_not_called()
+
+    stopped = raised_sequence([raised_a, raised_a, TaskStopped("stop")])
+    with pytest.raises(TaskStopped):
+        stopped.open_flowers(raised_a)
+    stopped.rt.click.assert_called_once_with(1227, 270, post_delay=.55)
+
+
+@pytest.mark.parametrize(("scenario", "start", "captures", "expected_clicks"), [
+    (
+        "raised_on_entry",
+        "raised",
+        ["collapsed", "collapsed", "paint", "menu_items", "menu_plants", "menu_flowers"],
+        [(1227, 270), (175, 37), (80, 39), (797, 560), (265, 578)],
+    ),
+    (
+        "late_raise_first_poll",
+        "loading",
+        ["raised", "collapsed", "paint", "menu_items", "menu_plants", "menu_flowers"],
+        [(1227, 270), (175, 37), (80, 39), (797, 560), (265, 578)],
+    ),
+    (
+        "late_raise_final_poll",
+        "loading",
+        ["loading"] * 5 + ["raised", "collapsed", "paint", "menu_items", "menu_plants", "menu_flowers"],
+        [(1227, 270), (175, 37), (80, 39), (797, 560), (265, 578)],
+    ),
+    (
+        "road_into_raised_items",
+        "road",
+        ["raised", "collapsed", "collapsed", "paint", "menu_items", "menu_plants", "menu_flowers"],
+        [(87, 35), (1227, 270), (175, 37), (80, 39), (797, 560), (265, 578)],
+    ),
+])
+def test_open_flowers_with_reset_heading_collapses_raised_bar_before_brush(
+    scenario, start, captures, expected_clicks,
+):
+    rt = Mock(stopped=False)
+    run = FlowerPlacement(rt)
+    frames = {
+        "road": {"selector": (1230, 131), "moon": (87, 35)},
+        "loading": {"selector": (1230, 131), "brush": (175, 37)},
+        "raised": {"selector": (1230, 131), "items": (87, 37), "brush": (175, 37)},
+        "collapsed": {"selector": (1230, 131), "items": (87, 37), "brush": (175, 37), "plant": (797, 560)},
+        "paint": {"selector": (1230, 131), "moon": (80, 39)},
+        "menu_items": {"selector": (1230, 131), "plant": (797, 560)},
+        "menu_plants": {"selector": (1230, 131), "plant": (797, 517), "flower": (265, 578)},
+        "menu_flowers": {"selector": (1230, 131), "plant": (797, 517), "flower": (265, 578)},
+    }
+    stages = {
+        "raised": "raised", "collapsed": "items",
+        "menu_items": "items", "menu_plants": "plants", "menu_flowers": "flowers",
+    }
+    run.vision = Mock()
+    run.vision.button.side_effect = lambda frame, name: frames[frame].get(name)
+    run.vision.menu_stage.side_effect = stages.get
+    run.vision.collapse_button.side_effect = lambda frame: (1227, 270) if frame == "raised" else None
+    rt.capture.side_effect = captures
+    assert run.open_flowers(start, reset_heading=True) == "menu_flowers"
+    assert [c.args for c in rt.click.call_args_list] == expected_clicks
+
+
+def test_open_flowers_scan_from_road_into_raised_items_collapses_cleanly():
+    rt = Mock(stopped=False)
+    run = FlowerPlacement(rt)
+    frames = {
+        "road": {"selector": (1230, 131), "moon": (87, 35)},
+        "raised": {"selector": (1230, 131)},
+        "collapsed": {"selector": (1230, 131), "plant": (797, 517), "flower": (265, 578)},
+        "menu_flowers": {"selector": (1230, 131), "plant": (797, 517), "flower": (265, 578)},
+    }
+    stages = {"raised": "raised", "collapsed": "plants", "menu_flowers": "flowers"}
+    run.vision = Mock()
+    run.vision.button.side_effect = lambda frame, name: frames[frame].get(name)
+    run.vision.menu_stage.side_effect = stages.get
+    run.vision.collapse_button.side_effect = lambda frame: (1227, 270) if frame == "raised" else None
+    rt.capture.side_effect = ["raised", "raised", "collapsed", "menu_flowers"]
+    assert run.open_flowers("road", reset_heading=False) == "menu_flowers"
+    assert [c.args for c in rt.click.call_args_list] == [(87, 35), (1227, 270), (265, 578)]
+
+
 def test_unrecognized_screen_never_toggles_construction():
     rt = Mock(stopped=False)
     rt.ui.is_main_hud.return_value = False
