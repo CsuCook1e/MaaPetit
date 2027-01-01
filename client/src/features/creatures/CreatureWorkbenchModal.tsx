@@ -39,6 +39,7 @@ import {
 import { isletById, isletsForCreature } from '@/catalog/handbookStarsea';
 import { DialogFrame } from '@/components/ui/DialogFrame';
 import { CreaturePlannerPanel } from './CreaturePlannerPanel';
+import { CreatureEncyclopediaButton } from './CreatureEncyclopediaButton';
 import {
   HandbookChoice,
   HandbookLayoutToggle,
@@ -262,7 +263,7 @@ export function CreatureWorkbenchModal({
           </p>
         )}
         <BackpackLine entry={inBag} />
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => toggle(creature.id, handbookName(creature.names, language))}
@@ -291,6 +292,11 @@ export function CreatureWorkbenchModal({
           >
             <span>{t('handbook.planForCreature')} →</span>
           </button>
+          <CreatureEncyclopediaButton
+            creatureId={creature.id}
+            zhName={creature.names['zh-CN']}
+            language={language}
+          />
         </div>
       </HandbookHero>
 
