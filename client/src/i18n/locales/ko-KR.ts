@@ -595,6 +595,7 @@ export default {
       "wikipediaForeign": "위키백과(해외)",
       "wikipediaZh": "중국어 위키백과",
       "wikipediaEn": "영어 위키백과",
+      "wikipediaJa": "일본어 위키백과",
       "inaturalist": "iNaturalist",
       "inaturalistForeign": "iNaturalist(해외)",
       "scientificName": "학명",
@@ -603,7 +604,8 @@ export default {
       "otherSources": "다른 백과사전",
       "openTooltip": "{{source}}에서 실제 생물 정보 보기",
       "openMappedTooltip": "{{source}}에서 보기 (대응 항목: {{title}})",
-      "openForeignTooltip": "{{source}}에서 실제 생물 정보 보기"
+      "openForeignTooltip": "{{source}}에서 실제 생물 정보 보기",
+      "openFailed": "외부 링크를 열 수 없습니다"
     },
     "plannerTargetsTitle": "목표 생물 선택 (물고기·갯벌·곤충 다중 선택)",
     "plannerSearchPlaceholder": "파밍할 물고기·갯벌·곤충 이름 검색…",

@@ -595,6 +595,7 @@ export default {
       "wikipediaForeign": "维基百科（需外网）",
       "wikipediaZh": "中文维基百科",
       "wikipediaEn": "英文维基百科",
+      "wikipediaJa": "日文维基百科",
       "inaturalist": "iNaturalist",
       "inaturalistForeign": "iNaturalist（需外网）",
       "scientificName": "拉丁学名",
@@ -603,7 +604,8 @@ export default {
       "otherSources": "其他百科",
       "openTooltip": "在{{source}}查看真实物种百科",
       "openMappedTooltip": "在{{source}}查看（对应词条：{{title}}）",
-      "openForeignTooltip": "暂无国内百科词条，点击前往{{source}}（需外网访问）"
+      "openForeignTooltip": "暂无国内百科词条，点击前往{{source}}（需外网访问）",
+      "openFailed": "无法打开外部链接"
     },
     "plannerTargetsTitle": "选择目标生物（支持鱼类 / 赶海 / 昆虫多选）",
     "plannerSearchPlaceholder": "搜索要刷的鱼类、赶海或昆虫（支持拼音首字母）…",

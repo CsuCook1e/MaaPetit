@@ -471,6 +471,7 @@ export default {
       "wikipediaForeign": "Wikipedia (quốc tế)",
       "wikipediaZh": "Wikipedia (tiếng Trung)",
       "wikipediaEn": "Wikipedia (tiếng Anh)",
+      "wikipediaJa": "Wikipedia (tiếng Nhật)",
       "inaturalist": "iNaturalist",
       "inaturalistForeign": "iNaturalist (quốc tế)",
       "scientificName": "Tên khoa học",
@@ -479,7 +480,8 @@ export default {
       "otherSources": "Bách khoa khác",
       "openTooltip": "Xem loài ngoài đời thực trên {{source}}",
       "openMappedTooltip": "Xem trên {{source}} (mục từ: {{title}})",
-      "openForeignTooltip": "Xem loài ngoài đời thực trên {{source}}"
+      "openForeignTooltip": "Xem loài ngoài đời thực trên {{source}}",
+      "openFailed": "Không thể mở liên kết ngoài"
     },
     "plannerTargetsTitle": "Chọn sinh vật mục tiêu (chọn nhiều cá, bờ biển & côn trùng)",
     "plannerSearchPlaceholder": "Tìm tên cá, bờ biển hoặc côn trùng cần săn...",

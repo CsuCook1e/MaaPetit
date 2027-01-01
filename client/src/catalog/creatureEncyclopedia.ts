@@ -131,10 +131,6 @@ function pushIfPresent(target: EncyclopediaLink[], link: EncyclopediaLink | null
   }
 }
 
-export function getCreatureEncyclopediaEntry(creatureId: string): RawEncyclopediaEntry | undefined {
-  return entries[creatureId];
-}
-
 const WIKI_FALLBACK_ORDER: readonly WikiLang[] = ['zh', 'en', 'ja', 'ko', 'vi'];
 
 function firstAvailableWikiLink(

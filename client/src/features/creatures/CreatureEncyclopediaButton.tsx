@@ -3,9 +3,11 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { BookOpen, ChevronDown, ExternalLink, Globe } from 'lucide-react';
+import { toast } from 'sonner';
 import {
   resolveCreatureEncyclopedia,
   type EncyclopediaLink,
+  type WikiLang,
 } from '@/catalog/creatureEncyclopedia';
 import { ButtonGroup } from '@/components/ui/ButtonGroup';
 import { useDropdownPosition } from '@/components/ui/SelectDropdown';
@@ -31,6 +33,27 @@ function sourceName(link: EncyclopediaLink, t: (key: string) => string): string 
   }
 }
 
+function localizedWikiName(wikiLang: WikiLang | undefined, t: (key: string) => string): string {
+  if (wikiLang === 'zh') return t('handbook.encyclopedia.wikipediaZh');
+  if (wikiLang === 'en') return t('handbook.encyclopedia.wikipediaEn');
+  if (wikiLang === 'ja') return t('handbook.encyclopedia.wikipediaJa');
+  if (wikiLang) return `${t('handbook.encyclopedia.wikipedia')} (${wikiLang.toUpperCase()})`;
+  return t('handbook.encyclopedia.wikipedia');
+}
+
+function primaryTooltipSourceName(
+  link: EncyclopediaLink,
+  language: string,
+  t: (key: string) => string,
+): string {
+  if (link.source === 'wikipedia' && link.wikiLang) {
+    const lower = language.trim().toLowerCase();
+    const matchesUi = lower.startsWith(link.wikiLang);
+    if (!matchesUi) return localizedWikiName(link.wikiLang, t);
+  }
+  return sourceName(link, t);
+}
+
 function primaryButtonLabel(link: EncyclopediaLink, t: (key: string) => string): string {
   if (link.requiresForeignNetwork) {
     if (link.source === 'wikipedia') return t('handbook.encyclopedia.wikipediaForeign');
@@ -45,13 +68,10 @@ function alternativeLabel(
   t: (key: string) => string,
 ): string {
   if (link.source === 'wikipedia') {
-    const lower = language.toLowerCase();
+    const lower = language.trim().toLowerCase();
     if (link.wikiLang === 'zh') return t('handbook.encyclopedia.wikipediaZh');
-    if (link.wikiLang === 'en' && !lower.startsWith('en')) {
-      return t('handbook.encyclopedia.wikipediaEn');
-    }
     if (link.wikiLang && !lower.startsWith(link.wikiLang)) {
-      return `${t('handbook.encyclopedia.wikipedia')} (${link.wikiLang.toUpperCase()})`;
+      return localizedWikiName(link.wikiLang, t);
     }
     return t('handbook.encyclopedia.wikipedia');
   }
@@ -66,8 +86,8 @@ export function CreatureEncyclopediaButton({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const toggleRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const menuId = useId();
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const popoverId = useId();
 
   useEffect(() => {
     setOpen(false);
@@ -77,41 +97,50 @@ export function CreatureEncyclopediaButton({
     setOpen(false);
   }, []);
 
+  const resolved = resolveCreatureEncyclopedia(creatureId, language);
+  const hasActions = (resolved?.alternatives.length ?? 0) > 0;
+
   const { position, hasWallpaper, portalZClass, portalDialog } = useDropdownPosition({
     open,
     triggerRef: toggleRef,
-    menuRef,
+    menuRef: popoverRef,
     onClose: close,
-    minWidth: 224,
+    minWidth: 240,
     maxMenuHeight: 320,
     preferredHeight: 180,
     align: 'end',
   });
 
-  const handleMenuKeyDown = useMenuNavigation(open && !!position, menuRef, toggleRef, close);
+  const handleMenuKeyDown = useMenuNavigation(
+    open && hasActions && !!position,
+    popoverRef,
+    toggleRef,
+    close,
+  );
 
-  const resolved = resolveCreatureEncyclopedia(creatureId, language);
   if (!resolved) return null;
 
   const { primary, alternatives, scientificName } = resolved;
   const isDomesticPrimary = primary.source === 'baidu' || primary.source === 'kuaidong';
   const hasMappedDomesticTitle =
     isDomesticPrimary && Boolean(primary.title) && primary.title !== zhName;
-  const hasMenu = alternatives.length > 0 || Boolean(scientificName) || hasMappedDomesticTitle;
+  const hasPopover = hasActions || Boolean(scientificName) || hasMappedDomesticTitle;
 
-  const primarySourceName = sourceName(primary, t);
+  const tooltipSource = primaryTooltipSourceName(primary, language, t);
   const primaryTooltip = hasMappedDomesticTitle
     ? t('handbook.encyclopedia.openMappedTooltip', {
-        source: primarySourceName,
+        source: tooltipSource,
         title: primary.title,
       })
     : primary.requiresForeignNetwork
-      ? t('handbook.encyclopedia.openForeignTooltip', { source: primarySourceName })
-      : t('handbook.encyclopedia.openTooltip', { source: primarySourceName });
+      ? t('handbook.encyclopedia.openForeignTooltip', { source: tooltipSource })
+      : t('handbook.encyclopedia.openTooltip', { source: tooltipSource });
 
   const openLink = (url: string) => {
     setOpen(false);
-    void openExternalUrl(url).catch(() => {});
+    void openExternalUrl(url).catch(() => {
+      toast.error(t('handbook.encyclopedia.openFailed'));
+    });
   };
 
   const primaryButton = (
@@ -129,7 +158,7 @@ export function CreatureEncyclopediaButton({
     </button>
   );
 
-  if (!hasMenu) return primaryButton;
+  if (!hasPopover) return primaryButton;
 
   const portalTarget = portalDialog ?? (typeof document !== 'undefined' ? document.body : null);
 
@@ -142,10 +171,10 @@ export function CreatureEncyclopediaButton({
           type="button"
           data-testid="creature-encyclopedia-menu-toggle"
           aria-label={t('handbook.encyclopedia.moreOptions')}
-          aria-haspopup="menu"
+          aria-haspopup={hasActions ? 'menu' : undefined}
           aria-expanded={open}
-          aria-controls={open ? menuId : undefined}
-          data-mp-tooltip={t('handbook.encyclopedia.moreOptions')}
+          aria-controls={open ? popoverId : undefined}
+          data-mp-tooltip={open ? undefined : t('handbook.encyclopedia.moreOptions')}
           onClick={() => setOpen((current) => !current)}
           className="mp-btn mp-btn-sm px-2"
         >
@@ -163,20 +192,21 @@ export function CreatureEncyclopediaButton({
           (() => {
             const content = (
               <div
-                ref={menuRef}
-                id={menuId}
-                role="menu"
+                ref={popoverRef}
+                id={popoverId}
+                role={hasActions ? 'menu' : 'region'}
                 tabIndex={-1}
                 data-testid="creature-encyclopedia-menu"
                 data-mp-select-menu="true"
                 aria-label={t('handbook.encyclopedia.groupLabel')}
-                onKeyDown={handleMenuKeyDown}
+                onKeyDown={hasActions ? handleMenuKeyDown : undefined}
                 style={{
                   position: 'fixed',
                   top: position.top,
                   bottom: position.bottom,
                   left: position.left,
-                  minWidth: position.width,
+                  width: position.width,
+                  maxWidth: 'calc(100vw - 16px)',
                   maxHeight: position.maxHeight,
                   transformOrigin: position.bottom != null ? 'bottom' : 'top',
                 }}
@@ -189,7 +219,7 @@ export function CreatureEncyclopediaButton({
                   <div
                     className={clsx(
                       'px-2.5 py-1.5',
-                      alternatives.length > 0 && 'mb-1 border-b border-border pb-2',
+                      hasActions && 'mb-1 border-b border-border pb-2',
                     )}
                   >
                     {scientificName && (
@@ -203,14 +233,14 @@ export function CreatureEncyclopediaButton({
                       </div>
                     )}
                     {hasMappedDomesticTitle && (
-                      <p className="mt-1 text-xs text-text-muted">
+                      <p className="mt-1 break-words text-xs text-text-muted">
                         {t('handbook.encyclopedia.mappedEntry', { title: primary.title })}
                       </p>
                     )}
                   </div>
                 )}
 
-                {alternatives.length > 0 && (
+                {hasActions && (
                   <div>
                     <div className="px-2.5 pt-1 pb-1 text-caption font-medium text-text-muted">
                       {t(

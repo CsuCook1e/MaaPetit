@@ -595,6 +595,7 @@ export default {
       "wikipediaForeign": "Wikipedia（海外）",
       "wikipediaZh": "中国語 Wikipedia",
       "wikipediaEn": "英語 Wikipedia",
+      "wikipediaJa": "日本語 Wikipedia",
       "inaturalist": "iNaturalist",
       "inaturalistForeign": "iNaturalist（海外）",
       "scientificName": "学名",
@@ -603,7 +604,8 @@ export default {
       "otherSources": "その他の百科事典",
       "openTooltip": "{{source}}で実在の生物を見る",
       "openMappedTooltip": "{{source}}で見る（対応項目：{{title}}）",
-      "openForeignTooltip": "{{source}}で実在の生物を見る"
+      "openForeignTooltip": "{{source}}で実在の生物を見る",
+      "openFailed": "外部リンクを開けませんでした"
     },
     "plannerTargetsTitle": "目標生物を選択（魚・潮干狩り・虫を複数選択可）",
     "plannerSearchPlaceholder": "狙いたい魚・潮干狩り・虫を検索…",

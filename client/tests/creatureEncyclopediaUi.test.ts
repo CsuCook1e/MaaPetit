@@ -1,6 +1,7 @@
 import * as React from 'react';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { toast } from 'sonner';
 import { setLanguage } from '@/i18n';
 import * as externalUrl from '@/utils/externalUrl';
 import { CreatureEncyclopediaButton } from '@/features/creatures/CreatureEncyclopediaButton';
@@ -97,6 +98,25 @@ describe('CreatureEncyclopediaButton', () => {
     );
   });
 
+  it('omits mapped lemma note and mapped tooltip for same-title domestic species', async () => {
+    await render(
+      React.createElement(CreatureEncyclopediaButton, {
+        creatureId: '41054',
+        zhName: '草绳恐龙鱼',
+        language: 'zh-CN',
+      }),
+    );
+
+    const primary = byTestId('creature-encyclopedia-primary')!;
+    expect(primary.getAttribute('data-mp-tooltip')).toBe('在百度百科查看真实物种百科');
+    expect(primary.getAttribute('data-mp-tooltip')).not.toContain('对应词条');
+
+    await click(byTestId('creature-encyclopedia-menu-toggle')!);
+    const menu = byTestId('creature-encyclopedia-menu')!;
+    expect(menu.textContent).toContain('Erpetoichthys calabaricus');
+    expect(menu.textContent).not.toContain('词条映射：');
+  });
+
   it('opens verified Kuaidong Baike URL for kuaidong-mapped species', async () => {
     await render(
       React.createElement(CreatureEncyclopediaButton, {
@@ -112,7 +132,7 @@ describe('CreatureEncyclopediaButton', () => {
     expect(openUrlSpy).toHaveBeenCalledWith('https://www.baike.com/wikiid/7166416394425204775');
   });
 
-  it('explicitly indicates foreign network requirement for foreign-only species in zh-CN', async () => {
+  it('explicitly indicates foreign network and target Wikipedia language in zh-CN and cross-language fallbacks', async () => {
     await render(
       React.createElement(CreatureEncyclopediaButton, {
         creatureId: '41010',
@@ -123,10 +143,37 @@ describe('CreatureEncyclopediaButton', () => {
 
     const wikiPrimary = byTestId('creature-encyclopedia-primary')!;
     expect(wikiPrimary.textContent.trim()).toBe('维基百科（需外网）');
+    expect(wikiPrimary.getAttribute('data-mp-tooltip')).toContain('英文维基百科');
     await click(wikiPrimary);
     expect(openUrlSpy).toHaveBeenCalledWith('https://en.wikipedia.org/wiki/Rose_danio');
 
-    openUrlSpy.mockClear();
+    // Cross-language Japanese Wikipedia fallback for 44135 雪虫 in en-US and zh-TW
+    await React.act(async () => setLanguage('en-US'));
+    await render(
+      React.createElement(CreatureEncyclopediaButton, {
+        creatureId: '44135',
+        zhName: '雪虫',
+        language: 'en-US',
+      }),
+    );
+    expect(byTestId('creature-encyclopedia-primary')!.getAttribute('data-mp-tooltip')).toContain(
+      'Wikipedia (Japanese)',
+    );
+
+    await React.act(async () => setLanguage('zh-TW'));
+    await render(
+      React.createElement(CreatureEncyclopediaButton, {
+        creatureId: '44135',
+        zhName: '雪虫',
+        language: 'zh-TW',
+      }),
+    );
+    expect(byTestId('creature-encyclopedia-primary')!.getAttribute('data-mp-tooltip')).toContain(
+      '日文維基百科',
+    );
+  });
+
+  it('uses role="region" for info-only popovers without menu items and suppresses toggle tooltip while open', async () => {
     await render(
       React.createElement(CreatureEncyclopediaButton, {
         creatureId: '43076',
@@ -139,9 +186,19 @@ describe('CreatureEncyclopediaButton', () => {
     expect(inatPrimary.textContent.trim()).toBe('iNaturalist（需外网）');
     await click(inatPrimary);
     expect(openUrlSpy).toHaveBeenCalledWith('https://www.inaturalist.org/taxa/100003');
+
+    const toggle = byTestId('creature-encyclopedia-menu-toggle')!;
+    expect(toggle.getAttribute('aria-haspopup')).toBeNull();
+    expect(toggle.getAttribute('data-mp-tooltip')).toBe('更多百科来源与学名');
+
+    await click(toggle);
+    expect(toggle.getAttribute('data-mp-tooltip')).toBeNull();
+    const popover = byTestId('creature-encyclopedia-menu')!;
+    expect(popover.getAttribute('role')).toBe('region');
+    expect(popover.textContent).toContain('Enoplometopus debelius');
   });
 
-  it('opens popover with scientific name, mapped entry note, and backup links; closes on select, Escape, and outside click', async () => {
+  it('opens bounded-width menu popover, returns focus on Escape, and closes on select and outside click', async () => {
     await render(
       React.createElement(CreatureEncyclopediaButton, {
         creatureId: '44052',
@@ -151,14 +208,19 @@ describe('CreatureEncyclopediaButton', () => {
     );
 
     const toggle = byTestId('creature-encyclopedia-menu-toggle')!;
+    expect(toggle.getAttribute('aria-haspopup')).toBe('menu');
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(byTestId('creature-encyclopedia-menu')).toBeUndefined();
 
     // Open popover
     await click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(toggle.getAttribute('data-mp-tooltip')).toBeNull();
     const menu = byTestId('creature-encyclopedia-menu')!;
     expect(menu).toBeDefined();
+    expect(menu.getAttribute('role')).toBe('menu');
+    expect(menu.style.width).toBe('240px');
+    expect(menu.style.maxWidth).toBe('calc(100vw - 16px)');
     expect(menu.textContent).toContain('Trypoxylus dichotomus');
     expect(menu.textContent).toContain('词条映射：双叉犀金龟');
     expect(menu.textContent).toContain('海外备选（需外网）');
@@ -171,12 +233,13 @@ describe('CreatureEncyclopediaButton', () => {
     expect(openUrlSpy).toHaveBeenCalledWith('https://www.inaturalist.org/taxa/324733');
     expect(byTestId('creature-encyclopedia-menu')).toBeUndefined();
 
-    // Reopen and close via Escape
+    // Reopen and close via Escape — focus returns to toggle
     await click(toggle);
     expect(byTestId('creature-encyclopedia-menu')).toBeDefined();
     await escape();
     expect(byTestId('creature-encyclopedia-menu')).toBeUndefined();
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(dom.document.activeElement).toBe(toggle);
 
     // Reopen and close via outside mousedown
     await click(toggle);
@@ -186,6 +249,23 @@ describe('CreatureEncyclopediaButton', () => {
     });
     dom.flushFrames();
     expect(byTestId('creature-encyclopedia-menu')).toBeUndefined();
+  });
+
+  it('handles rejected openExternalUrl cleanly with an error toast', async () => {
+    const toastSpy = vi.spyOn(toast, 'error').mockReturnValue('toast-id');
+    openUrlSpy.mockRejectedValueOnce(new Error('opener failed'));
+
+    await render(
+      React.createElement(CreatureEncyclopediaButton, {
+        creatureId: '44052',
+        zhName: '独角仙',
+        language: 'zh-CN',
+      }),
+    );
+
+    await click(byTestId('creature-encyclopedia-primary')!);
+    await Promise.resolve();
+    expect(toastSpy).toHaveBeenCalledWith('无法打开外部链接');
   });
 
   it('localizes primary button and popover for non-Chinese languages', async () => {
@@ -211,7 +291,7 @@ describe('CreatureEncyclopediaButton', () => {
     expect(menu.textContent).toContain('iNaturalist');
   });
 
-  it('renders only inside creature detail hero (never on grid cards) and lets Escape dismiss popover before detail dialog', async () => {
+  it('renders only inside creature detail hero, resets open popover on linked species switch, and lets Escape dismiss popover first', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 0, 15).getTime());
     const onClose = vi.fn();
 
@@ -239,7 +319,18 @@ describe('CreatureEncyclopediaButton', () => {
     await click(byTestId('creature-encyclopedia-menu-toggle')!);
     expect(byTestId('creature-encyclopedia-menu')).toBeDefined();
 
-    // First Escape closes only the encyclopedia popover, keeping the detail dialog open
+    // Switching to another creature via set link (41309 东星斑) closes/resets the popover
+    const linkedMember = dom.document.body
+      .elements('button')
+      .find((btn) => btn.textContent.includes('东星斑'))!;
+    expect(linkedMember).toBeDefined();
+    await click(linkedMember);
+    expect(byTestId('creature-encyclopedia-menu')).toBeUndefined();
+    expect(byTestId('creature-encyclopedia-primary')).toBeDefined();
+
+    // Reopen popover, then first Escape closes only the popover and keeps the detail dialog open
+    await click(byTestId('creature-encyclopedia-menu-toggle')!);
+    expect(byTestId('creature-encyclopedia-menu')).toBeDefined();
     await escape();
     expect(byTestId('creature-encyclopedia-menu')).toBeUndefined();
     expect(byTestId('creature-encyclopedia-primary')).toBeDefined();

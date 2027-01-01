@@ -595,6 +595,7 @@ export default {
       "wikipediaForeign": "Wikipedia (external)",
       "wikipediaZh": "Wikipedia (Chinese)",
       "wikipediaEn": "Wikipedia (English)",
+      "wikipediaJa": "Wikipedia (Japanese)",
       "inaturalist": "iNaturalist",
       "inaturalistForeign": "iNaturalist (external)",
       "scientificName": "Scientific name",
@@ -603,7 +604,8 @@ export default {
       "otherSources": "Other encyclopedias",
       "openTooltip": "View real-world species on {{source}}",
       "openMappedTooltip": "View on {{source}} (entry: {{title}})",
-      "openForeignTooltip": "View real-world species on {{source}}"
+      "openForeignTooltip": "View real-world species on {{source}}",
+      "openFailed": "Unable to open external link"
     },
     "plannerTargetsTitle": "Select target creatures (multi-select fish, shore & insects)",
     "plannerSearchPlaceholder": "Search fish, shore or insect names to farm...",

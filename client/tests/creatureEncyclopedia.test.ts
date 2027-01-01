@@ -38,7 +38,7 @@ describe('creatureEncyclopedia catalog', () => {
     }
   });
 
-  it('splits zh-CN into 289 domestic no-VPN links (280 baidu + 9 kuaidong) and 28 foreign-only fallbacks', () => {
+  it('splits zh-CN into 289 domestic no-VPN links (281 baidu + 8 kuaidong) and 28 foreign-only fallbacks', () => {
     let baidu = 0;
     let kuaidong = 0;
     let foreignOnly = 0;
@@ -58,8 +58,8 @@ describe('creatureEncyclopedia catalog', () => {
         expect(alt.requiresForeignNetwork).toBe(true);
       }
     }
-    expect(baidu).toBe(280);
-    expect(kuaidong).toBe(9);
+    expect(baidu).toBe(281);
+    expect(kuaidong).toBe(8);
     expect(foreignOnly).toBe(28);
   });
 
@@ -101,6 +101,68 @@ describe('creatureEncyclopedia catalog', () => {
     expect(anthias.primary.url).toBe(
       `https://baike.baidu.com/item/${encodeURIComponent('侧带拟花鮨')}/1843285`,
     );
+  });
+
+  it('keeps verified taxonomy and disambiguation fixes for all 7 audited species', () => {
+    const melo = resolveCreatureEncyclopedia('43075', 'zh-CN')!;
+    expect(melo.scientificName).toBe('Melo melo');
+    expect(melo.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('椰子螺')}/1318763`);
+    expect(melo.alternatives.map((l) => l.url)).toEqual([
+      `https://zh.wikipedia.org/wiki/${encodeURIComponent('椰子涡螺')}`,
+      'https://www.inaturalist.org/taxa/578436',
+    ]);
+
+    const firefly = resolveCreatureEncyclopedia('44136', 'zh-CN')!;
+    expect(firefly.scientificName).toBe('Diaphanes');
+    expect(firefly.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('锯角雪萤')}/69366776`);
+    expect(firefly.alternatives.map((l) => l.url)).toEqual([
+      'https://en.wikipedia.org/wiki/Diaphanes_(beetle)',
+      'https://www.inaturalist.org/taxa/571081',
+    ]);
+
+    const popillia = resolveCreatureEncyclopedia('44064', 'zh-CN')!;
+    expect(popillia.scientificName).toBe('Popillia');
+    expect(popillia.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('弧丽金龟')}/9483538`);
+    expect(popillia.alternatives.map((l) => l.url)).toEqual([
+      `https://zh.wikipedia.org/wiki/${encodeURIComponent('弧丽金龟属')}`,
+      'https://www.inaturalist.org/taxa/67761',
+    ]);
+
+    const opah = resolveCreatureEncyclopedia('41259', 'zh-CN')!;
+    expect(opah.scientificName).toBe('Lampris guttatus');
+    expect(opah.primary.title).toBe('月鱼');
+    expect(opah.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('月鱼')}/835994`);
+    expect(opah.alternatives.map((l) => l.url)).toEqual([
+      `https://zh.wikipedia.org/wiki/${encodeURIComponent('月魚')}`,
+      'https://www.inaturalist.org/taxa/122916',
+    ]);
+
+    const blueLobster = resolveCreatureEncyclopedia('43085', 'zh-CN')!;
+    expect(blueLobster.scientificName).toBe('Homarus gammarus');
+    expect(blueLobster.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('蓝色龙虾')}/5622192`);
+    expect(blueLobster.alternatives.map((l) => l.url)).toEqual([
+      `https://zh.wikipedia.org/wiki/${encodeURIComponent('歐洲螯龍蝦')}`,
+      'https://www.inaturalist.org/taxa/62410',
+    ]);
+
+    const blueCrab = resolveCreatureEncyclopedia('43079', 'zh-CN')!;
+    expect(blueCrab.scientificName).toBe('Callinectes sapidus');
+    expect(blueCrab.primary.source).toBe('baidu');
+    expect(blueCrab.primary.title).toBe('蓝蟹');
+    expect(blueCrab.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('蓝蟹')}/2238569`);
+    expect(blueCrab.alternatives.map((l) => l.url)).toEqual([
+      `https://zh.wikipedia.org/wiki/${encodeURIComponent('藍蟹')}`,
+      'https://www.inaturalist.org/taxa/49504',
+    ]);
+
+    const tuna = resolveCreatureEncyclopedia('41289', 'zh-CN')!;
+    expect(tuna.scientificName).toBe('Thunnus maccoyii');
+    expect(tuna.primary.title).toBe('马苏金枪鱼');
+    expect(tuna.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('马苏金枪鱼')}/2160141`);
+    expect(tuna.alternatives.map((l) => l.url)).toEqual([
+      `https://zh.wikipedia.org/wiki/${encodeURIComponent('蓝鳍金枪鱼')}`,
+      'https://www.inaturalist.org/taxa/114124',
+    ]);
   });
 
   it('marks foreign-only species explicitly in zh-CN with zh Wiki -> en Wiki -> iNaturalist priority', () => {
