@@ -1156,6 +1156,9 @@ html.dark .mp-chip-miracle {
   position: absolute;
   right: -6px;
   bottom: -6px;
+}
+.mp-icon-count,
+.mp-inline-count {
   display: inline-flex;
   align-items: center;
   justify-content: center;

@@ -183,9 +183,16 @@ describe('what to give today', () => {
     await show();
     const reason = marked('data-gift-reason', '苹果', card('yunguo'))!;
     expect(reason.textContent).toContain('最喜爱 · 苹果');
+    expect(marked('data-gift-bond', '3', card('yunguo'))).toBeDefined();
     await click(reason);
     const peek = () => marked('data-gift-tag-peek', '苹果')!;
     expect(peek().elements('li')).toHaveLength(1);
+    expect(marked('data-gift-bond', '3', peek())).toBeDefined();
+    await click(peek().elements('li')[0].elements('button')[0] as WorkbenchElement);
+    const detail = marked('data-gift-item-peek', '30161')!;
+    expect(marked('data-gift-for', 'yunguo', detail)).toBeDefined();
+    expect(marked('data-gift-bond', '3', detail)).toBeDefined();
+    await click(marked('aria-label', i18n.t('handbook.close'), detail)!);
     expect(marked('data-gift-tag-found', undefined, peek())?.getAttribute('data-gift-state')).toBe('found');
     expect(marked('data-gift-unlock', 'clear', peek())).toBeDefined();
     expect(marked('data-testid', 'gift-preferences')).toBeUndefined();
@@ -193,10 +200,42 @@ describe('what to give today', () => {
     expect(peek()).toBeUndefined();
     await click(marked('data-gift-name', 'yunguo')!);
     const named = marked('data-named-gift', '苹果', marked('data-testid', 'gift-preferences'))!;
+    expect(marked('data-gift-order')).toBeUndefined();
+    expect(marked('data-bag-count', '3', named)?.className).toContain('mp-inline-count');
+    expect(named.textContent).toContain('+3×3');
+    const bamboo = marked('data-named-gift', '竹子', marked('data-testid', 'gift-preferences'))!;
+    expect(marked('data-bag-count', undefined, bamboo)).toBeUndefined();
+    expect(bamboo.textContent).not.toContain('—');
     await click(named.elements('button')[0] as WorkbenchElement);
     expect(marked('data-gift-unlock', 'clear', peek())).toBeDefined();
     expect(host.asked).toEqual([]);
     expect(host.sent).toEqual({});
+  });
+
+  it.each([
+    ['玩偶', '拼布狗狗玩偶', '1796', '10'],
+    ['眠月睡袍', '眠月睡袍', '60515', '2'],
+  ])('shows the correct stock once in the %s detail icon', async (tag, name, id, count) => {
+    Object.assign(host, {
+      settled: { medowlyn: true }, found: { medowlyn: allBut('medowlyn', []) },
+      bag: { furniture: { 1796: 10 }, clothing: { 60515: 7, 1160515: 2 } },
+    });
+    await show();
+    await click(marked('data-gift-name', 'medowlyn')!);
+    const prefs = marked('data-testid', 'gift-preferences')!;
+    const trigger = marked('data-gift-tag', tag, prefs)
+      ?? marked('data-named-gift', tag, prefs)!.elements('button')[0] as WorkbenchElement;
+    await click(trigger);
+    const list = marked('data-gift-tag-peek', tag)!;
+    expect(list.getAttribute('data-mp-expand')).toBe('surface');
+    const choice = elements(list).find(el => el.localName === 'button' && el.textContent.includes(name))!;
+    expect(marked('data-bag-count', count, choice)?.className).toContain('mp-inline-count');
+    await click(choice);
+    const detail = marked('data-living-peek', id)!;
+    expect(detail.getAttribute('data-mp-expand')).toBe('surface');
+    const badges = elements(detail).filter(el => el.getAttribute('data-bag-count') !== null);
+    expect(badges.map(b => b.textContent)).toEqual(['×' + count]);
+    expect(badges[0].className).toContain('mp-icon-count');
   });
 
   it('suggests the observed bathtub for Heyu and waits for confirmation after giving it', async () => {
@@ -876,6 +915,9 @@ describe('what to give today', () => {
     await show();
     const chosen = () => [marked('data-gift-goal', 'visits')!, marked('data-gift-last')!].map((button) => button.getAttribute('aria-pressed'));
     expect(chosen()).toEqual(['true', 'true']);
+    await click(marked('data-gift-goal', 'bond')!);
+    expect(marked('data-gift-goal', 'bond')?.getAttribute('aria-pressed')).toBe('true');
+    expect(localStorage.getItem('maapetit-gift-plan-v1')).toBe('{"goal":"bond","giveLast":true}');
     await click(marked('data-gift-goal', 'cost')!);
     await click(marked('data-gift-last')!);
     expect(chosen()).toEqual(['false', 'false']);

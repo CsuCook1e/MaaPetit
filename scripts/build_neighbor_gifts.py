@@ -6,7 +6,8 @@
 - With ``--icons``, ``resource/data/neighbor_gift_icons.npz``: a small picture of each of these things.
   They come from the atlases of the repository and from the icon pack (``build_living_atlas.py``),
   which has to be installed in ``cache/resource-packs`` or named with ``--pack``. Needed after a game
-  update that changes which things are listed.
+  update that changes which things are listed. The one corrected wiki image is taken from
+  .build/living-icons or fetched by its current version, just as when building the pack.
 
 Usage: uv run python scripts/build_neighbor_gifts.py [--check] [--icons [--pack FILE]]
 """
@@ -45,6 +46,19 @@ def build_icons(pack: Path) -> None:
     names = sorted({name for neighbor in json.loads(gift_list()) for kind in REACTIONS for name in neighbor[kind]["items"].values()})
     pictures = {name: icon for items in (*backpack_goods(pack=pack).values(), *living_items(pack=pack).values())
                 for name, icon in zip(items.names, items.icons()) if name in names and icon is not None}
+    # The distributed living pack still shows the full outfit for this single garment.
+    # Use the versioned wiki cache instead of accepting an old file with the same display name.
+    if __package__:
+        from scripts.build_living_atlas import fetch, load
+    else:
+        from build_living_atlas import fetch, load
+
+    robe = "眠月睡袍"
+    if robe in names:
+        icon = fetch(robe, load("aggregatorWikiIcons.json")[robe], offline=False)
+        if icon is None:
+            raise SystemExit(f"No single garment picture for {robe}. {GIFT_ATLAS.name} was not replaced.")
+        pictures[robe] = icon
     if absent := [name for name in names if name not in pictures]:
         raise SystemExit(f"No picture of {absent}. {GIFT_ATLAS.name} was not replaced.")
     icons = np.array([cv2.resize(pictures[name], (ICON_SIZE, ICON_SIZE), interpolation=cv2.INTER_AREA) for name in names])

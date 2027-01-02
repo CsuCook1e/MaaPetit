@@ -623,12 +623,14 @@ export interface AppSettings {
   explorationEnabled?: boolean;
   theme: 'light' | 'dark' | 'system';
   accentColor?: AccentColor; // 强调色
+  preSeasonalAccent?: AccentColor; // 切换至限时季节强调色前用户的原强调色，季节结束后自动恢复
   language: 'system' | 'zh-CN' | 'zh-TW' | 'en-US' | 'ja-JP' | 'ko-KR' | 'vi-VN';
   backgroundImage?: string; // 背景图片路径
   backgroundOpacity?: number; // 背景图片不透明度 (0-100)
   winterSnowEnabled?: boolean;
   /** 生物图鉴已标焕彩的动态光效，默认开启。只影响显示，关闭仍保留焕彩标记。 */
   creatureRadiantEffects?: boolean;
+  chuxiThemeEnabled?: boolean;
   backgroundBlur?: number;
   /** 删除等危险操作是否需要二次确认 */
   confirmBeforeDelete?: boolean;

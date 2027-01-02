@@ -34,6 +34,9 @@ export function PageFrame({ as: Root = 'div', split, scrollKey, className, onScr
 export const PageBack = createContext<ReactNode>(null);
 export const PageBanner = createContext<ReactNode>(null);
 
+/** Optional seasonal header badge supplied by the shell for the current page. */
+export const PageFestiveBadge = createContext<ReactNode>(null);
+
 interface PageHeaderProps {
   title: string;
   /** Optional control placed before the title, such as a back button. */
@@ -57,6 +60,7 @@ export function PageHeader({
 }: PageHeaderProps) {
   const back = useContext(PageBack);
   const banner = useContext(PageBanner);
+  const festive = useContext(PageFestiveBadge);
   // Tauri stops at the nearest drag attribute. A bare attribute on a layout
   // wrapper would mask "deep" for its descendants. Buttons and tabs opt out automatically.
   return (
@@ -65,6 +69,7 @@ export function PageHeader({
         {back && <span className="hidden md:inline-flex shrink-0">{back}</span>}
         {leading}
         <h1 className="mp-page-title">{title}</h1>
+        {festive}
         {navigation && (
           <>
             <span className="mp-page-header-sep hidden sm:block" aria-hidden="true" />

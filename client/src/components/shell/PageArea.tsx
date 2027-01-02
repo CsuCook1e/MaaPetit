@@ -1,8 +1,10 @@
 import { Suspense, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { WorkbenchBackPill } from '@/components/ui/HandbookUI';
-import { PageBack, PageBanner } from '@/components/ui/PageFrame';
+import { PageBack, PageBanner, PageFestiveBadge } from '@/components/ui/PageFrame';
 import { useAppStore } from '@/stores/appStore';
+import { useChuxiSeason } from '@/utils/chuxiFestival';
+import { ChuxiPageSurprise } from './ChuxiPageSurprise';
 import { PAGES, worksHere, type Page, type PageView } from './pages';
 import { useShell } from './ShellContext';
 
@@ -10,6 +12,9 @@ import { useShell } from './ShellContext';
 export function PageArea({ banner }: { banner?: ReactNode }) {
   const { t } = useTranslation();
   const currentPage = useAppStore((s) => s.currentPage);
+  const chuxiThemeEnabled = useAppStore((s) => s.chuxiThemeEnabled);
+  const inChuxiSeason = useChuxiSeason();
+  const chuxi = inChuxiSeason && chuxiThemeEnabled;
   const { jump, trail, goBack, navigateRootPage } = useShell();
   const shown = worksHere(currentPage) ? currentPage : 'main';
   const [visited, setVisited] = useState<readonly PageView[]>([shown]);
@@ -31,14 +36,16 @@ export function PageArea({ banner }: { banner?: ReactNode }) {
           // Hidden here as well, for a page that does not look at `open`
           <div key={page} className={open ? 'contents' : 'hidden'}>
             <PageBanner value={open ? banner : null}>
-              <Suspense fallback={open ? loading : null}>
-                <Component
-                  open={open}
-                  target={jump?.page === page ? jump.target : null}
-                  jumpSeq={jump?.page === page ? jump.seq : 0}
-                  onClose={() => navigateRootPage('main')}
-                />
-              </Suspense>
+              <PageFestiveBadge value={chuxi && open ? <ChuxiPageSurprise page={page} /> : null}>
+                <Suspense fallback={open ? loading : null}>
+                  <Component
+                    open={open}
+                    target={jump?.page === page ? jump.target : null}
+                    jumpSeq={jump?.page === page ? jump.seq : 0}
+                    onClose={() => navigateRootPage('main')}
+                  />
+                </Suspense>
+              </PageFestiveBadge>
             </PageBanner>
           </div>
         );

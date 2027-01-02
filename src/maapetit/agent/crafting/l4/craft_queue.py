@@ -32,7 +32,7 @@ from maapetit.agent.layers.task import Task
 from maapetit.agent.runtime_paths import cache_path
 from maapetit.agent.shared.current_account import RunAccount
 from maapetit.agent.shared.inventory import stock_time
-from maapetit.agent.shared.l4.reading import AccountReport, run_account
+from maapetit.agent.shared.l4.reading import DoneReport, run_account
 
 LABEL = "家具制作"
 MAX_ORDERS = 100
@@ -99,7 +99,7 @@ class CraftPlan:
         return CraftOrder(str(entry.get("id", "")), name.strip(), count)
 
 
-class CraftReport(AccountReport):
+class CraftReport(DoneReport):
     """What the queue reports: the ``account`` the pieces belong to, every line with how many were made so
     far, and what the cards showed."""
 
@@ -110,7 +110,7 @@ class CraftReport(AccountReport):
         self._macros = macros
 
     def found(self) -> dict[str, Any]:
-        return {**super().found(), "kept": None, "batches": self.batches,
+        return {**super().found(), "batches": self.batches,
                 "queue": [{"id": order.id, "name": order.name, "count": order.count, "made": order.made,
                            "state": order.state, "lacking": order.lacking} for order in self._orders],
                 "crafted": sorted(self._macros.crafted), "carried": sorted(self._macros.carried)}
@@ -166,7 +166,7 @@ def craft_order(macros: CraftMacros, order: CraftOrder, report: CraftReport) -> 
                 # The detail was stable before confirmation. Report what it showed, never a computed balance.
                 "materials": [[m.name, m.need, m.held] for m in crafted.materials],
             })
-            report.publish(f"{order.name} · 做好 {crafted.made} 件，共 {order.made}/{order.count}", required=True)
+            report.did(f"{order.name} · 做好 {crafted.made} 件，共 {order.made}/{order.count}")
             macros.back()
         # Short of the whole rest is no reason to stop: the game makes 99 at once at most, and the
         # materials may be enough for some of what is left.

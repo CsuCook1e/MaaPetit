@@ -9,6 +9,7 @@
   "backgroundBlur": 15.23,
   "backgroundImage": "images/wallpaper.png",
   "backgroundOpacity": 73.46,
+  "chuxiThemeEnabled": false,
   "confirmBeforeDelete": true,
   "connectionPanelExpanded": false,
   "creatureRadiantEffects": false,

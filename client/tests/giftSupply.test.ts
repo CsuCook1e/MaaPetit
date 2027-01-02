@@ -208,3 +208,15 @@ describe('what a gift is known by in the records', () => {
     expect([...names].filter((name) => givenName(plan, plan.ids.get(name) ?? null) !== name)).toEqual([]);
   });
 });
+
+it('uses the same per-recipient gains as the preview without overriding a new preference', () => {
+  const heyu = neighbors.find(n => n.id === 'heyu')!;
+  const have = supply(afterScans({ furniture: { 2289: 1, 2417: 1 } }), {});
+  const both = giftReceiver(heyu, undefined, living);
+  const plan = planGifts([both], have, 'bond');
+  expect(plan.gifts.get('heyu')?.name).toBe('鹤长生书法组');
+  expect(plan.bond).toEqual({ points: 4, unknown: 0 });
+  expect(planGifts([both], have, 'cost').gifts.get('heyu')?.name).toBe('得闲茶炉');
+  const missing = giftReceiver(heyu, { love: { '2289': false, '2417': true } }, living);
+  expect(planGifts([missing], have, 'bond').gifts.get('heyu')?.name).toBe('得闲茶炉');
+});

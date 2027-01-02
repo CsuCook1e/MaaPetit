@@ -72,6 +72,9 @@ fn substitute(value: &mut Value, inputs: &HashMap<String, Value>) {
 /// Canonical task name and entry point for launching/re-entering the game.
 pub(crate) const START_GAME_TASK_NAME: &str = "start_game";
 pub(crate) const START_GAME_ENTRY: &str = "MaaPetit_StartGame";
+/// Canonical task name and entry point for closing the game client.
+pub(crate) const CLOSE_GAME_TASK_NAME: &str = "close_game";
+pub(crate) const CLOSE_GAME_ENTRY: &str = "MaaPetit_CloseGame";
 
 pub(crate) fn canonical_task_name(name: &str) -> &str {
     match name {
@@ -90,6 +93,14 @@ pub(crate) fn is_start_game_task_config(task: &TaskConfig) -> bool {
             .task_name
             .as_deref()
             .is_some_and(is_start_game_task_name)
+}
+
+pub(crate) fn is_close_game_task_config(task: &TaskConfig) -> bool {
+    task.entry == CLOSE_GAME_ENTRY
+        || task
+            .task_name
+            .as_deref()
+            .is_some_and(|name| canonical_task_name(name) == CLOSE_GAME_TASK_NAME)
 }
 
 /// Launch parameters resolved from a single `start_game` queue entry.

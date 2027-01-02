@@ -21,9 +21,11 @@ import { undoToast } from '@/components/ui/undoToast';
 import { NeighborGifts } from './NeighborGifts';
 import { useGiftPreferences, type PreferenceLink } from './useGiftPreferences';
 import { markPreferenceFound, useNeighborRecord } from '@/records/neighbors/store';
+import { BondBadge } from './GiftBond';
+import type { GiftBond } from '@/catalog/giftBond';
 import { useBackpackItemIds } from './useBackpackItemIds';
 import {
-  dislikeTests, giftPieces, giftReceiver, giftSupply, givenName, outfitsToPrepare, planGifts, takenBy, withoutThings, type GiftChoice, type GiftGoal, type GiftSupply, type Receiver,
+  dislikeTests, giftBonds, type GiftUnlockHint, giftPieces, giftReceiver, giftSupply, givenName, outfitsToPrepare, planGifts, takenBy, withoutThings, type GiftChoice, GIFT_GOALS, type GiftSupply, type Receiver,
 } from '@/records/giftPlan';
 import { autoCookServings, worthPlanning, type AutoCookServings } from '@/records/cookingPlan';
 import { useAutoCookSettings } from '@/records/cookingPlan/store';
@@ -42,7 +44,6 @@ import { HandbookItemIcon } from '@/components/items/HandbookItemIcon';
 import { RecordLine } from '@/components/items/RecordLine';
 
 type Neighbor = (typeof neighbors)[number];
-const GOALS: readonly GiftGoal[] = ['cost', 'visits'];
 /** 每行一样的几列，各栏各行之间都对齐：友邻、东西、怎么弄到、操作。窄的时候叠起来 */
 const COLUMNS = '@3xl:grid @3xl:grid-cols-[auto_minmax(0,1fr)_auto_auto] @3xl:gap-x-5';
 const LIST = 'mp-surface overflow-hidden @3xl:col-span-full @3xl:grid @3xl:grid-cols-subgrid';
@@ -79,7 +80,7 @@ interface Props {
   tagLabel: (name: string) => string;
   itemLabel: (name: string) => string;
   /** 点开一样东西；没有资料可看的返回 undefined */
-  opener: (name: string) => (() => void) | undefined;
+  opener: (name: string, neighborId: string, hint?: GiftUnlockHint) => (() => void) | undefined;
   onSearch?: SearchAggregator;
 }
 
@@ -134,7 +135,7 @@ function GiftPlan({ met, whole, living, record: current, ...labels }: Props & { 
     <div className="flex flex-col gap-3" data-gift-plan>
       <div className="mp-surface flex flex-wrap items-center gap-2 px-3.5 py-3">
         <span className="text-caption text-text-secondary">{t('giftPlan.first')}</span>
-        {GOALS.map((id) => (
+        {GIFT_GOALS.map((id) => (
           <button key={id} type="button" aria-pressed={goal === id} data-gift-goal={id} onClick={() => giftPlanOptions.change((now) => ({ ...now, goal: id }))} className={clsx('mp-btn mp-btn-sm', goal === id && 'mp-btn-selected')}>
             {t(`giftPlan.goals.${id}`)}
           </button>
@@ -146,6 +147,10 @@ function GiftPlan({ met, whole, living, record: current, ...labels }: Props & { 
         {waiting.length > 0 && (
           <span className="ml-auto text-caption tabular-nums text-text-secondary" data-gift-summary>
             {[t('giftPlan.left', { count: waiting.length }), t('giftPlan.fresh', { count: fresh }),
+              ...(goal === 'bond' && gifts.length ? [
+                ...(plan.bond.points ? [t('giftPlan.bondSum', { points: plan.bond.points })] : []),
+                ...(plan.bond.unknown ? [t('giftPlan.bondMissing', { count: plan.bond.unknown })] : []),
+              ] : []),
               plan.visits ? t('giftPlan.visits', { count: plan.visits }) : t('giftPlan.noVisits'),
               t('giftPlan.total', { price: t('handbook.coinsAmount', { price: plan.cost }) })].join(' · ')}
           </span>
@@ -220,7 +225,8 @@ function PreferenceCard({ link, neighbor, living, neighborLabel, tagLabel, itemL
 }) {
   const { t } = useTranslation();
   const { controls, tagPeek } = useGiftPreferences(neighbor.id, { link, onClose });
-  const peek = tagPeek(living, itemLabel, opener, Boolean(onSearch), tagLabel);
+  const openForNeighbor = (name: string, hint?: GiftUnlockHint) => opener(name, neighbor.id, hint);
+  const peek = tagPeek(living, itemLabel, openForNeighbor, Boolean(onSearch), tagLabel);
   if (link) return peek;
   return (
     <>
@@ -232,7 +238,7 @@ function PreferenceCard({ link, neighbor, living, neighborLabel, tagLabel, itemL
             <span className="text-sm font-normal text-text-secondary">{t('handbook.gifts')}</span>
           </span>
         )}>
-        <NeighborGifts compact neighbor={neighbor} living={living} tagLabel={tagLabel} itemLabel={itemLabel} opener={opener} {...controls} />
+        <NeighborGifts compact neighbor={neighbor} living={living} tagLabel={tagLabel} itemLabel={itemLabel} opener={openForNeighbor} {...controls} />
       </DialogFrame>
       {peek}
     </>
@@ -281,7 +287,7 @@ function LaterList({ onPreferences, neighbors: housed, receivers, supply, living
           return (
             <article key={key} className={ROW} data-gift-later={gift}>
               <Face onPreferences={onPreferences} neighbor={neighbor} label={neighborLabel(neighbor)} small />
-              <Item name={item.name} label={label} onOpen={opener(item.name)} size={32}>
+              <Item name={item.name} label={label} onOpen={opener(item.name, neighbor.id)} bond={giftBonds(neighbor.id, living).get(item.name)} size={32}>
                 <p className="truncate tabular-nums text-text-secondary">
                   {t('giftPlan.laterMissing', { tag: tagLabel(gift) })}
                   {item.neighborPrice !== undefined && ` · ${t('giftPlan.laterPrice', { price: t('handbook.coinsAmount', { price: item.neighborPrice }) })}`}
@@ -337,13 +343,24 @@ function Face({ onPreferences, neighbor, label, small = false, children }: { onP
   );
 }
 
-function Item({ name, label, onOpen, size, children }: { name: string; label: string; onOpen: (() => void) | undefined; size: number; children?: ReactNode }) {
+function Item({ name, label, onOpen, size, children, bond }: {
+  bond?: GiftBond;
+  name: string;
+  label: string;
+  onOpen: (() => void) | undefined;
+  size: number;
+  children?: ReactNode;
+}) {
   const className = 'block max-w-full truncate text-left text-body font-bold text-text-primary';
+  const icon = <HandbookItemIcon name={name} size={size} className={clsx(size < 40 && 'mx-1')} />;
   return (
     <div className="flex min-w-0 items-center gap-3">
-      <HandbookItemIcon name={name} size={size} className={clsx(size < 40 && 'mx-1')} />
+      {onOpen ? <button type="button" className="shrink-0 rounded-md" aria-label={label} aria-haspopup="dialog" onClick={onOpen}>{icon}</button> : icon}
       <div className="min-w-0 text-caption">
-        {onOpen ? <button type="button" onClick={onOpen} className={clsx(className, 'mp-detail-link')}>{label} ›</button> : <p className={className}>{label}</p>}
+        <div className="flex min-w-0 items-center gap-1.5">
+          {onOpen ? <button type="button" aria-haspopup="dialog" onClick={onOpen} className={clsx(className, 'mp-detail-link')}>{label} ›</button> : <p className={className}>{label}</p>}
+          <BondBadge bond={bond} />
+        </div>
         {children}
       </div>
     </div>
@@ -394,7 +411,7 @@ function WaitingRow({ onPreferences, neighbor, gift, pieces, supply, autoCook, u
       <div className={LINES}>
         {tests.map(({ key, name, item }) => (
           <div key={name} className={LINE} data-gift-test={name}>
-            <Item name={item} label={itemLabel(item)} onOpen={opener(item)} size={40}>
+            <Item name={item} label={itemLabel(item)} onOpen={opener(item, neighbor.id)} size={40}>
               <p className="truncate text-text-secondary">{t('giftPlan.tests')} · {item === name ? itemLabel(name) : tagLabel(name)}</p>
             </Item>
             <p className="hidden text-caption tabular-nums text-text-secondary @3xl:block">{inBag(item)}</p>
@@ -409,7 +426,7 @@ function WaitingRow({ onPreferences, neighbor, gift, pieces, supply, autoCook, u
         <div className={LINE}>
           {gift ? (
             <div className="contents" data-gift={gift.name}>
-              <Item name={gift.name} label={itemLabel(gift.name)} onOpen={opener(gift.name)} size={40}>
+              <Item name={gift.name} label={itemLabel(gift.name)} onOpen={opener(gift.name, neighbor.id)} bond={giftBonds(neighbor.id, living).get(gift.name)} size={40}>
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   {match ? (
                     <button type="button" data-gift-reason={match.name} aria-haspopup="dialog"

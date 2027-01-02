@@ -22,7 +22,9 @@ import { livingWayLabel, neighborWay } from './livingCardInfo';
  * 一件家具或服饰的全部来源：自己做的列出材料，格连商店和创想礼盒的可以去聚合站找谁在卖。
  * 有友邻版的，最后写友邻版在哪买；要先有普通款，友邻衣橱才会刷出来，而普通款不能直接送，这两点写在下面。
  */
-export function LivingWays({ catalog, item, onSearchAggregator }: {
+export function LivingWays({ catalog, item, onSearchAggregator, showNeighborCount = true }: {
+  /** 赠礼小卡的图标已经显示友邻版件数。 */
+  showNeighborCount?: boolean;
   catalog: LivingCatalog;
   item: LivingItem;
   onSearchAggregator?: (query: string) => void;
@@ -31,7 +33,7 @@ export function LivingWays({ catalog, item, onSearchAggregator }: {
   const language = i18n.resolvedLanguage ?? i18n.language;
   const ways = livingWays(item);
   const sizes = limitedSizes(item);
-  const neighborVersion = useBackpackEntry(item.neighbor ? neighborVersionId(item.id) : null);
+  const neighborVersion = useBackpackEntry(showNeighborCount && item.neighbor ? neighborVersionId(item.id) : null);
   return (
     <>
       <ul className="space-y-2">

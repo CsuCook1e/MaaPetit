@@ -26,6 +26,7 @@ from maapetit.agent.img_types import OCRHit
 from maapetit.agent.layers.l1.runtime_adapter import RuntimeOps
 from maapetit.agent.layers.l4 import task_report
 from maapetit.agent.shared import current_account
+from maapetit.agent.shared.l4 import reading
 from maapetit.agent.stats_accounts import compute_uid_ocr_roi
 from maapetit.agent.task_control import TaskStopped
 from tests.blank import blank
@@ -278,6 +279,23 @@ def test_more_than_the_game_makes_at_once_takes_several_rounds(report):
         [["碎木", 5, 1250]], [["碎木", 5, 755]], [["碎木", 5, 260]],
     ]
     assert all(0 < batch["start_us"] <= batch["end_us"] for batch in result["batches"])
+
+
+def test_the_host_hears_of_every_round_when_the_report_has_it(report, monkeypatch):
+    told = []
+
+    def grown(session: str) -> None:
+        so_far = json.loads(report.read_text(encoding="utf-8"))
+        told.append((session, so_far["status"], so_far["kept"], [batch["made"] for batch in so_far["batches"]]))
+
+    monkeypatch.setattr(reading, "emit_report_grown", grown)
+    run(Table({"碎木": 5 * 210}), report, ("家具甲一", 210))
+    assert told == [(SESSION, "running", None, made) for made in ([99], [99, 99], [99, 99, 12])]
+
+
+def test_the_host_is_told_in_a_line_of_its_own(report, capsys):
+    run(Table({"碎木": 5}), report, ("家具甲一", 1))
+    assert capsys.readouterr().out.splitlines() == ["__MAAPETIT_REPORT_V1__" + SESSION]
 
 
 @pytest.mark.parametrize("want, enough, rounds", [(200, 150, 2), (105, 102, 2), (200, 250, 3), (99, 99, 1), (100, 99, 1)])

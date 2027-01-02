@@ -1,3 +1,4 @@
+import { defaultAccentColor } from '@/types/config';
 import { getInterfaceLangKey, setLanguage as setI18nLanguage } from '@/i18n';
 import {
   type AccentColor,
@@ -36,11 +37,20 @@ export function createPreferencesSlice(set: AppStore['setState'], get: AppStore[
       if (!isTauri()) patchWebUIAppearance({ theme });
     },
     setAccentColor: (accent) => {
-      set({ accentColor: accent });
+      const prev = get().accentColor;
+      const nextPreSeasonal =
+        accent === 'chuxi'
+          ? (prev !== 'chuxi' ? prev : get().preSeasonalAccent)
+          : undefined;
+      set({ accentColor: accent, preSeasonalAccent: nextPreSeasonal });
       const { theme } = get();
       const mode = resolveThemeMode(theme);
       applyTheme(mode, accent);
-      if (!isTauri()) patchWebUIAppearance({ accentColor: accent });
+      if (!isTauri()) patchWebUIAppearance({ accentColor: accent, preSeasonalAccent: nextPreSeasonal });
+    },
+    restoreNonSeasonalAccent: () => {
+      const { accentColor, preSeasonalAccent, setAccentColor } = get();
+      if (accentColor === 'chuxi') setAccentColor(preSeasonalAccent || defaultAccentColor);
     },
     setLanguage: (lang) => {
       setI18nLanguage(lang);
@@ -63,6 +73,10 @@ export function createPreferencesSlice(set: AppStore['setState'], get: AppStore[
     setWinterSnowEnabled: (enabled) => {
       set({ winterSnowEnabled: enabled });
       if (!isTauri()) patchWebUIAppearance({ winterSnowEnabled: enabled });
+    },
+    setChuxiThemeEnabled: (enabled) => {
+      set({ chuxiThemeEnabled: enabled });
+      if (!isTauri()) patchWebUIAppearance({ chuxiThemeEnabled: enabled });
     },
     setBackgroundEffects: (opacity, blur) => {
       const effects = {

@@ -6,7 +6,7 @@
  */
 import type { Creature } from './handbookCreatures';
 import { getFlowerDetails } from './handbookFlowers';
-import { giftTagItems, hasGiftTag, isGiftable } from './handbookGiftTags';
+import { flowerGiftColors, giftTagItems, hasGiftTag, isGiftable } from './handbookGiftTags';
 import { neighborById, neighbors } from './handbookNeighbors';
 import type { LivingCatalog, LivingItem } from './livingCatalog';
 import { GIFT_REACTIONS, type GiftReaction, type ReactionTable, type GiftChoices } from './neighborGifts';
@@ -56,8 +56,12 @@ export function livingGiftReactions(catalog: LivingCatalog, item: LivingItem, ne
 
 /** 花朵资料给每个花色列了喜欢它的友邻，和花朵详情里写的一致；这份资料只记最喜爱和喜欢，看不出谁不喜欢 */
 export function flowerGiftReactions(family: FlowerFamilyId, color: FlowerColorId, neighborId: string): GiftReaction[] {
-  const gifts = getFlowerDetails(family, color)?.uses.gifts;
-  return (['love', 'like'] as const).filter((reaction) => gifts?.[reaction]?.includes(neighborId));
+  const flower = getFlowerDetails(family, color);
+  if (!flower) return [];
+  const colors = flowerGiftColors(flower.itemId);
+  return (['love', 'like'] as const).filter((reaction) =>
+    flower.uses.gifts[reaction]?.includes(neighborId)
+    || matching(neighborId, reaction, '', (tag) => tag === '鲜花' || colors.includes(tag)).length > 0);
 }
 
 /** 清单不是官方数据的生物标签，来自 BWIKI 玩家整理，可能不全 */

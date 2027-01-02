@@ -8,7 +8,7 @@
   "references": [],
   "include": [
     "../src/vite-env.d.ts", "node.d.ts", "aggregator*.test.ts",
-    "*Cases.test.ts", "appStart.test.ts", "cases/**/*.ts", "*Stock.test.ts", "album*.test.ts", "bag*.test.ts", "cooking*.test.ts", "craft*.test.ts", "crop*.test.ts", "cuisine*.test.ts", "device*.test.ts", "fertilizer*.test.ts",
+    "*Cases.test.ts", "appStart.test.ts", "cases/**/*.ts", "*Stock.test.ts", "album*.test.ts", "bag*.test.ts", "cooking*.test.ts", "craft*.test.ts", "creatureEncyclopedia*.test.ts", "crop*.test.ts", "cuisine*.test.ts", "device*.test.ts", "fertilizer*.test.ts",
     "flower*.test.ts", "gameClock.test.ts", "gift*.test.ts", "handbook*.test.ts", "heldCount.test.ts", "hostRecord.test.ts", "ingredient*.test.ts", "item*.test.ts", "listing*.test.ts", "living*.test.ts",
     "neighbor*.test.ts", "priceAlerts.test.ts", "record*.test.ts", "settingsFile.test.ts", "shell*.test.ts", "shop*.test.ts", "specialControls.test.ts", "starCode.test.ts", "subscription*.test.ts", "wish*.test.ts"
   ],

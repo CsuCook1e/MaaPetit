@@ -67,7 +67,7 @@ describe('gifts that are neither dishes nor furniture nor clothes', () => {
     const onSearchAggregator = vi.fn();
     await show('medowlyn', onSearchAggregator);
     await click(button('杂草')!);
-    expect(marked('data-gift-item-peek')!.getAttribute('data-mp-expand')).toBe('');
+    expect(marked('data-gift-item-peek')!.getAttribute('data-mp-expand')).toBe('surface');
     expect(marked('data-gift-item-peek')!.textContent).toContain('采集');
     expect(marked('data-gift-item-peek')!.textContent).toContain('售价 1 碎钱');
     await click(marked('data-shop-search')!);
@@ -79,6 +79,20 @@ describe('gifts that are neither dishes nor furniture nor clothes', () => {
     await show('heyu');
     await click(button('迎客松种子')!);
     expect(marked('data-gift-item-peek')!.elements('p').map(({ textContent }) => textContent)).not.toContain('');
+  });
+
+  it('opens a multicolor flower and keeps the same list underneath', async () => {
+    await show('medowlyn');
+    await click(elements().find(el => el.getAttribute('data-gift-tag') === '鲜花')!);
+    const link = button('玉金美人蕉')!;
+    expect(link.getAttribute('aria-haspopup')).toBe('dialog');
+    await click(link);
+    const detail = marked('data-gift-item-peek')!;
+    expect(detail.getAttribute('data-gift-item-peek')).toBe('56237');
+    expect(detail.textContent).toContain('白色');
+    expect(detail.textContent).toContain('黄色');
+    expect(marked('data-gift-for')?.getAttribute('data-gift-for')).toBe('medowlyn');
+    expect(marked('data-gift-tag-peek')).toBeDefined();
   });
 
   it('opens dishes and creatures from the list of a tag, on top of the list', async () => {

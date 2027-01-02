@@ -676,6 +676,7 @@ pub(super) async fn start_single_agent(launch: AgentLaunch) -> Result<Agent, Str
                                 || crate::no_catch::consume(clean_line, &timeouts)
                                 || event_bus.consume_fertilizer(clean_line, &event_instance_id)
                                 || event_bus.consume_records_written(clean_line)
+                                || event_bus.consume_report_grown(clean_line)
                             {
                                 continue;
                             }

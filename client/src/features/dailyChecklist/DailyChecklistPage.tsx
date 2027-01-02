@@ -215,7 +215,7 @@ export default function DailyChecklistPage({ open }: PageProps) {
                 {completedCount} / {totalCount}
               </span>
             </span>
-            <span className="inline-flex items-center gap-1 text-xs text-text-secondary tabular-nums">
+            <span className="hidden md:inline-flex items-center gap-1 text-xs text-text-secondary tabular-nums">
               <Clock className="h-3.5 w-3.5 shrink-0 text-text-muted" aria-hidden="true" />
               <span>
                 {t('dailyChecklist.resetCountdown', {
@@ -227,15 +227,17 @@ export default function DailyChecklistPage({ open }: PageProps) {
           </div>
         }
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => setCustomizeOpen(true)}
               data-checklist-customize-btn=""
+              aria-label={t('dailyChecklist.customize')}
+              data-mp-tooltip={t('dailyChecklist.customize')}
               className="mp-btn mp-btn-sm"
             >
-              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{t('dailyChecklist.customize')}</span>
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline">{t('dailyChecklist.customize')}</span>
             </button>
             <button
               type="button"
@@ -253,6 +255,15 @@ export default function DailyChecklistPage({ open }: PageProps) {
       />
 
       <div className="grow shrink-0 px-3 py-3 md:px-6 md:py-5 space-y-5">
+        <div className="md:hidden flex items-center gap-1.5 text-xs text-text-secondary tabular-nums">
+          <Clock className="h-3.5 w-3.5 shrink-0 text-text-muted" aria-hidden="true" />
+          <span>
+            {t('dailyChecklist.resetCountdown', {
+              time: resetClock,
+              countdown: resetCountdown,
+            })}
+          </span>
+        </div>
         {/* Progress bar & filter bar */}
         <div className="mp-checklist-filters space-y-3 rounded-xl border border-border p-3">
           <div

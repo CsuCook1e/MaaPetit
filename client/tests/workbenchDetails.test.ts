@@ -1624,7 +1624,7 @@ describe('neighbor gift tags', () => {
     const samples = card.elements('span').find((span) => span.getAttribute('data-gift-tag-samples') !== null)!;
     await click(samples);
     const peek = dom.document.body.elements('div').find((entry) => entry.getAttribute('data-gift-tag-peek') === '拖鞋');
-    expect(peek?.getAttribute('data-mp-expand')).toBe('');
+    expect(peek?.getAttribute('data-mp-expand')).toBe('surface');
     await escape();
     expect(dom.document.activeElement).toBe(title);
     expect(onClose).not.toHaveBeenCalled();

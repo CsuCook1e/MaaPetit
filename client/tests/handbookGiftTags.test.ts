@@ -107,9 +107,10 @@ describe('neighbor gift tag lists', () => {
     for (const tag of ['白色', '拖鞋', '冰箱']) expect(giftTagItems(tag), tag).toBeNull();
   });
 
-  it('guesses same-colored flowers for color tags only', () => {
-    expect(giftTagItems('白色', living, 'manna')?.inferred).toContain('白百合');
-    expect(giftTagItems('白色', living, 'manna')?.items).not.toContain('白百合');
+  it('uses the verified gift colors rather than spelling and counts each flower only once', () => {
+    expect(giftTagItems('白色', living, 'manna')?.inferred).not.toContain('白百合');
+    expect(giftTagItems('白色', living, 'manna')?.items).toEqual(expect.arrayContaining(['白百合', '玉金美人蕉']));
+    expect(giftTagItems('黄色', living, 'isaki')?.items).toContain('玉金美人蕉');
     expect(giftTagItems('木制', living, 'manna')?.inferred).toEqual([]);
     expect(giftTagItems('鲜花')?.inferred).toEqual([]);
   });

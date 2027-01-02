@@ -39,6 +39,8 @@ fn from_source(
     input: &serde_json::Value,
 ) -> Option<(Capsule, Vec<String>)> {
     let mut f: Capsule = serde::Deserialize::deserialize(input).ok()?;
+    // Rich scenes project new data frames independently of the visual preferences.
+    f.chuxi = o.native_summary.as_ref().is_some_and(|config| config["chuxi"] == true);
     f.resident_assist = o
         .native_summary
         .as_ref()

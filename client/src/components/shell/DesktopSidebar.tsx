@@ -277,6 +277,12 @@ export function DesktopSidebar() {
             <span className="winter-snowman"><span /></span>
           </span>
         </span>
+        <span aria-hidden="true" className="chuxi-drift">
+          <span className="chuxi-lanterns">
+            <span className="chuxi-lantern"><span className="chuxi-lantern-char">福</span></span>
+            <span className="chuxi-lantern chuxi-lantern-alt"><span className="chuxi-lantern-char">春</span></span>
+          </span>
+        </span>
       </FloatingScroll>
 
       {/* 展开时两行，收起时同一组按钮依次排列。 */}

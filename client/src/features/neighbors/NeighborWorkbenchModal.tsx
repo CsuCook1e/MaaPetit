@@ -99,6 +99,7 @@ export function NeighborWorkbenchModal({
 
       {choosing ? (
         <NeighborGiftPlan
+          key={accountKey}
           open={open}
           known={known}
           language={language}
@@ -159,7 +160,7 @@ export function NeighborWorkbenchModal({
 
       {neighbor && (
         <NeighborDetail
-          key={neighbor.id}
+          key={`${accountKey}:${neighbor.id}`}
           open={open}
           isPage={isPage}
           neighbor={neighbor}

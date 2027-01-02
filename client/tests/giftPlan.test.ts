@@ -122,7 +122,22 @@ describe('what to give the neighbors today', () => {
     expect(names([fresh, known], have)).toEqual({ a: '睡袍', b: '石头', 花费: 800, 家数: 0 });
   });
 
-  it('never gives what is disliked, even when it is loved too', () => {
+  it('gives a named favorite over a disliked tag and never tries it for a refusal', () => {
+    const name = '果果乐实验箱';
+    const friend = person('tika', [
+      like(name, [name], { key: '2244', reaction: 'love' }), like('木制', [name]),
+    ], { dislikes: [{ key: '#学术用品', name: '学术用品', found: false, items: new Set([name]) }] });
+    const have = supply({ bag: { [name]: [1, 108] } });
+    expect(planGifts([friend], have, 'cost').gifts.get('tika')).toMatchObject({
+      name, fresh: true, match: { key: '2244' },
+    });
+    expect(dislikeTests(friend, have)).toEqual([]);
+    expect(giftUnlockHints(friend, 'love', '2244').get(name)).toEqual({ kind: 'clear' });
+    expect(giftUnlockHints(friend, 'dislike', '#学术用品').get(name)).toEqual({ kind: 'blocked', by: name });
+    expect(giftUnlockHints(friend, 'like', '#木制').get(name)).toEqual({ kind: 'blocked', by: name });
+  });
+
+  it('does not let a broad tag override a dislike', () => {
     const heyu = person('heyu', [like('绿色', ['斗笠', '盆栽'], { reaction: 'love' })], { dislikes: [{ key: '#古典', name: '古典', found: false, items: new Set(['斗笠']) }] });
     expect(names([heyu], supply({ bag: { 斗笠: [1, 1], 盆栽: [1, 50] } }))).toMatchObject({ heyu: '盆栽' });
     expect(planGifts([heyu], supply({ bag: { 斗笠: [1, 1] } }), 'cost').gifts.size).toBe(0);
@@ -419,4 +434,54 @@ it('tries a dislike with something held that is not liked as well, if there is o
     { key: '#塑料', name: '塑料', found: false, items: new Set(['时钟']) }] });
   expect(dislikeTests(heyu, supply({ bag: { 斗笠: [1, 1], 屏风: [1, 42], 烤肉: [1, 5] } }))).toEqual([{ key: '#古典', name: '古典', item: '屏风' }]);
   expect(dislikeTests(heyu, supply({ bag: { 斗笠: [1, 1] } }))).toEqual([{ key: '#古典', name: '古典', item: '斗笠' }]);
+});
+
+describe('Bond as a planning goal', () => {
+  const points = (values: Record<string, number | null>) =>
+    new Map(Object.entries(values).map(([name, points]) => [name, { points }]));
+  const known = (items: string[]) => like('木制', items, { found: true });
+
+  it.each(['cost', 'visits', 'bond'] as const)('keeps a new preference ahead of serving another person for %s', goal => {
+    const a = person('a', [like('红色', ['苹果']), known(['梨'])], { bonds: points({ 苹果: 2, 梨: 4 }) });
+    const b = person('b', [known(['苹果'])], { bonds: points({ 苹果: 3 }) });
+    const result = planGifts([a, b], supply({ bag: { 苹果: [1, 1], 梨: [1, 1] } }), goal);
+    expect(result.gifts.size).toBe(1);
+    expect(result.gifts.get('a')).toMatchObject({ name: '苹果', fresh: true });
+  });
+
+  it('distinguishes all three goals with the same inventory and estimates', () => {
+    const a = person('a', [known(['杯子', '架子', '桌子'])], { bonds: points({ 杯子: 2, 架子: 3, 桌子: 4 }) });
+    const have = supply({ bag: { 架子: [1, 40] }, shop: { 杯子: 5, 桌子: 100 } });
+    expect(names([a], have, 'cost')).toMatchObject({ a: '杯子' });
+    expect(names([a], have, 'visits')).toMatchObject({ a: '架子' });
+    expect(names([a], have, 'bond')).toMatchObject({ a: '桌子' });
+    expect(names([a], { ...have, purchases: 0 }, 'bond')).toMatchObject({ a: '架子' });
+  });
+
+  it('shares the scarce item with the recipient who gains most from it, counting unknowns separately', () => {
+    const a = person('a', [known(['甲', '乙'])], { bonds: points({ 甲: 4, 乙: 3 }) });
+    const b = person('b', [known(['甲', '乙'])], { bonds: points({ 甲: 4, 乙: 2 }) });
+    const c = person('c', [known(['丙'])], { bonds: points({ 丙: null }) });
+    const result = planGifts([a, b, c], supply({ bag: { 甲: [1, 99], 乙: [1, 2], 丙: [1, 2] } }), 'bond');
+    expect(result.gifts.get('a')?.name).toBe('乙');
+    expect(result.gifts.get('b')?.name).toBe('甲');
+    expect(result.bond).toEqual({ points: 7, unknown: 1 });
+  });
+
+  it('prefers more recipients and a clear unlock before a higher score', () => {
+    const a = person('a', [known(['甲', '乙'])], { bonds: points({ 甲: 4, 乙: 2 }) });
+    const b = person('b', [known(['甲'])], { bonds: points({ 甲: null }) });
+    expect(names([a, b], supply({ bag: { 甲: [1, 99], 乙: [1, 2] } }), 'bond')).toMatchObject({ a: '乙', b: '甲' });
+    const c = person('c', [like('新', ['甲', '乙']), known(['甲'])], { bonds: a.bonds });
+    expect(names([c], supply({ bag: { 甲: [1, 1], 乙: [1, 10000] } }), 'bond')).toMatchObject({ c: '乙' });
+  });
+
+  it('breaks equal Bond by cost and does not prioritize unconfirmed crafting over a sure option', () => {
+    const a = person('a', [known(['桌子', '架子', '凳子'])], { bonds: points({ 桌子: 3, 架子: 3, 凳子: 4 }) });
+    const have = supply({
+      bag: { 桌子: [1, 20], 架子: [1, 60] }, materials: new Map([['木头', 1]]),
+      made: new Map([['凳子', { source: 'craft', value: 1, materials: new Map([['木头', 1]]), untried: true }]]),
+    });
+    expect(names([a], have, 'bond')).toMatchObject({ a: '桌子' });
+  });
 });

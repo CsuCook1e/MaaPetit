@@ -22,6 +22,7 @@ function positionDropdown(anchor: HTMLElement, panel: HTMLElement) {
 export interface AnchoredPopoverProps {
   anchorRef: RefObject<HTMLButtonElement | null>;
   position?: (anchor: HTMLElement, panel: HTMLElement) => () => void;
+  id?: string;
   label: string;
   className: string;
   onClose: () => void;
@@ -29,7 +30,7 @@ export interface AnchoredPopoverProps {
 }
 
 export function AnchoredPopover({
-  anchorRef, position = positionDropdown, label, className, onClose, children,
+  anchorRef, position = positionDropdown, id, label, className, onClose, children,
 }: AnchoredPopoverProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -65,7 +66,7 @@ export function AnchoredPopover({
 
   return (
     <ModalPortal>
-      <div ref={panelRef} role="dialog" tabIndex={-1} aria-label={label}
+      <div id={id} ref={panelRef} role="dialog" tabIndex={-1} aria-label={label}
         className={clsx(popoverSurface, 'z-[300] max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto', className)}>
         {children}
       </div>

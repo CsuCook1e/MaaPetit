@@ -1,8 +1,8 @@
 //! Launch only an action already registered locally or declared by the project.
 use super::{
     options::{
-        is_start_game_task_config, is_start_game_task_name, items, LaunchSpec, Options,
-        START_GAME_ENTRY, START_GAME_TASK_NAME,
+        is_close_game_task_config, is_start_game_task_config, is_start_game_task_name, items,
+        LaunchSpec, Options, START_GAME_ENTRY, START_GAME_TASK_NAME,
     },
     Continuation,
 };
@@ -250,6 +250,38 @@ fn named<'a>(candidates: &'a [Value], name: &Value) -> Result<&'a Value, String>
     selected.ok_or_else(|| format!("未找到项目定义 {name}"))
 }
 
+/// For scheduled runs with an end deadline, peel any trailing `close_game` task(s)
+/// into a dedicated cleanup segment so a deadline cutoff stops body work without
+/// preventing the game from closing cleanly.
+/// Returns `(trailing_cleanup, first_is_cleanup_only)`.
+fn split_trailing_cleanup(
+    first_tasks: &mut Vec<maa::TaskConfig>,
+    continuations: &mut [Continuation],
+) -> (Vec<maa::TaskConfig>, bool) {
+    if let Some(last) = continuations.last_mut() {
+        let suffix_start = last
+            .tasks
+            .iter()
+            .rposition(|task| !is_close_game_task_config(task))
+            .map_or(0, |idx| idx + 1);
+        if suffix_start > 0 && suffix_start < last.tasks.len() {
+            return (last.tasks.split_off(suffix_start), false);
+        }
+        return (Vec::new(), false);
+    }
+    let suffix_start = first_tasks
+        .iter()
+        .rposition(|task| !is_close_game_task_config(task))
+        .map_or(0, |idx| idx + 1);
+    if suffix_start == 0 {
+        return (Vec::new(), !first_tasks.is_empty());
+    }
+    if suffix_start < first_tasks.len() {
+        return (first_tasks.split_off(suffix_start), false);
+    }
+    (Vec::new(), false)
+}
+
 struct SplitQueue {
     first_tasks: Vec<maa::TaskConfig>,
     continuations: Vec<Continuation>,
@@ -372,12 +404,28 @@ impl<'a> Saved<'a> {
         }
         let split = self.split_queue_segments(queue)?;
         request.tasks = split.first_tasks;
-        super::RunPlan::parse_segments(self.store, request, split.continuations, split.reconnect)
+        super::RunPlan::parse_segments(
+            self.store,
+            request,
+            split.continuations,
+            split.reconnect,
+            Vec::new(),
+        )
     }
 
     pub(super) fn scheduled_start(
         &self,
         maa: &MaaState,
+        has_deadline: bool,
+    ) -> Result<(super::RunPlan, Option<LaunchSpec>), String> {
+        let pi_envs = self.environment(maa)?;
+        self.build_scheduled_plan(pi_envs, has_deadline)
+    }
+
+    fn build_scheduled_plan(
+        &self,
+        pi_envs: std::collections::HashMap<String, String>,
+        has_deadline: bool,
     ) -> Result<(super::RunPlan, Option<LaunchSpec>), String> {
         let project = self.options.project;
         let config = &self.snapshot.value;
@@ -391,17 +439,24 @@ impl<'a> Saved<'a> {
         }
         let queue = self.queue(None)?;
         let first_launch = queue.first_launch().cloned();
-        let split = self.split_queue_segments(queue)?;
+        let mut split = self.split_queue_segments(queue)?;
+        let (trailing_cleanup, is_cleanup_segment) = if has_deadline {
+            split_trailing_cleanup(&mut split.first_tasks, &mut split.continuations)
+        } else {
+            (Vec::new(), false)
+        };
         let request = maa::TaskStart {
             instance_id: self.id.to_owned(),
             tasks: split.first_tasks,
             agent_configs: Some(self.agents()?),
             cwd: String::new(),
             tcp_compat_mode: config["settings"]["tcpCompatMode"] == true,
-            pi_envs: Some(self.environment(maa)?),
+            pi_envs: Some(pi_envs),
             reset_state: true,
             controller_info: None,
             remaining_segments: 0,
+            has_trailing_cleanup: false,
+            is_cleanup_segment,
             extra_pending_selected_ids: Vec::new(),
             all_task_names: None,
         };
@@ -410,6 +465,7 @@ impl<'a> Saved<'a> {
             request,
             split.continuations,
             split.reconnect,
+            trailing_cleanup,
         )?;
         Ok((plan, first_launch))
     }
@@ -539,6 +595,16 @@ pub(super) struct ReconnectContext {
 }
 
 impl ReconnectContext {
+    #[cfg(test)]
+    pub(super) fn dummy() -> Self {
+        Self {
+            controller: Value::Null,
+            saved_device: Value::Null,
+            settings: Value::Null,
+            resource_paths: Vec::new(),
+        }
+    }
+
     pub(super) async fn reconnect_and_load(
         &self,
         store: &AppConfigState,
@@ -782,7 +848,7 @@ impl super::RunPlan {
             .skip(1)
             .any(is_start_game_task_config);
         if !has_mid_start {
-            return Self::parse_segments(store, request, Vec::new(), None);
+            return Self::parse_segments(store, request, Vec::new(), None, Vec::new());
         }
 
         let snapshot = store.snapshot();
@@ -805,7 +871,7 @@ impl super::RunPlan {
             }
         }
         request.tasks = first_tasks;
-        Self::parse_segments(store, request, continuations, Some(reconnect))
+        Self::parse_segments(store, request, continuations, Some(reconnect), Vec::new())
     }
 }
 
@@ -1113,6 +1179,8 @@ mod tests {
             reset_state: false,
             controller_info: None,
             remaining_segments: 0,
+            has_trailing_cleanup: false,
+            is_cleanup_segment: false,
             extra_pending_selected_ids: Vec::new(),
             all_task_names: None,
         };
@@ -1236,6 +1304,8 @@ mod tests {
                 reset_state: true,
                 controller_info: None,
                 remaining_segments: 0,
+                has_trailing_cleanup: false,
+                is_cleanup_segment: false,
                 extra_pending_selected_ids: Vec::new(),
                 all_task_names: None,
             },
@@ -1254,6 +1324,153 @@ mod tests {
         assert_eq!(cont.continuations[0].tasks.len(), 2);
         assert!(crate::check_entry(&store, START_GAME_ENTRY, false).is_err());
         assert!(crate::check_entry(&store, START_GAME_ENTRY, true).is_ok());
+
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn scheduled_start_splits_trailing_close_game_only_when_deadline_is_set() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let data = std::env::temp_dir().join(format!(
+            "maapetit-prepare-deadline-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = AppConfigState::open(&root, &data);
+
+        let build = |tasks: Value, has_deadline: bool| {
+            let rev = store.snapshot().revision;
+            store
+                .commit(
+                    rev,
+                    json!({
+                        "version": "1.0",
+                        "settings": {},
+                        "instances": [{
+                            "id": "sched",
+                            "controllerName": "petit_windows",
+                            "resourceName": "default",
+                            "tasks": tasks
+                        }]
+                    }),
+                )
+                .unwrap();
+            let snapshot = store.snapshot();
+            let saved = Saved::resolve(&store, &snapshot, "sched").unwrap();
+            saved
+                .build_scheduled_plan(std::collections::HashMap::new(), has_deadline)
+                .unwrap()
+                .0
+        };
+
+        // 1. [start_game, fishing_coastal, close_game] without deadline stays a single segment.
+        let basic_tasks = json!([
+            {"id": "t1", "taskName": "start_game", "enabled": true, "optionValues": {}},
+            {"id": "t2", "taskName": "fishing_coastal", "enabled": true, "optionValues": {}},
+            {"id": "t3", "taskName": "close_game", "enabled": true, "optionValues": {}}
+        ]);
+        let no_deadline = build(basic_tasks.clone(), false);
+        assert_eq!(no_deadline.first.tasks.len(), 3);
+        assert_eq!(no_deadline.first.remaining_segments, 0);
+        assert!(!no_deadline.first.has_trailing_cleanup);
+        assert!(!no_deadline.first.is_cleanup_segment);
+        assert!(no_deadline.continuation.is_none());
+
+        // 2. Same queue with deadline peels trailing close_game into a dedicated cleanup segment.
+        let with_deadline = build(basic_tasks, true);
+        assert_eq!(with_deadline.first.tasks.len(), 2);
+        assert_eq!(with_deadline.first.tasks[0].entry, "MaaPetit_StartGame");
+        assert_eq!(with_deadline.first.tasks[1].entry, "MaaPetit_CoastalFishing");
+        assert_eq!(with_deadline.first.remaining_segments, 1);
+        assert!(with_deadline.first.has_trailing_cleanup);
+        assert!(!with_deadline.first.is_cleanup_segment);
+        assert_eq!(with_deadline.first.extra_pending_selected_ids, vec!["t3"]);
+        assert_eq!(
+            with_deadline.first.all_task_names.as_deref(),
+            Some(
+                [
+                    "start_game".to_string(),
+                    "fishing_coastal".to_string(),
+                    "close_game".to_string(),
+                ]
+                .as_slice()
+            )
+        );
+        let cont = with_deadline
+            .continuation
+            .expect("expected trailing cleanup plan");
+        assert!(cont.continuations.is_empty());
+        assert_eq!(cont.trailing_cleanup.len(), 1);
+        assert_eq!(cont.trailing_cleanup[0].entry, "MaaPetit_CloseGame");
+        assert_eq!(
+            cont.trailing_cleanup[0].selected_task_id.as_deref(),
+            Some("t3")
+        );
+
+        // 3. Queue without trailing close_game keeps existing single-segment behavior.
+        let no_close = build(
+            json!([
+                {"id": "t1", "taskName": "start_game", "enabled": true, "optionValues": {}},
+                {"id": "t2", "taskName": "fishing_coastal", "enabled": true, "optionValues": {}}
+            ]),
+            true,
+        );
+        assert_eq!(no_close.first.tasks.len(), 2);
+        assert!(!no_close.first.has_trailing_cleanup);
+        assert!(!no_close.first.is_cleanup_segment);
+        assert!(no_close.continuation.is_none());
+
+        // 4. [close_game]-only queue with deadline marks the first segment as cleanup-only.
+        let close_only = build(
+            json!([
+                {"id": "t1", "taskName": "close_game", "enabled": true, "optionValues": {}}
+            ]),
+            true,
+        );
+        assert_eq!(close_only.first.tasks.len(), 1);
+        assert!(close_only.first.is_cleanup_segment);
+        assert!(!close_only.first.has_trailing_cleanup);
+        assert!(close_only.continuation.is_none());
+
+        // 5. Multi-segment queue with both mid-queue and trailing close_game peels only the tail.
+        let multi = build(
+            json!([
+                {"id": "t1", "taskName": "start_game", "enabled": true, "optionValues": {}},
+                {"id": "t2", "taskName": "claim_mail", "enabled": true, "optionValues": {}},
+                {"id": "t3", "taskName": "close_game", "enabled": true, "optionValues": {}},
+                {"id": "t4", "taskName": "start_game", "enabled": true, "optionValues": {}},
+                {"id": "t5", "taskName": "fishing_coastal", "enabled": true, "optionValues": {}},
+                {"id": "t6", "taskName": "close_game", "enabled": true, "optionValues": {}}
+            ]),
+            true,
+        );
+        assert_eq!(multi.first.tasks.len(), 3);
+        assert_eq!(multi.first.tasks[2].entry, "MaaPetit_CloseGame");
+        assert_eq!(multi.first.remaining_segments, 2);
+        assert!(multi.first.has_trailing_cleanup);
+        assert_eq!(multi.first.extra_pending_selected_ids, vec!["t4", "t5", "t6"]);
+        let multi_cont = multi.continuation.expect("expected multi-segment plan");
+        assert_eq!(multi_cont.continuations.len(), 1);
+        assert_eq!(multi_cont.continuations[0].tasks.len(), 2);
+        assert_eq!(multi_cont.trailing_cleanup.len(), 1);
+        assert_eq!(
+            multi_cont.trailing_cleanup[0].selected_task_id.as_deref(),
+            Some("t6")
+        );
+
+        // 6. Mid-queue close_game without a trailing close_game does NOT create trailing cleanup.
+        let mid_only = build(
+            json!([
+                {"id": "t1", "taskName": "start_game", "enabled": true, "optionValues": {}},
+                {"id": "t2", "taskName": "close_game", "enabled": true, "optionValues": {}},
+                {"id": "t3", "taskName": "start_game", "enabled": true, "optionValues": {}},
+                {"id": "t4", "taskName": "fishing_coastal", "enabled": true, "optionValues": {}}
+            ]),
+            true,
+        );
+        assert_eq!(mid_only.first.remaining_segments, 1);
+        assert!(!mid_only.first.has_trailing_cleanup);
+        let mid_cont = mid_only.continuation.expect("expected continuation plan");
+        assert!(mid_cont.trailing_cleanup.is_empty());
 
         let _ = std::fs::remove_dir_all(data);
     }

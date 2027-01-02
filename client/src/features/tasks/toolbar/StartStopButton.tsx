@@ -78,6 +78,7 @@ export function StartStopButton({
       }
       collapseLabel={desktopHeaderMode}
       data-role="start-stop-button"
+      data-task-start={(!isStopping && !isStartStopRunning) || undefined}
       onClick={() => void handleStartStop()}
       disabled={isDisabled || isStopping || (isStarting && !isStartStopRunning)}
       tooltip={getButtonHint() ?? startStopLabel}

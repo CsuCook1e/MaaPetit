@@ -36,6 +36,18 @@ pub(super) struct Summary {
 }
 
 impl Summary {
+    #[cfg(test)]
+    pub(super) fn render_plain_zh(&self) -> Option<(String, String)> {
+        self.report
+            .as_ref()
+            .map(|report| report.render(&chrono::Utc, Some("zh-CN"), true, false, None))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fishing_task_ids(&self) -> Option<&[i64]> {
+        self.fishing.as_ref().map(|f| f.tasks.as_slice())
+    }
+
     pub(super) fn final_run(
         record: &Record,
         submitted: Option<&maapetit_maa::SubmittedJobs>,
@@ -85,30 +97,51 @@ impl Summary {
 }
 
 impl Summary {
+    #[cfg(test)]
     pub(super) fn tree_progress(
         run: &crate::history::Run,
+        minutes: u64,
+        count: Option<maapetit_maa::TreeCount>,
+    ) -> Self {
+        Self::tree_progress_for(run.id(), run.trigger, minutes, count)
+    }
+
+    pub(super) fn tree_progress_for(
+        run_id: &str,
+        trigger: Trigger,
         minutes: u64,
         count: Option<maapetit_maa::TreeCount>,
     ) -> Self {
         Self {
             report: Some(RunReport::new(
                 ReportOutcome::TreeChopping(minutes, count),
-                run.trigger,
+                trigger,
                 0,
                 0,
             )),
             result: Report::TreeChopping,
-            trigger: run.trigger,
-            run_id: uuid::Uuid::parse_str(run.id()).ok(),
+            trigger,
+            run_id: uuid::Uuid::parse_str(run_id).ok(),
             fishing: None,
         }
     }
 
     /// A progress timer belongs to one running fishing task.
+    #[cfg(test)]
     pub(super) fn progress(
         mode: FishingScene,
         start: i64,
         run: &crate::history::Run,
+        task: Option<i64>,
+    ) -> Self {
+        Self::progress_for(mode, start, run.id(), run.trigger, task)
+    }
+
+    pub(super) fn progress_for(
+        mode: FishingScene,
+        start: i64,
+        run_id: &str,
+        trigger: Trigger,
         task: Option<i64>,
     ) -> Self {
         Self {
@@ -119,15 +152,15 @@ impl Summary {
                     FishingScene::Bazaar => ReportOutcome::BazaarBridge,
                     FishingScene::SixPond => ReportOutcome::SixPond,
                 },
-                run.trigger,
+                trigger,
                 start,
                 chrono::Utc::now().timestamp_millis(),
             )),
             result: Report::Progress(mode),
-            trigger: run.trigger,
-            run_id: uuid::Uuid::parse_str(run.id()).ok(),
+            trigger,
+            run_id: uuid::Uuid::parse_str(run_id).ok(),
             fishing: task.map(|task| FishingEvidence {
-                run: run.id().into(),
+                run: run_id.into(),
                 tasks: vec![task],
             }),
         }
@@ -1617,5 +1650,22 @@ mod tests {
             .fishing_stats(std::path::Path::new(""), &delivery)
             .await
             .is_none());
+    }
+
+    #[test]
+    fn tree_progress_for_preserves_run_id() {
+        let run = Run::new("tree", Trigger::Schedule);
+        let expected = uuid::Uuid::parse_str(run.id()).unwrap();
+        let summary = Summary::tree_progress_for(
+            run.id(),
+            run.trigger,
+            30,
+            Some(maapetit_maa::TreeCount::Points(42)),
+        );
+        assert_eq!(summary.run_id, Some(expected));
+        assert_eq!(
+            Summary::tree_progress(&run, 30, Some(maapetit_maa::TreeCount::Points(42))).run_id,
+            Some(expected)
+        );
     }
 }

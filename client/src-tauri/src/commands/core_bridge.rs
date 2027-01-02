@@ -331,6 +331,37 @@ pub fn maa_get_resource_hash(
     maapetit_maa::get_resource_hash(&state, &instance_id)
 }
 
+fn run_task_command(
+    project: &Arc<AppConfigState>,
+    events: &Arc<EventBus>,
+    state: &Arc<MaaState>,
+    instance_id: &str,
+    task: maapetit_maa::TaskConfig,
+    run_id: &str,
+) -> Result<i64, String> {
+    let maapetit_maa::TaskConfig {
+        entry,
+        pipeline_override,
+        selected_task_id,
+        ..
+    } = task;
+    maapetit_config::reject_sealed_payload(&pipeline_override)?;
+    maapetit_app::check_entry(project, &entry, false)?;
+    project.check_task_secrets(instance_id, &[selected_task_id.as_deref()])?;
+    let result = maapetit_maa::run_task(
+        state,
+        instance_id,
+        run_id,
+        &entry,
+        &pipeline_override,
+        selected_task_id.as_deref(),
+    );
+    if result.is_ok() {
+        emit_state_changed(events, instance_id, "task-started");
+    }
+    result
+}
+
 #[tauri::command]
 pub fn maa_run_task(
     window: WebviewWindow,
@@ -342,27 +373,14 @@ pub fn maa_run_task(
     run_id: String,
 ) -> Result<i64, String> {
     require_main_window(&window)?;
-    let maapetit_maa::TaskConfig {
-        entry,
-        pipeline_override,
-        selected_task_id,
-        ..
-    } = task;
-    maapetit_config::reject_sealed_payload(&pipeline_override)?;
-    maapetit_app::check_entry(&project, &entry, false)?;
-    project.check_task_secrets(&instance_id, &[selected_task_id.as_deref()])?;
-    let result = maapetit_maa::run_task(
+    run_task_command(
+        project.inner(),
+        events.inner(),
         state.inner(),
         &instance_id,
+        task,
         &run_id,
-        &entry,
-        &pipeline_override,
-        selected_task_id.as_deref(),
-    );
-    if result.is_ok() {
-        emit_state_changed(&events, &instance_id, "task-started");
-    }
-    result
+    )
 }
 
 #[tauri::command]
@@ -506,6 +524,8 @@ pub async fn maa_start_tasks(
             reset_state: reset_state.unwrap_or(true),
             controller_info,
             remaining_segments: 0,
+            has_trailing_cleanup: false,
+            is_cleanup_segment: false,
             extra_pending_selected_ids: Vec::new(),
             all_task_names: None,
         },
@@ -1646,5 +1666,71 @@ mod tests {
         assert_eq!(capability["windows"], serde_json::json!([LOGIN_WINDOW]));
         assert!(require_page_of_ours(LOGIN_WINDOW).is_err());
         assert!(require_page_of_ours("main").is_ok());
+    }
+
+    #[test]
+    fn desktop_run_task_rejects_append_during_cleanup_while_manual_stop_interrupts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let data = tempfile::tempdir().unwrap();
+        let project = Arc::new(AppConfigState::open(&root, data.path()));
+        let state = Arc::new(MaaState::default());
+        let events = Arc::new(EventBus::new(16));
+        let mut rx = events.subscribe();
+
+        let permit = maapetit_maa::Reservation::acquire(
+            &state,
+            "inst-1",
+            maapetit_maa::ActiveRun {
+                id: "run-desktop-cleanup".into(),
+                trigger: maapetit_maa::RunTrigger::Schedule,
+                started_at: 1,
+                policy: Some("night".into()),
+            },
+            &events,
+        )
+        .unwrap();
+        assert_eq!(
+            maapetit_maa::stop_scheduled_task(&state, "inst-1", "run-desktop-cleanup").unwrap(),
+            maapetit_maa::StopOutcome::Requested
+        );
+        permit
+            .begin_cleanup_segment(&[Some("t-close")], &events)
+            .unwrap();
+        assert!(permit.signal().in_cleanup());
+        assert!(!permit.signal().requested());
+        while rx.try_recv().is_ok() {}
+
+        let err = run_task_command(
+            &project,
+            &events,
+            &state,
+            "inst-1",
+            maapetit_maa::TaskConfig {
+                entry: "MaaPetit_CoastalFishing".into(),
+                pipeline_override: "{}".into(),
+                selected_task_id: Some("t-extra".into()),
+                task_name: Some("CoastalFishing".into()),
+                options: None,
+            },
+            "run-desktop-cleanup",
+        )
+        .unwrap_err();
+        assert!(err.contains("收尾"), "expected cleanup error, got: {err}");
+        while let Ok(evt) = rx.try_recv() {
+            if let maapetit_maa::CoreEvent::StateChanged { kind, .. } = evt {
+                assert_ne!(kind, "task-started");
+            }
+        }
+
+        // Manual stop interrupts cleanup immediately.
+        let outcome =
+            maapetit_maa::stop_task(&state, "inst-1", "run-desktop-cleanup").unwrap();
+        assert_eq!(outcome, maapetit_maa::StopOutcome::Requested);
+        assert!(permit.signal().hard_stopped());
+        assert!(permit.signal().requested());
+        assert_eq!(
+            permit.signal().hard_reason(),
+            Some(maapetit_maa::StopReason::User)
+        );
     }
 }

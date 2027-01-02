@@ -4,6 +4,8 @@
  */
 import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
+import { neighborVersionId } from '@/catalog/neighborVersion';
+import { BackpackBadge, useBackpackEntry } from './BackpackControls';
 import { loadBackpack } from '@/records/inventory/store';
 import { countMarked, isMarked } from '@/records/marks';
 import { useHandbookMarks } from '@/records/marks/store';
@@ -17,6 +19,7 @@ import { LivingWays } from './LivingWays';
 import { RecordLine } from './RecordLine';
 
 interface Props {
+  children?: import('react').ReactNode;
   /** 要看的物品；传 null 表示不显示 */
   entry: LivingEntry | null;
   onClose: () => void;
@@ -29,7 +32,7 @@ export function LivingPeekCard({ entry, ...props }: Props) {
   return entry && <PeekCard key={entry.item.id} entry={entry} {...props} />;
 }
 
-function PeekCard({ entry: { catalog, item }, onClose, onSearchAggregator, gift = false }: Props & { entry: LivingEntry }) {
+function PeekCard({ children, entry: { catalog, item }, onClose, onSearchAggregator, gift = false }: Props & { entry: LivingEntry }) {
   const { t, i18n } = useTranslation();
   const language = i18n.resolvedLanguage ?? i18n.language;
   const { marked, notice, toggle } = useHandbookMarks(catalog, true);
@@ -47,16 +50,15 @@ function PeekCard({ entry: { catalog, item }, onClose, onSearchAggregator, gift 
 
   const neighborVersion = gift && catalog.id === 'clothing';
   const giving = gift && catalog.id === 'furniture' ? furnitureGiving(item) : 'can';
-  useEffect(() => {
-    if (neighborVersion) void loadBackpack();
-  }, [neighborVersion]);
+  const inBag = useBackpackEntry(neighborVersion ? neighborVersionId(id) : id);
+  useEffect(() => { void loadBackpack(); }, []);
 
   return (
     <PeekDialog
       name={name}
       icon={neighborVersion
-        ? <HandbookItemIcon name={item.name} size={56} />
-        : <LivingThumb item={item} size={56} checked={isOwned} onToggle={() => toggle(id)} />}
+        ? <BackpackBadge entry={inBag}><HandbookItemIcon name={item.name} size={56} /></BackpackBadge>
+        : <LivingThumb item={item} size={56} checked={isOwned} onToggle={() => toggle(id)} bag={inBag} />}
       note={[
         ...(neighborVersion ? [t('handbook.living.neighborOutfits')] : []),
         ...(isOwned === null ? [] : [t(neighborVersion
@@ -75,7 +77,7 @@ function PeekCard({ entry: { catalog, item }, onClose, onSearchAggregator, gift 
 
       <div className="space-y-1.5">
         <p className="text-xs font-semibold text-text-secondary">{t('handbook.living.howToGet')}</p>
-        <LivingWays catalog={catalog} item={item} onSearchAggregator={onSearchAggregator} />
+        <LivingWays catalog={catalog} item={item} onSearchAggregator={onSearchAggregator} showNeighborCount={!neighborVersion} />
       </div>
 
       {!neighborVersion && item.set && members.length > 1 && collected !== null && (
@@ -84,6 +86,7 @@ function PeekCard({ entry: { catalog, item }, onClose, onSearchAggregator, gift 
         </p>
       )}
       <RecordLine notice={notice} />
+      {children}
     </PeekDialog>
   );
 }

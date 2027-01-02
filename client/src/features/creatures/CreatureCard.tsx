@@ -6,6 +6,7 @@ import { handbookName } from '@/catalog/gameNames';
 import type { Creature } from '@/catalog/handbookCreatures';
 import { creatureCardInfo } from '@/components/items/creatureCardInfo';
 import { CreatureThumb, CreatureWhen } from '@/components/items/CreatureThumb';
+import { CreatureEncyclopediaQuickLink } from './CreatureEncyclopediaButton';
 import { observeRadiance } from './radiantLight';
 
 function RadiantLight({ image }: { image: RefObject<HTMLImageElement | null> }) {
@@ -116,16 +117,24 @@ export function CreatureCard({ item, checked, onOpen, onToggle, slot, reactions,
         <div className="flex min-w-0 flex-1 flex-col items-center gap-1.5 @[145px]:flex-row @[145px]:gap-2 @[190px]:gap-3">
           <CatchIcon radiance={radiance} item={item} checked={checked} onToggle={() => onToggle(item.id)} className="size-[72px] p-1 @[145px]:@max-[190px]:size-[52px]" />
           <div className="flex min-w-0 max-w-full flex-1 flex-col items-center gap-1 @[145px]:items-start [overflow-wrap:anywhere]">
-            <button
-              type="button"
-              onClick={() => onOpen(item.id)}
-              className={clsx(
-                'text-body font-bold text-text-primary max-w-full @[145px]:text-left after:absolute after:inset-0 after:rounded-panel',
-                !album && 'truncate',
-              )}
-            >
-              {number}{name}
-            </button>
+            <div className="flex min-w-0 max-w-full items-center justify-center gap-1 @[145px]:justify-start">
+              <button
+                type="button"
+                onClick={() => onOpen(item.id)}
+                className={clsx(
+                  'text-body font-bold text-text-primary min-w-0 max-w-full @[145px]:text-left after:absolute after:inset-0 after:rounded-panel',
+                  !album && 'truncate',
+                )}
+              >
+                {number}{name}
+              </button>
+              <CreatureEncyclopediaQuickLink
+                creatureId={item.id}
+                displayName={name}
+                zhName={item.names['zh-CN']}
+                language={language}
+              />
+            </div>
             <span className="text-caption text-text-secondary text-center @[145px]:text-left">{locText}</span>
             {reactions}
             <span className="flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 text-caption tabular-nums text-text-secondary @[145px]:justify-start">

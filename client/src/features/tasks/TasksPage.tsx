@@ -1100,6 +1100,20 @@ export function TasksPage() {
         }
       />
       {paneToolbar}
+      <div className="mp-chuxi-fair shrink-0 items-center gap-2 px-4 text-xs">
+        <svg aria-hidden="true" width="42" height="30" viewBox="0 0 42 30">
+          <path d="M0 1 Q20 9 42 1 M10 4v23 M31 4v19" stroke="#d99a39" fill="none" />
+          {[10, 31].map((x, i) => (
+            <g key={x} transform={`translate(${x} ${14 - i * 3})`}>
+              <ellipse rx="9" ry="7" fill="#c92a2a" />
+              <ellipse rx="4" ry="7" stroke="#ffcb70" fill="none" />
+              <path d="M-4 -7h8 M-4 7h8" stroke="#efae46" strokeWidth="2" />
+            </g>
+          ))}
+        </svg>
+        <strong className="truncate">{t('chuxi.fair')}</strong>
+        <span className="ml-auto tabular-nums">{t('chuxi.windowLabel')}</span>
+      </div>
 
       {/* Startup and config sync can briefly leave the workspace without a flow. */}
       {activeInstance && (

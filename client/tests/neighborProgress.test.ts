@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { giftDay, metNeighbors } from '@/records/neighbors/neighborProgress';
+import { neighborById } from '@/catalog/handbookNeighbors';
+import { foundState, giftDay, giftKey, metNeighbors, preferenceByKey } from '@/records/neighbors/neighborProgress';
 import type { NeighborRecord } from '@/records/neighbors/neighborRecordStore';
 
 const TODAY = '2026-12-26';
@@ -45,4 +46,14 @@ describe('whose turn it is today', () => {
     const record = recordOf({ found: { isaki: { love: { '#黄色': true } } }, settled: { isaki: true } }, [account('500000001'), account('500000002')]);
     expect(of(record)).toMatchObject({ housed: ['isaki'], waiting: ['isaki'] });
   });
+});
+
+it('uses the in-game fertilizer tag in progress and preference lookup', () => {
+  const neighbor = neighborById.get('yunguo')!;
+  const gift = neighbor.gifts.like.find(g => g.name === '肥料')!;
+  expect(giftKey(gift)).toBe('#肥料');
+  expect(preferenceByKey(neighbor, 'like', '#肥料')?.name).toBe('肥料');
+  expect(foundState({ like: { '#肥料': true } }, 'like', gift)).toBe('found');
+  expect(foundState({ like: { '#肥料': false } }, 'like', gift)).toBe('locked');
+  expect(foundState({}, 'like', gift)).toBe('unknown');
 });

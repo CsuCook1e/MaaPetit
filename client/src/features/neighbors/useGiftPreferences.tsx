@@ -1,3 +1,4 @@
+import type { GiftUnlockHint } from '@/records/giftPlan';
 import { useState } from 'react';
 import type { Gift } from '@/catalog/handbookNeighbors';
 import type { LivingEntries } from '@/catalog/livingLookup';
@@ -25,8 +26,9 @@ export function useGiftPreferences(id: string, plan?: { link?: PreferenceLink; o
     void change({ found: { [id]: { [reaction]: { [giftKey(gift)]: next } } } });
   } : undefined;
   const onOpenTag = (reaction: GiftReaction, gift: Gift) => setTag({ ...gift, reaction });
-  const tagPeek = (living: LivingEntries, label: (name: string) => string, opener: (name: string) => (() => void) | undefined, market: boolean, tagLabel?: (name: string) => string) => (
+  const tagPeek = (living: LivingEntries, label: (name: string) => string, opener: (name: string, hint?: GiftUnlockHint) => (() => void) | undefined, market: boolean, tagLabel?: (name: string) => string) => (
     <GiftTagPeek
+      key={tag && `${id}:${tag.reaction}:${giftKey(tag)}`}
       tag={tag}
       suggested={plan?.link?.item}
       neighborId={id}

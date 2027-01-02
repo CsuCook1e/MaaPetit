@@ -1,4 +1,10 @@
 //! Headless execution of saved instances without a browser or a WebView.
+mod cleanup;
+mod segments;
+#[cfg(test)]
+#[path = "runner/tests.rs"]
+mod segments_tests;
+
 use super::{
     delivery::{external_notifications, Summary},
     history::{Outcome, Run, RunEvidence, Trigger},
@@ -7,7 +13,7 @@ use super::{
 };
 use maapetit_config::{AppConfigState, FishingScene, ProgressKind, Snapshot};
 use maapetit_maa::{self as maa, EventBus, MaaState};
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 /// Borrow host-owned services for the lifetime of a scheduled run.
 struct Runner {
@@ -19,7 +25,16 @@ struct Runner {
 fn start_error(id: &str, stop: &maa::StopSignal, error: String) -> Outcome {
     use maa::StopReason::*;
     match stop.reason() {
-        Some(User | Exit | PreparationCancelled | ExplorationRestart) => return Outcome::Stopped,
+        Some(
+            User
+            | Exit
+            | PreparationCancelled
+            | ExplorationRestart
+            | ScheduledDeadline
+            | CleanupTimeout,
+        ) => {
+            return Outcome::Stopped
+        }
         Some(Expired) => log::warn!("Preparation expired for {id}"),
         Some(PreparationFailed) => log::warn!("Client preparation failed for {id}"),
         None => log::error!("Failed to start {id}: {error}"),
@@ -114,20 +129,22 @@ impl ProgressTimer {
 
 impl Runner {
     /// Resolve the running selected task only when the user has enabled progress reports.
-    fn progress_due(
-        &self,
+    fn progress_due_for(
+        config: &AppConfigState,
+        maa: &MaaState,
         id: &str,
-        run: &Run,
+        run_id: &str,
+        trigger: Trigger,
         timer: &mut Option<ProgressTimer>,
         group: &maa::TaskGroup,
     ) -> Option<(Summary, ProgressGuard)> {
         let previous = timer.take();
-        let snapshot = self.config.snapshot();
+        let snapshot = config.snapshot();
         if snapshot.value["settings"]["externalNotification"]["delivery"]["enable"] != true {
             return None;
         }
-        let state = maa::get_instance_state(&self.maa, id).ok()?;
-        if state.active_run.as_ref()?.id != run.id() {
+        let state = maa::get_instance_state(maa, id).ok()?;
+        if state.active_run.as_ref()?.id != run_id {
             return None;
         }
         let (key, native_id) = state.task_run_state.progress_task()?;
@@ -146,7 +163,8 @@ impl Runner {
             ProgressKind::Fishing(FishingScene::SixPond) => {
                 // Gate the timer as well as dispatch. A rejected change to route_only
                 // must not accrue time or produce the no-statistics fallback.
-                let current = group.progress_guard(key, Some(native_id?), FishingScene::SixPond.entry());
+                let current =
+                    group.progress_guard(key, Some(native_id?), FishingScene::SixPond.entry());
                 if !current() {
                     return None;
                 }
@@ -158,14 +176,19 @@ impl Runner {
         let start = ProgressTimer::tick(timer, key, native_id, interval)?;
         match interval.kind {
             ProgressKind::Fishing(mode) => Some((
-                Summary::progress(mode, start, run, native_id),
+                Summary::progress_for(mode, start, run_id, trigger, native_id),
                 interval.guard(id, key, group.progress_guard(key, native_id, mode.entry())),
             )),
             ProgressKind::Tree => {
                 let minutes = timer.as_ref()?.elapsed_minutes();
                 let current = group.tree_progress_guard(key, native_id?);
                 Some((
-                    Summary::tree_progress(run, minutes, group.tree_count(native_id?)),
+                    Summary::tree_progress_for(
+                        run_id,
+                        trigger,
+                        minutes,
+                        group.tree_count(native_id?),
+                    ),
                     interval.guard(id, key, current),
                 ))
             }
@@ -176,19 +199,27 @@ impl Runner {
         &self,
         id: &str,
         permit: maa::Reservation,
-    ) -> Result<(maa::TaskGroup, Option<ContinuationPlan>), String> {
+        has_deadline: bool,
+    ) -> Result<
+        (
+            maa::TaskGroup,
+            Option<ContinuationPlan>,
+            Option<tokio::time::Instant>,
+        ),
+        String,
+    > {
         let snapshot = self.config.snapshot();
         let saved = Saved::resolve(&self.config, &snapshot, id)?;
-        let (plan, first_launch) = saved.scheduled_start(&self.maa)?;
-        let run_id = permit.id();
+        let (plan, first_launch) = saved.scheduled_start(&self.maa, has_deadline)?;
+        let run_id = permit.id().to_owned();
         permit.check()?;
         saved
-            .connect(&self.maa, &self.events, run_id, first_launch.as_ref())
+            .connect(&self.maa, &self.events, &run_id, first_launch.as_ref())
             .await?;
         permit.check()?;
         let paths = saved.resource_paths()?;
         if !maa::matches_resource(&self.maa, id, &paths)? {
-            maa::destroy_resource(&self.maa, id, Some(run_id))?;
+            maa::destroy_resource(&self.maa, id, Some(&run_id))?;
             let events = Arc::clone(&self.events);
             let callback = Arc::new(move |message: &str, details: &str| {
                 maa::emit_callback_event(&events, message, details)
@@ -198,12 +229,12 @@ impl Runner {
                 id,
                 &paths,
                 maa::InferenceDevice::Auto,
-                Some(run_id),
+                Some(&run_id),
                 callback,
                 Some(&self.events),
             )?;
             if jobs.len() != paths.len() {
-                maa::destroy_resource(&self.maa, id, Some(run_id))?;
+                maa::destroy_resource(&self.maa, id, Some(&run_id))?;
                 return Err("资源提交不完整".into());
             }
         }
@@ -230,8 +261,31 @@ impl Runner {
             self.events.clone(),
             maa::is_update_installing(&self.maa),
         );
-        let group = maa::TaskGroup::submit(permit, self.events.clone(), plan.first).await?;
-        Ok((group, plan.continuation))
+        let cleanup_deadline = plan
+            .first
+            .is_cleanup_segment
+            .then(|| tokio::time::Instant::now() + cleanup::CLEANUP_TOTAL_TIMEOUT);
+        let submit = maa::TaskGroup::submit(permit, self.events.clone(), plan.first);
+        let group = match cleanup_deadline {
+            Some(deadline) => match cleanup::watch_cleanup_deadline(
+                deadline,
+                cleanup::CLEANUP_HARD_STOP_GRACE,
+                &self.maa,
+                &self.events,
+                id,
+                &run_id,
+                submit,
+            )
+            .await
+            {
+                cleanup::CleanupWatchOutcome::Completed(res) => res?,
+                cleanup::CleanupWatchOutcome::AbandonedUnresponsive => {
+                    return Err("收尾清理超时且未响应停止，已回收运行预约".into());
+                }
+            },
+            None => submit.await?,
+        };
+        Ok((group, plan.continuation, cleanup_deadline))
     }
 
     /// Admit triggers in clock order, before spawning work that may run out of order.
@@ -256,7 +310,7 @@ impl Runner {
                     Ok(permit) => {
                         let stop = permit.signal().clone();
                         runner
-                            .launch(&id, permit)
+                            .launch(&id, permit, deadline.is_some())
                             .await
                             .map_err(|e| start_error(&id, &stop, e))
                     }
@@ -291,251 +345,30 @@ impl Runner {
         &self,
         id: &str,
         run: Run,
-        result: Result<(maa::TaskGroup, Option<ContinuationPlan>), Outcome>,
+        result: Result<
+            (
+                maa::TaskGroup,
+                Option<ContinuationPlan>,
+                Option<tokio::time::Instant>,
+            ),
+            Outcome,
+        >,
         fishing: maapetit_account::FishingRun,
     ) {
         let notify = external_notifications(id);
         let mut active_reservation: Option<maa::Reservation> = None;
         let evidence_result: Result<RunEvidence, Outcome> = match result {
             Err(outcome) => Err(outcome),
-            Ok((mut group, continuation_plan)) => {
-                let mut evidence = RunEvidence {
-                    fishing_complete: true,
-                    ..Default::default()
-                };
-                let (mut continuations, reconnect_and_template) = match continuation_plan {
-                    Some(plan) => (
-                        VecDeque::from(plan.continuations),
-                        Some((plan.reconnect, plan.template)),
-                    ),
-                    None => (VecDeque::new(), None),
-                };
-                let mut timer = None;
-                let mut sending = tokio::task::JoinSet::new();
-                let mut timeouts = super::no_catch::Episodes::default();
-
-                loop {
-                    #[cfg(windows)]
-                    group.hold_power(
-                        self.config.snapshot().value["globalOptionValues"]["TaskKeepAwake"]
-                            ["caseName"]
-                            .as_str(),
-                    );
-                    log::info!("Started {id} segment with {} tasks", group.ids().len());
-                    let mut stopping = None;
-                    let mut retry = tokio::time::Instant::now();
-                    let mut force_killed = false;
-                    while group.running() {
-                        if group.stopped() {
-                            sending.abort_all();
-                            #[cfg(windows)]
-                            group.release_power();
-                            let now = tokio::time::Instant::now();
-                            let since = *stopping.get_or_insert(now);
-                            if !force_killed && now.duration_since(since) >= Duration::from_secs(5) {
-                                force_killed = true;
-                                // Terminate child processes first without destroying BoundAgentClient
-                                // while MaaTasker is still running, avoiding native IPC use-after-free.
-                                let maa = Arc::clone(&self.maa);
-                                let instance_id = id.to_owned();
-                                match tokio::task::spawn_blocking(move || {
-                                    maa::terminate_agent_processes(&maa, &instance_id)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(error)) => {
-                                        log::warn!("Agent process termination for {id}: {error}");
-                                    }
-                                    Err(error) => {
-                                        log::warn!(
-                                            "Agent process termination task for {id}: {error}"
-                                        );
-                                    }
-                                }
-                            }
-                            if now >= retry {
-                                if let Err(error) = group.request_stop() {
-                                    log::warn!("Stopping {id}: {error}");
-                                }
-                                retry = now + Duration::from_millis(800);
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            continue;
-                        }
-                        if notify {
-                            timeouts.poll(&mut group, &self.config, run.id(), id);
-                            if let Some((summary, current)) =
-                                self.progress_due(id, &run, &mut timer, &group)
-                            {
-                                while sending.try_join_next().is_some() {}
-                                if sending.is_empty() {
-                                    if let Some(plan) = summary.plan(&self.config) {
-                                        let config = Arc::clone(&self.config);
-                                        sending.spawn(async move {
-                                            summary.send_if_current(&config, plan, current).await;
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    // The group still owns the activity guard, so a successor cannot lose its agents.
-                    // Disconnect/destroy BoundAgentClient only after `group.running()` is false, and
-                    // run the blocking SDK teardown off Tokio worker threads.
-                    let maa = Arc::clone(&self.maa);
-                    let instance_id = id.to_owned();
-                    match tokio::task::spawn_blocking(move || maa::stop_agent(&maa, &instance_id))
-                        .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => log::warn!("Agent cleanup for {id}: {error}"),
-                        Err(error) => log::warn!("Agent cleanup task for {id}: {error}"),
-                    }
-
-                    let statuses = group.statuses();
-                    let ids = group.ids().to_vec();
-                    evidence
-                        .submitted
-                        .extend_shifted(evidence.expected, group.submitted());
-                    evidence.expected += group.expected();
-                    evidence.stopped |= group.stopped();
-                    evidence.exit_requested |= group.exit_requested();
-                    if group.expected() == ids.len() {
-                        let entries = FishingScene::ALL.map(FishingScene::entry);
-                        match group.ids_for_entries(&entries) {
-                            Some(found) => evidence.fishing_tasks.extend(group.with_six_fishing(found)),
-                            None => evidence.fishing_complete = false,
-                        }
-                    } else {
-                        evidence.fishing_complete = false;
-                    }
-                    let start_game_ids = group
-                        .ids_for_entries(&[super::options::START_GAME_ENTRY])
-                        .unwrap_or_default();
-                    let start_game_failed = ids.iter().zip(statuses.iter()).any(|(tid, status)| {
-                        start_game_ids.contains(tid)
-                            && !matches!(status, maa::TaskStatus::Succeeded)
-                    });
-                    let aborted_early = statuses
-                        .iter()
-                        .any(|status| matches!(status, maa::TaskStatus::Pending));
-                    evidence.tasks.extend(ids.into_iter().zip(statuses));
-
-                    let permit = group.into_reservation();
-                    let Some(next_seg) = continuations.pop_front() else {
-                        active_reservation = Some(permit);
-                        break;
-                    };
-                    let remaining_tasks = next_seg.tasks.len()
-                        + continuations.iter().map(|c| c.tasks.len()).sum::<usize>();
-                    if evidence.stopped
-                        || evidence.exit_requested
-                        || start_game_failed
-                        || aborted_early
-                    {
-                        evidence.skip_continuations(remaining_tasks);
-                        if !evidence.stopped {
-                            evidence.failed = true;
-                        }
-                        permit.finalize_incomplete(None, evidence.stopped, &self.events);
-                        active_reservation = Some(permit);
-                        break;
-                    }
-
-                    let Some((reconnect, template)) = reconnect_and_template.as_ref() else {
-                        evidence.skip_continuations(remaining_tasks);
-                        evidence.failed = true;
-                        permit.finalize_incomplete(
-                            next_seg.launch.selected_task_id.as_deref(),
-                            false,
-                            &self.events,
-                        );
-                        active_reservation = Some(permit);
-                        break;
-                    };
-
-                    if let Err(err) = permit.begin_next_segment() {
-                        let stopped = permit.signal().requested()
-                            || self.maa.runs.is_closed()
-                            || err == "MXU_PRE_ACTION_CANCELLED";
-                        if stopped {
-                            evidence.stopped = true;
-                        } else {
-                            log::error!("Mid-run segment reset failed for {id}: {err}");
-                            evidence.failed = true;
-                        }
-                        evidence.skip_continuations(remaining_tasks);
-                        permit.finalize_incomplete(
-                            next_seg.launch.selected_task_id.as_deref().filter(|_| !stopped),
-                            stopped,
-                            &self.events,
-                        );
-                        active_reservation = Some(permit);
-                        break;
-                    }
-
-                    if let Some(sel_id) = next_seg.launch.selected_task_id.as_deref() {
-                        permit.set_task_status(sel_id, "running", &self.events);
-                    }
-                    maa::emit_state_changed(&self.events, id, "preparing");
-
-                    if let Err(err) = reconnect
-                        .reconnect_and_load(
-                            &self.config,
-                            &self.maa,
-                            &self.events,
-                            id,
-                            &permit,
-                            &next_seg.launch,
-                        )
-                        .await
-                    {
-                        let stopped = permit.signal().requested()
-                            || self.maa.runs.is_closed()
-                            || err == "MXU_PRE_ACTION_CANCELLED";
-                        if stopped {
-                            evidence.stopped = true;
-                        } else {
-                            log::error!("Mid-run start_game launch/reconnect failed for {id}: {err}");
-                            evidence.failed = true;
-                        }
-                        evidence.skip_continuations(remaining_tasks);
-                        permit.finalize_incomplete(
-                            next_seg.launch.selected_task_id.as_deref().filter(|_| !stopped),
-                            stopped,
-                            &self.events,
-                        );
-                        active_reservation = Some(permit);
-                        break;
-                    }
-
-                    let next_request = template.next_start(next_seg.tasks, continuations.len());
-                    match maa::TaskGroup::submit_continuation(
-                        permit,
-                        self.events.clone(),
-                        next_request,
-                    )
-                    .await
-                    {
-                        Ok(next_group) => {
-                            group = next_group;
-                        }
-                        Err((permit, err)) => {
-                            evidence.record_submission_error(
-                                remaining_tasks,
-                                &err,
-                                permit.signal().requested() || self.maa.runs.is_closed(),
-                            );
-                            if let maa::SubmissionError::Failed(message) = err {
-                                log::error!("Mid-run segment submit failed for {id}: {message}");
-                            }
-                            active_reservation = Some(permit);
-                            break;
-                        }
-                    }
-                }
+            Ok((group, continuation_plan, cleanup_deadline)) => {
+                let mut driver = segments::LiveSegmentDriver::new(self, id, &run, notify);
+                let (evidence, permit) = segments::execute_segments_with_deadline(
+                    &mut driver,
+                    group,
+                    continuation_plan,
+                    cleanup_deadline,
+                )
+                .await;
+                active_reservation = permit;
                 Ok(evidence)
             }
         };
@@ -575,7 +408,7 @@ impl Runner {
     }
 }
 
-/// Stop accepting work and drain native job observers before releasing framework state.
+
 pub async fn shutdown(maa: &MaaState) {
     maa.runs.close();
     if maa.runs.is_empty() {
@@ -599,9 +432,19 @@ pub async fn shutdown(maa: &MaaState) {
     }
 }
 
-/// What a task found goes into the records when it has ended, whoever is watching. The host before this one may
-/// have gone down before it came to that.
+/// What a task found goes into the records when it has ended, and what it has done as soon as it says so, whoever is watching. The host before
+/// this one may have gone down before it came to that.
 fn keep_scans(maa: &MaaState, events: &Arc<EventBus>) {
+    let (mut grown, pages) = (events.reports_grown(), Arc::downgrade(events));
+    tokio::spawn(async move {
+        while grown.changed().await.is_ok() {
+            let session = grown.borrow_and_update().clone();
+            let saved = tokio::task::spawn_blocking(move || maapetit_account::keep_report_so_far(&session)).await;
+            if let (Ok(true), Some(pages)) = (saved, pages.upgrade()) {
+                pages.emit(maa::CoreEvent::AccountRecordChanged);
+            }
+        }
+    });
     let events = Arc::clone(events);
     let tell = move |taken: maapetit_account::Taken| {
         if taken.saved {
@@ -814,7 +657,7 @@ async fn begin_preparation<F: std::future::Future<Output = ()> + Send + 'static>
                         .map_err(Clone::clone),
                 );
                 result
-                    .map(|group| (group, continuation))
+                    .map(|group| (group, continuation, None))
                     .map_err(|e| start_error(&id, &stop, e))
             }
             None => {
@@ -1313,4 +1156,5 @@ mod tests {
         assert!(maa::try_begin_update_install(&runner.maa).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
 }

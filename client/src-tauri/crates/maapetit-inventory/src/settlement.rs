@@ -14,7 +14,6 @@ pub struct Change<'a> {
 pub struct Changes<'a> {
     pub source: &'static str,
     pub changes: Vec<Change<'a>>,
-    pub review: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -27,7 +26,7 @@ pub enum SettlementError {
 impl Changes<'_> {
     /// Apply the new suffix to a locked snapshot. The result indicates whether a rescan is needed.
     pub fn apply(self, inventory: &mut Inventory, session: &str, at: &str) -> Result<bool, SettlementError> {
-        let Self { source, changes, mut review } = self;
+        let Self { source, changes } = self;
         let Some(first) = changes.first() else { return Err(SettlementError::Invalid) };
         let mut end_us = 0;
         for change in &changes {
@@ -36,10 +35,10 @@ impl Changes<'_> {
             }
             end_us = change.end;
         }
-        let mut skip = 0;
+        let (mut skip, mut review) = (0, false);
         if let Some(cursor) = inventory.cursor(source).map_err(SettlementError::Unreadable)? {
             if cursor.session == session {
-                review |= cursor.review;
+                review = cursor.review;
                 skip = cursor.batches;
                 if skip == 0 || (skip <= changes.len() && changes[skip - 1].end != cursor.end_us) {
                     return Err(SettlementError::Invalid);
@@ -86,7 +85,7 @@ mod tests {
         let changes = starts.iter().map(|&start| Change {
             start, end: start + 1, produced: Some(("1101", 1)), used: Some(vec![Debit { id: "30104", units: 3, held: None }]),
         }).collect();
-        Changes { source: "sample", changes, review: false }.apply(inventory, session, "2026-12-25T00:00:01Z")
+        Changes { source: "sample", changes }.apply(inventory, session, "2026-12-25T00:00:01Z")
     }
 
     fn left(inventory: &Inventory) -> Value {
@@ -96,7 +95,7 @@ mod tests {
     fn with_reading(inventory: &mut Inventory, start: u64, held: u64) -> Result<bool, SettlementError> {
         let debit = Debit { id: "30104", units: 3, held: Some(held) };
         let changes = vec![Change { start, end: start + 1, produced: None, used: Some(vec![debit]) }];
-        Changes { source: "read", changes, review: false }.apply(inventory, "one", "2026-12-25T00:00:02Z")
+        Changes { source: "read", changes }.apply(inventory, "one", "2026-12-25T00:00:02Z")
     }
 
     #[test]
@@ -153,7 +152,7 @@ mod tests {
             sections["furniture"]["updated_at"] = json!("2026-12-25T00:00:00Z");
             let mut inventory = Inventory::read(sections.as_object().unwrap(), Ok(None));
             let change = Change { start: 10, end: 11, produced: Some(("1101", 1)), used: Some(vec![]) };
-            let batch = Changes { source: "sample", changes: vec![change], review: false };
+            let batch = Changes { source: "sample", changes: vec![change] };
             assert_eq!(batch.apply(&mut inventory, "one", "2026-12-25T00:00:01Z"), Ok(review));
             let level = &inventory.view()["items"]["1101"]["levels"][0];
             assert_eq!(level["count"], count);

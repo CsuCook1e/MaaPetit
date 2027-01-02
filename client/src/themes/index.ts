@@ -37,6 +37,7 @@ import lukaPineAccent from './presets/accents/lukaPine.json';
 import lukaSkyAccent from './presets/accents/lukaSky.json';
 import lukaAzureAccent from './presets/accents/lukaAzure.json';
 import lukaBlossomAccent from './presets/accents/lukaBlossom.json';
+import chuxiAccent from './presets/accents/chuxi.json';
 
 /** 模式主题映射 */
 const modeThemes: Record<ThemeMode, ModeTheme> = {
@@ -63,7 +64,10 @@ const accentThemes: Record<AccentColor, AccentTheme> = {
   lukaSky: lukaSkyAccent as AccentTheme,
   lukaAzure: lukaAzureAccent as AccentTheme,
   lukaBlossom: lukaBlossomAccent as AccentTheme,
+  chuxi: chuxiAccent as AccentTheme,
 };
+
+const SEASONAL_ACCENTS = new Set<string>(['chuxi']);
 
 /** 默认强调色；配置中保存的旧预设已移除时也回到这里。 */
 const DEFAULT_ACCENT: AccentColor = 'quece';
@@ -420,10 +424,19 @@ export function getAccentInfoList(
   lang: string,
   customAccents?: CustomAccent[],
   mode: ThemeMode = 'light',
+  options?: { includeSeasonal?: boolean },
 ): AccentInfo[] {
   const resolvedLang = resolveLanguagePreference(lang as LanguagePreference);
   const langKey = resolvedLang as keyof AccentTheme['label'];
-  const base = Object.keys(accentThemes) as AccentColor[];
+  const includeSeasonal = Boolean(options?.includeSeasonal);
+  const nonSeasonal = (Object.keys(accentThemes) as AccentColor[]).filter(
+    (name) => !SEASONAL_ACCENTS.has(String(name)),
+  );
+  const seasonal = includeSeasonal
+    ? (Object.keys(accentThemes) as AccentColor[]).filter((name) => SEASONAL_ACCENTS.has(String(name)))
+    : [];
+  // Surface active seasonal accents first so they are visible immediately without scrolling on compact windows.
+  const base = [...seasonal, ...nonSeasonal];
   const customOrdered = (customAccents ?? []).map((a) => a.name as AccentColor);
   const seen = new Set<string>();
   const all = [...base, ...customOrdered].filter((name) => {

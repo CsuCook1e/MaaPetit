@@ -73,6 +73,7 @@ vi.mock('@/components/ui/FloatingScroll', () => ({ FloatingScroll: ({ children }
 vi.mock('@/components/ui/Tooltip', () => ({ Tooltip: ({ children }: { children: React.ReactNode }) => children }));
 vi.mock('@/components/ui/SelectionIndicator', () => ({ SelectionIndicator: nothing }));
 vi.mock('@/components/SnowfallOverlay', () => ({ SnowfallOverlay: nothing }));
+vi.mock('@/components/ChuxiOverlay', () => ({ ChuxiOverlay: nothing }));
 vi.mock('@/components/app/ConnectionLostOverlay', () => ({ ConnectionLostOverlay: nothing }));
 vi.mock('@/components/app/WebUIBetaBanner', () => ({ WebUIBetaBanner: nothing }));
 vi.mock('@/components/TitleBar', () => ({ TitleBar: nothing }));

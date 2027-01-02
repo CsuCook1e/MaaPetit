@@ -115,7 +115,8 @@ export type PresetAccentColor =
   | 'lukaPine' // 松塔星座
   | 'lukaSky' // 眠角落云
   | 'lukaAzure' // 仙鹤凌云
-  | 'lukaBlossom'; // 樱盐沙滩
+  | 'lukaBlossom' // 樱盐沙滩
+  | 'chuxi'; // 岁除朱红（02.05–02.08 除夕限定）
 
 /** 支持的强调色名称
  *

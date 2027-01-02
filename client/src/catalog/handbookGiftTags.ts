@@ -5,11 +5,10 @@
  * - 水生生物（就是鱼）、海岸生物、鲜花、料理类、作物（辣椒）标签：直接用本地图鉴数据归类。
  * - 「含水果」「含番茄」「含海鲜」：食谱里有一格写明就是这类食材的菜。用龙虾、草莓的菜在游戏里标的是
  *   「含龙虾」「含草莓」，「水果类/鲜花」二选一的格子和什锦类都不标。结果和 BWIKI 菜肴页的标签一致。
- * - 甲虫、树生水果、肥料袋：来自 BWIKI 玩家整理的分类（neighborGiftTags.json 的 source 字段记录出处），可能不全。
+ * - 甲虫、树生水果、肥料：来自 BWIKI 玩家整理的分类（neighborGiftTags.json 的 source 字段记录出处），可能不全。
  * - 家具和服饰的颜色、材质、风格、种类：见 hasGiftTag。两份图鉴比较大，由调用方加载好了传进来。
  *   服饰只列可以赠送的友邻版；无法赠送的家具单独列在 refused 中，避免误认为遗漏。
- * 颜色标签另外按花色推测出一组花（只认白、黄、红、青、橙、蓝、绿这几种和标签同名的花色），
- * 游戏是否这样归类未经核实，所以单独放在 inferred 里，有解锁提示时按可能匹配排序。
+ * 赠礼花色按物品编号合并，可有多个颜色。不从花名、诱变方向或示例次序推断命中顺序。
  * 查不到的标签返回 null，卡片保持纯展示。
  */
 import wiki from '@/data/handbook/neighborGiftTags.json';
@@ -137,17 +136,20 @@ const fitsTag = ({ catalog, item }: LivingEntry, tag: string): boolean =>
 export const hasGiftTag = (entry: LivingEntry, tag: string, neighborId: string): boolean => isGiftable(entry, neighborId) && fitsTag(entry, tag);
 
 /** 清单里没有家具和服饰的玩家整理的标签 */
-const OTHER_WIKI_TAGS: ReadonlySet<string> = new Set(['甲虫', '树生水果', '肥料袋']);
+const OTHER_WIKI_TAGS: ReadonlySet<string> = new Set(['甲虫', '树生水果', '肥料']);
 
-const FLOWER_COLOR_TAGS: Readonly<Record<string, string>> = {
-  白: '白色',
-  黄: '黄色',
-  红: '红色',
-  青: '青色',
-  橙: '橙色',
-  蓝: '蓝色',
-  绿: '绿色',
-};
+const colorsByFlower = new Map<number, string[]>();
+for (const [color, ids] of Object.entries(wiki.flowerColors)) {
+  for (const id of ids) colorsByFlower.set(id, [...colorsByFlower.get(id) ?? [], color]);
+}
+
+export function flowerGiftColors(id: number): readonly string[] {
+  return colorsByFlower.get(id) ?? [];
+}
+
+for (const creature of creatures) {
+  if (wiki.beetles.includes(Number(creature.id))) listed.get('甲虫')?.add(creature.names['zh-CN']);
+}
 
 const RECIPE_TAGS = new Set(['素菜', '荤菜', '甜点', '饮品', '烧烤', '炖菜']);
 const DISH_TAGS: ReadonlySet<string> = new Set([...RECIPE_TAGS, '神秘菜肴']);
@@ -233,8 +235,12 @@ function livingItems(key: string, living: LivingEntries, neighborId: string): Gi
   const fitting = [...living.values()].filter((entry) => fitsTag(entry, key));
   const names = (entries: readonly LivingEntry[]) => entries.map(({ item }) => item.name);
   const items = names(fitting.filter((entry) => isGiftable(entry, neighborId)));
-  if (!items.length) return null;
-  const inferred = Object.entries(flowerDetails).filter(([, detail]) => FLOWER_COLOR_TAGS[detail.color] === key).map(([name]) => name);
+  for (const [name, detail] of Object.entries(flowerDetails)) {
+    if (flowerGiftColors(detail.itemId).includes(key)) items.push(name);
+  }
   const furniture = (giving: Giving) => names(fitting.filter(({ catalog, item }) => catalog.id === 'furniture' && furnitureGiving(item) === giving));
-  return { source: listed.has(key) ? 'wiki' : 'local', items, inferred, refused: furniture('refused'), unsure: furniture('unsure') };
+  const refused = furniture('refused');
+  const unsure = furniture('unsure');
+  if (!items.length && !refused.length && !unsure.length) return null;
+  return { source: listed.has(key) ? 'wiki' : 'local', items, inferred: [], refused, unsure };
 }

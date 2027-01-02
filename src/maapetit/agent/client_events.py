@@ -85,6 +85,11 @@ def emit_records_written() -> None:
     _write_event_line("__MAAPETIT_RECORDS_V1__")
 
 
+def emit_report_grown(session: str) -> None:
+    """The report of this run says of something more that it is done: the host takes it in now, not only when the task has ended."""
+    _write_event_line("__MAAPETIT_REPORT_V1__" + session)
+
+
 def emit_client_event(kind: str, data: dict[str, Any]) -> None:
     envelope = {
         "v": 1,

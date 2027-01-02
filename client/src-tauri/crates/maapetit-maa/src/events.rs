@@ -241,6 +241,7 @@ pub struct EventBus {
     sender: broadcast::Sender<CoreEvent>,
     agent: broadcast::Sender<AgentEventPayload>,
     fertilizer: tokio::sync::watch::Sender<Option<FertilizerStart>>,
+    reports: tokio::sync::watch::Sender<String>,
     sink: Option<Arc<dyn EventSink>>,
 }
 
@@ -252,6 +253,7 @@ impl EventBus {
             sender,
             agent: broadcast::channel(128).0,
             fertilizer: tokio::sync::watch::channel(None).0,
+            reports: tokio::sync::watch::channel(String::new()).0,
             sink: None,
         }
     }
@@ -263,6 +265,7 @@ impl EventBus {
             sender,
             agent: broadcast::channel(128).0,
             fertilizer: tokio::sync::watch::channel(None).0,
+            reports: tokio::sync::watch::channel(String::new()).0,
             sink: Some(sink),
         }
     }
@@ -290,6 +293,23 @@ impl EventBus {
             self.emit(CoreEvent::RecordsWritten);
         }
         written
+    }
+
+    /// A task has done something more that the records should have now (`DoneReport.did` in `shared/l4/reading.py`), and goes on. The
+    /// report has all that was done so far, so only the last word counts: none is lost in the other traffic, and none has to queue.
+    pub(crate) fn consume_report_grown(&self, line: &str) -> bool {
+        let Some(session) = line.strip_prefix("__MAAPETIT_REPORT_V1__") else {
+            return false;
+        };
+        if session.len() <= 64 {
+            self.reports.send_replace(session.to_owned());
+        }
+        true
+    }
+
+    /// The session of each report that has grown.
+    pub fn reports_grown(&self) -> tokio::sync::watch::Receiver<String> {
+        self.reports.subscribe()
     }
 
     pub fn fertilizer_starts(&self) -> tokio::sync::watch::Receiver<Option<FertilizerStart>> {
@@ -347,6 +367,19 @@ mod tests {
         assert!(!bus.consume_records_written("已扣掉用掉的食材"));
         assert!(bus.consume_records_written("__MAAPETIT_RECORDS_V1__"));
         assert!(matches!(events.try_recv(), Ok(CoreEvent::RecordsWritten)));
+    }
+
+    #[test]
+    fn of_reports_that_grow_the_last_word_counts() {
+        let bus = EventBus::new(4);
+        let mut grown = bus.reports_grown();
+        assert!(!bus.consume_report_grown("做好 1 件"));
+        assert!(!grown.has_changed().unwrap());
+        assert!(bus.consume_report_grown("__MAAPETIT_REPORT_V1__first") && bus.consume_report_grown("__MAAPETIT_REPORT_V1__second"));
+        assert!(grown.has_changed().unwrap());
+        assert_eq!(*grown.borrow_and_update(), "second");
+        // The same one may say so again, and has more then.
+        assert!(bus.consume_report_grown("__MAAPETIT_REPORT_V1__second") && grown.has_changed().unwrap());
     }
 
     struct RecordingSink(Mutex<Vec<String>>);

@@ -1,0 +1,25 @@
+{
+  "name": "chuxi",
+  "label": {
+    "zh-CN": "岁除朱红",
+    "zh-TW": "歲除朱紅",
+    "en-US": "Chuxi Crimson",
+    "ja-JP": "大晦日の朱紅",
+    "ko-KR": "섣달그믐 주홍",
+    "vi-VN": "Đỏ Giao Thừa"
+  },
+  "default": "#c92a2a",
+  "hover": "#a61e1e",
+  "cta": "#c92a2a",
+  "ctaHover": "#a61e1e",
+  "secondary": "#f59e0b",
+  "light": "#fff1f0",
+  "lightDark": "#36121a",
+  "dark": {
+    "default": "#f87171",
+    "hover": "#fca5a5",
+    "secondary": "#fbbf24",
+    "cta": "#b91c1c",
+    "ctaHover": "#991b1b"
+  }
+}

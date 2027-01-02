@@ -186,7 +186,7 @@ fn update_instance_controller(
         let replaced =
             cache.then(|| pool.insert(new_config.clone(), (controller.clone(), isolated_window)));
         runtime.start_generation = runtime.start_generation.wrapping_add(1);
-        let old_tasker = runtime.tasker.take();
+        let old_tasker = runtime.take_tasker();
         runtime.isolated_window = isolated_window;
         let old_ctrl = runtime.controller.replace(controller);
         let old_config = runtime.controller_config.replace(new_config);
@@ -377,7 +377,7 @@ pub fn release_controller(
         instance.start_generation = instance.start_generation.wrapping_add(1);
         let agents = take(&mut instance.agents);
         // 移到锁外析构，避免与 `handle_task_callback` 产生锁序死锁。
-        let old_tasker = instance.tasker.take();
+        let old_tasker = instance.take_tasker();
         instance.stream = None;
         let old_ctrl = instance.controller.take();
         let removed = instance
@@ -1051,7 +1051,7 @@ pub fn destroy_resource(
         // 移出旧 tasker 与资源到锁外析构，避免持锁等待回调线程。
         instance.bundles.clear();
         instance.resource_privileged_nodes.clear();
-        (instance.tasker.take(), instance.resource.take())
+        (instance.take_tasker(), instance.resource.take())
     };
     drop(old_tasker);
     drop(old_resource);
@@ -1085,6 +1085,9 @@ pub fn run_task(
             || instance.stop.requested()
         {
             return Err("没有可追加的任务组".into());
+        }
+        if instance.stop.in_cleanup() || instance.stop.deadline_reached() {
+            return Err("当前任务组正在收尾，不允许追加新任务".into());
         }
         let tasker = instance
             .tasker
@@ -1159,6 +1162,9 @@ pub fn request_stop(
     run: &str,
     reason: StopReason,
 ) -> Result<StopOutcome, String> {
+    if reason == StopReason::ScheduledDeadline {
+        return stop_scheduled_task(state, instance_id, run);
+    }
     stop_matching(state, instance_id, Client(run, reason))
 }
 
@@ -1185,6 +1191,7 @@ fn stop_matching(
         i.active_run.as_ref().is_some_and(|r| match source {
             // Submission takes the sender under this same lock. Cleanup can only win once.
             Client(id, User) => r.id == id,
+            Client(id, StopReason::CleanupTimeout) => r.id == id && i.stop.in_cleanup(),
             Scheduled(id) => {
                 r.id == id
                     && matches!(r.trigger, crate::RunTrigger::Schedule)
@@ -1203,19 +1210,53 @@ fn stop_matching(
     }) else {
         return Ok(NoLongerActive);
     };
-    if instance.stop.requested() {
+    if matches!(source, Scheduled(_)) {
+        if instance.stop.in_cleanup() {
+            info!(
+                "Scheduled deadline reached during trailing cleanup for {instance_id}; allowing cleanup to finish"
+            );
+            return Ok(NoLongerActive);
+        }
+        if instance.stop.hard_stopped() || instance.stop.deadline_reached() {
+            return Ok(AlreadyStopping);
+        }
+        instance.stop.set_deadline();
+        instance.pending = None;
+        instance.connection = None;
+        instance.start_generation = instance.start_generation.wrapping_add(1);
+        if !instance.has_trailing_cleanup {
+            // 无队尾清理分段时沿用既有行为：将未完成任务重置为 idle 并清空整体状态
+            instance.task_run_state.cancel_unfinished();
+        }
+        // 遥测：即使存在队尾清理分段，也在 post_stop 之前提前以 cancelled 关闭本轮 Transaction。
+        // 原因是 MaaFramework 对被 post_stop 打断的业务任务会回调 Tasker.Task.Failed，
+        // 提前收口可让 telemetry::on_task_finished 忽略预期的定时截止中断，避免向 Sentry
+        // 上报误导性的任务失败事件；未触发截止自然走到队尾清理的运行仍保留完整遥测链路。
+        on_run_cancelled(instance_id);
+        return Ok(Requested);
+    }
+
+    if instance.stop.hard_stopped() {
         return Ok(AlreadyStopping);
     }
-    instance.stop.set(match source {
+    let reason = match source {
         Client(_, reason) => reason,
         Native { exit: true, .. } => Exit,
-        Scheduled(_) | Native { exit: false, .. } => User,
-    });
+        Native { exit: false, .. } => User,
+        Scheduled(_) => unreachable!(),
+    };
+    debug_assert_ne!(reason, StopReason::ScheduledDeadline);
+    instance.stop.set(reason);
+    instance.has_trailing_cleanup = false;
     instance.pending = None;
     instance.connection = None;
     instance.start_generation = instance.start_generation.wrapping_add(1);
-    // Keep native IDs until the callback has delivered the scan receipt.
-    instance.task_run_state.cancel_unfinished();
+    if reason == StopReason::CleanupTimeout {
+        instance.task_run_state.fail_unfinished();
+    } else {
+        // Keep native IDs until the callback has delivered the scan receipt.
+        instance.task_run_state.cancel_unfinished();
+    }
 
     // 遥测：用户取消，以 cancelled 结束当前运行的 Transaction（幂等，仅首次生效）
     on_run_cancelled(instance_id);

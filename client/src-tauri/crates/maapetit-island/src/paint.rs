@@ -247,6 +247,7 @@ fn draw_fluid_progress(
         (0xe11d48, 0xfb7185, 0xfde047, 0xfb7185)
     } else {
         match accent {
+            0xc92a2a => (0xb91c1c, 0xf05635, 0xffcf63, 0xff9a36),
             0x2dd4bf | 0x22d3ee => (0x0d9488, 0x2dd4bf, 0x99f6e4, 0x2dd4bf),
             0x34d399 | 0x10b981 => (0x059669, 0x34d399, 0xa7f3d0, 0x34d399),
             0xa78bfa | 0xc084fc => (0x7c3aed, 0xc084fc, 0xf5d0fe, 0xc084fc),
@@ -941,6 +942,20 @@ fn glass(target: &ID2D1RenderTarget, f: &Capsule, h: f32) -> Result<()> {
         let rim_brush = target.CreateLinearGradientBrush(&rim_axis, None, &rim_stops)?;
         target.FillRectangle(&rect(36., 1.0, 412., 1.1), &rim_brush);
     }
+    if f.chuxi && !f.danger {
+        draw_linear_border(
+            target,
+            shell.rect,
+            shell.radiusX,
+            &[
+                (0., color(0xf7c867, 1.)),
+                (0.32, color(0xe33939, 0.95)),
+                (0.72, color(0xffcf70, 1.)),
+                (1., color(0xdc2626, 0.95)),
+            ],
+            1.8,
+        )?;
+    }
     Ok(())
 }
 
@@ -1041,6 +1056,14 @@ fn header(
         }
     };
     let bold = DWRITE_FONT_WEIGHT_BOLD;
+    let lantern = |x: f32, y: f32| -> Result<()> {
+        let gold = 0xffcd69;
+        let body = rect(x - 10., y - 8., 20., 16.);
+        solid(rect(x - 4., y - 10., 8., 20.), 1., gold);
+        solid(rect(x - 1., y + 10., 2., 3.), 1., 0xef4444);
+        panel(body, 7., color(0xbd1b24, 1.), color(gold, 1.));
+        text("岁", body, 11., bold, 0xffedaf, true)
+    };
     let medium = DWRITE_FONT_WEIGHT_MEDIUM;
     let assist_color = |assist: &crate::ResidentAssist| match assist.status {
         crate::AssistStatus::Enabled => green,
@@ -1054,12 +1077,16 @@ fn header(
             color(pick(0xf7faff, 0x152236), f.opacity),
             color(muted, 0.28),
         );
-        panel(
-            rect(14., 14., 16., 16.),
-            8.,
-            color(f.accent, 1.),
-            color(0, 0.),
-        );
+        if f.chuxi && !f.danger {
+            lantern(22., 21.)?;
+        } else {
+            panel(
+                rect(14., 14., 16., 16.),
+                8.,
+                color(f.accent, 1.),
+                color(0, 0.),
+            );
+        }
         if let Some(assist) = &f.resident_assist {
             panel(
                 rect(27., 27., 9., 9.),
@@ -1115,7 +1142,11 @@ fn header(
     }
     if let Some(panel_kind) = &f.panel {
         let accent = f.accent;
-        panel(rect(14., 12., 9., 9.), 4.5, color(accent, 1.), color(0, 0.));
+        if f.chuxi && !f.danger {
+            lantern(17., 16.)?;
+        } else {
+            panel(rect(14., 12., 9., 9.), 4.5, color(accent, 1.), color(0, 0.));
+        }
         text(&f.session, rect(31., 5., 306., 23.), 12., bold, ink, false)?;
         if !f.locked {
             line(&[(433., 17.), (433., 12.), (439., 12.), (439., 14.)], muted);
@@ -1264,7 +1295,9 @@ fn header(
         true,
     )?;
 
-    let emblem_tint = if f.scene == "beachcombing" {
+    let emblem_tint = if f.chuxi {
+        pick(0xc92a2a, 0xfbbf24)
+    } else if f.scene == "beachcombing" {
         pick(0x0d9488, 0x2dd4bf)
     } else {
         sky
@@ -1290,7 +1323,9 @@ fn header(
         color(emblem_tint, 0.),
     )?;
     panel(emblem_rect, 11., color(0, 0.), color(emblem_tint, 0.42));
-    if f.scene == "beachcombing" {
+    if f.chuxi {
+        lantern(31., 49.)?;
+    } else if f.scene == "beachcombing" {
         // Minimalist scallop shell emblem mirroring the fish glyph's crisp line-art style.
         line(
             &[
@@ -1538,7 +1573,7 @@ fn header(
             3.4,
             f.progress,
             f.shimmer,
-            f.accent,
+            if f.chuxi { 0xc92a2a } else { f.accent },
             f.danger,
             light,
         )?;

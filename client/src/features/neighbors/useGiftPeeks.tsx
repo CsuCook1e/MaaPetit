@@ -1,3 +1,4 @@
+import type { GiftUnlockHint } from '@/records/giftPlan';
 import { useState } from 'react';
 import { neighborText } from '@/catalog/gameNames';
 import { giftItem } from '@/catalog/handbookGiftItems';
@@ -7,6 +8,9 @@ import { GiftItemPeek } from '@/components/items/GiftItemPeek';
 import { LivingPeekCard } from '@/components/items/LivingPeekCard';
 import { gameItemName } from '@/catalog/itemNames';
 import type { SearchAggregator } from '@/components/items/ShopSearchButton';
+import { useBackpackEntry } from '@/components/items/BackpackControls';
+import { useBackpackItemIds } from './useBackpackItemIds';
+import { GiftContext } from './GiftBond';
 import { giftTarget } from '@/catalog/giftTarget';
 
 interface Options {
@@ -21,29 +25,28 @@ interface Options {
 
 /** 点开一样东西弹出的小卡，友邻详情和「礼物推荐」共用；peeks 要放进页面里 */
 export function useGiftPeeks({ living, language, onJumpToRecipe, onSearchAggregator, onLeave }: Options) {
-  const [recipeId, setRecipeId] = useState<string | null>(null);
-  const [livingPeek, setLivingPeek] = useState<{ name: string; gift: boolean } | null>(null);
-  const [item, setItem] = useState<string | null>(null);
+  const [peek, setPeek] = useState<{
+    target: NonNullable<ReturnType<typeof giftTarget>>;
+    recipient?: { id: string; name: string; hint?: GiftUnlockHint };
+  } | null>(null);
+  const target = peek?.target;
+  const recipient = peek?.recipient;
+  const dish = target?.type === 'recipe' ? recipient?.name : undefined;
+  const ids = useBackpackItemIds(Boolean(dish));
+  const dishStock = useBackpackEntry(dish ? ids?.get(dish) ?? null : null);
+  const close = () => setPeek(null);
 
-  /** 物品的名字：友邻资料的译名只覆盖一部分，没有的用聚合站的物品译名 */
   const itemLabel = (text: string) => {
     const own = neighborText(text, language);
     return own !== text ? own : gameItemName(text, language);
   };
-  /** 点开一样礼物，不销毁友邻手册；没有资料的返回 undefined，不做假链接 */
-  const openGift = (gift: string): (() => void) | undefined => {
-    const target = giftTarget(gift, living);
-    switch (target?.type) {
-      case 'recipe': return () => setRecipeId(target.id);
-      case 'living': return () => setLivingPeek({ name: target.name, gift: true });
-      case 'item': return () => setItem(target.name);
-      default: return undefined;
-    }
+  const context = recipient && <GiftContext {...recipient} label={itemLabel} living={living} />;
+  const openGift = (name: string, id: string, hint?: GiftUnlockHint) => {
+    const gift = giftTarget(name, living);
+    return gift && (() => setPeek({ target: gift, recipient: { id, name, hint } }));
   };
   const leave = (go: () => void) => {
-    setRecipeId(null);
-    setLivingPeek(null);
-    setItem(null);
+    close();
     onLeave?.();
     go();
   };
@@ -52,28 +55,28 @@ export function useGiftPeeks({ living, language, onJumpToRecipe, onSearchAggrega
   const peeks = (
     <>
       <RecipePeekCard
-        recipeId={recipeId}
-        onClose={() => setRecipeId(null)}
+        bag={dishStock}
+        recipeId={target?.type === 'recipe' ? target.id : null}
+        onClose={close}
         onOpenWorkbench={onJumpToRecipe && ((id) => leave(() => onJumpToRecipe(id)))}
-      />
+      >{context}</RecipePeekCard>
       <LivingPeekCard
-        entry={(livingPeek && living.get(livingPeek.name)) || null}
-        gift={livingPeek?.gift}
-        onClose={() => setLivingPeek(null)}
+        entry={target?.type === 'living' ? living.get(target.name) ?? null : null}
+        gift={Boolean(recipient)}
+        onClose={close}
         onSearchAggregator={searchMarket}
-      />
+      >{context}</LivingPeekCard>
       <GiftItemPeek
-        item={item === null ? null : giftItem(item)}
+        item={target?.type === 'item' ? giftItem(target.name) : null}
         label={itemLabel}
-        onClose={() => setItem(null)}
+        onClose={close}
         onSearchAggregator={searchMarket}
-      />
+      >{context}</GiftItemPeek>
     </>
   );
   return {
     itemLabel, openGift, searchMarket, peeks,
-    openRecipe: setRecipeId,
-    /** 不当作礼物，只看这件东西 */
-    openLiving: (name: string) => setLivingPeek({ name, gift: false }),
+    openRecipe: (id: string) => setPeek({ target: { type: 'recipe', id } }),
+    openLiving: (name: string) => setPeek({ target: { type: 'living', name } }),
   };
 }

@@ -59,6 +59,8 @@ In **Coastal Patrol Fishing**, **Pond Auto-Fishing** or **Six Ponds**, enable **
 
 **Special catch alerts**. A confirmed Radiant catch on Coastal Patrol, Pond Auto-Fishing or Six Ponds can trigger an immediate alert through WeChat, QQ Bot or a webhook. The option under **Notifications → Fishing** defaults to on and respects previous opt-outs. Enable external notifications and at least one receiving channel. Alerts leave the progress timer running and work independently of final reports, fishing statistics, automatic screenshots and species-name tracking.
 
+From February 5 through 8 (Beijing time), turn on the Lunar New Year’s Eve theme in Settings → Appearance to see a lantern banner on the workbench and a lantern and red-and-gold progress bar on the Windows catch island. The seasonal accent reverts to your previous color when the event ends.
+
 **Local effects**. Choose **Aurora Glow** or **Starlight Whale** under **Notifications → Fishing → Effect style**. Both styles show a catch island above the game when it runs in the foreground on Windows with FramePool. Background games, other capture modes, other platforms and the Web UI fall back to the aurora effect in the visible main window. Turning off external delivery leaves local effects, style selection and screenshots available.
 
 | Light theme | Dark theme |

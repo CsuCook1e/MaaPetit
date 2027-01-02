@@ -777,3 +777,23 @@ def test_pending_preferences_start_a_separate_line_without_wrapping_the_unit():
     show = Mock()
     neighbor_scan.scan_neighbors(macros, Mock(), show)
     assert show.call_args.args[0].splitlines() == ["扫描友邻喜好 · 鹤玉", "已扫描 1 位 · 读出 32 条喜好", "待核对 1 条喜好"]
+
+
+def test_yunguo_fertilizer_uses_the_exact_profile_tag():
+    gifts = neighbor_gifts()["云果"].gifts["like"]
+    marks = [Mark(False, text) for text in ("农牧装饰", "绿色", "红色", "肥料", "竹制", "神秘菜肴")]
+    found, extra = found_out(marks, gifts)
+    assert not extra and len(found) == 6 and all(found.values())
+    assert found["#肥料"] and "#肥料袋" not in found
+    marks[3] = Mark(False, None)
+    assert found_out(marks, gifts)[0]["#肥料"] is False
+    marks[3] = Mark(False, "肥")
+    assert "#肥料" not in found_out(marks, gifts)[0]
+
+
+def test_sleepymoon_gift_is_the_garment_and_not_the_outfit_portrait():
+    # The gown flares out towards both sleeves. The outdated full-length portrait
+    # has a narrow lower body. Test the silhouette, not a private screenshot.
+    icon = gift_icons()["眠月睡袍"]
+    assert neighbor_gifts()["绵朵莉"].gifts["love"].key("眠月睡袍") == "1160515"
+    assert np.count_nonzero(icon[icon.shape[0] // 2, :, 3] > 127) > 0.65 * icon.shape[1]

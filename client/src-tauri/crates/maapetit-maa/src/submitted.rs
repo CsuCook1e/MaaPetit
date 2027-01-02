@@ -225,7 +225,7 @@ impl BuiltinTask {
 }
 
 /// Native IDs are only meaningful within their owning submission.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SubmittedJobs(HashMap<i64, Option<(usize, Option<BuiltinTask>)>>);
 
 impl SubmittedJobs {

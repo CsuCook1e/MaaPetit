@@ -28,6 +28,7 @@ const DISPLAY: &[&str] = &[
     "language",
     "theme",
     "accentColor",
+    "preSeasonalAccent",
     "backgroundOpacity",
     "backgroundBlur",
     "showOptionPreview",

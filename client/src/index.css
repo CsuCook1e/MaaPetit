@@ -1256,3 +1256,410 @@ html.dark .has-background-image[data-winter-sky] .mp-window-controls {
   background: var(--knit);
   transform: rotate(6deg);
 }
+
+/* ── Chinese New Year's Eve (除夕 02.05–02.08) Direction M-A: 灯火守岁 · 绯夜流金 ── */
+.chuxi-sky {
+  background:
+    radial-gradient(ellipse 84% 34% at 20% 0%, rgba(254, 215, 170, 0.44), transparent 68%),
+    radial-gradient(
+      ellipse 210% 94% at 86% 114%,
+      rgba(255, 226, 223, 0.86) 0%,
+      rgba(254, 202, 202, 0.50) 14%,
+      rgba(252, 165, 165, 0.16) 23%,
+      transparent 32%
+    ),
+    radial-gradient(
+      ellipse 200% 98% at 6% 112%,
+      rgba(254, 243, 199, 0.68) 0%,
+      rgba(253, 230, 138, 0.34) 15%,
+      transparent 30%
+    ),
+    linear-gradient(154deg, #ffdcd9 0%, #fff1f0 48%, #fff7eb 100%);
+}
+.dark .chuxi-sky {
+  background:
+    radial-gradient(ellipse 80% 30% at 20% 0%, rgba(220, 38, 38, 0.24), transparent 68%),
+    radial-gradient(ellipse 68% 36% at 86% 10%, rgba(251, 191, 36, 0.12), transparent 64%),
+    radial-gradient(
+      ellipse 215% 96% at 88% 114%,
+      rgba(92, 20, 34, 0.78) 0%,
+      rgba(68, 16, 28, 0.46) 15%,
+      rgba(45, 11, 20, 0.14) 24%,
+      transparent 32%
+    ),
+    linear-gradient(152deg, #43121e 0%, #240b13 50%, #15070c 100%);
+}
+
+/* Harmonize shell, text, and red-gold accents without overwriting the user's saved accent preference. */
+.has-background-image[data-chuxi-sky] .mp-nav-shell {
+  --mp-wallpaper-tint: 42%;
+  --mp-selected-bg: rgba(255, 241, 240, 0.86);
+  --mp-selected-border: rgba(201, 42, 42, 0.34);
+  --mp-accent-soft: rgba(201, 42, 42, 0.11);
+  --color-accent: #c92a2a;
+  --color-accent-hover: #a61e1e;
+  --color-accent-text: #b91c1c;
+  --color-accent-hover-text: #991b1b;
+  --color-accent-light: #fff1f0;
+  --color-accent-secondary: #f59e0b;
+  --color-cta-bg: #c92a2a;
+  --color-cta-hover: #a61e1e;
+  --color-cta-text: #ffffff;
+  --color-cta-hover-text: #ffffff;
+  --color-text-primary: #2b0d11;
+  --color-text-secondary: #5e2a30;
+  --color-text-muted: #8a545b;
+}
+html.dark .has-background-image[data-chuxi-sky] .mp-nav-shell {
+  --mp-wallpaper-tint: 38%;
+  --mp-selected-bg: rgba(220, 38, 38, 0.22);
+  --mp-selected-border: rgba(251, 191, 36, 0.42);
+  --mp-accent-soft: rgba(220, 38, 38, 0.22);
+  --color-accent: #f87171;
+  --color-accent-hover: #fca5a5;
+  --color-accent-text: #fca5a5;
+  --color-accent-hover-text: #fecaca;
+  --color-accent-light: #36121a;
+  --color-accent-secondary: #fbbf24;
+  --color-cta-bg: #b91c1c;
+  --color-cta-hover: #991b1b;
+  --color-cta-text: #ffffff;
+  --color-cta-hover-text: #ffffff;
+  --color-text-primary: #fff7f5;
+  --color-text-secondary: #ebd0d3;
+  --color-text-muted: #c4989f;
+}
+
+[data-chuxi-sky] .mp-nav-shell > .mp-nav-rail {
+  background-image: linear-gradient(
+    180deg,
+    rgba(255, 248, 246, 0.90) 0px,
+    rgba(255, 241, 240, 0.86) calc(var(--mp-header-height, 56px) - 1px),
+    rgba(201, 42, 42, 0.20) calc(var(--mp-header-height, 56px) - 1px),
+    rgba(201, 42, 42, 0.20) var(--mp-header-height, 56px),
+    rgba(255, 247, 245, 0.64) var(--mp-header-height, 56px),
+    rgba(255, 242, 239, 0.56) 70%,
+    rgba(255, 238, 232, 0.68) 100%
+  );
+  box-shadow:
+    inset 0 2px 0 rgba(220, 38, 38, 0.42),
+    inset -1px 0 rgba(201, 42, 42, 0.16);
+}
+.dark [data-chuxi-sky] .mp-nav-shell > .mp-nav-rail {
+  background-image: linear-gradient(
+    180deg,
+    rgba(50, 16, 24, 0.90) 0px,
+    rgba(38, 13, 20, 0.86) calc(var(--mp-header-height, 56px) - 1px),
+    rgba(251, 191, 36, 0.22) calc(var(--mp-header-height, 56px) - 1px),
+    rgba(251, 191, 36, 0.22) var(--mp-header-height, 56px),
+    rgba(33, 12, 18, 0.62) var(--mp-header-height, 56px),
+    rgba(38, 14, 21, 0.52) 100%
+  );
+  box-shadow:
+    inset 0 2px 0 rgba(251, 191, 36, 0.36),
+    inset -1px 0 rgba(251, 191, 36, 0.16);
+}
+
+[data-chuxi-sky] .mp-selection-indicator-nav {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 1px 3px rgba(185, 28, 28, 0.12);
+}
+.dark [data-chuxi-sky] .mp-selection-indicator-nav {
+  box-shadow: inset 0 1px 0 rgba(251, 191, 36, 0.22), 0 2px 10px rgba(220, 38, 38, 0.20);
+}
+
+/* Warm crimson-tinted glass across all pages while preserving blur and scroll contracts. */
+[data-chuxi-sky] .mp-page {
+  --mp-glass-color: rgb(255 248 247 / 78%);
+}
+.dark [data-chuxi-sky] .mp-page {
+  --mp-glass-color: rgb(37 15 22 / 72%);
+}
+[data-chuxi-sky] .mp-page-header {
+  background-image: linear-gradient(90deg, rgba(220, 38, 38, 0.10), rgba(245, 158, 11, 0.08) 45%, transparent 80%);
+  box-shadow: inset 0 1.5px 0 rgba(220, 38, 38, 0.24);
+}
+.dark [data-chuxi-sky] .mp-page-header {
+  background-image: linear-gradient(90deg, rgba(220, 38, 38, 0.16), rgba(251, 191, 36, 0.08) 45%, transparent 80%);
+  box-shadow: inset 0 1.5px 0 rgba(251, 191, 36, 0.26);
+}
+.has-background-image[data-chuxi-sky] .mp-window-controls {
+  --color-text-secondary: #6b242c;
+  --color-bg-hover: rgba(255, 241, 240, 0.72);
+}
+html.dark .has-background-image[data-chuxi-sky] .mp-window-controls {
+  --color-text-secondary: #fde2d8;
+  --color-bg-hover: rgba(220, 38, 38, 0.24);
+}
+
+/* Per-page Chuxi surprise pill & interactive fortune popover in PageHeader */
+[data-chuxi-season], .mp-chuxi-page-pill, .mp-chuxi-popover {
+  --chuxi-red: 220, 38, 38;
+  --chuxi-ink: 185, 28, 28;
+  --chuxi-gold: 251, 191, 36;
+  --chuxi-focus: rgb(var(--chuxi-ink));
+}
+.dark [data-chuxi-season], .dark .mp-chuxi-page-pill, .dark .mp-chuxi-popover {
+  --chuxi-focus: rgb(var(--chuxi-gold));
+}
+.mp-chuxi-fair {
+  display: none;
+}
+@media (min-width: 768px) {
+  [data-chuxi-season] .mp-chuxi-fair {
+    display: flex;
+    height: clamp(30px, 4.5vh, 44px);
+    border-radius: var(--radius-lg);
+    border: 1px solid #d99a3959;
+    background: linear-gradient(110deg, #ffe0d9, #fff6de 72%, #ffe5d6);
+    color: #982123;
+  }
+  .dark [data-chuxi-season] .mp-chuxi-fair {
+    background: linear-gradient(110deg, #571923, #321a22 72%, #492125);
+    color: #ffdb98;
+  }
+}
+[data-chuxi-season] button[data-task-start] {
+  background: linear-gradient(115deg, #c92a2a, #991b1b);
+  color: white;
+  box-shadow: inset 0 0 0 1px #f5bd59, var(--mp-shadow-cta);
+}
+[data-chuxi-season] button[data-task-start]:enabled:hover {
+  background: linear-gradient(115deg, rgb(var(--chuxi-ink)), #801719);
+}
+[data-chuxi-season] button[data-task-start]:focus-visible {
+  outline: 2px solid var(--chuxi-focus);
+  outline-offset: 2px;
+}
+
+.mp-chuxi-page-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px 0 6px;
+  border-radius: 999px;
+  font-size: var(--text-caption);
+  font-weight: 700;
+  color: rgb(var(--chuxi-ink));
+  background: linear-gradient(135deg, rgba(255, 241, 240, 0.96), rgba(254, 243, 199, 0.86));
+  border: 1px solid rgba(var(--chuxi-red), 0.30);
+  box-shadow: 0 1px 4px rgba(var(--chuxi-ink), 0.10);
+  cursor: pointer;
+  transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+  -webkit-app-region: no-drag;
+}
+.mp-chuxi-page-pill:hover {
+  border-color: rgba(var(--chuxi-red), 0.56);
+  box-shadow: 0 2px 8px rgba(var(--chuxi-red), 0.18);
+  transform: translateY(-0.5px);
+}
+.mp-chuxi-page-pill:focus-visible {
+  outline: 2px solid var(--chuxi-focus);
+  outline-offset: 2px;
+}
+.mp-chuxi-page-pill.is-open {
+  border-color: rgb(var(--chuxi-red));
+  box-shadow: 0 0 0 2px rgba(var(--chuxi-red), 0.18);
+}
+.dark .mp-chuxi-page-pill {
+  color: #fde68a;
+  background: linear-gradient(135deg, rgba(var(--chuxi-ink), 0.34), rgba(146, 64, 14, 0.28));
+  border-color: rgba(var(--chuxi-gold), 0.44);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.26);
+}
+.dark .mp-chuxi-page-pill:hover {
+  border-color: rgba(var(--chuxi-gold), 0.78);
+  box-shadow: 0 2px 10px rgba(var(--chuxi-red), 0.30);
+}
+.mp-chuxi-popover:focus-visible {
+  outline: 2px solid var(--chuxi-focus);
+  outline-offset: 2px;
+}
+
+.mp-chuxi-popover {
+  width: min(312px, calc(100vw - 32px));
+  padding: 13px 14px 12px;
+  border-radius: var(--radius-lg);
+  background: rgba(255, 252, 251, 0.96);
+  border: 1px solid rgba(var(--chuxi-red), 0.28);
+  box-shadow: 0 12px 30px rgba(127, 29, 29, 0.16), inset 0 2px 0 rgba(var(--chuxi-red), 0.36);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  -webkit-app-region: no-drag;
+}
+.dark .mp-chuxi-popover {
+  background: rgba(34, 12, 19, 0.95);
+  border-color: rgba(var(--chuxi-gold), 0.38);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52), inset 0 2px 0 rgba(var(--chuxi-gold), 0.42);
+}
+.mp-chuxi-popover-emblem {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-panel);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: linear-gradient(135deg, rgba(var(--chuxi-red), 0.14), rgba(245, 158, 11, 0.16));
+  border: 1px solid rgba(var(--chuxi-red), 0.26);
+}
+.dark .mp-chuxi-popover-emblem {
+  background: radial-gradient(circle at 30% 28%, rgba(var(--chuxi-red), 0.38), rgba(127, 29, 29, 0.48));
+  border-color: rgba(var(--chuxi-gold), 0.48);
+}
+.mp-chuxi-spark-ring {
+  position: absolute;
+  inset: -4px;
+  border-radius: var(--radius-lg);
+  border: 1.5px solid rgb(var(--chuxi-gold));
+  animation: mp-chuxi-spark 0.55s ease-out forwards;
+  pointer-events: none;
+}
+@keyframes mp-chuxi-spark {
+  0% { opacity: 0.95; transform: scale(0.84); }
+  100% { opacity: 0; transform: scale(1.36); }
+}
+.mp-chuxi-window-chip {
+  font-size: var(--text-micro);
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(var(--chuxi-red), 0.11);
+  color: rgb(var(--chuxi-ink));
+  border: 1px solid rgba(var(--chuxi-red), 0.26);
+}
+.dark .mp-chuxi-window-chip {
+  background: rgba(var(--chuxi-gold), 0.16);
+  color: #fde68a;
+  border-color: rgba(var(--chuxi-gold), 0.36);
+}
+.mp-chuxi-popover-close {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-md);
+  display: grid;
+  place-items: center;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.mp-chuxi-popover-close:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
+.mp-chuxi-popover-close:focus-visible {
+  outline: 2px solid var(--chuxi-focus);
+  outline-offset: 1px;
+}
+.mp-chuxi-fortune-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-md);
+  font-size: var(--text-caption);
+  font-weight: 700;
+  color: #ffffff;
+  background: linear-gradient(135deg, rgb(var(--chuxi-red)), rgb(var(--chuxi-ink)));
+  border: 1px solid rgba(var(--chuxi-gold), 0.45);
+  cursor: pointer;
+  transition: filter 0.14s ease, transform 0.14s ease;
+}
+.mp-chuxi-fortune-btn:hover {
+  filter: brightness(1.08);
+  transform: translateY(-0.5px);
+}
+.mp-chuxi-fortune-btn:focus-visible {
+  outline: 2px solid var(--chuxi-focus);
+  outline-offset: 2px;
+}
+
+/* Spare sidebar rail Chuxi lanterns (mirrors .winter-drift: consumes only unused height). */
+.chuxi-drift, .chuxi-lanterns { display: none; }
+[data-chuxi-sky] [data-collapsed="false"] .chuxi-drift {
+  display: block;
+  container-type: size;
+  flex: 1 0 0;
+  margin-top: -1rem;
+  width: calc(100cqw - 1.5rem);
+  pointer-events: none;
+}
+@container (min-height: 90px) and (min-width: 132px) {
+  .chuxi-lanterns {
+    position: absolute;
+    inset: auto 0 10px;
+    display: flex;
+    align-items: start;
+    justify-content: center;
+    gap: 18px;
+    height: 68px;
+    border-top: 1px solid rgba(245, 158, 11, 0.36);
+    padding-top: 8px;
+  }
+}
+.chuxi-lantern {
+  position: relative;
+  width: 30px;
+  height: 26px;
+  border-radius: 13px;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(circle at 36% 32%, #f87171, #dc2626 56%, #991b1b 100%);
+  border: 1px solid #fbbf24;
+  box-shadow: 0 3px 12px rgba(220, 38, 38, 0.36);
+  transform-origin: top center;
+  animation: mp-chuxi-sway 4.8s ease-in-out infinite;
+}
+.chuxi-lantern-alt {
+  margin-top: 6px;
+  transform: scale(0.88);
+  animation-duration: 5.6s;
+  animation-delay: -1.4s;
+}
+.chuxi-lantern::before {
+  content: "";
+  position: absolute;
+  top: -9px;
+  left: 50%;
+  width: 1.5px;
+  height: 9px;
+  margin-left: -0.75px;
+  background: #fbbf24;
+}
+.chuxi-lantern::after {
+  content: "";
+  position: absolute;
+  bottom: -11px;
+  left: 50%;
+  width: 2px;
+  height: 10px;
+  margin-left: -1px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #fbbf24, #dc2626);
+}
+.chuxi-lantern-char {
+  font-size: 11px;
+  font-weight: 800;
+  color: #fef3c7;
+  line-height: 1;
+}
+@keyframes mp-chuxi-sway {
+  0%, 100% { transform: rotate(-3deg); }
+  50% { transform: rotate(3deg); }
+}
+
+html[data-mp-motion='off'] .chuxi-lantern,
+html[data-mp-motion='off'] .mp-chuxi-spark-ring,
+html[data-mp-motion='off'] .mp-chuxi-page-pill {
+  animation: none !important;
+  transition: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chuxi-lantern, .mp-chuxi-spark-ring {
+    animation: none !important;
+  }
+  .mp-chuxi-page-pill, .mp-chuxi-fortune-btn, .mp-chuxi-popover-close {
+    transition: none !important;
+  }
+}

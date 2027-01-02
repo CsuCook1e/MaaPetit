@@ -1,3 +1,4 @@
+import { useChuxiSeason } from '@/utils/chuxiFestival';
 import { materializeLoops } from '@/utils/taskLoop';
 import { useIslandResources } from './useIslandResources';
 import { useEffect, useMemo, useRef } from 'react';
@@ -448,12 +449,15 @@ export function useFishingOverlaySync(ready: boolean) {
     loadResources,
   } = syncState;
 
+  const chuxiEnabled = useAppStore((state) => state.chuxiThemeEnabled);
+  const chuxi = useChuxiSeason() && chuxiEnabled;
   const resources = useIslandResources(
     loadResources,
     fishingOverlay.islandTheme,
     theme,
     resourceScene,
     assistStatus,
+    chuxi,
   );
 
   const { ownerInstance, ownerTask } = syncState;

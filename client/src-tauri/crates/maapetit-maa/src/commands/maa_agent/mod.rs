@@ -22,7 +22,7 @@ use maa_framework::tasker::Tasker;
 use maapetit_hdr::{BoundAgentClient, BoundTasker, ManagedController};
 
 use super::types::{AgentConfig, MaaState, TaskStart};
-use super::utils::{emit_instance_callback, handle_task_callback};
+use super::utils::{emit_instance_callback, handle_task_callback_for_sink};
 use crate::agent::{Agent, Process};
 use maapetit_storage::{get_logs_dir, normalize_path};
 use regex::Regex;

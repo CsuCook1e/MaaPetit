@@ -32,7 +32,7 @@ export function PeekDialog({ name, icon, note, onClose, children, ...marks }: Pr
         <div
           ref={dialog}
           role="dialog"
-          data-mp-expand=""
+          data-mp-expand="surface"
           aria-modal="true"
           aria-label={name}
           tabIndex={-1}

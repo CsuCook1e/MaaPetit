@@ -76,21 +76,23 @@ describe('the item list of a gift tag', () => {
     const row = (name: string) => rows().find(text => text.startsWith(name))!;
     for (const state of ['locked', 'found', 'unknown'] as const) {
       await show('浴缸', state);
-      expect(rows()[0]).toBe('不知寒梅浴桶handbook.giftObservedHere*handbook.giftAlsoMatches(name=白色)');
-      expect(rows()[1]).toBe('蓝色拼花瓷浴缸handbook.giftObservedOther(name=白色)*×1');
-      expect(rows()[2]).toBe('沐芒浴缸handbook.giftObservedOther(name=白色)*');
+      expect(rows()[0]).toBe('不知寒梅浴桶+3handbook.giftObservedHere*handbook.giftAlsoMatches(name=白色)');
+      expect(rows()[1]).toBe('蓝色拼花瓷浴缸handbook.bondUnknownhandbook.giftObservedOther(name=白色)*×1');
+      expect(rows()[2]).toBe('沐芒浴缸+2handbook.giftObservedOther(name=白色)*');
       expect(attribute('data-gift-unlock-note')?.textContent).toContain('handbook.giftObservedNote');
     }
     await show('白色', 'found');
-    expect(row('不知寒梅浴桶')).toBe('不知寒梅浴桶handbook.giftObservedOther(name=浴缸)*');
+    expect(row('不知寒梅浴桶')).toBe('不知寒梅浴桶+3handbook.giftObservedOther(name=浴缸)*');
     expect(row('蓝色拼花瓷浴缸')).toContain('handbook.giftObservedHere*handbook.giftAlsoMatches(name=浴缸)');
     expect(row('沐芒浴缸')).not.toContain('handbook.giftCanUnlock');
   });
 
   it('keeps a locked tag without competing matches free of the asterisk note', async () => {
+    const gift = neighbors.find(n => n.id === 'yunguo')!.gifts.like.find(g => g.name === '肥料')!;
+    expect(giftTagItems(gift.name)?.items).toEqual(['速生促根肥', '精品提质肥', '硕果累累肥']);
     await React.act(async () => {
       root.render(React.createElement(GiftTagPeek, {
-        ...peek('肥料袋').props, neighborId: 'yunguo', found: 'locked',
+        ...peek(gift.name).props, tag: { ...gift, reaction: 'like' }, neighborId: 'yunguo', found: 'locked',
       }));
       await loadBackpackItemIds();
     });
@@ -170,9 +172,12 @@ describe('the item list of a gift tag', () => {
     // An outfit of the player's own is no gift; the version for neighbors is.
     expect(before.items).toContain('粉白波点吊带');
     await open('白色', afterScans({ furniture: { [bench]: 26 }, clothing: { [top]: 1, [neighborVersionId(shirt)]: 2 } }, { [white]: [51] }));
-    expect(rows().slice(0, 2)).toEqual(['布艺小方凳handbook.giftCanUnlock×26', '学院白衬衣handbook.giftCanUnlock×2']);
-    const firstUncertain = rows().findIndex(row => !row.includes('handbook.giftCanUnlock'));
-    expect(rows()[firstUncertain]).toBe('白百合handbook.giftMayUnlock×51');
+    expect(rows().slice(0, 3)).toEqual([
+      '白百合+2handbook.giftCanUnlock×51',
+      '布艺小方凳handbook.bondUnknownhandbook.giftCanUnlock×26',
+      '学院白衬衣+2handbook.giftCanUnlock×2',
+    ]);
+    expect(attribute('data-gift-tag-inferred')).toBeUndefined();
     expect(rows()).toHaveLength(giftTagCount(before));
     expect(rows().filter((row) => row.includes('×'))).toHaveLength(3);
   });

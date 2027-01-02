@@ -6,6 +6,7 @@ publish = false
 
 [features]
 island-replay = []
+test-support = []
 
 [dependencies]
 maapetit-config.workspace = true

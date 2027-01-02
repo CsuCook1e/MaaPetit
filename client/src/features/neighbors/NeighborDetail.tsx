@@ -1,3 +1,4 @@
+import type { GiftUnlockHint } from '@/records/giftPlan';
 import { useGiftPreferences } from './useGiftPreferences';
 import { useTranslation } from 'react-i18next';
 import { daysUntilBirthday, handbookName, hasNeighborText, neighborBondUnlock, neighborText } from '@/catalog/gameNames';
@@ -52,6 +53,7 @@ export function NeighborDetail({
   const friend = neighbor.friendId ? neighborById.get(neighbor.friendId) : undefined;
   const birthday = daysUntilBirthday(neighbor.birthday.month, neighbor.birthday.day);
 
+  const opener = (name: string, hint?: GiftUnlockHint) => openGift(name, neighbor.id, hint);
   const detailContent = (
     <div className="space-y-4">
       <HandbookHero
@@ -90,7 +92,7 @@ export function NeighborDetail({
           living={living}
           tagLabel={nt}
           itemLabel={itemLabel}
-          opener={openGift}
+          opener={opener}
           {...controls}
         />
         <p className="text-xs text-text-secondary" data-gift-rule>{t('handbook.giftRuleOrder')}</p>
@@ -211,7 +213,7 @@ export function NeighborDetail({
           {detailContent}
         </DialogFrame>
       ) : detailContent}
-      {tagPeek(living, itemLabel, openGift, Boolean(onSearchAggregator), nt)}
+      {tagPeek(living, itemLabel, opener, Boolean(onSearchAggregator), nt)}
       {peeks}
     </>
   );

@@ -77,6 +77,23 @@ fn debug_and_business_release_independently() {
 }
 
 #[test]
+fn chuxi_follows_native_preferences_without_changing_geometry() {
+    for theme in ["light", "dark", "aurora"] {
+        let mut options = fixture("fish", theme);
+        options.opacity = 0.94;
+        let normal = business::frame(&options).unwrap();
+        assert!(!normal.chuxi);
+        options.native_summary.as_mut().unwrap()["chuxi"] = json!(true);
+        let festive = business::frame(&options).unwrap();
+        assert!(festive.chuxi);
+        let pixels = native::render(&festive).unwrap();
+        let original = native::render(&normal).unwrap();
+        assert_eq!(pixels.len(), original.len());
+        assert_ne!(pixels, original);
+    }
+}
+
+#[test]
 fn paint_all_summary_surfaces() {
     for theme in ["light", "dark", "aurora"] {
         for scene in ["fish", "insect", "shore", "debug"] {

@@ -39,6 +39,7 @@ import {
 import { isletById, isletsForCreature } from '@/catalog/handbookStarsea';
 import { DialogFrame } from '@/components/ui/DialogFrame';
 import { CreaturePlannerPanel } from './CreaturePlannerPanel';
+import { CreatureEncyclopediaButton, CreatureEncyclopediaQuickLink } from './CreatureEncyclopediaButton';
 import {
   HandbookChoice,
   HandbookLayoutToggle,
@@ -263,7 +264,7 @@ export function CreatureWorkbenchModal({
           </p>
         )}
         <BackpackLine entry={inBag} />
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => toggle(creature.id, handbookName(creature.names, language))}
@@ -292,6 +293,11 @@ export function CreatureWorkbenchModal({
           >
             <span>{t('handbook.planForCreature')} →</span>
           </button>
+          <CreatureEncyclopediaButton
+            creatureId={creature.id}
+            zhName={creature.names['zh-CN']}
+            language={language}
+          />
         </div>
       </HandbookHero>
 
@@ -628,13 +634,21 @@ export function CreatureWorkbenchModal({
                                 className="size-[72px] p-1 @[940px]:size-[50px] @[1120px]:size-[54px] @[1400px]:size-[58px] @[940px]:p-[3px]"
                               />
                               <div className="flex-1 min-w-0 pt-[1px] flex flex-col gap-[5px]">
-                                <button
-                                  type="button"
-                                  onClick={() => setId(item.id)}
-                                  className="text-heading @[940px]:text-heading font-bold @[940px]:leading-5 text-text-primary pr-3.5 @[940px]:pr-0 truncate text-left after:absolute after:inset-0 after:rounded-panel"
-                                >
-                                  {displayName}
-                                </button>
+                                <div className="flex min-w-0 items-center gap-1 pr-3.5 @[940px]:pr-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => setId(item.id)}
+                                    className="text-heading @[940px]:text-heading font-bold @[940px]:leading-5 text-text-primary min-w-0 truncate text-left after:absolute after:inset-0 after:rounded-panel"
+                                  >
+                                    {displayName}
+                                  </button>
+                                  <CreatureEncyclopediaQuickLink
+                                    creatureId={item.id}
+                                    displayName={displayName}
+                                    zhName={item.names['zh-CN']}
+                                    language={language}
+                                  />
+                                </div>
                                 {gifts(item)}
                                 <div
                                   data-creature-l2-loc={item.id}

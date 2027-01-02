@@ -1,7 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { uiLanguage } from '@/i18n';
 import { FERTILIZER_MATERIALS, FERTILIZER_TYPES } from '@/catalog/fertilizer';
-import { EXTRA_FERTILIZER_MATERIALS, EXTRA_FERTILIZER_TYPES, resolveExtraCropLocale } from '@/catalog/cropPlantingLocales';
+import { fertilizerEffect, EXTRA_FERTILIZER_MATERIALS, EXTRA_FERTILIZER_TYPES, resolveExtraCropLocale } from '@/catalog/cropPlantingLocales';
 
 export function useFertilizerLabels() {
   const { t, i18n } = useTranslation();
@@ -14,7 +14,7 @@ export function useFertilizerLabels() {
   const fertCond = (ft: (typeof FERTILIZER_TYPES)[number]) =>
     extraCropLocale ? EXTRA_FERTILIZER_TYPES[extraCropLocale][ft.id].condSummary : pickLoc(ft.condSummaryZh, ft.condSummaryEn, ft.condSummaryVi);
   const fertEffect = (ft: (typeof FERTILIZER_TYPES)[number]) =>
-    extraCropLocale ? EXTRA_FERTILIZER_TYPES[extraCropLocale][ft.id].effect : pickLoc(ft.effectZh, ft.effectEn, ft.effectVi);
+    fertilizerEffect(ft, lang);
   const fertPitfall = (ft: (typeof FERTILIZER_TYPES)[number]) =>
     extraCropLocale ? EXTRA_FERTILIZER_TYPES[extraCropLocale][ft.id].pitfall : pickLoc(ft.pitfallZh, ft.pitfallEn, ft.pitfallVi);
   const matName = (mat: (typeof FERTILIZER_MATERIALS)[number]) =>

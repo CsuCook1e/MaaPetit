@@ -1,6 +1,7 @@
 import { useSettingMatch } from '@/features/settings/settingFilter';
 import clsx from 'clsx';
 import { WallpaperPad } from './WallpaperPad';
+import { useChuxiSeason } from '@/utils/chuxiFestival';
 import { useWinterSnowSeason } from '@/utils/winterSnow';
 import { useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -41,6 +42,8 @@ export function AppearanceSection({
     setBackgroundImage,
     winterSnowEnabled,
     setWinterSnowEnabled,
+    chuxiThemeEnabled,
+    setChuxiThemeEnabled,
     interfaceMotionEnabled,
     setInterfaceMotionEnabled,
     creatureRadiantEffects,
@@ -58,6 +61,8 @@ export function AppearanceSection({
       setBackgroundImage: state.setBackgroundImage,
       winterSnowEnabled: state.winterSnowEnabled,
       setWinterSnowEnabled: state.setWinterSnowEnabled,
+      chuxiThemeEnabled: state.chuxiThemeEnabled,
+      setChuxiThemeEnabled: state.setChuxiThemeEnabled,
       interfaceMotionEnabled: state.interfaceMotionEnabled,
       setInterfaceMotionEnabled: state.setInterfaceMotionEnabled,
       creatureRadiantEffects: state.creatureRadiantEffects,
@@ -67,6 +72,7 @@ export function AppearanceSection({
 
   // 获取强调色列表（包含自定义强调色）
   const inSeason = useWinterSnowSeason();
+  const inChuxiSeason = useChuxiSeason();
 
   /**
    * What the OS reports, independent of the theme the user picked. The system orb previews
@@ -82,8 +88,10 @@ export function AppearanceSection({
   /** The appearance currently in effect; the accent orbs are painted with it. */
   const resolvedMode = theme === 'system' ? osAppearance : theme;
   const accentColors = useMemo(
-    () => getAccentInfoList(language, customAccents, resolvedMode),
-    [language, customAccents, resolvedMode],
+    () => getAccentInfoList(language, customAccents, resolvedMode, {
+      includeSeasonal: inChuxiSeason,
+    }),
+    [language, customAccents, resolvedMode, inChuxiSeason],
   );
 
   /**
@@ -172,7 +180,14 @@ export function AppearanceSection({
         The accent row has no label of its own: the orb grid follows the theme row directly,
         so the two read as one block instead of a heading followed by a detached list.
       */}
-      <div hidden={!show('settings.theme', 'settings.accentColor')} className="mp-card">
+      <div hidden={!show('settings.theme', 'settings.accentColor') && (!inChuxiSeason || !show('settings.chuxiTheme'))} className="mp-card">
+        <div hidden={!inChuxiSeason || !show('settings.chuxiTheme')} className="mp-set-row">
+          <div className="mp-set-row-left">
+            <div className="mp-set-row-label">{t('settings.chuxiTheme')}</div>
+            <div className="text-xs text-text-muted">{t('settings.chuxiThemeHint')}</div>
+          </div>
+          <SwitchButton value={chuxiThemeEnabled} onChange={setChuxiThemeEnabled} ariaLabel={t('settings.chuxiTheme')} />
+        </div>
         <div hidden={!show('settings.theme')} className="mp-set-row">
           <div className="mp-set-row-left">
             <div className="mp-set-row-label">{t('settings.theme')}</div>

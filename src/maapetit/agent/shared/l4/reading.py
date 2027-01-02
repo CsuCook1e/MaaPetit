@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from maapetit.agent.client_events import emit_report_grown
 from maapetit.agent.layers.l3.failure import MacroFailed
 from maapetit.agent.layers.l4.task_report import TaskReport
 from maapetit.agent.layers.task import Task
@@ -80,6 +81,20 @@ class AccountReport(TaskReport):
             self.account, self.account_certain = None, False
             raise MacroFailed("扫描前后，游戏右下角的 UID 不一样，说不准读到的是谁的，这次没有存。请再扫描一次。")
         self._say_whose(self._whose)
+
+
+class DoneReport(AccountReport):
+    """What this one does in the game, one thing after the other, each with the time it was done. The host puts every one into the
+    records of that account as soon as it is told (``did``), and looks at all of it once more when the task has ended, also after
+    a stop: what is in there already is not put in again. ``kept`` is null until that end, as in ``KeptReport``."""
+
+    def found(self) -> dict[str, Any]:
+        return {**super().found(), "kept": None}
+
+    def did(self, text: str) -> None:
+        """Something more is done for certain, and ``found`` has it."""
+        self.publish(text, required=True)
+        emit_report_grown(self._session)
 
 
 class KeptReport(AccountReport):

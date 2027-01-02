@@ -5,7 +5,7 @@
  * live directly in cropPlantingData.ts, cropPlanting.ts, fertilizer.ts and cropMarket.ts.
  */
 import type { MutantColorTag } from './cropPlantingData';
-import type { FertilizerId } from './fertilizer';
+import type { FertilizerId, FertilizerTypeDef } from './fertilizer';
 
 export type ExtraCropLocale = 'zh-TW' | 'ja' | 'ko';
 
@@ -227,6 +227,12 @@ export const EXTRA_FERTILIZER_TYPES: Record<ExtraCropLocale, Record<FertilizerId
     },
   },
 };
+
+export function fertilizerEffect(type: FertilizerTypeDef, language: string): string {
+  const extra = resolveExtraCropLocale(language);
+  if (extra) return EXTRA_FERTILIZER_TYPES[extra][type.id].effect;
+  return language === 'vi-VN' ? type.effectVi : language.startsWith('zh') ? type.effectZh : type.effectEn;
+}
 
 export interface ExtraFertilizerMaterialText {
   name: string;

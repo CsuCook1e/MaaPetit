@@ -128,7 +128,9 @@ export function BackpackCount({ entry, compact = false }: { entry: Entry | null;
   return (
     <span
       data-bag-count={entry.count ?? ''}
-      className={clsx('mp-pill mp-pill-sm shrink-0 tabular-nums', entry.old ? 'mp-pill-neutral' : 'mp-pill-accent')}
+      className={compact
+        ? clsx('mp-inline-count shrink-0', entry.old && 'border-dashed text-text-muted')
+        : clsx('mp-pill mp-pill-sm shrink-0 tabular-nums', entry.old ? 'mp-pill-neutral' : 'mp-pill-accent')}
       {...(compact ? { 'data-mp-tooltip': text, 'aria-label': text } : {})}
     >
       {compact ? compactCount(entry) : text}

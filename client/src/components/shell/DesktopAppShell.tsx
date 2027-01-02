@@ -1,7 +1,9 @@
-import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { useAppStore } from '@/stores/appStore';
 import { BackgroundOverlay } from '@/components/BackgroundOverlay';
+import { ChuxiOverlay } from '@/components/ChuxiOverlay';
 import { SnowfallOverlay } from '@/components/SnowfallOverlay';
+import { useChuxiSeason } from '@/utils/chuxiFestival';
 import { useWinterSnowSeason } from '@/utils/winterSnow';
 import { ConnectionLostOverlay } from '@/components/app/ConnectionLostOverlay';
 import { WebUIBetaBanner } from '@/components/app/WebUIBetaBanner';
@@ -33,8 +35,19 @@ export function DesktopAppShell({
   const currentPage = useAppStore((s) => s.currentPage);
   const interfaceMotionEnabled = useAppStore((s) => s.interfaceMotionEnabled);
   const winterSnowEnabled = useAppStore((s) => s.winterSnowEnabled);
+  const chuxiThemeEnabled = useAppStore((s) => s.chuxiThemeEnabled);
+  const accentColor = useAppStore((s) => s.accentColor);
+  const restoreNonSeasonalAccent = useAppStore((s) => s.restoreNonSeasonalAccent);
   const inSeason = useWinterSnowSeason();
-  const snow = inSeason && winterSnowEnabled;
+  const inChuxiSeason = useChuxiSeason();
+  const chuxi = inChuxiSeason && chuxiThemeEnabled;
+  const snow = !chuxi && inSeason && winterSnowEnabled;
+
+  useEffect(() => {
+    if (!inChuxiSeason && accentColor === 'chuxi') {
+      restoreNonSeasonalAccent();
+    }
+  }, [inChuxiSeason, accentColor, restoreNonSeasonalAccent]);
 
   const {
     showAddTaskPanel,
@@ -57,12 +70,15 @@ export function DesktopAppShell({
   return (
     <div
       data-winter-sky={snow && !backgroundImageDataUrl ? true : undefined}
+      data-chuxi-sky={chuxi && !backgroundImageDataUrl ? true : undefined}
+      data-chuxi-season={chuxi ? true : undefined}
       data-window-platform={isTauri() ? detectPlatform() : undefined}
-      className={`h-[100dvh] md:h-full w-full flex flex-col overflow-x-auto overflow-y-hidden md:overflow-hidden bg-bg-canvas relative ${backgroundImageDataUrl || snow ? 'has-background-image' : ''}`}
+      className={`h-[100dvh] md:h-full w-full flex flex-col overflow-x-auto overflow-y-hidden md:overflow-hidden bg-bg-canvas relative ${backgroundImageDataUrl || snow || chuxi ? 'has-background-image' : ''}`}
     >
       <div className={`${currentPage === 'main' || currentPage === 'aggregator' ? 'min-w-0' : 'min-w-[375px] md:min-w-0'} w-full flex-1 min-h-0 flex flex-col relative`}>
         <BackgroundOverlay imageDataUrl={backgroundImageDataUrl} onError={onBackgroundError}>
           {snow && <SnowfallOverlay animate={interfaceMotionEnabled} wallpaper={!!backgroundImageDataUrl} />}
+          {chuxi && <ChuxiOverlay animate={interfaceMotionEnabled} wallpaper={!!backgroundImageDataUrl} />}
 
         <ConnectionLostOverlay />
 

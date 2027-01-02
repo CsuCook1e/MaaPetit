@@ -36,8 +36,16 @@ from maapetit.agent.game_view import display_profile
 from maapetit.agent.img_types import Frame
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.line_route import (
+    POST_CHOP_FOCUS_SETTLE_S,
+    POST_CHOP_LATERAL_RECOVERY_MAX_STEPS,
+    POST_CHOP_LATERAL_RECOVERY_STEP_S,
+    RouteObserver,
+    RouteView,
     YawSensitivity,
     align_camera_to_line as _align_yaw_closed_loop,
+    capture_settled_view as _capture_settled_view_obs,
+    recenter_on_rail as _recenter_on_rail_obs,
+    recover_to_rail_from_side as _recover_to_rail_from_side_obs,
     turn_quarter as _turn_quarter_closed_loop,
 )
 from maapetit.agent.navigation.models import NavigationError
@@ -1186,23 +1194,6 @@ def _rotate_chop_memories(memories: list[_ChopMemory], quarter_turns: int) -> No
     memories[:] = out
 
 
-# Reads one frame into a view with `rail_x`, `tiles` and `side_tiles()`: `ForwardView` on tile-color routes,
-# `LineRouteView` on white-line routes.
-class RouteView(Protocol):
-    """What the shared stepping helpers read from a view, whichever route style produced it."""
-
-    @property
-    def rail_x(self) -> float | None: ...
-
-    @property
-    def tiles(self) -> tuple[ForwardChopTile, ...]: ...
-
-    def side_tiles(self) -> list[ForwardChopTile]: ...
-
-
-RouteObserver = Callable[[Frame], RouteView]
-
-
 def _route_observer(
     preset: TilePreset | None,
     calibration: TileLabCalibration | None,
@@ -1220,33 +1211,15 @@ def _capture_settled_view(
     *,
     max_polls: int = 3,
     observe: RouteObserver | None = None,
+    retry_missing: bool = False,
 ) -> tuple[Frame, RouteView] | None:
-    """Capture until the road column stops moving on screen; returns `(frame, view)`.
-
-    Right after a pickup the game may still be auto-walking the character toward the dropped log, and a
-    key release keeps it gliding for ~0.1 s: an offset measured mid-motion is stale by ~20-50 px.
-    `observe` reads a frame instead of the tile colors (white-line routes).
-    """
-    obs = _route_observer(preset, calibration, observe)
-    frame = runtime.capture()
-    if frame is None:
-        return None
-    view = obs(frame)
-    for _ in range(max(0, int(max_polls) - 1)):
-        if view.rail_x is None or runtime.stopped:
-            break
-        runtime.sleep(SETTLE_POLL_S)
-        nxt = runtime.capture()
-        if nxt is None:
-            break
-        nview = obs(nxt)
-        if nview.rail_x is None:
-            break
-        still = abs(nview.rail_x - view.rail_x) <= SETTLE_STILL_PX
-        frame, view = nxt, nview
-        if still:
-            break
-    return (frame, view)
+    """Thin wrapper over `navigation.line_route.capture_settled_view` with tile-route defaults."""
+    return _capture_settled_view_obs(
+        runtime,
+        _route_observer(preset, calibration, observe),
+        max_polls=max_polls,
+        retry_missing=retry_missing,
+    )
 
 
 def _recenter_on_rail(
@@ -1260,50 +1233,51 @@ def _recenter_on_rail(
     first_turn_s: float = 0.0,
     log_tag: str | None = None,
     observe: RouteObserver | None = None,
+    retry_missing: bool = False,
+    settle_polls: int = 2,
 ) -> tuple[float | None, str | None]:
-    """Bring the feet back next to the road column only when clearly off it, with coarse standing taps.
+    """Thin wrapper over `navigation.line_route.recenter_on_rail` with tile-route defaults."""
+    return _recenter_on_rail_obs(
+        runtime,
+        adapter,
+        _route_observer(preset, calibration, observe),
+        min_offset_px=min_offset_px,
+        max_pulses=max_pulses,
+        first_turn_s=first_turn_s,
+        log_tag=log_tag,
+        retry_missing=retry_missing,
+        settle_polls=settle_polls,
+    )
 
-    A tap of `t` s moves ~`25 + 300 t` px (see `STAND_LATERAL_GLIDE_PX`); `first_turn_s` is added to the
-    first tap when the character is known to face away from the road (e.g. right after a side chop). At
-    most `max_pulses` taps, all in the same direction: once past the column it stops (a reversal tap mostly
-    turns in place, which made the old closed loop oscillate). Offsets up to `min_offset_px` are left to
-    the walking trim.
 
-    Returns the last measured `rail_x` (`None` if the road column was never seen), so callers can measure
-    how far the ground moved on screen and keep chopped-tile memories aligned, and the side the taps
-    walked toward (`'west'` / `'east'`, `None` without a tap), i.e. the facing afterwards.
-    """
-    ox, _ = PLAYER_TILE_CENTER_XY
-    settled = _capture_settled_view(runtime, preset, calibration, max_polls=2, observe=observe)
-    if settled is None or settled[1].rail_x is None:
-        return (None, None)
-    rail = float(settled[1].rail_x)
-    trail = [f"{rail - float(ox):+.0f}"]
-    first_right: bool | None = None
-    for _ in range(max(1, int(max_pulses))):
-        if runtime.stopped:
-            break
-        rdx = rail - float(ox)
-        if abs(rdx) <= float(min_offset_px):
-            break
-        if first_right is not None and (rdx > 0.0) != first_right:
-            break  # Overshot past the column: never chase it with a reversal tap.
-        turn = float(first_turn_s) if first_right is None else 0.0
-        first_right = rdx > 0.0
-        key = "right" if first_right else "left"
-        dur = turn + max(0.05, min(0.25, (abs(rdx) - STAND_LATERAL_GLIDE_PX) / STAND_LATERAL_PX_PER_S))
-        _hold_binding_timed(adapter, key, dur)
-        trail.append(f"{'D' if first_right else 'A'}{dur:.2f}")
-        runtime.sleep(0.10)
-        settled = _capture_settled_view(runtime, preset, calibration, max_polls=2, observe=observe)
-        if settled is None or settled[1].rail_x is None:
-            break
-        rail = float(settled[1].rail_x)
-        trail.append(f"{rail - float(ox):+.0f}")
-    if log_tag and len(trail) > 1:
-        runtime.log(f"{log_tag}回正 rail: {' → '.join(trail)}", detail=True)
-    moved = None if first_right is None else ("east" if first_right else "west")
-    return (rail, moved)
+def _recover_to_rail_from_side(
+    runtime: Runtime,
+    adapter: ForegroundInput,
+    preset: TilePreset | None,
+    calibration: TileLabCalibration | None,
+    *,
+    chop_side: str,
+    observe: RouteObserver | None = None,
+    realign_camera: Callable[[Frame, RouteView], tuple[Frame, RouteView] | None] | None = None,
+    already_moved_side: str | None = None,
+    max_steps: int = POST_CHOP_LATERAL_RECOVERY_MAX_STEPS,
+    step_s: float = POST_CHOP_LATERAL_RECOVERY_STEP_S,
+    first_turn_s: float = REVERSE_TURN_S,
+    log_tag: str = "砍树后",
+) -> tuple[float | None, str | None, int]:
+    """Thin wrapper over `navigation.line_route.recover_to_rail_from_side` with tile-route defaults."""
+    return _recover_to_rail_from_side_obs(
+        runtime,
+        adapter,
+        _route_observer(preset, calibration, observe),
+        chop_side=chop_side,
+        realign_camera=realign_camera,
+        already_moved_side=already_moved_side,
+        max_steps=max_steps,
+        step_s=step_s,
+        first_turn_s=first_turn_s,
+        log_tag=log_tag,
+    )
 
 
 def _measure_forward_progress(
@@ -2098,8 +2072,28 @@ def _run_tree_chopping_route(
                 # first tap turns around first), then remember the spur at its live offset so it is never
                 # chopped again.
                 final_rail, moved_side = _recenter_on_rail(
-                    runtime, adapter, preset, calibration, first_turn_s=REVERSE_TURN_S, log_tag="砍树后"
+                    runtime,
+                    adapter,
+                    preset,
+                    calibration,
+                    first_turn_s=REVERSE_TURN_S,
+                    log_tag="砍树后",
+                    retry_missing=True,
                 )
+                will_stop_after_chop = outcome == "vitality_exhausted" or (
+                    tree_cap > 0 and trees_chopped >= tree_cap
+                )
+                if final_rail is None and not runtime.stopped and not will_stop_after_chop:
+                    final_rail, moved_side, _ = _recover_to_rail_from_side(
+                        runtime,
+                        adapter,
+                        preset,
+                        calibration,
+                        chop_side=ready_tile.side,
+                        already_moved_side=moved_side,
+                        first_turn_s=REVERSE_TURN_S,
+                        log_tag="砍树后",
+                    )
                 # The pickup auto-walk usually turns the character back toward the road (live 01:07 run): without
                 # a walk-back tap the facing is unknown, and a turn allowance on the next step overshot ~50 px.
                 lateral_facing = moved_side

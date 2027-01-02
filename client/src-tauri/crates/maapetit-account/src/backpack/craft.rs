@@ -106,7 +106,9 @@ pub(crate) fn keep_crafts(root: &Path, mut scan: Found) -> Result<Kept, NotKept>
         return Err(BAD_REPORT.into());
     }
 
-    let review = queue.iter().any(|line| matches!(line.state.as_str(), "unknown" | "working"));
+    // What a line used beyond its confirmed rounds nobody knows while it is being worked on. That is for this look at the report only: when it
+    // is finished the next one says so.
+    let unsure = queue.iter().any(|line| matches!(line.state.as_str(), "unknown" | "working"));
     let changes = batches.iter().map(|batch| {
         let piece = PIECES.get(&batch.id).filter(|piece| piece.name == lines[batch.id.as_str()].name);
         Change {
@@ -118,7 +120,7 @@ pub(crate) fn keep_crafts(root: &Path, mut scan: Found) -> Result<Kept, NotKept>
     }).collect();
     let mut record = scan.open_changes(root, &FILES, &FORM)?;
     let mut inventory = inventory_in(root, &record.account, &record.entries);
-    let result = Changes { source: SOURCE, changes, review }.apply(&mut inventory, &scan.session, &record.at);
+    let result = Changes { source: SOURCE, changes }.apply(&mut inventory, &scan.session, &record.at);
     let review = result.map_err(|error| match error {
         SettlementError::Invalid => NotKept::from(BAD_REPORT),
         SettlementError::Outdated => NotKept::Outdated,
@@ -127,7 +129,7 @@ pub(crate) fn keep_crafts(root: &Path, mut scan: Found) -> Result<Kept, NotKept>
     if !inventory.changed().is_empty() {
         record.put(|locked, key, entries, at| save(locked, key, entries, &inventory, at))?;
     }
-    if review {
+    if review || unsure {
         record.unsaved.push(Unsaved::Materials);
     }
     record.kept()

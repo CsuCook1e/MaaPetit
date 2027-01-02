@@ -217,7 +217,31 @@ fn from_names(mut file: Value) -> Value {
             sent["gift"] = json!(THINGS.get(name));
         }
     }
+    rename_fertilizer(&mut file);
     file
+}
+
+/// The handbook used 肥料袋 for the in-game tag 肥料. Keep the mark, its protection from
+/// a scan already in progress, and the preference a previous gift can undo together.
+fn rename_fertilizer(file: &mut Value) {
+    const OLD: &str = "#肥料袋";
+    const NEW: &str = "#肥料";
+    let current = file.pointer("/found/yunguo/like/#肥料").is_some();
+    for path in ["/found/yunguo/like", "/touched/found/yunguo/like"] {
+        let Some(tags) = file.pointer_mut(path).and_then(Value::as_object_mut) else { continue };
+        if let Some(value) = tags.remove(OLD) {
+            tags.entry(NEW).or_insert(value);
+        }
+    }
+    let Some(sent) = file.pointer_mut("/sent/yunguo").and_then(Value::as_object_mut) else { return };
+    let Some(learned) = sent.get_mut("learned") else { return };
+    if learned["kind"] == "like" && learned["key"] == OLD {
+        if current {
+            sent.remove("learned"); // undo must not change an independent, newer mark
+        } else {
+            learned["key"] = json!(NEW);
+        }
+    }
 }
 
 /// Apply `{"found": {neighbor id: {kind: {thing or tag: true | false | null}}}, "settled": {neighbor id: true |
@@ -457,6 +481,29 @@ mod tests {
         let found = json!({ "heyu": { "love": { "2010075": true }, "dislike": { "#荤菜": true } } });
         assert_eq!(read(&root)["found"], found);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fertilizer_keeps_its_mark_edit_time_and_undo_together() {
+        for known in [true, false] {
+            let old = json!({
+                "schema_version": 1,
+                "found": { "yunguo": { "like": { "#肥料袋": known } }, "other": { "like": { "#肥料袋": false } } },
+                "touched": { "found": { "yunguo": { "like": { "#肥料袋": STAMP } } } },
+                "sent": { "yunguo": { "day": "2026-12-23", "gift": "30109", "learned": { "kind": "like", "key": "#肥料袋" } } },
+            });
+            let file = Entries::read(&FORM, &old).unwrap().file(&FORM, STAMP);
+            assert_eq!(file["found"]["yunguo"]["like"], json!({ "#肥料": known }));
+            assert_eq!(file["touched"]["found"]["yunguo"]["like"], json!({ "#肥料": STAMP }));
+            assert_eq!(file["sent"]["yunguo"]["learned"]["key"], "#肥料");
+            assert_eq!(file["found"]["other"]["like"], json!({ "#肥料袋": false }));
+            assert_eq!(from_names(file.clone()), file);
+            let mut both = old;
+            both["found"]["yunguo"]["like"]["#肥料"] = json!(!known);
+            let renamed = from_names(both);
+            assert_eq!(renamed["found"]["yunguo"]["like"], json!({ "#肥料": !known }));
+            assert!(renamed["sent"]["yunguo"].get("learned").is_none());
+        }
     }
 
     #[test]

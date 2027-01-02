@@ -45,6 +45,8 @@ pub struct Capsule {
     pub width: u32,
     pub height: u32,
     pub theme: String,
+    #[serde(default)]
+    pub chuxi: bool,
     pub opacity: f32,
     pub today: bool,
     pub locked: bool,
@@ -316,6 +318,7 @@ mod tests {
             width: 484,
             height: 115,
             theme: "dark".into(),
+            chuxi: false,
             opacity: 0.94,
             locked: false,
             today: false,

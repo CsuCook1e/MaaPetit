@@ -195,10 +195,12 @@ export interface AppState extends Settings {
   customAccents: CustomAccent[];
   setTheme: (theme: Settings['theme']) => void;
   setAccentColor: (accent: AccentColor) => void;
+  restoreNonSeasonalAccent: () => void;
   setLanguage: (lang: Settings['language']) => void;
   setBackgroundImage: (path?: string) => void;
   setBackgroundEffects: (opacity: number, blur: number) => void;
   setWinterSnowEnabled: (enabled: boolean) => void;
+  setChuxiThemeEnabled: (enabled: boolean) => void;
   setMaxLogsPerInstance: (value: number) => void;
   setAutoClearLogsOnLaunch: (enabled: boolean) => void;
   setLogRetentionDays: (days: number) => void;
