@@ -344,6 +344,7 @@ pub async fn download_file(
             session_id,
             expected.clone(),
             official_asset.is_some(),
+            candidate.is_original,
             index + 1 < candidates.len(),
             candidates.get(index + 1).and_then(|source| source.speed),
         )
@@ -412,16 +413,21 @@ async fn probe_download_speed(url: &str, proxy: Option<&str>, size: u64) -> Opti
 
     const SAMPLE: u64 = 512 * 1024;
     // The outer deadline keeps partial samples from becoming reqwest errors.
-    let client =
-        build_http_client(proxy, Duration::from_secs(4), Duration::from_secs(7), None).ok()?;
     let start = Instant::now();
     let deadline = start + Duration::from_secs(6);
+    let headers = [(
+        reqwest::header::RANGE,
+        format!("bytes=0-{}", SAMPLE - 1),
+    )];
     let response = tokio::time::timeout_at(
         deadline,
-        client
-            .get(url)
-            .header("Range", format!("bytes=0-{}", SAMPLE - 1))
-            .send(),
+        send_pinned_https_get(
+            url,
+            proxy,
+            RequestOptions::new(Duration::from_secs(4), Duration::from_secs(7), None),
+            &headers,
+            None,
+        ),
     )
     .await
     .ok()?
@@ -494,6 +500,7 @@ async fn download_file_attempt(
     session_id: u64,
     expected: Option<AssetIntegrity>,
     fixed_filename: bool,
+    is_original: bool,
     try_next_if_slow: bool,
     next_source_speed: Option<u64>,
 ) -> Result<DownloadResult, String> {
@@ -508,24 +515,26 @@ async fn download_file_attempt(
         std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {}", e))?;
     }
 
-    // 构建 HTTP 客户端和请求
+    // 构建有界 DNS 固定连接请求（直连校验全部解析 IP 并固定连接，代理模式按每跳校验 HTTPS/非内网字面量）
     if let Some(proxy) = proxy_url.as_deref().filter(|s| !s.is_empty()) {
         info!("[下载] 使用代理: {}", describe_proxy(proxy));
     } else {
         info!("[下载] 直连（无代理）");
     }
-    let client = build_http_client(
-        proxy_url.as_deref(),
+    let req_options = RequestOptions::new(
         std::time::Duration::from_secs(10),
         std::time::Duration::from_secs(1800), // 30 分钟超时，足够下载大文件但防止无限挂起
         Some(std::time::Duration::from_secs(30)),
-    )?;
+    );
 
     let response = tokio::select! {
         _ = download_cancelled(session_id) => return Err("下载已取消".into()),
-        response = tokio::time::timeout(Duration::from_secs(25), client.get(&url).send()) => {
+        response = tokio::time::timeout(
+            Duration::from_secs(25),
+            send_pinned_https_get(&url, proxy_url.as_deref(), req_options, &[], None),
+        ) => {
             response.map_err(|_| "连接线路超时".to_string())?
-                .map_err(|e| format!("请求失败: {}", e.without_url()))?
+                .map_err(|e| format!("请求失败: {}", e))?
         }
     };
 
@@ -766,6 +775,7 @@ async fn download_file_attempt(
     if total > 0 && downloaded != total {
         return Err(format!("下载大小不符: 预期 {total}，实际 {downloaded}"));
     }
+    let integrity_source = expected.as_ref().map(|item| item.source);
     if let Some(expected) = expected {
         let path = temp_path.clone();
         let actual = tokio::task::spawn_blocking(move || -> Result<String, String> {
@@ -830,6 +840,8 @@ async fn download_file_attempt(
         session_id,
         actual_save_path,
         detected_filename,
+        integrity_source,
+        downloaded_from_original: is_original,
     })
 }
 

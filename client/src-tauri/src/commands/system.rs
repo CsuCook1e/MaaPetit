@@ -1,8 +1,9 @@
 //! 桌面壳系统命令（包含 Tauri 生命周期与薄命令封装）
 
+use super::ipc_guard::{require_main_window, verify_vcredist_for_execution};
 use log::info;
 use std::sync::Arc;
-use tauri::{Manager, State};
+use tauri::{Manager, State, WebviewWindow};
 
 use maapetit_app::prepare::DesktopStartupQueue;
 use maapetit_core::{self as runtime, MouseHotkeyBinding, SystemInfo, WebView2DirInfo};
@@ -32,7 +33,7 @@ pub fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
         let _ = app_handle.hide();
         let _ = app_handle.set_dock_visibility(false);
     }
-    super::mac_update::cancel_mac_update();
+    super::mac_update::cancel_mac_update_internal();
     if let Some(video) = app_handle.try_state::<super::task_video::VideoHub>() {
         video.shutdown();
     }
@@ -79,10 +80,12 @@ fn release_single_instance_lock(app_handle: &tauri::AppHandle) {
 /// 优雅重启应用：先清理 Agent 子进程并等待 Web 服务器关闭监听套接字，再拉起新进程。
 #[tauri::command]
 pub fn restart_app(
+    window: WebviewWindow,
     app_handle: tauri::AppHandle,
     state: State<'_, Arc<MaaState>>,
     after_update: Option<bool>,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     if after_update == Some(true) {
         maapetit_maa::verify_update_restart(&state)?;
     }
@@ -103,7 +106,11 @@ pub(crate) fn relaunch(app_handle: &tauri::AppHandle) -> ! {
 
 /// 以管理员权限重启应用
 #[tauri::command]
-pub fn restart_as_admin(app_handle: tauri::AppHandle) -> Result<(), String> {
+pub fn restart_as_admin(
+    window: WebviewWindow,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     #[cfg(windows)]
     {
         use winsafe::co::{SEE_MASK, SW};
@@ -151,8 +158,11 @@ pub fn restart_as_admin(app_handle: tauri::AppHandle) -> Result<(), String> {
 
 /// 获取系统信息（携带 Tauri 桌面壳版本号）
 #[tauri::command]
-pub fn get_system_info() -> SystemInfo {
-    runtime::get_system_info_with_runtime(tauri::VERSION.to_string())
+pub fn get_system_info(window: WebviewWindow) -> Result<SystemInfo, String> {
+    require_main_window(&window)?;
+    Ok(runtime::get_system_info_with_runtime(
+        tauri::VERSION.to_string(),
+    ))
 }
 
 // ============================================================================
@@ -160,23 +170,31 @@ pub fn get_system_info() -> SystemInfo {
 // ============================================================================
 
 #[tauri::command]
-pub async fn run_and_wait(file_path: String) -> Result<i32, String> {
-    runtime::run_and_wait(file_path).await
+pub async fn run_and_wait(window: WebviewWindow, file_path: String) -> Result<i32, String> {
+    require_main_window(&window)?;
+    let validated =
+        tokio::task::spawn_blocking(move || verify_vcredist_for_execution(&file_path))
+            .await
+            .map_err(|e| format!("VC++ 安装包校验执行失败: {e}"))??;
+    runtime::run_and_wait(validated.to_string_lossy().into_owned()).await
 }
 
 #[tauri::command]
-pub fn is_process_running(program: String) -> bool {
-    maapetit_platform::check_process_running(&program)
+pub fn is_process_running(window: WebviewWindow, program: String) -> Result<bool, String> {
+    require_main_window(&window)?;
+    Ok(maapetit_platform::check_process_running(&program))
 }
 
 #[tauri::command]
-pub fn get_process_path_from_hwnd(hwnd: u64) -> Result<String, String> {
+pub fn get_process_path_from_hwnd(window: WebviewWindow, hwnd: u64) -> Result<String, String> {
+    require_main_window(&window)?;
     runtime::get_process_path_from_hwnd(hwnd)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn run_action(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
     run_id: String,
@@ -186,6 +204,7 @@ pub async fn run_action(
     wait_for_exit: bool,
     use_cmd: Option<bool>,
 ) -> Result<i32, String> {
+    require_main_window(&window)?;
     runtime::run_action(
         state.preparation_signal(&instance_id, &run_id)?,
         instance_id,
@@ -198,8 +217,10 @@ pub async fn run_action(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn run_pretask(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
     instance_id: String,
     run_id: String,
@@ -208,6 +229,7 @@ pub async fn run_pretask(
     cwd: Option<String>,
     cancel_on_stop: Option<bool>,
 ) -> Result<i32, String> {
+    require_main_window(&window)?;
     runtime::run_pretask(
         state.preparation_signal(&instance_id, &run_id)?,
         instance_id,
@@ -220,31 +242,43 @@ pub async fn run_pretask(
 }
 
 #[tauri::command]
-pub async fn retry_load_maa_library(state: State<'_, Arc<MaaState>>) -> Result<String, String> {
+pub async fn retry_load_maa_library(
+    window: WebviewWindow,
+    state: State<'_, Arc<MaaState>>,
+) -> Result<String, String> {
+    require_main_window(&window)?;
     info!("retry_load_maa_library");
     state.library.load(None)
 }
 
 #[tauri::command]
 pub fn get_maa_library_failure(
+    window: WebviewWindow,
     state: State<'_, Arc<MaaState>>,
 ) -> Result<Option<FailureNotice>, String> {
+    require_main_window(&window)?;
     state.library.failure_notice()
 }
 
 #[tauri::command]
-pub fn check_vcredist_missing() -> bool {
-    maapetit_maa::check_vcredist_missing()
+pub fn check_vcredist_missing(window: WebviewWindow) -> Result<bool, String> {
+    require_main_window(&window)?;
+    Ok(maapetit_maa::check_vcredist_missing())
 }
 
 #[tauri::command]
-pub fn is_autostart() -> bool {
-    runtime::is_autostart()
+pub fn is_autostart(window: WebviewWindow) -> Result<bool, String> {
+    require_main_window(&window)?;
+    Ok(runtime::is_autostart())
 }
 
 #[tauri::command]
-pub fn get_start_instance(target: State<'_, Option<Box<str>>>) -> Option<Box<str>> {
-    target.inner().clone()
+pub fn get_start_instance(
+    window: WebviewWindow,
+    target: State<'_, Option<Box<str>>>,
+) -> Result<Option<Box<str>>, String> {
+    require_main_window(&window)?;
+    Ok(target.inner().clone())
 }
 
 /// A WebView reload may restore selection, never replay an automatic launch.
@@ -316,45 +350,54 @@ pub fn cancel_desktop_startup(
 }
 
 #[tauri::command]
-pub fn has_quit_after_run_flag() -> bool {
-    runtime::has_quit_after_run_flag()
+pub fn has_quit_after_run_flag(window: WebviewWindow) -> Result<bool, String> {
+    require_main_window(&window)?;
+    Ok(runtime::has_quit_after_run_flag())
 }
 
 #[tauri::command]
-pub fn autostart_enable(suffix: Option<String>) -> Result<(), String> {
+pub fn autostart_enable(window: WebviewWindow, suffix: Option<String>) -> Result<(), String> {
+    require_main_window(&window)?;
     runtime::autostart_enable(suffix)
 }
 
 #[tauri::command]
-pub fn autostart_disable(suffix: Option<String>) -> Result<(), String> {
+pub fn autostart_disable(window: WebviewWindow, suffix: Option<String>) -> Result<(), String> {
+    require_main_window(&window)?;
     runtime::autostart_disable(suffix)
 }
 
 #[tauri::command]
-pub fn autostart_is_enabled(suffix: Option<String>) -> bool {
-    runtime::autostart_is_enabled(suffix)
+pub fn autostart_is_enabled(window: WebviewWindow, suffix: Option<String>) -> Result<bool, String> {
+    require_main_window(&window)?;
+    Ok(runtime::autostart_is_enabled(suffix))
 }
 
 #[tauri::command]
-pub fn get_arch() -> String {
-    runtime::get_arch()
+pub fn get_arch(window: WebviewWindow) -> Result<String, String> {
+    require_main_window(&window)?;
+    Ok(runtime::get_arch())
 }
 
 #[tauri::command]
-pub fn get_os() -> String {
-    runtime::get_os()
+pub fn get_os(window: WebviewWindow) -> Result<String, String> {
+    require_main_window(&window)?;
+    Ok(runtime::get_os())
 }
 
 #[tauri::command]
-pub fn get_web_server_port(web: State<'_, Web>) -> u16 {
-    listener(&web).map_or(0, |v| v.0)
+pub fn get_web_server_port(window: WebviewWindow, web: State<'_, Web>) -> Result<u16, String> {
+    require_main_window(&window)?;
+    Ok(listener(&web).map_or(0, |v| v.0))
 }
 
 /// 查询实际监听状态和当前网卡，避免在主线程枚举网卡。
 #[tauri::command]
 pub async fn get_web_server_info(
+    window: WebviewWindow,
     web: State<'_, Web>,
 ) -> Result<maapetit_web::WebServerInfo, String> {
+    require_main_window(&window)?;
     let (addr, public_origin, public_origin_source) = match web_snapshot(&web) {
         Some((port, lan, origin, source)) => (Some((port, lan)), origin, source),
         None => (None, None, "none"),
@@ -367,18 +410,26 @@ pub async fn get_web_server_info(
 }
 
 #[tauri::command]
-pub fn get_webview2_dir() -> WebView2DirInfo {
-    runtime::get_webview2_dir()
+pub fn get_webview2_dir(window: WebviewWindow) -> Result<WebView2DirInfo, String> {
+    require_main_window(&window)?;
+    Ok(runtime::get_webview2_dir())
 }
 
 #[tauri::command]
-pub fn set_mouse_hotkeys(events: State<'_, Arc<EventBus>>, bindings: Vec<MouseHotkeyBinding>) {
+pub fn set_mouse_hotkeys(
+    window: WebviewWindow,
+    events: State<'_, Arc<EventBus>>,
+    bindings: Vec<MouseHotkeyBinding>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     runtime::set_mouse_hotkeys(events.inner().clone(), bindings);
+    Ok(())
 }
 
 /// Issue a single-use pairing code from the desktop only.
 #[tauri::command]
-pub fn pair_web(web: State<'_, Web>) -> Result<String, String> {
+pub fn pair_web(window: WebviewWindow, web: State<'_, Web>) -> Result<String, String> {
+    require_main_window(&window)?;
     web.lock()
         .map_err(|e| e.to_string())?
         .as_ref()
@@ -388,7 +439,8 @@ pub fn pair_web(web: State<'_, Web>) -> Result<String, String> {
 
 /// Render an offline SVG data URL for a desktop `#pair=` QR code without network access.
 #[tauri::command]
-pub fn render_pairing_qr(url: String) -> Result<String, String> {
+pub fn render_pairing_qr(window: WebviewWindow, url: String) -> Result<String, String> {
+    require_main_window(&window)?;
     render_pairing_qr_data_url(&url)
 }
 
@@ -474,7 +526,11 @@ fn render_pairing_qr_data_url(url: &str) -> Result<String, String> {
 
 /// Active paired browsers for the local settings page.
 #[tauri::command]
-pub fn web_sessions(web: State<'_, Web>) -> Result<maapetit_web::SessionSnapshot, String> {
+pub fn web_sessions(
+    window: WebviewWindow,
+    web: State<'_, Web>,
+) -> Result<maapetit_web::SessionSnapshot, String> {
+    require_main_window(&window)?;
     Ok(web
         .lock()
         .map_err(|e| e.to_string())?
@@ -485,7 +541,8 @@ pub fn web_sessions(web: State<'_, Web>) -> Result<maapetit_web::SessionSnapshot
 
 /// Revoke without disclosing a session cookie through IPC.
 #[tauri::command]
-pub fn revoke_session(web: State<'_, Web>, id: String) -> Result<(), String> {
+pub fn revoke_session(window: WebviewWindow, web: State<'_, Web>, id: String) -> Result<(), String> {
+    require_main_window(&window)?;
     if let Some(server) = web.lock().map_err(|e| e.to_string())?.as_ref() {
         server.revoke(&id).map_err(|e| e.to_string())?;
     }

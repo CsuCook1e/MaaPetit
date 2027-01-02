@@ -72,6 +72,7 @@ pub const STALE_ETAG_CACHE_AGE_SECS: u64 = 30 * 86_400;
 
 const WEBVIEW_DATA_SUBDIR: &str = "webview_data";
 const PEARPAL_WEBVIEW_SUBDIR: &str = "pearpal-webview";
+const UPDATE_STAGING_SUBDIR: &str = "update_staging";
 const WEBVIEW_RUNTIME_SUBDIR: &str = "webview2_runtime";
 const WEBVIEW_LAST_CLEANUP_MARKER: &str = ".webview_cache_last_cleanup";
 const WEBVIEW_PURGE_NEXT_LAUNCH_MARKER: &str = ".webview_cache_purge_on_next_launch";
@@ -1060,8 +1061,129 @@ fn is_archive_filename(name_lower: &str) -> bool {
         || name_lower.ends_with(".tgz")
 }
 
+fn is_installer_filename(name_lower: &str) -> bool {
+    name_lower.ends_with(".exe")
+        || name_lower.ends_with(".dmg")
+        || name_lower.ends_with(".appimage")
+        || name_lower.ends_with(".deb")
+        || name_lower.ends_with(".rpm")
+}
+
 fn is_vcredist_filename(name_lower: &str) -> bool {
     name_lower.starts_with("vc_redist") && name_lower.ends_with(".exe")
+}
+
+fn prune_download_artifacts_in(
+    dir: &Path,
+    pending_update_path: Option<&Path>,
+    force_manual: bool,
+    include_generic_installers: bool,
+    now: SystemTime,
+    stats: &mut CleanupStats,
+) {
+    if !dir.is_dir() || is_symlink(dir) {
+        return;
+    }
+
+    let extract_dir = dir.join("update_extract");
+    if extract_dir.is_dir() && !is_symlink(&extract_dir) {
+        let stale = force_manual
+            || extract_dir
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age.as_secs() >= STALE_DOWNLOAD_AGE_SECS);
+        if stale {
+            remove_dir_tree_counted(&extract_dir, stats);
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(pending) = pending_update_path {
+                if paths_match(&path, pending) {
+                    continue;
+                }
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let name_lower = name.to_ascii_lowercase();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let age_secs = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let should_delete = if name_lower.ends_with(".downloading")
+                || is_archive_filename(&name_lower)
+                || (include_generic_installers
+                    && !is_vcredist_filename(&name_lower)
+                    && is_installer_filename(&name_lower))
+            {
+                force_manual || age_secs >= STALE_DOWNLOAD_AGE_SECS
+            } else if is_vcredist_filename(&name_lower) {
+                force_manual || age_secs >= STALE_VCREDIST_AGE_SECS
+            } else {
+                false
+            };
+
+            if should_delete {
+                remove_file_counted(&path, meta.len(), stats);
+            }
+        }
+    }
+}
+
+fn measure_download_artifacts_in(
+    dir: &Path,
+    pending_update_path: Option<&Path>,
+    include_generic_installers: bool,
+) -> u64 {
+    if !dir.is_dir() || is_symlink(dir) {
+        return 0;
+    }
+    let mut total = dir_size_bytes(&dir.join("update_extract"));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(pending) = pending_update_path {
+                if paths_match(&path, pending) {
+                    continue;
+                }
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let name_lower = name.to_ascii_lowercase();
+            if name_lower.ends_with(".downloading")
+                || is_archive_filename(&name_lower)
+                || is_vcredist_filename(&name_lower)
+                || (include_generic_installers && is_installer_filename(&name_lower))
+            {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+    }
+    total
 }
 
 fn normalize_for_compare(path: &Path) -> PathBuf {
@@ -1181,67 +1303,25 @@ pub fn cleanup_cache_artifacts_at(
         remove_dir_tree_counted(&old_dir, &mut stats);
     }
 
-    // 2. 清理残留的 cache/update_extract/
-    let extract_dir = cache_dir.join("update_extract");
-    if extract_dir.is_dir() && !is_symlink(&extract_dir) {
-        let stale = force_manual
-            || extract_dir
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_some_and(|age| age.as_secs() >= STALE_DOWNLOAD_AGE_SECS);
-        if stale {
-            remove_dir_tree_counted(&extract_dir, &mut stats);
-        }
-    }
+    // 2. 清理 cache/ 与隔离更新暂存目录 cache/update_staging/ 下的残留解压目录和孤立下载包
+    prune_download_artifacts_in(
+        &cache_dir,
+        pending_update_path,
+        force_manual,
+        false,
+        now,
+        &mut stats,
+    );
+    prune_download_artifacts_in(
+        &cache_dir.join(UPDATE_STAGING_SUBDIR),
+        pending_update_path,
+        force_manual,
+        true,
+        now,
+        &mut stats,
+    );
 
-    // 3. 扫描 cache/ 根目录下的孤立下载文件与安装包
-    if let Ok(entries) = std::fs::read_dir(&cache_dir) {
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() || !ft.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if let Some(pending) = pending_update_path {
-                if paths_match(&path, pending) {
-                    continue;
-                }
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let name_lower = name.to_ascii_lowercase();
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let age_secs = meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-
-            let should_delete = if name_lower.ends_with(".downloading")
-                || is_archive_filename(&name_lower)
-            {
-                force_manual || age_secs >= STALE_DOWNLOAD_AGE_SECS
-            } else if is_vcredist_filename(&name_lower) {
-                force_manual || age_secs >= STALE_VCREDIST_AGE_SECS
-            } else {
-                false
-            };
-
-            if should_delete {
-                remove_file_counted(&path, meta.len(), &mut stats);
-            }
-        }
-    }
-
-    // 4. ETag 文本缓存裁剪
+    // 3. ETag 文本缓存裁剪
     prune_etag_cache(&cache_dir, force_manual, now, &mut stats);
 
     // 5. 若美鸭梨登录窗口未打开，清理其浏览器缓存
@@ -1270,9 +1350,17 @@ fn cache_artifacts_bytes(cache_dir: &Path, pending_update_path: Option<&Path>) -
     if !cache_dir.is_dir() || is_symlink(cache_dir) {
         return 0;
     }
-    let mut total = 0_u64;
-    total = total.saturating_add(dir_size_bytes(&cache_dir.join("old")));
-    total = total.saturating_add(dir_size_bytes(&cache_dir.join("update_extract")));
+    let mut total = dir_size_bytes(&cache_dir.join("old"));
+    total = total.saturating_add(measure_download_artifacts_in(
+        cache_dir,
+        pending_update_path,
+        false,
+    ));
+    total = total.saturating_add(measure_download_artifacts_in(
+        &cache_dir.join(UPDATE_STAGING_SUBDIR),
+        pending_update_path,
+        true,
+    ));
 
     // ETag 缓存记录文件大小
     let index_path = cache_dir.join(ETAG_INDEX_FILE);
@@ -1289,33 +1377,6 @@ fn cache_artifacts_bytes(cache_dir: &Path, pending_update_path: Option<&Path>) -
                         }
                     }
                 }
-            }
-        }
-    }
-
-    if let Ok(entries) = std::fs::read_dir(cache_dir) {
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() || !ft.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if let Some(pending) = pending_update_path {
-                if paths_match(&path, pending) {
-                    continue;
-                }
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let name_lower = name.to_ascii_lowercase();
-            if name_lower.ends_with(".downloading")
-                || is_archive_filename(&name_lower)
-                || is_vcredist_filename(&name_lower)
-            {
-                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
             }
         }
     }
@@ -1642,7 +1703,8 @@ mod tests {
         let now = SystemTime::now();
         let cache = root.join("cache");
 
-        let pending_zip = cache.join("MaaPetit-v0.1.20.zip");
+        let pending_zip = cache.join("update_staging/MaaPetit-v0.1.20.zip");
+        let stale_staging_zip = cache.join("update_staging/MaaPetit-v0.1.17.zip");
         let stale_zip = cache.join("MaaPetit-v0.1.18.zip");
         let fresh_downloading = cache.join("MaaPetit-v0.1.21.zip.downloading");
         let stale_downloading = cache.join("old.zip.downloading");
@@ -1653,6 +1715,7 @@ mod tests {
         let fresh_etag_data = cache.join("def456_notice");
 
         write_sized_file(&pending_zip, 500, 48 * 3600, now);
+        write_sized_file(&stale_staging_zip, 500, 48 * 3600, now);
         write_sized_file(&stale_zip, 500, 48 * 3600, now);
         write_sized_file(&fresh_downloading, 300, 60, now);
         write_sized_file(&stale_downloading, 300, 48 * 3600, now);
@@ -1689,6 +1752,7 @@ mod tests {
         assert!(!res.webview_cleanup_scheduled);
         // 应被清理的孤立文件
         assert!(!stale_zip.exists());
+        assert!(!stale_staging_zip.exists());
         assert!(!stale_downloading.exists());
         assert!(!old_vcredist.exists());
         assert!(!stale_etag_data.exists());

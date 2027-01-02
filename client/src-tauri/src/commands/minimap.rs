@@ -342,10 +342,13 @@ pub fn ensure_watcher_started(app: &AppHandle, state: &Arc<MinimapState>) {
 
 /// 打开或显示悬浮小地图（`async fn` 避免 Tauri v2 Windows 同步 command 在主线程内建 WebView2 死锁）。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn open_minimap_window(
+    caller: WebviewWindow,
     app: AppHandle, state: State<'_, Arc<MinimapState>>,
     x: Option<f64>, y: Option<f64>, width: Option<f64>, height: Option<f64>, edit_mode: Option<bool>,
 ) -> Result<WindowRect, String> {
+    super::ipc_guard::require_main_window(&caller)?;
     log::info!("open_minimap_window invoked (edit_mode={:?}, geom=({:?},{:?},{:?},{:?}))", edit_mode, x, y, width, height);
     ensure_watcher_started(&app, state.inner());
     let geom = match (x, y, width, height) {
@@ -376,7 +379,15 @@ pub async fn open_minimap_window(
 }
 
 #[tauri::command]
-pub async fn close_minimap_window(app: AppHandle, state: State<'_, Arc<MinimapState>>) -> Result<(), String> {
+pub async fn close_minimap_window(
+    caller: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, Arc<MinimapState>>,
+) -> Result<(), String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let is_win = {
         let mut g = lock_inner(state.inner());
         g.pinned_open = false;
@@ -421,7 +432,16 @@ pub fn shutdown(app: &AppHandle) {
 
 /// 切换编辑/穿透态（`async fn` 避免首次按全局热键建窗时在 Windows 主线程死锁）。
 #[tauri::command]
-pub async fn set_minimap_edit_mode(app: AppHandle, state: State<'_, Arc<MinimapState>>, editing: bool) -> Result<bool, String> {
+pub async fn set_minimap_edit_mode(
+    caller: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, Arc<MinimapState>>,
+    editing: bool,
+) -> Result<bool, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     log::info!("set_minimap_edit_mode invoked (editing={})", editing);
     if editing {
         ensure_watcher_started(&app, state.inner());
@@ -465,10 +485,15 @@ pub async fn set_minimap_edit_mode(app: AppHandle, state: State<'_, Arc<MinimapS
 
 #[tauri::command]
 pub async fn set_minimap_window_mode(
+    caller: WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<MinimapState>>,
     window_mode: String,
 ) -> Result<String, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let mode = normalize_window_mode(&window_mode)?;
     let is_vis = app
         .get_webview_window(MINIMAP_WINDOW_LABEL)
@@ -497,10 +522,15 @@ pub async fn set_minimap_window_mode(
 
 #[tauri::command]
 pub async fn set_minimap_allow_capture(
+    caller: WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<MinimapState>>,
     allow_capture: bool,
 ) -> Result<bool, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let (window_mode, edit_mode, cfg) = {
         let mut g = lock_inner(state.inner());
         g.allow_capture = allow_capture;
@@ -520,7 +550,11 @@ pub async fn set_minimap_allow_capture(
 }
 
 #[tauri::command]
-pub fn save_minimap_screenshot(data_url: String) -> Result<String, String> {
+pub fn save_minimap_screenshot(caller: WebviewWindow, data_url: String) -> Result<String, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let payload = validate_png_data_url(&data_url, MAX_PANO_BYTES as usize)?;
     let bytes = BASE64
         .decode(payload.as_bytes())
@@ -542,25 +576,39 @@ pub fn save_minimap_screenshot(data_url: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn get_minimap_edit_mode(state: State<'_, Arc<MinimapState>>) -> bool {
-    lock_inner(state.inner()).edit_mode
+pub fn get_minimap_edit_mode(
+    caller: WebviewWindow,
+    state: State<'_, Arc<MinimapState>>,
+) -> Result<bool, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
+    Ok(lock_inner(state.inner()).edit_mode)
 }
 
 #[tauri::command]
-pub fn get_minimap_visible(app: AppHandle) -> bool {
-    app.get_webview_window(MINIMAP_WINDOW_LABEL)
+pub fn get_minimap_visible(caller: WebviewWindow, app: AppHandle) -> Result<bool, String> {
+    super::ipc_guard::require_main_window(&caller)?;
+    Ok(app
+        .get_webview_window(MINIMAP_WINDOW_LABEL)
         .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false)
+        .unwrap_or(false))
 }
 
 /// 同步主窗/子窗偏好与窗口几何到 Rust 权威状态，跨独立 WebView2 data_directory 共享并防事件乒乓。
 #[tauri::command]
 pub fn sync_minimap_settings(
+    caller: WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<MinimapState>>,
     settings: MinimapSyncedSettings,
     broadcast: Option<bool>,
 ) -> Result<(), String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let (start_watcher, payload, appearance_update) = {
         let mut g = lock_inner(state.inner());
         let mut visual_changed = false;
@@ -631,9 +679,16 @@ pub fn sync_minimap_settings(
 
 /// 供独立 WebView2 悬浮窗启动时主动拉取主窗同步的语言、外观与几何偏好，消除建窗事件竞态。
 #[tauri::command]
-pub fn get_minimap_settings(state: State<'_, Arc<MinimapState>>) -> MinimapSyncedSettings {
+pub fn get_minimap_settings(
+    caller: WebviewWindow,
+    state: State<'_, Arc<MinimapState>>,
+) -> Result<MinimapSyncedSettings, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let g = lock_inner(state.inner());
-    MinimapSyncedSettings {
+    Ok(MinimapSyncedSettings {
         auto_show: Some(g.auto_show),
         x: g.last_geom.map(|r| r.x).filter(|v| v.is_finite()),
         y: g.last_geom.map(|r| r.y).filter(|v| v.is_finite()),
@@ -645,11 +700,17 @@ pub fn get_minimap_settings(state: State<'_, Arc<MinimapState>>) -> MinimapSynce
         language: g.language.clone(),
         window_mode: Some(g.window_mode.clone()),
         allow_capture: Some(g.allow_capture),
-    }
+    })
 }
 
 #[tauri::command]
-pub fn set_minimap_auto_show(app: AppHandle, state: State<'_, Arc<MinimapState>>, enabled: bool) -> Result<(), String> {
+pub fn set_minimap_auto_show(
+    caller: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, Arc<MinimapState>>,
+    enabled: bool,
+) -> Result<(), String> {
+    super::ipc_guard::require_main_window(&caller)?;
     lock_inner(state.inner()).auto_show = enabled;
     if enabled {
         state.inner().watcher_rescan.store(true, Ordering::SeqCst);
@@ -659,12 +720,20 @@ pub fn set_minimap_auto_show(app: AppHandle, state: State<'_, Arc<MinimapState>>
 }
 
 #[tauri::command]
-pub fn get_minimap_snapshot() -> Result<Option<Value>, String> {
+pub fn get_minimap_snapshot(caller: WebviewWindow) -> Result<Option<Value>, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     read_json_limited(&state_json_path()?)
 }
 
 #[tauri::command]
-pub fn list_cached_islands() -> Result<Vec<IslandSummary>, String> {
+pub fn list_cached_islands(caller: WebviewWindow) -> Result<Vec<IslandSummary>, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let root = islands_root_dir()?;
     if !root.is_dir() {
         return Ok(Vec::new());
@@ -732,13 +801,27 @@ pub fn list_cached_islands() -> Result<Vec<IslandSummary>, String> {
 }
 
 #[tauri::command]
-pub fn get_minimap_island_objects(island_id: String) -> Result<Value, String> {
+pub fn get_minimap_island_objects(
+    caller: WebviewWindow,
+    island_id: String,
+) -> Result<Value, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let dir = resolve_island_dir(&island_id)?;
     Ok(read_json_limited(&dir.join("objects.json"))?.unwrap_or_else(|| json!({ "trees": [], "buildings": [] })))
 }
 
 #[tauri::command]
-pub fn get_minimap_pano_data_url(island_id: String) -> Result<String, String> {
+pub fn get_minimap_pano_data_url(
+    caller: WebviewWindow,
+    island_id: String,
+) -> Result<String, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let dir = resolve_island_dir(&island_id)?;
     let preview = dir.join("pano_preview.jpg");
     let full = dir.join("pano_rect.png");
@@ -758,13 +841,26 @@ pub fn get_minimap_pano_data_url(island_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn get_minimap_overrides(island_id: String) -> Result<Value, String> {
+pub fn get_minimap_overrides(caller: WebviewWindow, island_id: String) -> Result<Value, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let path = resolve_island_dir(&island_id)?.join("user_overrides.json");
     Ok(read_json_limited(&path)?.unwrap_or_else(default_overrides_value))
 }
 
 #[tauri::command]
-pub fn save_minimap_overrides(app: AppHandle, island_id: String, patch: MinimapOverridesPatch) -> Result<Value, String> {
+pub fn save_minimap_overrides(
+    caller: WebviewWindow,
+    app: AppHandle,
+    island_id: String,
+    patch: MinimapOverridesPatch,
+) -> Result<Value, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let dir = resolve_island_dir(&island_id)?;
     if !dir.is_dir() {
         return Err("目标岛屿缓存目录不存在。".into());
@@ -781,12 +877,17 @@ pub fn save_minimap_overrides(app: AppHandle, island_id: String, patch: MinimapO
 
 #[tauri::command]
 pub fn request_minimap_navigate(
+    caller: WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<MinimapState>>,
     island_id: String,
     x: f64,
     y: f64,
 ) -> Result<Value, String> {
+    super::ipc_guard::require_window_label(
+        &caller,
+        &[super::ipc_guard::MAIN_WINDOW_LABEL, MINIMAP_WINDOW_LABEL],
+    )?;
     let valid_id = validate_island_id(&island_id)?;
     if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
         return Err("目标坐标非法。".into());

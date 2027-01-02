@@ -318,16 +318,19 @@ pub fn destroy_overlay(app: &AppHandle) {
 
 /// 为主窗口同步队列分配单调递增的同步会话 ID，避免前端重载后 `syncSeq` 归零被旧状态拒绝
 #[tauri::command]
-pub fn begin_fishing_overlay_sync_session() -> u64 {
-    NEXT_SYNC_SESSION_ID.fetch_add(1, Relaxed)
+pub fn begin_fishing_overlay_sync_session(caller: WebviewWindow) -> Result<u64, String> {
+    crate::commands::ipc_guard::require_main_window(&caller)?;
+    Ok(NEXT_SYNC_SESSION_ID.fetch_add(1, Relaxed))
 }
 
 /// 主窗口同步悬浮窗开关、显示状态、位置与外观参数（非阻塞写入期望态并唤醒单一协调线程）
 #[tauri::command]
 pub async fn sync_fishing_overlay(
+    caller: WebviewWindow,
     app: AppHandle,
     options: FishingOverlayOptions,
 ) -> Result<(), String> {
+    crate::commands::ipc_guard::require_main_window(&caller)?;
     // 悬浮窗依赖 Windows 的 WDA 截图排除、游戏窗口探测与 Win32 命中测试；非 Windows 平台不创建窗口。
     if !cfg!(target_os = "windows") {
         return Ok(());
@@ -347,19 +350,28 @@ pub async fn sync_fishing_overlay(
 
 /// 悬浮窗启动完成后拉取当前配置快照（携带单调 `config_seq` 防旧快照覆盖新事件）
 #[tauri::command]
-pub fn get_fishing_overlay_config() -> FishingOverlayOptions {
-    snapshot()
+pub fn get_fishing_overlay_config(caller: WebviewWindow) -> Result<FishingOverlayOptions, String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
+    Ok(snapshot())
 }
 
 /// 悬浮窗根据自然 CSS 尺寸与有效像素倍率精确调整原生窗口物理尺寸，并由协调线程重新锚定
 #[tauri::command]
 pub async fn fishing_overlay_set_size(
+    caller: WebviewWindow,
     app: AppHandle,
     width: f64,
     height: f64,
     header_height: Option<f64>,
     pixel_ratio: Option<f64>,
 ) -> Result<OverlaySizeResult, String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
     let window = app.get_webview_window(OVERLAY_WINDOW_LABEL);
     let anchor = resolve_anchor_for_fishing(window.as_ref(), None).rect();
     let measurement =
@@ -381,7 +393,14 @@ pub async fn fishing_overlay_set_size(
 
 /// 开始鼠标拖动悬浮窗：记录拖动来源与生命周期代次，暂停自动锚定并保持交互（鼠标守护激活时不解除穿透）
 #[tauri::command]
-pub async fn fishing_overlay_begin_drag(app: AppHandle) -> Result<(), String> {
+pub async fn fishing_overlay_begin_drag(
+    caller: WebviewWindow,
+    app: AppHandle,
+) -> Result<(), String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
     let window = app.get_webview_window(OVERLAY_WINDOW_LABEL);
     let anchor_state = resolve_anchor_for_fishing(window.as_ref(), None);
     let started = begin_drag(anchor_state);
@@ -396,8 +415,13 @@ pub async fn fishing_overlay_begin_drag(app: AppHandle) -> Result<(), String> {
 /// 结束鼠标拖动：仅起止均属于同一生命周期的有效游戏锚点拖动才持久化游戏相对偏移；预览拖动仅保留临时偏移
 #[tauri::command]
 pub async fn fishing_overlay_finish_drag(
+    caller: WebviewWindow,
     app: AppHandle,
 ) -> Result<Option<FishingOverlayDragResult>, String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
     let Some(id) = drag_id() else {
         return Ok(None);
     };
@@ -449,9 +473,13 @@ pub async fn fishing_overlay_finish_drag(
 
 /// 点击抬头展开/收起或锁穿透后，仅在非预览态下将前台焦点归还游戏窗口，防止触发挂机失焦暂停
 #[tauri::command]
-pub fn fishing_overlay_focus_game() -> bool {
+pub fn fishing_overlay_focus_game(caller: WebviewWindow) -> Result<bool, String> {
+    crate::commands::ipc_guard::require_window_label(
+        &caller,
+        &[crate::commands::ipc_guard::MAIN_WINDOW_LABEL, OVERLAY_WINDOW_LABEL],
+    )?;
     if !may_focus_game() {
-        return false;
+        return Ok(false);
     }
-    focus_game_window()
+    Ok(focus_game_window())
 }

@@ -331,23 +331,76 @@ export async function autoDetectGameDir(hintPaths: readonly string[] = []): Prom
   return null;
 }
 
-/** Open a native folder picker dialog (Tauri desktop only). */
+export interface DirectoryAuthorizationStatus {
+  authorized: boolean;
+  exists: boolean;
+  normalizedPath: string;
+  reason?: string | null;
+}
+
+/**
+ * Pure read-only check of whether a directory is currently authorized in the desktop runtime
+ * `plugin-fs` scope (NEVER grants or persists scope).
+ */
+export async function checkDirectoryAuthorization(
+  dirPath: string,
+  mode: 'read_write' | 'game_read' = 'read_write',
+): Promise<DirectoryAuthorizationStatus> {
+  const clean = cleanDirPath(dirPath);
+  if (!clean) {
+    return { authorized: false, exists: false, normalizedPath: '', reason: 'invalid_path' };
+  }
+  if (!isTauri()) {
+    return { authorized: true, exists: true, normalizedPath: clean };
+  }
+  const raw = await invoke<unknown>('check_directory_authorization', { path: clean, mode });
+  if (raw && typeof raw === 'object' && 'authorized' in raw) {
+    const status = raw as DirectoryAuthorizationStatus;
+    return {
+      authorized: Boolean(status.authorized),
+      exists: Boolean(status.exists),
+      normalizedPath:
+        typeof status.normalizedPath === 'string' && status.normalizedPath
+          ? cleanDirPath(status.normalizedPath)
+          : clean,
+      reason: status.reason ?? null,
+    };
+  }
+  // Compatibility fallback for unit-test stubs whose `invoke` mock returns undefined.
+  return { authorized: true, exists: true, normalizedPath: clean };
+}
+
+/** Open a native folder picker dialog and persist its runtime fs scope authorization (Tauri desktop only). */
 export async function pickAlbumDirectory(
   title: string,
   defaultPath?: string,
+  slot?: string,
 ): Promise<string | null> {
   if (!isTauri()) return null;
-  const { open } = await import('@tauri-apps/plugin-dialog');
-  const selected = await open({
-    directory: true,
-    multiple: false,
+  const args: { title: string; defaultPath?: string; slot?: string } = {
     title,
     defaultPath: cleanDirPath(defaultPath || '') || undefined,
-  });
+  };
+  if (slot) {
+    args.slot = slot;
+  }
+  const selected = await invoke<string | null>('pick_authorized_directory', args);
   if (typeof selected === 'string' && selected.trim()) {
     return cleanDirPath(selected);
   }
   return null;
+}
+
+/** Explicitly revoke a previously authorized directory slot or path in the desktop host. */
+export async function revokeAlbumDirectory(options: {
+  slot?: string;
+  path?: string;
+}): Promise<boolean> {
+  if (!isTauri()) return false;
+  const slot = options.slot?.trim() || undefined;
+  const path = options.path ? cleanDirPath(options.path) || undefined : undefined;
+  if (!slot && !path) return false;
+  return Boolean(await invoke<boolean>('revoke_authorized_directory', { slot, path }));
 }
 
 /**

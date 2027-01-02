@@ -569,12 +569,56 @@ fn collect_recent_collection_files(data_dir: &Path) -> Result<Vec<Candidate>, St
     Ok(files)
 }
 
+fn is_protected_host_subpath(rel: &Path) -> bool {
+    let mut parts = rel.components();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let first_str = first.as_os_str().to_string_lossy();
+    if first_str.eq_ignore_ascii_case("security") {
+        return true;
+    }
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    first_str.eq_ignore_ascii_case("cache")
+        && matches!(
+            second
+                .as_os_str()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .as_str(),
+            "webview_data" | "pearpal-webview" | "update_staging"
+        )
+}
+
 pub fn resolve_local_file_path(filename: &str) -> Result<PathBuf, String> {
+    if filename.trim().is_empty() || filename.contains('\0') {
+        return Err(format!("非法文件路径: {}", filename));
+    }
     let exe_dir = get_exe_directory()?;
     let file_path = normalize_path(&exe_dir.join(filename).to_string_lossy());
     // 防止路径穿越，确保仍在 exe 目录下
     if !file_path.starts_with(&exe_dir) {
         return Err(format!("非法文件路径: {}", filename));
+    }
+    if let Ok(rel) = file_path.strip_prefix(&exe_dir) {
+        if is_protected_host_subpath(rel) {
+            return Err(format!("非法文件路径: {}", filename));
+        }
+    }
+    if let (Ok(canon_exe), Ok(canon_file)) = (
+        std::fs::canonicalize(&exe_dir),
+        std::fs::canonicalize(&file_path),
+    ) {
+        if !canon_file.starts_with(&canon_exe) {
+            return Err(format!("非法文件路径: {}", filename));
+        }
+        if let Ok(rel) = canon_file.strip_prefix(&canon_exe) {
+            if is_protected_host_subpath(rel) {
+                return Err(format!("非法文件路径: {}", filename));
+            }
+        }
     }
     Ok(file_path)
 }
@@ -1710,6 +1754,17 @@ mod install_integrity_tests {
         let resolved = super::resolve_local_file_path("interface.json").unwrap();
         assert!(resolved.ends_with("interface.json"));
         assert!(super::resolve_local_file_path("../escape.json").is_err());
+        assert!(super::resolve_local_file_path("").is_err());
+        assert!(super::resolve_local_file_path("interface.json\0.txt").is_err());
+        assert!(super::resolve_local_file_path("cache/webview_data/Cookies").is_err());
+        assert!(super::resolve_local_file_path("cache/pearpal-webview/Cookies").is_err());
+        assert!(super::resolve_local_file_path("cache/update_staging/pkg.zip").is_err());
+        assert!(super::resolve_local_file_path("security/authorized_dirs.json").is_err());
+        assert!(super::resolve_local_file_path("security/update_sessions.json").is_err());
+        #[cfg(windows)]
+        assert!(super::resolve_local_file_path(r"C:\Windows\win.ini").is_err());
+        #[cfg(unix)]
+        assert!(super::resolve_local_file_path("/etc/passwd").is_err());
     }
 
     #[cfg(target_os = "linux")]

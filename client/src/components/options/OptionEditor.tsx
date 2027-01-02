@@ -53,7 +53,7 @@ import {
 import i18n, { getInterfaceLangKey } from '@/i18n';
 import { screenshotDirectories } from '@/utils/screenshotFolder';
 import { stripInlineRichText } from '@/utils/richText';
-import { SwitchButton, TextInput, FileInput, TimeInput, HotkeyInput, ColorInput } from '@/components/ui/FormControls';
+import { SwitchButton, TextInput, FileInput, TimeInput, HotkeyInput, ColorInput, normalizeDirectorySlot } from '@/components/ui/FormControls';
 import { GameKeyInput } from './GameKeyInput';
 import { CHOICE_CONTROLS, FIELD_CONTROLS } from './specialControls';
 import { SelectDropdown } from '@/components/ui/SelectDropdown';
@@ -389,6 +389,7 @@ export function MaskedOptionInput({
 function InputField({
   input,
   defaultDirectory,
+  directorySlot,
   value,
   onChange,
   langKey,
@@ -406,6 +407,7 @@ function InputField({
 }: {
   input: InputItem;
   defaultDirectory?: string;
+  directorySlot?: string;
   value: string;
   onChange: (val: string) => void;
   langKey: string;
@@ -492,6 +494,7 @@ function InputField({
             {...fieldProps}
             directory={input.input_type === 'directory'}
             defaultDirectory={defaultDirectory}
+            directorySlot={directorySlot}
             value={value}
             onChange={onChange}
             placeholder={inputPlaceholder}
@@ -1046,11 +1049,26 @@ export function OptionEditor({
             );
           }
 
+          const directorySlot = input.input_type === 'directory'
+            ? normalizeDirectorySlot(
+                [
+                  'screenshot',
+                  globalScope ? 'global' : (instanceId || 'default'),
+                  globalScope ? 'global' : (taskId || 'task'),
+                  optionKey,
+                  input.name && input.name !== 'directory' ? input.name : '',
+                ]
+                  .filter(Boolean)
+                  .join(':'),
+              )
+            : undefined;
+
           return (
             <InputField
               key={input.password ? [instanceId, taskId, optionKey, input.name].join(':') : input.name}
               input={displayInput}
               defaultDirectory={screenshotDirectories.get(optionKey)}
+              directorySlot={directorySlot}
               labelContent={inline ? labelContent : undefined}
               value={inputValue}
               isHotkey={isHotkey}

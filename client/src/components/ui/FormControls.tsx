@@ -4,11 +4,11 @@ import { SwitchTrack } from '@/components/ui/SwitchTrack';
  * 通用表单控件组件
  * 可在 ActionItem、OptionEditor 等处复用
  */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink, FolderOpen } from 'lucide-react';
 import { toast } from 'sonner';
-import { openScreenshotFolder } from '@/utils/screenshotFolder';
+import { openScreenshotFolder, resolveScreenshotFolder } from '@/utils/screenshotFolder';
 import clsx from 'clsx';
 import { open } from '@tauri-apps/plugin-dialog';
 import { isTauri } from '@tauri-apps/api/core';
@@ -76,6 +76,7 @@ interface TextInputProps {
   describedBy?: string;
   value: string;
   onChange: (value: string) => void;
+  onBlur?: (e: React.FocusEvent<HTMLInputElement>) => void;
   placeholder?: string;
   disabled?: boolean;
   hasError?: boolean;
@@ -117,6 +118,7 @@ export function TextInput({
   describedBy,
   value,
   onChange,
+  onBlur,
   placeholder,
   disabled,
   hasError,
@@ -136,6 +138,7 @@ export function TextInput({
       autoComplete={sensitive ? 'off' : undefined}
       spellCheck={sensitive ? false : undefined}
       value={value}
+      onBlur={onBlur}
       onChange={(e) => {
         if (!integerOnly) {
           onChange(e.target.value);
@@ -388,13 +391,48 @@ interface FileInputProps extends Pick<TextInputProps, 'ariaLabel' | 'describedBy
   browseTitle?: string;
   directory?: boolean;
   defaultDirectory?: string;
+  directorySlot?: string;
   className?: string;
+}
+
+const MAX_DIRECTORY_SLOT_LEN = 96;
+
+/** Sanitize and bound a directory authorization slot key to match host `ipc_guard` rules (<=96 ASCII chars). */
+export function normalizeDirectorySlot(raw: string): string {
+  const sanitized = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9._:-]+/g, '_')
+    .replace(/_+/g, '_');
+  const base = sanitized || 'folder:general';
+  if (base.length <= MAX_DIRECTORY_SLOT_LEN) {
+    return base;
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  const suffix = `:${hash.toString(16).padStart(8, '0')}`;
+  return base.slice(0, MAX_DIRECTORY_SLOT_LEN - suffix.length) + suffix;
 }
 
 const defaultFileFilters = [
   { name: 'Executable', extensions: ['exe', 'bat', 'cmd', 'ps1', 'sh'] },
   { name: 'All Files', extensions: ['*'] },
 ];
+
+function formatPickerError(err: unknown, fallback: string): string {
+  const raw =
+    typeof err === 'string'
+      ? err
+      : err instanceof Error
+        ? err.message
+        : err && typeof err === 'object' && 'message' in err && typeof err.message === 'string'
+          ? err.message
+          : '';
+  const trimmed = raw.trim();
+  return trimmed || fallback;
+}
 
 export function FileInput({
   ariaLabel,
@@ -408,31 +446,132 @@ export function FileInput({
   browseTitle,
   directory = false,
   defaultDirectory,
+  directorySlot,
   className,
 }: FileInputProps) {
   const { t } = useTranslation();
   const [opening, setOpening] = useState(false);
 
+  const folderSlot = directorySlot
+    ? normalizeDirectorySlot(directorySlot)
+    : defaultDirectory
+      ? normalizeDirectorySlot(`screenshot:${defaultDirectory.replace(/[^a-zA-Z0-9._:-]+/g, ':')}`)
+      : 'folder:general';
+
+  const authorizedSlotRef = useRef(folderSlot);
+  const authorizedValueRef = useRef(value.trim());
+  const browseBtnRef = useRef<HTMLButtonElement>(null);
+  const skipNextBlurRevokeRef = useRef(false);
+  useEffect(() => {
+    if (authorizedSlotRef.current !== folderSlot) {
+      authorizedSlotRef.current = folderSlot;
+      authorizedValueRef.current = value.trim();
+    }
+  }, [folderSlot, value]);
+
+  const revokeFolderSlot = () => {
+    if (!isTauri() || !directory || !authorizedValueRef.current) return;
+    const slotToRevoke = folderSlot;
+    const previousValue = authorizedValueRef.current;
+    authorizedValueRef.current = '';
+    void import('@/services/photoAlbumService')
+      .then(({ revokeAlbumDirectory }) => revokeAlbumDirectory({ slot: slotToRevoke }))
+      .catch((err) => {
+        if (authorizedSlotRef.current === slotToRevoke && !authorizedValueRef.current) {
+          authorizedValueRef.current = previousValue;
+        }
+        console.error('Failed to revoke directory authorization:', err);
+      });
+  };
+
+  const handleTextChange = (nextVal: string) => {
+    skipNextBlurRevokeRef.current = false;
+    onChange(nextVal);
+    // Revoke immediately when cleared to empty; defer non-empty manual edits until blur
+    // so keystrokes while typing a subfolder path do not prematurely forbid the old directory.
+    if (nextVal.trim() === '' && authorizedValueRef.current) {
+      revokeFolderSlot();
+    }
+  };
+
+  const handleTextBlur = (e: React.FocusEvent<HTMLInputElement>) => {
+    const movingToBrowse =
+      skipNextBlurRevokeRef.current ||
+      (browseBtnRef.current !== null && e.relatedTarget === browseBtnRef.current);
+    skipNextBlurRevokeRef.current = false;
+    if (movingToBrowse) return;
+    if (authorizedValueRef.current && value.trim() !== authorizedValueRef.current) {
+      revokeFolderSlot();
+    }
+  };
+
   const handleOpen = async () => {
     if (!isTauri() || opening || !directory || !defaultDirectory) return;
     setOpening(true);
     try {
+      const { flushSaveConfigAsync } = await import('@/stores/appStore');
+      await flushSaveConfigAsync();
+      const target = await resolveScreenshotFolder(value, defaultDirectory);
+      const { checkDirectoryAuthorization, pickAlbumDirectory } = await import(
+        '@/services/photoAlbumService'
+      );
+      const auth = await checkDirectoryAuthorization(target, 'read_write');
+      if (!auth.authorized) {
+        const picked = await pickAlbumDirectory(
+          browseTitle || t('photoAlbum.reauthorizeFolderTitle'),
+          target,
+          folderSlot,
+        );
+        if (!picked) {
+          toast.info(t('photoAlbum.folderNeedsReauth'));
+          return;
+        }
+        authorizedSlotRef.current = folderSlot;
+        authorizedValueRef.current = picked.trim();
+        onChange(picked);
+        await flushSaveConfigAsync();
+        await openScreenshotFolder(picked, defaultDirectory);
+        return;
+      }
       await openScreenshotFolder(value, defaultDirectory);
-    } catch {
-      toast.error(t('silentUpdate.openPathFailed'));
+    } catch (err) {
+      console.error('Failed to open screenshot directory:', err);
+      toast.error(formatPickerError(err, t('silentUpdate.openPathFailed')));
     } finally {
       setOpening(false);
     }
   };
 
   const handleBrowse = async () => {
+    skipNextBlurRevokeRef.current = false;
     if (!isTauri() || disabled) return;
 
     try {
+      if (directory) {
+        const { pickAlbumDirectory } = await import('@/services/photoAlbumService');
+        const hint = value.trim()
+          ? await resolveScreenshotFolder(value, defaultDirectory || '').catch(() => value.trim())
+          : (defaultDirectory
+              ? await resolveScreenshotFolder('', defaultDirectory).catch(() => undefined)
+              : undefined);
+        const selected = await pickAlbumDirectory(
+          browseTitle || t('action.browse'),
+          hint,
+          folderSlot,
+        );
+        if (selected) {
+          authorizedSlotRef.current = folderSlot;
+          authorizedValueRef.current = selected.trim();
+          onChange(selected);
+        } else if (authorizedValueRef.current && value.trim() !== authorizedValueRef.current) {
+          revokeFolderSlot();
+        }
+        return;
+      }
       const selected = await open({
         multiple: false,
-        directory,
-        ...(directory ? {} : { filters }),
+        directory: false,
+        filters,
       });
 
       if (selected && typeof selected === 'string') {
@@ -440,6 +579,7 @@ export function FileInput({
       }
     } catch (err) {
       console.error('Failed to open file dialog:', err);
+      toast.error(formatPickerError(err, t('silentUpdate.openPathFailed')));
     }
   };
 
@@ -450,14 +590,21 @@ export function FileInput({
         describedBy={describedBy}
         hasError={hasError}
         value={value}
-        onChange={onChange}
+        onChange={handleTextChange}
+        onBlur={handleTextBlur}
         placeholder={placeholder}
         disabled={disabled}
         className="min-w-0 flex-1"
       />
       {isTauri() && (
         <button
+          ref={browseBtnRef}
           type="button"
+          onMouseDown={() => {
+            if (directory && authorizedValueRef.current && value.trim() !== authorizedValueRef.current) {
+              skipNextBlurRevokeRef.current = true;
+            }
+          }}
           onClick={handleBrowse}
           disabled={disabled}
           className="mp-btn mp-btn-square shrink-0"

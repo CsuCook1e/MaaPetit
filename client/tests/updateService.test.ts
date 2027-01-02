@@ -1,7 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { exists } from '@tauri-apps/plugin-fs';
-const { openPathMock, invokeMock, relaunchMock, downloadWithProxyMock, storeState } = vi.hoisted(() => {
+const { invokeMock, relaunchMock, downloadWithProxyMock, storeState } = vi.hoisted(() => {
   const state: Record<string, any> = {
     backendOS: 'windows',
     backendArch: 'x86_64',
@@ -14,7 +13,6 @@ const { openPathMock, invokeMock, relaunchMock, downloadWithProxyMock, storeStat
     setUpdateInfo: vi.fn((info: Record<string, any> | null) => { state.updateInfo = info; }),
   };
   return {
-    openPathMock: vi.fn(),
     invokeMock: vi.fn(),
     relaunchMock: vi.fn(),
     downloadWithProxyMock: vi.fn(),
@@ -26,8 +24,6 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 vi.mock('@tauri-apps/api/path', () => ({
   dirname: async (p: string) => p.replace(/[\\/][^\\/]+$/, ''),
 }));
-vi.mock('@tauri-apps/plugin-fs', () => ({ exists: vi.fn() }));
-vi.mock('@tauri-apps/plugin-opener', () => ({ openPath: openPathMock }));
 vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: relaunchMock }));
 vi.mock('@/stores/configFile', () => ({ backupConfigBeforeUpdate: async () => {} }));
 vi.mock('@/services/proxyService', () => ({ downloadWithProxy: downloadWithProxyMock }));
@@ -59,7 +55,9 @@ describe('runtime package selection', () => {
 describe('pending update recovery', () => {
   const beta = { versionName: 'v0.3.0-beta.3', channel: 'beta', releaseNote: '', downloadSavePath: 'beta.zip', timestamp: 1 };
   const stable = { ...beta, versionName: 'v0.3.0', channel: 'stable', downloadSavePath: 'stable.zip', timestamp: 2 };
-  beforeEach(() => { vi.mocked(exists).mockReset().mockResolvedValue(true); });
+  beforeEach(() => {
+    invokeMock.mockReset().mockImplementation(async (cmd: string) => (cmd === 'verify_pending_update' ? true : undefined));
+  });
 
   it.each([beta, { ...beta, channel: undefined }, { ...beta, versionName: 'v0.3.0-rc.1', channel: 'stable' }])(
     'discards a cached prerelease on the stable channel: %j', async info => {
@@ -72,6 +70,7 @@ describe('pending update recovery', () => {
   it.each([beta, stable])('continues to accept %j on the beta channel', async info => {
     savePendingUpdateInfo(info);
     await expect(getPendingUpdateInfo('v0.2.6', 'beta')).resolves.toEqual(info);
+    expect(invokeMock).toHaveBeenCalledWith('verify_pending_update', { path: info.downloadSavePath });
   });
 
   it('does not restore a package cleared while checking its file', async () => {
@@ -92,8 +91,11 @@ describe('pending update recovery', () => {
   });
 
   it.each(['present', 'missing', 'error'])('keeps a newer record when the previous file is %s', async result => {
-    if (result === 'error') vi.mocked(exists).mockRejectedValueOnce(new Error('read failed'));
-    else vi.mocked(exists).mockResolvedValueOnce(result === 'present');
+    invokeMock.mockImplementationOnce(async (cmd: string) => {
+      if (cmd !== 'verify_pending_update') return undefined;
+      if (result === 'error') throw new Error('verify failed');
+      return result === 'present';
+    });
     savePendingUpdateInfo(beta);
     const reading = getPendingUpdateInfo('v0.2.6');
     savePendingUpdateInfo(stable);
@@ -165,7 +167,6 @@ describe('post-upgrade release notes', () => {
 
 describe('installUpdate concurrency', () => {
   beforeEach(() => {
-    openPathMock.mockReset();
     invokeMock.mockReset();
     relaunchMock.mockReset();
     downloadWithProxyMock.mockReset();
@@ -179,9 +180,12 @@ describe('installUpdate concurrency', () => {
 
   it('returns the same in-flight install result and installed path to duplicate callers instead of false', async () => {
     let resolveOpen: (() => void) | undefined;
-    openPathMock.mockImplementation(
-      () => new Promise<void>((resolve) => { resolveOpen = resolve; }),
-    );
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'open_update_installer') {
+        return new Promise<void>((resolve) => { resolveOpen = resolve; });
+      }
+      return Promise.resolve(undefined);
+    });
 
     const onInstalledPathFirst = vi.fn();
     const onInstalledPathSecond = vi.fn();
@@ -194,7 +198,10 @@ describe('installUpdate concurrency', () => {
     const second = installUpdate({ ...options, onInstalledPath: onInstalledPathSecond });
 
     // Let both callers reach the shared in-flight promise, then finish the installer.
-    await vi.waitFor(() => expect(openPathMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('open_update_installer', { path: 'C:\\tmp\\MaaPetit-Setup.exe' }),
+    );
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'open_update_installer')).toHaveLength(1);
     resolveOpen?.();
     await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
     expect(onInstalledPathFirst).toHaveBeenCalledWith('C:\\tmp\\MaaPetit-Setup.exe');
@@ -242,7 +249,7 @@ describe('installUpdate concurrency', () => {
     });
 
     expect(ok).toBe(true);
-    expect(openPathMock).toHaveBeenCalledWith(exePath);
+    expect(invokeMock).toHaveBeenCalledWith('open_update_installer', { path: exePath });
     expect(storeState.setDownloadSavePath).toHaveBeenCalledWith(exePath);
     expect(storeState.downloadSavePath).toBe(exePath);
     expect(onInstalledPath).toHaveBeenCalledWith(exePath);
@@ -290,7 +297,7 @@ describe('installUpdate concurrency', () => {
     });
 
     expect(ok).toBe(true);
-    expect(openPathMock).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalledWith('open_update_installer', expect.anything());
     expect(invokeMock).toHaveBeenCalledWith('apply_full_update', expect.objectContaining({
       targetDir: 'C:\\MaaPetit',
     }));
@@ -331,7 +338,7 @@ describe('release download section stripping', () => {
   });
 
   it('sanitizes persisted update completion and pending update notes', async () => {
-    vi.mocked(exists).mockReset().mockResolvedValue(true);
+    invokeMock.mockReset().mockImplementation(async (cmd: string) => (cmd === 'verify_pending_update' ? true : undefined));
     saveUpdateCompleteInfo({ previousVersion: '0.3.0-beta.3', newVersion: '0.3.0-beta.4', releaseNote: markedNote, timestamp: 1 });
     expect(peekUpdateCompleteInfo()?.releaseNote).toBe('### ✨ 新功能\n- 新增自动更新日志过滤');
 

@@ -4424,6 +4424,15 @@ export default {
     errorDirEmpty: "Vui lòng chọn một thư mục trò chơi hợp lệ trước.",
     errorScanFailed: "Quét album cục bộ thất bại: {{error}}",
     errorExportInsideGameDir: 'Chọn thư mục xuất nằm ngoài thư mục trò chơi và ảnh chụp.',
+    reauthorizeExportDirTitle: 'Cấp quyền lại thư mục xuất ảnh',
+    reauthorizeExportDirBanner:
+      'Sau bản nâng cấp bảo mật, thư mục xuất tùy chỉnh đã lưu cần được xác nhận lại qua hộp thoại hệ thống (mở sẵn tại đường dẫn cũ).',
+    reauthorizeExportDirAction: 'Chọn lại và cấp quyền',
+    reauthorizeExportDirPrompt:
+      'Thư mục xuất tùy chỉnh đã lưu chưa được cấp quyền. Vui lòng xác nhận lại trong hộp thoại thư mục hệ thống.',
+    reauthorizeFolderTitle: 'Cấp quyền lại thư mục',
+    folderNeedsReauth:
+      'Thư mục tùy chỉnh này chưa được cấp quyền truy cập. Vui lòng chọn lại thư mục để xác nhận.',
     desktopOnlyTitle: "Chỉ có trên ứng dụng máy tính",
     desktopOnlyDesc:
       "Xuất album cục bộ cần truy cập trực tiếp thư mục trò chơi trên máy. Vui lòng mở trong ứng dụng MaaPetit trên máy tính.",

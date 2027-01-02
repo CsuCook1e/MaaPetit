@@ -283,59 +283,28 @@ pub(crate) async fn get_github_releases_with_pat(
     })
 }
 
-pub(crate) fn build_http_client(
-    proxy_url: Option<&str>,
-    connect_timeout: std::time::Duration,
-    timeout: std::time::Duration,
-    read_timeout: Option<std::time::Duration>,
-) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .user_agent(build_user_agent())
-        .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .no_proxy();
-    if let Some(rt) = read_timeout {
-        builder = builder.read_timeout(rt);
-    }
-    if let Some(proxy) = proxy_url.filter(|s| !s.is_empty()) {
-        let reqwest_proxy = reqwest::Proxy::all(proxy).map_err(|e| {
-            error!("代理配置失败: {} (代理地址: {})", e, describe_proxy(proxy));
-            format!(
-                "代理配置失败: {}。请检查代理格式是否正确（支持 http:// 或 socks5://）",
-                e
-            )
-        })?;
-        builder = builder.proxy(reqwest_proxy);
-    }
-    builder
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))
-}
-
 async fn fetch_releases(
     url: &str,
     github_pat: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<Vec<GitHubRelease>, GitHubFetchError> {
-    let client = build_http_client(
+    let mut headers = vec![(ACCEPT, "application/vnd.github+json".to_string())];
+    if let Some(pat) = github_pat.filter(|s| !s.trim().is_empty()) {
+        headers.push((AUTHORIZATION, format!("Bearer {}", pat.trim())));
+    }
+    let response = send_pinned_https_get(
+        url,
         proxy_url,
-        std::time::Duration::from_secs(8),
-        std::time::Duration::from_secs(20),
+        RequestOptions::new(
+            std::time::Duration::from_secs(8),
+            std::time::Duration::from_secs(20),
+            None,
+        ),
+        &headers,
         None,
     )
+    .await
     .map_err(|message| GitHubFetchError::Network { message })?;
-    let mut request = client
-        .get(url)
-        .header(ACCEPT, "application/vnd.github+json");
-    if let Some(pat) = github_pat.filter(|s| !s.trim().is_empty()) {
-        request = request.header(AUTHORIZATION, format!("Bearer {}", pat.trim()));
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| GitHubFetchError::Network {
-            message: e.without_url().to_string(),
-        })?;
 
     let status = response.status();
     let headers = response.headers();
@@ -466,18 +435,17 @@ pub(super) async fn fetch_release_from_sha256sums(
 
     let mut errors = Vec::new();
     for route in &routes {
-        let client =
-            match build_http_client(route.proxy.as_deref(), connect_timeout, total_timeout, None) {
-                Ok(c) => c,
-                Err(err) => {
-                    errors.push(format!("{}: {err}", route.label));
-                    continue;
-                }
-            };
-        let response = match client.get(&route.url).send().await {
+        let response = match send_pinned_https_get(
+            &route.url,
+            route.proxy.as_deref(),
+            RequestOptions::new(connect_timeout, total_timeout, None),
+            &[],
+            None,
+        )
+        .await
+        {
             Ok(resp) => resp,
             Err(err) => {
-                let err = err.without_url().to_string();
                 warn!("[检查更新] SHA256SUMS 线路失败: {}: {}", route.label, err);
                 errors.push(format!("{}: {}", route.label, err));
                 continue;

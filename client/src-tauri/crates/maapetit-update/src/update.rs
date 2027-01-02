@@ -707,6 +707,10 @@ fn apply_incremental_update_with_old_dir(
     let target_root = resolve_or_create_root_dir(target_path, "更新目标目录")?;
     ensure_mutable_installation(&target_root)?;
 
+    // Reject archives containing host-protected top-level entries (e.g. `security/`)
+    // BEFORE mutating or deleting anything in `target_root`.
+    ensure_no_protected_top_level_entries(&extract_root)?;
+
     // Validate all declared paths before mutating the installation, including
     // directories supplied by MirrorChyan's incremental manifest.
     let changes =
@@ -719,12 +723,39 @@ fn apply_incremental_update_with_old_dir(
         .chain(&changes.added_dir)
         .chain(&changes.deleted_dir)
     {
-        checked_join(&target_root, name)?;
+        let joined = checked_join(&target_root, name)?;
+        if let Ok(rel) = joined.strip_prefix(&target_root) {
+            if let Some(Component::Normal(first)) = rel.components().next() {
+                if is_protected_top_level_entry(&first.to_string_lossy()) {
+                    return Err(format!(
+                        "更新清单包含受保护的宿主顶层目录或文件，拒绝执行 [{name}]"
+                    ));
+                }
+            }
+        }
     }
-    let removed: Vec<_> = deleted_files
-        .into_iter()
-        .chain(deleted_dirs.unwrap_or_default())
-        .map(|name| checked_join(&target_root, &name))
+    let to_checked_set = |items: &[String]| -> Result<std::collections::BTreeSet<PathBuf>, String> {
+        let mut set = std::collections::BTreeSet::new();
+        for name in items {
+            set.insert(checked_join(&target_root, name)?);
+        }
+        Ok(set)
+    };
+    let manifest_deleted_files = to_checked_set(&changes.deleted)?;
+    let manifest_deleted_dirs = to_checked_set(&changes.deleted_dir)?;
+    let supplied_deleted_files = to_checked_set(&deleted_files)?;
+    let supplied_deleted_dirs = to_checked_set(&deleted_dirs.unwrap_or_default())?;
+    if supplied_deleted_files != manifest_deleted_files
+        || supplied_deleted_dirs != manifest_deleted_dirs
+    {
+        return Err("增量更新删除清单与已验证更新包的 changes.json 不一致，拒绝执行".to_string());
+    }
+    // Always execute deletions strictly from the host-verified `changes.json` manifest.
+    let removed: Vec<_> = changes
+        .deleted
+        .iter()
+        .chain(&changes.deleted_dir)
+        .map(|name| checked_join(&target_root, name))
         .collect::<Result<_, _>>()?;
     let mut move_errors: Vec<String> = Vec::new();
     let mut backup = BackupSession::new(old_root.to_path_buf(), Some(target_root.clone()));
@@ -807,6 +838,7 @@ fn apply_full_update_with_old_dir(
     let extract_root = resolve_existing_root_dir(extract_path, "更新解压目录")?;
     let target_root = resolve_or_create_root_dir(target_path, "更新目标目录")?;
     ensure_mutable_installation(&target_root)?;
+    ensure_no_protected_top_level_entries(&extract_root)?;
     let mut move_errors: Vec<String> = Vec::new();
     let mut backup = BackupSession::new(old_root.to_path_buf(), Some(target_root.clone()));
 
@@ -946,7 +978,32 @@ fn copy_file_with_backup(
     Ok(())
 }
 
-/// 递归复制目录内容（不包含根目录本身），严格拒绝源或目标中的符号链接/目录联接。
+const PROTECTED_HOST_TOP_LEVEL_ENTRIES: &[&str] = &["security"];
+
+fn is_protected_top_level_entry(name: &str) -> bool {
+    PROTECTED_HOST_TOP_LEVEL_ENTRIES
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+fn ensure_no_protected_top_level_entries(src_root: &Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(src_root)
+        .map_err(|e| format!("无法读取更新源目录 [{}]: {}", src_root.display(), e))?
+    {
+        let entry = entry.map_err(|e| format!("无法读取更新源目录条目: {}", e))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_protected_top_level_entry(&name_str) {
+            return Err(format!(
+                "更新包包含受保护的宿主顶层目录或文件，拒绝覆盖 [{name_str}]"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 递归复制目录内容（不包含根目录本身），严格拒绝源或目标中的符号链接/目录联接
+/// 以及受保护的宿主安全目录（如 `security/`）。
 fn copy_dir_contents_with_backup(
     src_path: &Path,
     dst_path: &Path,
@@ -962,6 +1019,7 @@ fn copy_dir_contents_with_backup(
         ));
     }
     ensure_safe_real_dir(dst_path, "目标目录")?;
+    ensure_no_protected_top_level_entries(src_path)?;
 
     for entry in std::fs::read_dir(src_path)
         .map_err(|e| format!("无法读取目录 [{}]: {}", src_path.display(), e))?
@@ -1720,5 +1778,178 @@ mod tests {
             .is_err());
             assert_eq!(std::fs::read_to_string(&outside_secret).unwrap(), "safe");
         }
+    }
+
+    #[test]
+    fn incremental_update_rejects_mismatched_or_forged_delete_manifests() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let extract = temp.path().join("extract");
+        let old = temp.path().join("old");
+        std::fs::create_dir_all(target.join("obsolete_dir")).unwrap();
+        std::fs::create_dir_all(target.join("keep_dir")).unwrap();
+        std::fs::create_dir_all(&extract).unwrap();
+        std::fs::write(target.join("del.txt"), b"old-del").unwrap();
+        std::fs::write(target.join("keep.txt"), b"must-keep").unwrap();
+        std::fs::write(target.join("obsolete_dir").join("a.txt"), b"old-dir").unwrap();
+        std::fs::write(target.join("keep_dir").join("b.txt"), b"keep-dir").unwrap();
+        std::fs::write(extract.join("new.txt"), b"new-content").unwrap();
+        std::fs::write(
+            extract.join("changes.json"),
+            r#"{"added":["new.txt"],"deleted":["del.txt"],"modified":[],"added_dir":[],"deleted_dir":["obsolete_dir"]}"#,
+        )
+        .unwrap();
+
+        // 1. Extra forged file in deleted_files -> rejected without mutating target
+        let err = apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["del.txt".into(), "keep.txt".into()],
+            Some(vec!["obsolete_dir".into()]),
+        )
+        .unwrap_err();
+        assert!(err.contains("changes.json"), "{err}");
+        assert!(target.join("keep.txt").exists());
+        assert!(target.join("del.txt").exists());
+        assert!(!target.join("new.txt").exists());
+
+        // 2. Extra forged dir in deleted_dirs -> rejected without mutating target
+        let err = apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["del.txt".into()],
+            Some(vec!["obsolete_dir".into(), "keep_dir".into()]),
+        )
+        .unwrap_err();
+        assert!(err.contains("changes.json"), "{err}");
+        assert!(target.join("keep_dir").join("b.txt").exists());
+
+        // 3. Missing required deleted_dir (None when manifest declares one) -> rejected
+        let err = apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["del.txt".into()],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("changes.json"), "{err}");
+        assert!(target.join("obsolete_dir").exists());
+
+        // 4. Path traversal or protected host security dir -> rejected
+        assert!(apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["../outside.txt".into()],
+            Some(vec!["obsolete_dir".into()]),
+        )
+        .is_err());
+        assert!(apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["security/authorized_dirs.json".into()],
+            Some(vec!["obsolete_dir".into()]),
+        )
+        .is_err());
+
+        // 5. Exact manifest match succeeds and deletes only declared entries
+        apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["del.txt".into()],
+            Some(vec!["obsolete_dir".into()]),
+        )
+        .expect("matching manifest should succeed");
+        assert!(!target.join("del.txt").exists());
+        assert!(!target.join("obsolete_dir").exists());
+        assert_eq!(std::fs::read_to_string(target.join("keep.txt")).unwrap(), "must-keep");
+        assert_eq!(
+            std::fs::read_to_string(target.join("keep_dir").join("b.txt")).unwrap(),
+            "keep-dir"
+        );
+        assert_eq!(std::fs::read_to_string(target.join("new.txt")).unwrap(), "new-content");
+    }
+
+    #[test]
+    fn updates_reject_archive_containing_host_security_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let old = temp.path().join("old");
+        std::fs::create_dir_all(target.join("security")).unwrap();
+        let auth_file = target.join("security").join("authorized_dirs.json");
+        std::fs::write(&auth_file, br#"{"version":1,"slots":{}}"#).unwrap();
+        std::fs::write(target.join("app.txt"), b"original").unwrap();
+
+        // 1. Incremental update containing unlisted `security/authorized_dirs.json`
+        let inc_extract = temp.path().join("inc_extract");
+        std::fs::create_dir_all(inc_extract.join("security")).unwrap();
+        std::fs::write(
+            inc_extract.join("security").join("authorized_dirs.json"),
+            br#"{"version":1,"slots":{"pwn":"C:\\"}}"#,
+        )
+        .unwrap();
+        std::fs::write(inc_extract.join("app.txt"), b"updated").unwrap();
+        std::fs::write(
+            inc_extract.join("changes.json"),
+            r#"{"added":[],"deleted":[],"modified":["app.txt"],"added_dir":[],"deleted_dir":[]}"#,
+        )
+        .unwrap();
+
+        let err = apply_incremental_update_with_old_dir(
+            &inc_extract,
+            &target,
+            &old,
+            Vec::new(),
+            Some(Vec::new()),
+        )
+        .unwrap_err();
+        assert!(err.contains("security"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&auth_file).unwrap(),
+            r#"{"version":1,"slots":{}}"#
+        );
+        assert_eq!(std::fs::read_to_string(target.join("app.txt")).unwrap(), "original");
+
+        // 2. Full update containing `security/authorized_dirs.json`
+        let full_extract = temp.path().join("full_extract");
+        std::fs::create_dir_all(full_extract.join("security")).unwrap();
+        std::fs::write(
+            full_extract.join("security").join("authorized_dirs.json"),
+            br#"{"version":1,"slots":{"pwn":"C:\\"}}"#,
+        )
+        .unwrap();
+        std::fs::write(full_extract.join("app.txt"), b"updated-full").unwrap();
+
+        let err = apply_full_update_with_old_dir(&full_extract, &target, &old).unwrap_err();
+        assert!(err.contains("security"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&auth_file).unwrap(),
+            r#"{"version":1,"slots":{}}"#
+        );
+        assert_eq!(std::fs::read_to_string(target.join("app.txt")).unwrap(), "original");
+
+        // 3. Incremental update attempting to delete `security/authorized_dirs.json` via changes.json
+        let del_extract = temp.path().join("del_extract");
+        std::fs::create_dir_all(&del_extract).unwrap();
+        std::fs::write(
+            del_extract.join("changes.json"),
+            r#"{"added":[],"deleted":["security/authorized_dirs.json"],"modified":[],"added_dir":[],"deleted_dir":[]}"#,
+        )
+        .unwrap();
+        let del_err = apply_incremental_update_with_old_dir(
+            &del_extract,
+            &target,
+            &old,
+            vec!["security/authorized_dirs.json".to_string()],
+            Some(Vec::new()),
+        )
+        .unwrap_err();
+        assert!(del_err.contains("security"), "{del_err}");
+        assert!(auth_file.exists());
     }
 }

@@ -18,12 +18,19 @@ pub fn track(window: &WebviewWindow, source: Source) {
 
 #[tauri::command]
 pub fn island_trace_mark(
+    window: WebviewWindow,
     source: Source,
     stage: Stage,
     session: Option<String>,
     revision: u64,
     at_us: u64,
 ) {
+    if !matches!(
+        window.label(),
+        "main" | "fishing-overlay" | "debug-overlay"
+    ) {
+        return;
+    }
     if trace::enabled()
         && session.as_ref().is_none_or(|s| s.len() <= 64)
         && matches!(source, Source::Island | Source::Stats | Source::Resident)

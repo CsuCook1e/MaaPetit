@@ -11,9 +11,8 @@ import { detectPlatform, getCacheDir, isTauri, joinPath } from '@/utils/paths';
 import { compareVersions, isDebugVersion } from '@/utils/version';
 import { invoke } from '@tauri-apps/api/core';
 import { dirname } from '@tauri-apps/api/path';
-import { exists } from '@tauri-apps/plugin-fs';
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
-import { openPath, openUrl } from '@tauri-apps/plugin-opener';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import * as semver from 'semver';
 
 import { backupConfigBeforeUpdate } from '@/stores/configFile';
@@ -1111,7 +1110,7 @@ async function installUpdatePackage(options: InstallUpdateOptions): Promise<Inst
         await invoke('set_executable', { filePath: zipPath });
       }
 
-      await openPath(zipPath);
+      await invoke('open_update_installer', { path: zipPath });
       log.info('已打开安装程序');
       onProgress?.('done');
       return { success: true, installedPath: zipPath };
@@ -1547,7 +1546,9 @@ export async function getPendingUpdateInfo(
       return null;
     }
 
-    const present = await exists(info.downloadSavePath).catch(error => {
+    const present = await invoke<boolean>('verify_pending_update', {
+      path: info.downloadSavePath,
+    }).catch(error => {
       log.warn('检查待安装更新包失败:', error);
       return false;
     });

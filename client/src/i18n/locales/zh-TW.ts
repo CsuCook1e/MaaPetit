@@ -4474,6 +4474,13 @@ export default {
     errorDirEmpty: '請先選擇有效的遊戲目錄。',
     errorScanFailed: '掃描本機相簿失敗：{{error}}',
     errorExportInsideGameDir: '請選擇遊戲目錄與截圖資料夾以外的匯出位置。',
+    reauthorizeExportDirTitle: '重新授權照片匯出目錄',
+    reauthorizeExportDirBanner:
+      '安全原則升級後，已儲存的自訂匯出目錄需透過系統對話框重新確認授權，原路徑將作為預設位置開啟。',
+    reauthorizeExportDirAction: '重新選擇並授權',
+    reauthorizeExportDirPrompt: '已儲存的自訂匯出目錄尚未授權，請在系統對話框中重新確認該目錄。',
+    reauthorizeFolderTitle: '重新授權目標資料夾',
+    folderNeedsReauth: '該自訂目錄尚未獲得目前版本的存取授權，請點擊選擇資料夾以重新確認授權。',
     desktopOnlyTitle: '僅桌面用戶端可用',
     desktopOnlyDesc: '本機相簿匯出需要直接讀取本機遊戲目錄，請在 Windows 桌面端 MaaPetit 中使用。',
   },

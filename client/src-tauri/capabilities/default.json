@@ -27,80 +27,73 @@
     "core:window:allow-start-resize-dragging",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
-    "opener:default",
     {
-      "identifier": "opener:allow-open-path",
-      "allow": [{ "path": "**/*" }]
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://*" },
+        { "url": "http://*" }
+      ]
     },
+    "opener:allow-reveal-item-in-dir",
+    "fs:deny-default",
+    "fs:allow-write-text-file",
+    "fs:allow-write-file",
+    "fs:allow-mkdir",
+    "fs:allow-remove",
+    "fs:allow-rename",
+    "fs:allow-stat",
     {
-      "identifier": "opener:allow-reveal-item-in-dir",
-      "allow": [{ "path": "**/*" }]
-    },
-    {
-      "identifier": "fs:allow-read-file",
-      "allow": [{ "path": "**/*" }]
+      "identifier": "fs:allow-read-text-file",
+      "allow": [
+        { "path": "$LOCALDATA/PetitPlanet Launcher/config.ini" },
+        { "path": "$LOCALDATA/miHoYo/HYP/config.ini" }
+      ]
     },
     {
       "identifier": "fs:allow-exists",
-      "allow": [{ "path": "**/*" }]
-    },
-    {
-      "identifier": "fs:allow-read-text-file",
-      "allow": [{ "path": "**/*" }]
-    },
-    {
-      "identifier": "fs:allow-write-text-file",
-      "allow": [{ "path": "**/*" }]
-    },
-    {
-      "identifier": "fs:allow-write-file",
-      "allow": [{ "path": "**/*" }]
-    },
-    {
-      "identifier": "fs:allow-mkdir",
-      "allow": [{ "path": "**/*" }]
-    },
-    {
-      "identifier": "fs:allow-remove",
-      "allow": [{ "path": "**/*" }]
+      "allow": [
+        { "path": "$LOCALDATA/PetitPlanet Launcher/config.ini" },
+        { "path": "$LOCALDATA/miHoYo/HYP/config.ini" },
+        { "path": "**/PetitPlanet Game" },
+        { "path": "**/PetitPlanet Game/**" },
+        { "path": "**/PetitPlanet_Data/Persistent/PhData" },
+        { "path": "**/PetitPlanet_Data/Persistent/PhData/**" },
+        { "path": "**/PhData" },
+        { "path": "**/PhData/**" }
+      ]
     },
     {
       "identifier": "fs:allow-read-dir",
-      "allow": [{ "path": "**/*" }]
-    },
-    {
-      "identifier": "fs:allow-rename",
-      "allow": [{ "path": "**/*" }]
-    },
-    {
-      "identifier": "fs:allow-stat",
       "allow": [
-        { "path": "**/*.[pP][nN][gG]" },
-        { "path": "**/*.[jJ][pP][gG]" },
-        { "path": "**/*.[jJ][pP][eE][gG]" },
-        { "path": "**/*.[wW][eE][bB][pP]" },
-        { "path": "**/*.[mM][pP]3" },
-        { "path": "**/*.[wW][aA][vV]" },
-        { "path": "**/*.[mM]4[aA]" },
-        { "path": "**/*.[oO][gG][gG]" },
-        { "path": "**/*.[fF][lL][aA][cC]" },
-        { "path": "**/*.[aA][aA][cC]" },
-        { "path": "**/*.[oO][pP][uU][sS]" },
-        { "path": "**/*.[wW][eE][bB][mM]" },
-        { "path": "**/*.[mM][iI][dD]" },
-        { "path": "**/*.[mM][iI][dD][iI]" },
-        { "path": "**/*.[kK][aA][rR]" }
+        { "path": "**/PetitPlanet Game" },
+        { "path": "**/PetitPlanet Game/**" },
+        { "path": "**/PetitPlanet_Data/Persistent/PhData" },
+        { "path": "**/PetitPlanet_Data/Persistent/PhData/**" },
+        { "path": "**/PhData" },
+        { "path": "**/PhData/**" }
       ]
     },
-    "fs:allow-appdata-read-recursive",
-    "fs:allow-appdata-write-recursive",
-    "dialog:default",
+    {
+      "identifier": "fs:allow-read-file",
+      "allow": [
+        { "path": "**/PetitPlanet_Data/Persistent/PhData/*/*.[cC][aA][cC][hH][eE]" },
+        { "path": "**/PetitPlanet_Data/Persistent/PhData/*/*.[uU][pP]" },
+        { "path": "**/PetitPlanet_Data/Persistent/PhData/*/*.[tT][nN]" },
+        { "path": "**/PhData/*/*.[cC][aA][cC][hH][eE]" },
+        { "path": "**/PhData/*/*.[uU][pP]" },
+        { "path": "**/PhData/*/*.[tT][nN]" }
+      ]
+    },
     "dialog:allow-open",
     "dialog:allow-save",
     "core:path:default",
     {
       "identifier": "http:default",
-      "allow": [{ "url": "https://**" }, { "url": "http://**" }]
+      "allow": [
+        { "url": "https://github.com/architect9331/MaaPetit/*" },
+        { "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/*" },
+        { "url": "https://maapetit.com/*" }
+      ]
     },
     "process:allow-restart",
     "process:allow-exit",
