@@ -777,13 +777,14 @@ impl UpdateSessionRegistry {
                 else {
                     return Err("Mirror酱 更新会话缺少绑定的项目标识".into());
                 };
-                if let Some(expected_rid) = host_mirrorchyan_rid
+                let Some(expected_rid) = host_mirrorchyan_rid
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    if entry_rid != expected_rid {
-                        return Err("Mirror酱 更新会话与当前项目 mirrorchyan_rid 不一致".into());
-                    }
+                else {
+                    return Err("宿主未配置有效的 mirrorchyan_rid，拒绝执行 Mirror酱 更新会话".into());
+                };
+                if entry_rid != expected_rid {
+                    return Err("Mirror酱 更新会话与当前项目 mirrorchyan_rid 不一致".into());
                 }
                 // If MirrorChyan live cache contains this URL with a digest, re-check against it.
                 if let Some(Some(expected_hex)) = mirrorchyan_lookup(&entry.source_url) {

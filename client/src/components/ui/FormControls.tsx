@@ -76,6 +76,7 @@ interface TextInputProps {
   describedBy?: string;
   value: string;
   onChange: (value: string) => void;
+  onBlur?: () => void;
   placeholder?: string;
   disabled?: boolean;
   hasError?: boolean;
@@ -117,6 +118,7 @@ export function TextInput({
   describedBy,
   value,
   onChange,
+  onBlur,
   placeholder,
   disabled,
   hasError,
@@ -136,6 +138,7 @@ export function TextInput({
       autoComplete={sensitive ? 'off' : undefined}
       spellCheck={sensitive ? false : undefined}
       value={value}
+      onBlur={onBlur}
       onChange={(e) => {
         if (!integerOnly) {
           onChange(e.target.value);
@@ -418,6 +421,19 @@ const defaultFileFilters = [
   { name: 'All Files', extensions: ['*'] },
 ];
 
+function formatPickerError(err: unknown, fallback: string): string {
+  const raw =
+    typeof err === 'string'
+      ? err
+      : err instanceof Error
+        ? err.message
+        : err && typeof err === 'object' && 'message' in err && typeof err.message === 'string'
+          ? err.message
+          : '';
+  const trimmed = raw.trim();
+  return trimmed || fallback;
+}
+
 export function FileInput({
   ariaLabel,
   describedBy,
@@ -442,34 +458,42 @@ export function FileInput({
       ? normalizeDirectorySlot(`screenshot:${defaultDirectory.replace(/[^a-zA-Z0-9._:-]+/g, ':')}`)
       : 'folder:general';
 
-  const revokedSlotRef = useRef<string | null>(null);
+  const authorizedSlotRef = useRef(folderSlot);
+  const authorizedValueRef = useRef(value.trim());
   useEffect(() => {
-    if (revokedSlotRef.current && revokedSlotRef.current !== folderSlot) {
-      revokedSlotRef.current = null;
+    if (authorizedSlotRef.current !== folderSlot) {
+      authorizedSlotRef.current = folderSlot;
+      authorizedValueRef.current = value.trim();
     }
-  }, [folderSlot]);
+  }, [folderSlot, value]);
+
+  const revokeFolderSlot = () => {
+    if (!isTauri() || !directory || !authorizedValueRef.current) return;
+    const slotToRevoke = folderSlot;
+    const previousValue = authorizedValueRef.current;
+    authorizedValueRef.current = '';
+    void import('@/services/photoAlbumService')
+      .then(({ revokeAlbumDirectory }) => revokeAlbumDirectory({ slot: slotToRevoke }))
+      .catch((err) => {
+        if (authorizedSlotRef.current === slotToRevoke && !authorizedValueRef.current) {
+          authorizedValueRef.current = previousValue;
+        }
+        console.error('Failed to revoke directory authorization:', err);
+      });
+  };
 
   const handleTextChange = (nextVal: string) => {
-    const prevTrimmed = value.trim();
-    const nextTrimmed = nextVal.trim();
     onChange(nextVal);
-    if (
-      isTauri() &&
-      directory &&
-      prevTrimmed &&
-      nextTrimmed !== prevTrimmed &&
-      revokedSlotRef.current !== folderSlot
-    ) {
-      const slotToRevoke = folderSlot;
-      revokedSlotRef.current = slotToRevoke;
-      void import('@/services/photoAlbumService')
-        .then(({ revokeAlbumDirectory }) => revokeAlbumDirectory({ slot: slotToRevoke }))
-        .catch((err) => {
-          if (revokedSlotRef.current === slotToRevoke) {
-            revokedSlotRef.current = null;
-          }
-          console.error('Failed to revoke directory authorization:', err);
-        });
+    // Revoke immediately when cleared to empty; defer non-empty manual edits until blur
+    // so keystrokes while typing a subfolder path do not prematurely forbid the old directory.
+    if (nextVal.trim() === '' && authorizedValueRef.current) {
+      revokeFolderSlot();
+    }
+  };
+
+  const handleTextBlur = () => {
+    if (authorizedValueRef.current && value.trim() !== authorizedValueRef.current) {
+      revokeFolderSlot();
     }
   };
 
@@ -494,7 +518,8 @@ export function FileInput({
           toast.info(t('photoAlbum.folderNeedsReauth'));
           return;
         }
-        revokedSlotRef.current = null;
+        authorizedSlotRef.current = folderSlot;
+        authorizedValueRef.current = picked.trim();
         onChange(picked);
         await flushSaveConfigAsync();
         await openScreenshotFolder(picked, defaultDirectory);
@@ -503,7 +528,7 @@ export function FileInput({
       await openScreenshotFolder(value, defaultDirectory);
     } catch (err) {
       console.error('Failed to open screenshot directory:', err);
-      toast.error(t('silentUpdate.openPathFailed'));
+      toast.error(formatPickerError(err, t('silentUpdate.openPathFailed')));
     } finally {
       setOpening(false);
     }
@@ -526,7 +551,8 @@ export function FileInput({
           folderSlot,
         );
         if (selected) {
-          revokedSlotRef.current = null;
+          authorizedSlotRef.current = folderSlot;
+          authorizedValueRef.current = selected.trim();
           onChange(selected);
         }
         return;
@@ -542,7 +568,7 @@ export function FileInput({
       }
     } catch (err) {
       console.error('Failed to open file dialog:', err);
-      toast.error(t('silentUpdate.openPathFailed'));
+      toast.error(formatPickerError(err, t('silentUpdate.openPathFailed')));
     }
   };
 
@@ -554,6 +580,7 @@ export function FileInput({
         hasError={hasError}
         value={value}
         onChange={handleTextChange}
+        onBlur={handleTextBlur}
         placeholder={placeholder}
         disabled={disabled}
         className="min-w-0 flex-1"

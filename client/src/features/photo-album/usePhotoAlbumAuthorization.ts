@@ -95,10 +95,13 @@ export function usePhotoAlbumAuthorization({
         // The native folder picker already persisted `SLOT_EXPORT_DIR`; immediately
         // revoke it if destination safety validation rejects the chosen path.
         revokeSlot(SLOT_EXPORT_DIR);
+        if (exportDir.trim()) {
+          setExportDirNeedsAuth(true);
+        }
         throw err;
       }
     },
-    [revokeSlot],
+    [exportDir, revokeSlot],
   );
 
   const handleOpenExportDir = useCallback(

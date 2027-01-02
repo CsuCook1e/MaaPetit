@@ -1,7 +1,7 @@
 use super::fs_scope::{
     authorize_slot_on_scope, authorize_slot_on_scope_with_writer, authorized_dirs_store_path,
     check_directory_authorization_on_scope, configure_scope_on, load_authorized_dirs,
-    resolve_legacy_background_file, revoke_on_scope, RuntimeFsScope,
+    resolve_legacy_background_file, revoke_on_scope, revoke_on_scope_with_writer, RuntimeFsScope,
 };
 use super::update_session::{
     is_official_vcredist_url, prepare_staging_download_target_in,
@@ -442,7 +442,7 @@ fn trusted_auth_store_is_isolated_supports_replacement_revocation_and_propagates
         "failed runtime authorization must not persist slot"
     );
 
-    // 6. can_safely_forbid_runtime must NOT forbid children of built-in dirs,
+    // 6. revoke_runtime_scope_dir must NOT forbid children of built-in dirs,
     //    children of another active slot, or statically-scoped game photo dirs.
     let builtin_child = data_dir.join("screenshots").join("custom_sub");
     let slot_parent = home_dir.join("SharedParent");
@@ -881,6 +881,57 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
         !reg.verify_pending(&data_dir, &mc_rec.path, Some("OtherProject")),
         "MirrorChyan session bound to MaaPetit must be rejected under a different mirrorchyan_rid"
     );
+    // Missing or blank host_mirrorchyan_rid MUST reject MirrorChyan artifacts across all verifiers!
+    for missing_rid in [None, Some(""), Some("   ")] {
+        assert!(
+            !reg.verify_pending(&data_dir, &mc_rec.path, missing_rid),
+            "verify_pending must reject MirrorChyan artifact when host_mirrorchyan_rid is {missing_rid:?}"
+        );
+        assert!(
+            reg.verify_archive_and_dest(
+                &data_dir,
+                &mc_rec.path,
+                &staging_dir_for(&data_dir)
+                    .join("mc_extract")
+                    .to_string_lossy(),
+                missing_rid
+            )
+            .is_err(),
+            "verify_archive_and_dest must reject MirrorChyan artifact when host_mirrorchyan_rid is {missing_rid:?}"
+        );
+    }
+    let mc_inst_name = if cfg!(windows) {
+        "MaaPetit-mc-setup.exe"
+    } else if cfg!(target_os = "macos") {
+        "MaaPetit-mc.dmg"
+    } else {
+        "MaaPetit-mc.AppImage"
+    };
+    let mc_inst_url = format!("https://cdn.mirrorchyan.com/pkg/{mc_inst_name}");
+    let mc_inst_staged = staging_dir_for(&data_dir).join(mc_inst_name);
+    std::fs::write(&mc_inst_staged, b"mirrorchyan-installer").unwrap();
+    let (mc_inst_sha, _) = maapetit_update::sha256_file_hex(&mc_inst_staged).unwrap();
+    let mc_inst_rec = reg
+        .register_download_with(
+            &data_dir,
+            &mc_inst_url,
+            &mc_inst_staged.to_string_lossy(),
+            Some(maapetit_update::IntegritySource::Supplied),
+            true,
+            Some("MaaPetit"),
+            |u| (u == mc_inst_url).then(|| Some(mc_inst_sha.clone())),
+        )
+        .expect("matching MirrorChyan installer must register");
+    assert!(reg
+        .verify_installer(&data_dir, &mc_inst_rec.path, Some("MaaPetit"))
+        .is_ok());
+    for missing_rid in [None, Some(""), Some("   ")] {
+        assert!(
+            reg.verify_installer(&data_dir, &mc_inst_rec.path, missing_rid)
+                .is_err(),
+            "verify_installer must reject MirrorChyan artifact when host_mirrorchyan_rid is {missing_rid:?}"
+        );
+    }
 
     let bad_mc_staged = staging_dir_for(&data_dir).join("MaaPetit-bad-mc.zip");
     std::fs::write(&bad_mc_staged, b"wrong-bytes").unwrap();
@@ -1289,6 +1340,170 @@ fn narrowing_parent_directory_revokes_siblings_on_real_tauri_fs_scope() {
     assert!(!scope.path_is_allowed(&p2_deep));
     assert!(!scope.path_is_allowed(&p2_deep_sib));
     assert!(!scope.path_is_allowed(&p2_deep_sib.join("no.png")));
+
+    // Symlink/junction escape & external-dir poisoning regression test:
+    // (a) upward link inside narrowed parent pointing to ancestor above parent
+    // (b) sibling link inside narrowed parent pointing to an external directory
+    let parent3 = home_dir.join("ParentWithLinks");
+    let p3_child = parent3.join("Child");
+    let p3_sibling = parent3.join("RealSibling");
+    let external_docs = home_dir.join("ExternalDocuments");
+    let unrelated_under_home = home_dir.join("UnrelatedHomeDir");
+    for dir in [&p3_child, &p3_sibling, &external_docs, &unrelated_under_home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(p3_child.join("ok.png"), b"ok").unwrap();
+    std::fs::write(p3_sibling.join("secret.txt"), b"secret").unwrap();
+    std::fs::write(external_docs.join("important.txt"), b"keep").unwrap();
+
+    let create_dir_link = |target: &Path, link: &Path| -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    };
+
+    let upward_link = parent3.join("EscapeToHome");
+    let outside_link = parent3.join("LinkToExternalDocs");
+    let created_up = create_dir_link(&home_dir, &upward_link);
+    let created_out = create_dir_link(&external_docs, &outside_link);
+
+    authorize_slot_on_scope(
+        &scope,
+        &data_dir,
+        Some("album:links"),
+        &parent3,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .unwrap();
+    authorize_slot_on_scope(
+        &scope,
+        &data_dir,
+        Some("album:links"),
+        &p3_child,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .unwrap();
+
+    assert!(scope.path_is_allowed(&p3_child.join("ok.png")));
+    assert!(!scope.path_is_allowed(&parent3));
+    assert!(!scope.path_is_allowed(&p3_sibling));
+    assert!(!scope.path_is_allowed(&p3_sibling.join("secret.txt")));
+    if created_up {
+        assert!(
+            !scope.path_is_forbidden(&unrelated_under_home),
+            "upward symlink/junction must never cause BFS to escape above narrowed parent"
+        );
+    }
+    if created_out {
+        assert!(
+            !scope.path_is_forbidden(&external_docs),
+            "sibling symlink/junction to external directory must never poison external directory"
+        );
+        // External directory can still be legitimately authorized in a separate slot!
+        authorize_slot_on_scope(
+            &scope,
+            &data_dir,
+            Some("album:ext_docs"),
+            &external_docs,
+            Some(&home_dir),
+            Some(&pic_dir),
+            None,
+        )
+        .expect("unpoisoned external directory must remain authorizable");
+        assert!(scope.path_is_allowed(&external_docs.join("important.txt")));
+    }
+}
+
+#[test]
+fn revoke_slot_rolls_back_on_persistence_and_runtime_forbid_failures() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("app");
+    let home_dir = temp.path().join("home");
+    let pic_dir = home_dir.join("Pictures");
+    let active_dir = home_dir.join("RevokeTarget");
+    for dir in [&data_dir, &pic_dir, &active_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let scope = MockFsScope::default();
+    configure_scope_on(
+        &scope,
+        &data_dir,
+        &serde_json::json!({}),
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    );
+    let saved = authorize_slot_on_scope(
+        &scope,
+        &data_dir,
+        Some("album:export"),
+        &active_dir,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .unwrap();
+
+    // 1. Disk persistence failure during revocation leaves runtime fs_scope untouched and store intact.
+    let err = revoke_on_scope_with_writer(
+        &scope,
+        &data_dir,
+        Some("album:export"),
+        None,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+        |_, _| Err("simulated revoke write error".into()),
+    )
+    .unwrap_err();
+    assert!(err.contains("simulated revoke write error"), "{err}");
+    assert!(
+        scope.path_is_allowed(&saved),
+        "failed revocation write must leave runtime fs_scope untouched"
+    );
+    assert_eq!(
+        load_authorized_dirs(&data_dir, Some(&home_dir), &[]),
+        vec![saved.clone()]
+    );
+
+    // 2. Runtime forbid failure after disk write MUST restore previous_slots in authorized_dirs.json!
+    let failing_forbid_scope = MockFsScope {
+        fail_forbid: true,
+        ..Default::default()
+    };
+    assert!(revoke_on_scope(
+        &failing_forbid_scope,
+        &data_dir,
+        Some("album:export"),
+        None,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .is_err());
+    assert_eq!(
+        load_authorized_dirs(&data_dir, Some(&home_dir), &[]),
+        vec![saved],
+        "failed runtime forbid must restore previous_slots to authorized_dirs.json"
+    );
 }
 
 #[test]

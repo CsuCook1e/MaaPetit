@@ -246,6 +246,26 @@ fn normalized_protected_dirs(
         .collect()
 }
 
+fn is_symlink_or_junction(path: &Path, file_type: &std::fs::FileType) -> bool {
+    if file_type.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                && std::fs::read_link(path).is_ok()
+        }) {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    false
+}
+
 /// Revoke runtime access for `candidate` while preserving every still-active
 /// slot and built-in directory:
 /// - If `candidate` is still covered by (equal to or inside) an active slot or
@@ -255,9 +275,19 @@ fn normalized_protected_dirs(
 /// - If `candidate` is a strict ancestor of one or more active protected
 ///   directories (e.g. a slot was narrowed from `/parent` to `/parent/child`),
 ///   forbid `candidate` itself (`forbid_single_file`) and recursively forbid all
-///   non-protected sibling directories and files along every ancestor layer down
-///   to the protected descendants so sibling paths immediately lose access
+///   non-protected real sibling directories and files along every ancestor layer
+///   down to the protected descendants so sibling paths immediately lose access
 ///   without blocking `/parent/child` or any other active slot.
+///
+/// Trade-off note for Tauri 2.11's append-only `tauri::fs::Scope`:
+/// `Scope` has no API to remove an earlier `allow_directory(parent, true)` glob,
+/// and `forbid_*` overrides `allow_*` for the remainder of the process lifetime.
+/// Therefore narrowing forbids the ancestor directory itself and every existing
+/// sibling file/directory in-tree (skipping symlinks/junctions and any path whose
+/// canonical target escapes `candidate_canon` so external directories are never
+/// poisoned). Any newly created sibling under the narrowed parent is rejected by
+/// `check_directory_authorization` via `is_path_in_host_grants` and is completely
+/// absent from `allowed_patterns` after the next app restart.
 pub(crate) fn revoke_runtime_scope_dir<S: RuntimeFsScope>(
     scope: &S,
     candidate: &Path,
@@ -289,11 +319,11 @@ pub(crate) fn revoke_runtime_scope_dir<S: RuntimeFsScope>(
     // Narrowing case: `candidate` is a strict ancestor of one or more still-active
     // protected directories. Walk each strict-ancestor layer down toward the
     // protected descendants, forbidding each ancestor directory itself and every
-    // non-protected sibling file/directory along the way.
+    // non-protected real sibling file/directory strictly inside `candidate_canon`.
     let mut queue = std::collections::VecDeque::new();
     let mut visited: Vec<PathBuf> = Vec::new();
     queue.push_back(candidate_canon.clone());
-    visited.push(candidate_canon);
+    visited.push(candidate_canon.clone());
 
     while let Some(anc) = queue.pop_front() {
         scope.forbid_single_file(&anc)?;
@@ -305,14 +335,25 @@ pub(crate) fn revoke_runtime_scope_dir<S: RuntimeFsScope>(
         for entry in entries {
             let entry = entry.map_err(|e| format!("无法读取目录项: {e}"))?;
             let entry_path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("无法读取目录项类型: {e}"))?;
+            let is_link = is_symlink_or_junction(&entry_path, &file_type);
             let entry_canon = canonicalize_root(&entry_path).unwrap_or_else(|_| entry_path.clone());
+
+            // Never follow symlinks/junctions during narrowing and never touch any
+            // path whose canonical target escapes `candidate_canon`: `tauri::fs::Scope`
+            // canonicalizes forbidden patterns, so forbidding an out-of-tree link would
+            // permanently poison unrelated external directories, and enqueuing an upward
+            // link would escape above `candidate_canon`.
+            if is_link || !path_starts_with_ci(&entry_canon, &candidate_canon) {
+                continue;
+            }
             if matches_static_game_photo_scope(&entry_path)
                 || matches_static_game_photo_scope(&entry_canon)
             {
                 continue;
             }
-            // Protected active slot or built-in dir (check both raw and canonical paths
-            // so a symlink targeting a protected dir cannot forbid the protected target).
             if protected.iter().any(|keep| {
                 path_starts_with_ci(&entry_canon, keep) || path_starts_with_ci(&entry_path, keep)
             }) {
@@ -323,27 +364,18 @@ pub(crate) fn revoke_runtime_scope_dir<S: RuntimeFsScope>(
             if protected.iter().any(|keep| {
                 path_starts_with_ci(keep, &entry_canon) || path_starts_with_ci(keep, &entry_path)
             }) {
-                if !visited.iter().any(|seen| path_eq_ci(seen, &entry_canon)) {
+                if file_type.is_dir() && !visited.iter().any(|seen| path_eq_ci(seen, &entry_canon))
+                {
                     visited.push(entry_canon.clone());
                     queue.push_back(entry_canon);
                 }
                 continue;
             }
 
-            let is_dir = entry
-                .file_type()
-                .map(|ft| {
-                    if ft.is_symlink() {
-                        std::fs::metadata(&entry_path).is_ok_and(|meta| meta.is_dir())
-                    } else {
-                        ft.is_dir()
-                    }
-                })
-                .unwrap_or(false);
-            if is_dir {
-                scope.forbid_dir(&entry_path, true)?;
+            if file_type.is_dir() {
+                scope.forbid_dir(&entry_canon, true)?;
             } else {
-                scope.forbid_single_file(&entry_path)?;
+                scope.forbid_single_file(&entry_canon)?;
             }
         }
     }
@@ -519,7 +551,8 @@ pub(crate) fn authorize_slot_on_scope<S: RuntimeFsScope>(
 }
 
 /// Core testable logic for revoking a previously authorized directory slot or path.
-pub(crate) fn revoke_on_scope<S: RuntimeFsScope>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn revoke_on_scope_with_writer<S, W>(
     scope: &S,
     data_dir: &Path,
     slot: Option<&str>,
@@ -527,7 +560,12 @@ pub(crate) fn revoke_on_scope<S: RuntimeFsScope>(
     home_dir: Option<&Path>,
     picture_dir: Option<&Path>,
     webview_data_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>, String> {
+    write_store: W,
+) -> Result<Vec<PathBuf>, String>
+where
+    S: RuntimeFsScope,
+    W: Fn(&Path, &BTreeMap<String, PathBuf>) -> Result<(), String>,
+{
     if slot.is_none() && path.is_none() {
         return Err("请指定要撤销的目录槽位或路径".into());
     }
@@ -550,6 +588,7 @@ pub(crate) fn revoke_on_scope<S: RuntimeFsScope>(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut slots = read_store_unlocked(data_dir, home_dir, &forbidden);
+    let previous_slots = slots.clone();
     let mut removed = Vec::new();
     let keys_to_remove: Vec<String> = slots
         .iter()
@@ -570,8 +609,7 @@ pub(crate) fn revoke_on_scope<S: RuntimeFsScope>(
         return Ok(Vec::new());
     }
 
-    let previous_slots = slots.clone();
-    write_store_unlocked(data_dir, &slots)?;
+    write_store(data_dir, &slots)?;
 
     let builtins = builtin_runtime_dirs(data_dir, picture_dir);
     let mut forbidden_now = Vec::new();
@@ -580,12 +618,33 @@ pub(crate) fn revoke_on_scope<S: RuntimeFsScope>(
             Ok(true) => forbidden_now.push(dir),
             Ok(false) => {}
             Err(e) => {
-                let _ = write_store_unlocked(data_dir, &previous_slots);
+                let _ = write_store(data_dir, &previous_slots);
                 return Err(format!("无法撤销运行时目录权限: {e}"));
             }
         }
     }
     Ok(forbidden_now)
+}
+
+pub(crate) fn revoke_on_scope<S: RuntimeFsScope>(
+    scope: &S,
+    data_dir: &Path,
+    slot: Option<&str>,
+    path: Option<&str>,
+    home_dir: Option<&Path>,
+    picture_dir: Option<&Path>,
+    webview_data_dir: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    revoke_on_scope_with_writer(
+        scope,
+        data_dir,
+        slot,
+        path,
+        home_dir,
+        picture_dir,
+        webview_data_dir,
+        write_store_unlocked,
+    )
 }
 
 fn matches_static_game_photo_scope(path: &Path) -> bool {

@@ -566,8 +566,16 @@ export function usePhotoAlbum(open: boolean) {
         slot,
       );
       if (!picked || activeExportRef.current !== task || scan !== scanRef.current) return;
-    } catch {
-      if (activeExportRef.current === task) toast.error(t('silentUpdate.openPathFailed'));
+    } catch (err) {
+      if (activeExportRef.current === task) {
+        const message =
+          typeof err === 'string'
+            ? err.trim()
+            : err instanceof Error
+              ? err.message.trim()
+              : '';
+        toast.error(message || t('silentUpdate.openPathFailed'));
+      }
       return;
     } finally {
       finishExport(task);

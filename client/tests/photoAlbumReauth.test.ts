@@ -215,13 +215,27 @@ describe('legacy localStorage export directory upgrade compatibility', () => {
     expect(openBtn).toBeDefined();
     await act(async () => openBtn!.click());
     expect(flushSaveConfigAsyncMock).toHaveBeenCalledTimes(1);
-    expect(toast.error).toHaveBeenCalledWith(i18n.t('silentUpdate.openPathFailed'));
+    expect(toast.error).toHaveBeenCalledWith('disk full');
     expect(openScreenshotFolderMock).not.toHaveBeenCalled();
 
     const browseBtn = dom.document.body
       .elements('button')
       .find((el) => el.getAttribute('aria-label') === i18n.t('action.browse'));
     expect(browseBtn).toBeDefined();
+
+    // Real host error message (e.g., revoked-in-session restart guidance) is surfaced verbatim.
+    const hostRestartError = '该目录在当前会话中已被撤销或受限，请重启应用后再重新授权';
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(pickAlbumDirectory).mockRejectedValueOnce(new Error(hostRestartError));
+    await act(async () => browseBtn!.click());
+    expect(toast.error).toHaveBeenCalledWith(hostRestartError);
+
+    // Empty error falls back to generic openPathFailed toast.
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(pickAlbumDirectory).mockRejectedValueOnce(new Error('   '));
+    await act(async () => browseBtn!.click());
+    expect(toast.error).toHaveBeenCalledWith(i18n.t('silentUpdate.openPathFailed'));
+
     vi.mocked(pickAlbumDirectory).mockResolvedValueOnce('D:/AuthorizedShots');
     await act(async () => browseBtn!.click());
     expect(pickAlbumDirectory).toHaveBeenCalledWith(
@@ -305,9 +319,21 @@ describe('legacy localStorage export directory upgrade compatibility', () => {
       legacyResolved,
       'album:custom:fishing',
     );
+
+    // pickSourceDir surfaces real host error messages instead of replacing with a generic toast.
+    const hostRestartError = '该目录在当前会话中已被撤销或受限，请重启应用后再重新授权';
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(pickAlbumDirectory).mockRejectedValueOnce(new Error(hostRestartError));
+    await act(async () => album.pickSourceDir());
+    expect(toast.error).toHaveBeenCalledWith(hostRestartError);
+
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(pickAlbumDirectory).mockRejectedValueOnce(new Error(''));
+    await act(async () => album.pickSourceDir());
+    expect(toast.error).toHaveBeenCalledWith(i18n.t('silentUpdate.openPathFailed'));
   });
 
-  it('revokes old directory slot when user clears or manually edits FileInput, without double-revoking on picker re-selection', async () => {
+  it('defers non-empty FileInput manual edit revocation to blur, revokes empty clear immediately, and avoids double-revoke on picker', async () => {
     const slot = 'screenshot:inst-1:task-1:CoastalFishing_RadiantScreenshotDir';
 
     function ControlledFileInput({ initial }: { initial: string }) {
@@ -326,7 +352,6 @@ describe('legacy localStorage export directory upgrade compatibility', () => {
     const input = dom.document.body.elements('input')[0];
     expect(input).toBeDefined();
 
-    // 1. User manually modifies the path -> revokes slot ONCE (no spam on subsequent keystrokes).
     const setInputValue = async (next: string) => {
       await act(async () => {
         const protoSetter = Object.getOwnPropertyDescriptor(
@@ -341,12 +366,24 @@ describe('legacy localStorage export directory upgrade compatibility', () => {
         input.dispatchEvent(new WorkbenchEvent('input'));
       });
     };
-    await setInputValue('D:/OldShot');
-    await setInputValue('D:/OldSho');
+    const blurInput = async () => {
+      await act(async () => {
+        input.dispatchEvent(new WorkbenchEvent('focusout'));
+      });
+    };
+
+    // 1. Non-empty keystrokes while typing do NOT prematurely revoke the old directory.
+    await setInputValue('D:/OldShots/sub');
+    await setInputValue('D:/OldShots/sub2');
+    expect(revokeAlbumDirectory).not.toHaveBeenCalled();
+
+    // 2. Blurring after a non-empty edit revokes ONCE (and subsequent blurs do not spam).
+    await blurInput();
+    await blurInput();
     expect(revokeAlbumDirectory).toHaveBeenCalledTimes(1);
     expect(revokeAlbumDirectory).toHaveBeenCalledWith({ slot });
 
-    // 2. User re-selects via Browse -> picker replaces slot atomically, NO extra revoke call!
+    // 3. User re-selects via Browse -> picker replaces slot atomically, NO extra revoke call!
     vi.mocked(revokeAlbumDirectory).mockClear();
     const browseBtn = dom.document.body
       .elements('button')
@@ -361,14 +398,21 @@ describe('legacy localStorage export directory upgrade compatibility', () => {
     );
     expect(revokeAlbumDirectory).not.toHaveBeenCalled();
 
-    // 3. User clears the newly authorized directory -> revokes slot again!
+    // 4. Clearing to empty revokes IMMEDIATELY without waiting for blur.
     await setInputValue('');
     expect(revokeAlbumDirectory).toHaveBeenCalledTimes(1);
     expect(revokeAlbumDirectory).toHaveBeenCalledWith({ slot });
   });
 
-  it('revokes newly picked album:export slot if checkAlbumDestination rejects the destination', async () => {
+  it('revokes newly picked album:export slot and marks exportDirNeedsAuth when checkAlbumDestination rejects', async () => {
+    vi.mocked(checkDirectoryAuthorization).mockResolvedValue({
+      authorized: true,
+      exists: true,
+      normalizedPath: LEGACY_EXPORT_DIR,
+      reason: null,
+    });
     await act(async () => root.render(createElement(Harness, { open: true })));
+    expect(album.exportDirNeedsAuth).toBe(false);
 
     vi.mocked(pickAlbumDirectory).mockResolvedValueOnce('C:/Game/PetitPlanet Game/Exports');
     vi.mocked(checkAlbumDestination).mockRejectedValueOnce(
@@ -377,6 +421,7 @@ describe('legacy localStorage export directory upgrade compatibility', () => {
     await act(async () => album.handlePickExportDir());
 
     expect(revokeAlbumDirectory).toHaveBeenCalledWith({ slot: 'album:export' });
+    expect(album.exportDirNeedsAuth).toBe(true);
     expect(toast.error).toHaveBeenCalledWith(i18n.t('photoAlbum.errorExportInsideGameDir'));
   });
 });
