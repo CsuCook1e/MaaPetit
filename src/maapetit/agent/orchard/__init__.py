@@ -44,6 +44,12 @@ class Tree:
         return Point(self.center.x - self.side * self.spacing * .30, self.foot().y)
 
 
+# 1280×720 参考视野下 `nameplates()` 膨胀后候选框的宽高门限（与 `orchard_view.player` 共享）。
+NAMEPLATE_CANDIDATE_WIDTH = (21, 190)
+NAMEPLATE_REGULAR_WIDTH = (45, 120)
+NAMEPLATE_HEIGHT = (9, 30)
+
+
 def _letter_mask(frame: Frame) -> Frame:
     return cv2.inRange(frame, np.full(3, 167, np.uint8), np.full(3, 255, np.uint8))
 
@@ -53,7 +59,9 @@ def bottom_nameplate_hint(frame: Frame, expected: Point) -> bool:
     mask = _letter_mask(frame[552:620])
     grouped = cv2.dilate(mask, np.ones((4, 8), np.uint8))
     boxes = cv2.connectedComponentsWithStats(grouped, connectivity=8)[2][1:]
-    return any(45 <= w <= 120 and 9 <= h <= 30 and abs(x + w / 2 - expected.x) < 85
+    min_w, max_w = NAMEPLATE_CANDIDATE_WIDTH
+    min_h, max_h = NAMEPLATE_HEIGHT
+    return any(min_w <= w <= max_w and min_h <= h <= max_h and abs(x + w / 2 - expected.x) < 85
                for x, _, w, h, _ in boxes)
 
 

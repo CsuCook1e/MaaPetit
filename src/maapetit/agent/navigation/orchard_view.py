@@ -3,15 +3,47 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import logging
+from typing import NoReturn
 
 import cv2
 
 from maapetit.agent.game_view import REFERENCE_SIZE, GameViewport, scale_vertical_roi
 from maapetit.agent.img_types import Frame
-from maapetit.agent.orchard import OrchardError, Point, nameplates, project, register
+from maapetit.agent.orchard import (
+    NAMEPLATE_CANDIDATE_WIDTH,
+    NAMEPLATE_HEIGHT,
+    NAMEPLATE_REGULAR_WIDTH,
+    OrchardError,
+    Point,
+    nameplates,
+    project,
+    register,
+)
 from maapetit.agent.orchard.map import OX, OY, local_canopy_fit
 
-from .map_player_locator import MapPlayerLocateState, locate_map_player
+from .map_player_locator import MapPlayerDetection, MapPlayerLocateState, locate_map_player
+
+_LOGGER = logging.getLogger(__name__)
+
+# 与 map_player_locator 雪地泛光橙箭头兜底下限（0.46 * 0.96）对齐，同时强制要求描边名牌互证。
+_ANCHOR_MIN_CONFIDENCE = 0.44
+# 1280×720 下 locator 名牌推算点为 +47*scale(≈31.3)，此处名牌锚点为 +37，放宽至 18px 容忍朝向公转偏移。
+_ANCHOR_MAX_POS_DIFF = 18.0
+_ANCHOR_EXACT_MATCH_DIST = 5.0
+_ANCHOR_SHIFT_MATCH_DX = 22.0
+_ANCHOR_SHIFT_MATCH_DY = 10.0
+
+
+@dataclass(frozen=True)
+class _AnchorInspection:
+    anchor: Point | None
+    arrow_count: int
+    reason: str
+    confidence: float | None = None
+    pos_distance: float | None = None
+    source: str | None = None
+    bbox: tuple[int, int, int, int] | None = None
 
 
 def map_point(view: GameViewport, x: int, y: int) -> tuple[int, int]:
@@ -30,44 +62,234 @@ def reference_view(frame: Frame, view: GameViewport) -> Frame:
     return cv2.resize(frame[y:bottom, x:right], REFERENCE_SIZE)
 
 
-def arrow_anchor(frame: Frame) -> Point | None:
-    """复用 M 地图定位器。白色箭头只指示拖图方向，不能用离屏名牌推算落点。"""
-    found = locate_map_player(frame, enable_global_fallback=False)
-    visible = [d for d in found.all_detections if d.state == MapPlayerLocateState.IN_VIEW]
-    if len(visible) != 1:
-        return None
-    hit = visible[0]
-    if hit.orange_arrow is None or hit.nameplate_bbox is None or hit.confidence < .55:
+def _detection_anchor(hit: MapPlayerDetection) -> Point | None:
+    if hit.nameplate_bbox is None:
         return None
     x, y, w, h = hit.nameplate_bbox
-    anchor = Point(x + w / 2, y + h / 2 + 37)
-    return anchor if anchor.distance(Point(*hit.player_pos)) <= 15 else None
+    return Point(x + w / 2, y + h / 2 + 37)
+
+
+def _inspect_arrow_anchor(frame: Frame, *, near: Point | None = None) -> _AnchorInspection:
+    """复用 M 地图定位器。白色箭头只指示拖图方向，不能用离屏名牌推算落点。"""
+    found = locate_map_player(frame, enable_global_fallback=True)
+    visible = [d for d in found.all_detections if d.state == MapPlayerLocateState.IN_VIEW]
+    if near is not None:
+        visible = [
+            d for d in visible
+            if near.distance(_detection_anchor(d) or Point(*d.player_pos)) < 85
+        ]
+    with_arrow = [d for d in visible if d.orange_arrow is not None]
+    if len(with_arrow) > 1:
+        return _AnchorInspection(
+            None,
+            len(with_arrow),
+            f"multiple_arrows(in_view={len(visible)},with_arrow={len(with_arrow)})",
+        )
+    if not with_arrow:
+        if visible:
+            hit = visible[0]
+            return _AnchorInspection(
+                None,
+                0,
+                "no_orange_arrow",
+                confidence=hit.confidence,
+                source=hit.source,
+                bbox=hit.nameplate_bbox,
+            )
+        return _AnchorInspection(None, 0, f"state={found.state.value},in_view=0")
+
+    hit = with_arrow[0]
+    anchor = _detection_anchor(hit)
+    if anchor is None:
+        return _AnchorInspection(
+            None,
+            1,
+            "no_nameplate_bbox",
+            confidence=hit.confidence,
+            source=hit.source,
+        )
+    dist = anchor.distance(Point(*hit.player_pos))
+    if hit.confidence < _ANCHOR_MIN_CONFIDENCE:
+        return _AnchorInspection(
+            None,
+            1,
+            "low_confidence",
+            confidence=hit.confidence,
+            pos_distance=dist,
+            source=hit.source,
+            bbox=hit.nameplate_bbox,
+        )
+    if dist > _ANCHOR_MAX_POS_DIFF:
+        return _AnchorInspection(
+            None,
+            1,
+            "anchor_pos_mismatch",
+            confidence=hit.confidence,
+            pos_distance=dist,
+            source=hit.source,
+            bbox=hit.nameplate_bbox,
+        )
+    return _AnchorInspection(
+        anchor,
+        1,
+        "ok",
+        confidence=hit.confidence,
+        pos_distance=dist,
+        source=hit.source,
+        bbox=hit.nameplate_bbox,
+    )
+
+
+def arrow_anchor(frame: Frame) -> Point | None:
+    """复用 M 地图定位器。白色箭头只指示拖图方向，不能用离屏名牌推算落点。"""
+    return _inspect_arrow_anchor(frame).anchor
+
+
+def _format_player_diagnostics(
+    *,
+    raw_boxes: list[tuple[int, int, int, int]],
+    accepted_boxes: list[tuple[int, int, int, int]],
+    uncertain: list[tuple[Point, bool, tuple[int, int, int, int]]],
+    inspection: _AnchorInspection | None,
+    choices: list[Point],
+    near: Point | None,
+) -> str:
+    shown_raw = raw_boxes[:8]
+    raw_suffix = f"...(+{len(raw_boxes) - 8})" if len(raw_boxes) > 8 else ""
+    uncertain_items = [
+        f"{box}{'(clipped)' if clipped else ''}"
+        for _, clipped, box in uncertain[:8]
+    ]
+    if inspection is None:
+        anchor_desc = "skipped"
+    else:
+        parts = [f"reason={inspection.reason}", f"arrows={inspection.arrow_count}"]
+        if inspection.source is not None:
+            parts.append(f"source={inspection.source}")
+        if inspection.bbox is not None:
+            parts.append(f"bbox={inspection.bbox}")
+        if inspection.confidence is not None:
+            parts.append(f"conf={inspection.confidence:.3f}")
+        if inspection.pos_distance is not None:
+            parts.append(f"pos_dist={inspection.pos_distance:.1f}")
+        if inspection.anchor is not None:
+            parts.append(f"anchor=({inspection.anchor.x:.1f},{inspection.anchor.y:.1f})")
+            if uncertain:
+                min_d = min(p.distance(inspection.anchor) for p, _, _ in uncertain)
+                parts.append(f"min_uncertain_dist={min_d:.1f}")
+        anchor_desc = ",".join(parts)
+    near_desc = f"({near.x:.1f},{near.y:.1f})" if near is not None else "None"
+    return (
+        f"nameplates={len(raw_boxes)}{shown_raw}{raw_suffix} "
+        f"accepted={accepted_boxes} "
+        f"uncertain=[{', '.join(uncertain_items)}] "
+        f"choices={len(choices)} "
+        f"near={near_desc} "
+        f"arrow_anchor=({anchor_desc})"
+    )
+
+
+def _raise_player_error(
+    *,
+    multiple: bool,
+    raw_boxes: list[tuple[int, int, int, int]],
+    accepted_boxes: list[tuple[int, int, int, int]],
+    uncertain: list[tuple[Point, bool, tuple[int, int, int, int]]],
+    inspection: _AnchorInspection | None,
+    choices: list[Point],
+    near: Point | None,
+) -> NoReturn:
+    message = (
+        "地图上的角色标记不唯一，请移开遮挡或调整地图范围"
+        if multiple
+        else "未在地图上检测到角色标记，请确认地图已完全打开且角色名牌未被遮挡"
+    )
+    diag = _format_player_diagnostics(
+        raw_boxes=raw_boxes,
+        accepted_boxes=accepted_boxes,
+        uncertain=uncertain,
+        inspection=inspection,
+        choices=choices,
+        near=near,
+    )
+    _LOGGER.warning("Orchard player marker %s: %s", "ambiguous" if multiple else "missing", diag)
+    error = OrchardError(message)
+    error.add_note(f"角色标记诊断：{diag}")
+    raise error
 
 
 def player(frame: Frame, *, near: Point | None = None) -> Point:
+    min_w, max_w = NAMEPLATE_CANDIDATE_WIDTH
+    reg_min_w, reg_max_w = NAMEPLATE_REGULAR_WIDTH
+    min_h, max_h = NAMEPLATE_HEIGHT
+
+    raw_boxes = nameplates(frame)
     choices: list[Point] = []
-    uncertain: list[tuple[Point, bool]] = []
-    for x, y, w, h in nameplates(frame):
-        if 21 <= w <= 190 and 9 <= h <= 30:
+    uncertain: list[tuple[Point, bool, tuple[int, int, int, int]]] = []
+    accepted_boxes: list[tuple[int, int, int, int]] = []
+    for box in raw_boxes:
+        x, y, w, h = box
+        if min_w <= w <= max_w and min_h <= h <= max_h:
             p = Point(float(x + w / 2), float(y + h / 2 + 37))
             if near is None or near.distance(p) < 85:
                 # 离屏时被固定在边缘的名牌也可能宽度正常。
                 inner = 175 < p.x < 1080 and 150 < p.y < 530
-                if inner and 45 <= w <= 120:
+                if inner and reg_min_w <= w <= reg_max_w:
                     choices.append(p)
+                    accepted_boxes.append(box)
                 else:
-                    uncertain.append((p, x <= 85 or x + w >= 1180))
-    if uncertain:
-        anchor = arrow_anchor(frame)
+                    uncertain.append((p, x <= 85 or x + w >= 1180, box))
+
+    inspection: _AnchorInspection | None = None
+    if uncertain or not choices:
+        inspection = _inspect_arrow_anchor(frame, near=near)
+        if inspection.arrow_count > 1:
+            _raise_player_error(
+                multiple=True,
+                raw_boxes=raw_boxes,
+                accepted_boxes=accepted_boxes,
+                uncertain=uncertain,
+                inspection=inspection,
+                choices=choices,
+                near=near,
+            )
+        anchor = inspection.anchor
         if anchor is not None and (near is None or near.distance(anchor) < 85):
-            for p, clipped in uncertain:
-                if clipped and abs(p.y - anchor.y) < 5 and abs(p.x - anchor.x) < 20:
+            already_present = any(
+                abs(c.x - anchor.x) < _ANCHOR_SHIFT_MATCH_DX
+                and abs(c.y - anchor.y) < _ANCHOR_SHIFT_MATCH_DY
+                for c in choices
+            )
+            if not already_present:
+                exact_matches = [
+                    p for p, clipped, _ in uncertain
+                    if not clipped and p.distance(anchor) < _ANCHOR_EXACT_MATCH_DIST
+                ]
+                if exact_matches:
+                    choices.append(min(exact_matches, key=lambda p: p.distance(anchor)))
+                elif any(
+                    abs(p.y - anchor.y) < _ANCHOR_SHIFT_MATCH_DY
+                    and abs(p.x - anchor.x) < _ANCHOR_SHIFT_MATCH_DX
+                    for p, _, _ in uncertain
+                ):
                     choices.append(anchor)
-                elif p.distance(anchor) < 5:
-                    choices.append(p)
-    if len(choices) != 1:
-        raise OrchardError("地图上的角色标记不唯一，请移开遮挡或调整地图范围")
-    return choices[0]
+                elif not choices:
+                    # 雪地或亮黄草地会让白色掩码吞没名牌，导致 nameplates() 漏框或显著偏心；
+                    # 仅当橙色箭头与深描边名牌互证唯一命中时，安全回退到该锚点。
+                    choices.append(anchor)
+
+    if len(choices) == 1:
+        return choices[0]
+
+    _raise_player_error(
+        multiple=len(choices) > 1,
+        raw_boxes=raw_boxes,
+        accepted_boxes=accepted_boxes,
+        uncertain=uncertain,
+        inspection=inspection,
+        choices=choices,
+        near=near,
+    )
 
 
 def map_open(frame: Frame, view: GameViewport) -> bool:

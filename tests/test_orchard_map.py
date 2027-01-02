@@ -354,9 +354,139 @@ def test_short_or_long_name_needs_a_matching_player_arrow(glyphs):
 
     f = _blank_map(1280, 720)
     _draw_nameplate(f, 575, 254, glyph_count=glyphs, scale=.77)
-    with pytest.raises(OrchardError):
+    with pytest.raises(OrchardError, match="未在地图上检测到角色标记"):
         player(f)
     _draw_in_view_player(f, 575, 290, scale=.77, facing_screen_deg=20, with_nameplate=False)
     assert player(f).distance(Point(575, 292)) < 2
-    with pytest.raises(OrchardError):
+    with pytest.raises(OrchardError, match="未在地图上检测到角色标记"):
         player(f, near=Point(882, 410))
+
+
+@pytest.mark.parametrize("mode", [
+    "snow_standard_arrow",
+    "snow_washed_arrow",
+    "snow_bright_glyph_fallback",
+    "yellow_field_narrow",
+    "pale_yellow_merged",
+    "yellow_field_shifted_box",
+])
+def test_two_char_narrow_nameplate_on_snow_and_yellow_field(mode):
+    from maapetit.agent.orchard import nameplates
+    from tests.test_map_player_locator import _draw_in_view_player, _draw_nameplate, _draw_triangle
+
+    scale720 = 720.0 / 1080.0
+    if mode.startswith("snow"):
+        bg = (242, 245, 248) if mode == "snow_bright_glyph_fallback" else (238, 244, 240)
+    elif mode == "pale_yellow_merged":
+        bg = (172, 205, 225)
+    else:
+        bg = (120, 195, 225)
+
+    frame = np.full((720, 1280, 3), bg, np.uint8)
+    if mode == "snow_bright_glyph_fallback":
+        for idx in range(2):
+            gx = 630 + idx * 11
+            cv2.rectangle(frame, (gx - 2, 293), (gx + 10, 309), (24, 48, 86), -1)
+            cv2.rectangle(frame, (gx, 295), (gx + 8, 307), (250, 252, 255), -1)
+    else:
+        _draw_nameplate(frame, 640, 300, glyph_count=2, scale=scale720)
+
+    if mode == "yellow_field_shifted_box":
+        # 紧邻右侧亮斑使膨胀框宽度落入窄名牌区间但中心偏移超过 5px，应通过橙箭头回正到描边名牌中心。
+        cv2.rectangle(frame, (653, 297), (663, 304), (175, 195, 210), -1)
+        boxes = nameplates(frame)
+        assert len(boxes) == 1 and boxes[0][2] < 45
+
+    if mode == "snow_washed_arrow":
+        _draw_triangle(
+            frame, (640.0, 346.0), 90.0,
+            tip_len=14.0 * scale720, base_half=11.0 * scale720,
+            fill_bgr=(115, 168, 246),
+        )
+    else:
+        _draw_in_view_player(frame, 640, 337, scale=scale720, facing_screen_deg=20, with_nameplate=False)
+
+    if mode == "yellow_field_narrow":
+        boxes = nameplates(frame)
+        assert len(boxes) == 1 and boxes[0][2] < 45
+
+    found = player(frame)
+    assert found.distance(Point(640, 338)) < 3.5
+
+
+@pytest.mark.parametrize("case", ["blank", "snow_empty", "off_screen", "narrow_no_arrow"])
+def test_missing_player_marker_reports_distinct_error_and_diagnostics(caplog, case):
+    import logging
+    from tests.test_map_player_locator import _blank_map, _draw_nameplate, _draw_off_screen_marker
+
+    if case == "snow_empty":
+        frame = np.full((720, 1280, 3), (238, 244, 240), np.uint8)
+    else:
+        frame = _blank_map(1280, 720)
+    if case == "off_screen":
+        _draw_off_screen_marker(frame, 1110, 310, arrow_offset=(54, 0), arrow_angle_deg=0.0, scale=.77)
+    elif case == "narrow_no_arrow":
+        _draw_nameplate(frame, 640, 300, glyph_count=2, scale=720.0 / 1080.0)
+
+    with caplog.at_level(logging.WARNING, logger="maapetit.agent.navigation.orchard_view"):
+        with pytest.raises(OrchardError) as caught:
+            player(frame)
+
+    message = str(caught.value)
+    assert "未在地图上检测到角色标记" in message
+    assert "不唯一" not in message
+    notes = "".join(getattr(caught.value, "__notes__", ()))
+    assert "nameplates=" in notes and "arrow_anchor=" in notes
+    assert any("nameplates=" in rec.message and "arrow_anchor=" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("case", ["two_regular", "two_narrow_on_snow", "regular_plus_narrow"])
+def test_multiple_player_markers_still_report_ambiguous_error(caplog, case):
+    import logging
+    from tests.test_map_player_locator import _blank_map, _draw_in_view_player, _draw_nameplate
+
+    scale720 = 720.0 / 1080.0
+    if case == "two_regular":
+        frame = scene()
+        frame[173:185, 250:320] = 244
+    elif case == "two_narrow_on_snow":
+        frame = np.full((720, 1280, 3), (238, 244, 240), np.uint8)
+        for cx in (440, 840):
+            _draw_nameplate(frame, cx, 300, glyph_count=2, scale=scale720)
+            _draw_in_view_player(frame, cx, 337, scale=scale720, facing_screen_deg=20, with_nameplate=False)
+    else:
+        frame = _blank_map(1280, 720)
+        _draw_in_view_player(frame, 440, 337, scale=scale720, facing_screen_deg=20, with_nameplate=True)
+        _draw_nameplate(frame, 840, 300, glyph_count=2, scale=scale720)
+        _draw_in_view_player(frame, 840, 337, scale=scale720, facing_screen_deg=20, with_nameplate=False)
+
+    with caplog.at_level(logging.WARNING, logger="maapetit.agent.navigation.orchard_view"):
+        with pytest.raises(OrchardError) as caught:
+            player(frame)
+
+    message = str(caught.value)
+    assert "地图上的角色标记不唯一" in message
+    assert "未在地图上检测到" not in message
+    assert any("ambiguous" in rec.message and "nameplates=" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("cx", [92, 1172])
+def test_edge_clipped_narrow_nameplate_verifies_with_arrow_anchor(cx):
+    from tests.test_map_player_locator import _blank_map, _draw_in_view_player, _draw_nameplate
+
+    scale720 = 720.0 / 1080.0
+    frame = _blank_map(1280, 720)
+    _draw_nameplate(frame, cx, 300, glyph_count=2, scale=scale720)
+    _draw_in_view_player(frame, cx, 337, scale=scale720, facing_screen_deg=20, with_nameplate=False)
+    assert player(frame).distance(Point(cx, 338)) < 3.5
+
+
+def test_bottom_nameplate_hint_accepts_narrow_two_char_nameplate():
+    from maapetit.agent.orchard import bottom_nameplate_hint
+    from tests.test_map_player_locator import _blank_map, _draw_nameplate
+
+    frame = _blank_map(1280, 720)
+    assert not bottom_nameplate_hint(frame, Point(960, 610))
+    _draw_nameplate(frame, 960, 588, glyph_count=2, scale=720.0 / 1080.0)
+    assert bottom_nameplate_hint(frame, Point(960, 610))
+    assert not bottom_nameplate_hint(frame, Point(640, 610))
