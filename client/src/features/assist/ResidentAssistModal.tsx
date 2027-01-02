@@ -14,6 +14,7 @@ import {
   VolumeX,
   BookOpen,
   Bug,
+  CheckCircle2,
   ChevronsUp,
   ClipboardList,
   Tags,
@@ -39,6 +40,8 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
+import { STAR_ORDERS_MAX_STEPS } from '@/records/dailyChecklist';
+import { useStarOrdersCompletedToday } from '@/records/dailyChecklist/store';
 import {
   getExplorationStatusLabel,
   setExplorationEnabled,
@@ -132,6 +135,7 @@ export function ResidentAssistModal({
 }: ResidentAssistModalProps) {
   const { t, i18n } = useTranslation();
   const language = useAppStore((state) => state.language);
+  const gameServer = useAppStore((state) => state.gameServer) ?? 'cn';
   const explorationSettings = useAppStore((state) => state.explorationSettings);
   const pickupModeOption = useAppStore((state) => state.globalOptionValues.AssistPickupMode);
   const pickupMode: PickupMode =
@@ -154,6 +158,7 @@ export function ResidentAssistModal({
   const orderDialog = useRef<HTMLDialogElement>(null);
   const [compactOrders, setCompactOrders] = useState(false);
   const orderEnabled = explorationSettings.AssistStarOrder;
+  const starOrdersDoneToday = useStarOrdersCompletedToday(gameServer, open && !!orderEnabled);
   useLayoutEffect(() => {
     const card = orderCard.current;
     if (!open || !orderEnabled || !card) return;
@@ -552,7 +557,7 @@ export function ResidentAssistModal({
                               >
                                 {itemLabel}
                               </span>
-                              {isLive && assistStatus === 'running' && (
+                              {isLive && assistStatus === 'running' && !(item.key === 'AssistStarOrder' && starOrdersDoneToday) && (
                                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
                               )}
                             </div>
@@ -564,6 +569,20 @@ export function ResidentAssistModal({
                             >
                               {itemHint}
                             </p>
+                            {item.key === 'AssistStarOrder' && checked && starOrdersDoneToday && (
+                              <div className="mt-1.5" data-star-order-paused-today="true">
+                                <StatusBadge
+                                  tone="success"
+                                  icon={<CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                                  className="!h-auto max-w-full !whitespace-normal !leading-tight py-0.5"
+                                >
+                                  {t('residentAssist.features.AssistStarOrder.pausedByChecklist', {
+                                    done: STAR_ORDERS_MAX_STEPS,
+                                    max: STAR_ORDERS_MAX_STEPS,
+                                  })}
+                                </StatusBadge>
+                              </div>
+                            )}
                             {evidence && <GameLanguageNotice evidence={evidence} id={languageId} />}
                             {item.key === 'AssistPickup' && (
                               <div

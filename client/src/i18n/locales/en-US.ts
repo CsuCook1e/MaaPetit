@@ -3174,6 +3174,7 @@ export default {
         planet: 'Unknown planet',
         hidden: 'Unknown dish',
         preferences: 'Reminder settings',
+        pausedByChecklist: 'Completed {{done}}/{{max}} today — hourly reminders paused until tomorrow’s reset',
         hint: 'Hourly reminders. Auto-check requires Chinese game text (Simplified or Traditional). Base pay excludes express fees.',
       },
       AssistEncyclopedia: {

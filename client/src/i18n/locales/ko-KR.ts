@@ -3158,6 +3158,7 @@ export default {
         planet: '미지의 행성',
         hidden: '알 수 없는 요리',
         preferences: '알림 설정',
+        pausedByChecklist: '오늘 {{done}}/{{max}} 완료로 알림 일시 중지됨 (내일 초기화 후 재개)',
         hint: '매시 정각에 알립니다. 자동 확인은 게임 언어가 중국어 간체 또는 번체일 때만 지원하며 특급 배송비는 제외됩니다.',
       },
       AssistEncyclopedia: {

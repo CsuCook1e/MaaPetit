@@ -3170,6 +3170,7 @@ export default {
         planet: '未知の星',
         hidden: '不明な料理',
         preferences: '通知設定',
+        pausedByChecklist: '本日 {{done}}/{{max}} 達成済みのため通知を一時停止中（翌日のリセット後に再開）',
         hint: '毎時通知。自動確認はゲーム内表示が簡体字・繁体字中国語の場合のみ。速達料は除きます。',
       },
       AssistEncyclopedia: {

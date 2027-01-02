@@ -3050,6 +3050,7 @@ export default {
         planet: 'Hành tinh chưa biết',
         hidden: 'Món chưa biết',
         preferences: 'Cài đặt thông báo',
+        pausedByChecklist: 'Đã hoàn thành {{done}}/{{max}} hôm nay — tạm dừng nhắc nhở đến lần reset ngày mai',
         hint: 'Nhắc mỗi giờ. Tự kiểm tra chỉ hỗ trợ trò chơi bằng tiếng Trung giản thể hoặc phồn thể. Không tính phí giao nhanh.',
       },
       AssistEncyclopedia: {

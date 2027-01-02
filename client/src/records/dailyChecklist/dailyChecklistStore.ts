@@ -1,5 +1,6 @@
+import { useEffect, useState } from 'react';
 import { create } from 'zustand';
-import type { GameServer } from '@/catalog/gameClock';
+import { nextGameDay, type GameServer } from '@/catalog/gameClock';
 import { createDeviceRecord, createWorkingCopy } from '@/records/device';
 import { randomUUID } from '@/utils/randomUUID';
 import {
@@ -7,6 +8,7 @@ import {
   checklistBucketKey,
   clampStepCount,
   findAutoSyncItemIds,
+  isStarOrdersCompletedToday,
   isValidExternalUrl,
   type ChecklistResetKind,
   type CustomChecklistItem,
@@ -345,3 +347,37 @@ export const useDailyChecklistStore = create<DailyChecklistStore>((set, get) => 
     },
   };
 });
+
+/**
+ * Reactive check for whether `star_orders` is completed (3/3) for the current game server day.
+ * When completed and `active` is true, schedules a lightweight rollover check so callers
+ * automatically resume once the game server day resets without mutating user settings.
+ */
+export function useStarOrdersCompletedToday(server: GameServer, active = true): boolean {
+  const progressByBucket = useDailyChecklistStore((s) => s.progressByBucket);
+  const [, setRolloverTick] = useState(0);
+  const now = Date.now();
+  const completedToday = isStarOrdersCompletedToday(progressByBucket, server, now);
+
+  useEffect(() => {
+    if (!active || !completedToday) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const current = Date.now();
+      if (!isStarOrdersCompletedToday(useDailyChecklistStore.getState().progressByBucket, server, current)) {
+        setRolloverTick((tick) => tick + 1);
+        return;
+      }
+      const remaining = Math.max(nextGameDay(current, server) - current, 0);
+      // Cap each sleep to 60s so waking from machine sleep still resumes promptly after rollover.
+      timer = setTimeout(schedule, Math.min(remaining + 50, 60_000));
+    };
+    const remaining = Math.max(nextGameDay(now, server) - now, 0);
+    timer = setTimeout(schedule, Math.min(remaining + 50, 60_000));
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [active, completedToday, server]);
+
+  return completedToday;
+}

@@ -3,10 +3,26 @@ import type { Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ResidentAssistModal } from '@/features/assist/ResidentAssistModal';
 import i18n from '@/i18n';
+import { STAR_ORDERS_CHECKLIST_ITEM_ID, STAR_ORDERS_MAX_STEPS } from '@/records/dailyChecklist';
+import { useDailyChecklistStore } from '@/records/dailyChecklist/store';
 import { animateDialog } from '@/utils/dialogMotion';
 import { makeWorkbenchDom, WorkbenchEvent, type WorkbenchElement } from './stubs/workbenchDom';
 
-vi.mock('@/utils/paths', () => ({ isTauri: () => true }));
+const appMock = vi.hoisted(() => ({
+  language: 'en-US',
+  gameServer: 'cn' as 'cn' | 'asia' | 'us' | 'eu' | 'cht',
+  explorationSettings: { AssistStarOrder: true, starOrderMuted: false },
+  globalOptionValues: {},
+}));
+
+vi.mock('@/utils/logger', () => {
+  const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  return { createLogger: () => logger, loggers: new Proxy({}, { get: () => logger }) };
+});
+vi.mock('@/utils/paths', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/utils/paths')>()),
+  isTauri: () => true,
+}));
 vi.mock('@/utils/docsLinks', () => ({ openDocsPage: vi.fn() }));
 vi.mock('@/utils/dialogMotion', () => ({ animateDialog: vi.fn() }));
 vi.mock('@/components/ui/FloatingScroll', () => ({ FloatingScroll: ({ children }: { children: ReactNode }) => children }));
@@ -14,10 +30,9 @@ vi.mock('@/types/exploration', async (original) => ({
   ...await original<typeof import('@/types/exploration')>(),
   canRemindStarOrder: true,
 }));
-vi.mock('@/stores/appStore', () => {
-  const state = { language: 'en-US', explorationSettings: { AssistStarOrder: true }, globalOptionValues: {} };
-  return { useAppStore: (selector: (snapshot: typeof state) => unknown) => selector(state) };
-});
+vi.mock('@/stores/appStore', () => ({
+  useAppStore: (selector: (snapshot: typeof appMock) => unknown) => selector(appMock),
+}));
 vi.mock('@/services/explorationService', () => ({
   getExplorationStatusLabel: (status: string) => status,
   useExplorationStore: () => ({ enabled: false, status: 'off', error: '' }),
@@ -31,6 +46,23 @@ const focus = () => dom.document.activeElement;
 
 beforeEach(async () => {
   vi.mocked(animateDialog).mockClear();
+  appMock.language = 'en-US';
+  appMock.gameServer = 'cn';
+  appMock.explorationSettings = { AssistStarOrder: true, starOrderMuted: false };
+  const storageData = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storageData.get(key) ?? null,
+    setItem: (key: string, value: string) => { storageData.set(key, value); },
+    removeItem: (key: string) => { storageData.delete(key); },
+    clear: () => { storageData.clear(); },
+  });
+  useDailyChecklistStore.setState({
+    progressByBucket: {},
+    autoSyncedByBucket: {},
+    hiddenIds: [],
+    customItems: [],
+    autoSyncTasks: true,
+  });
   dom = makeWorkbenchDom();
   const { document } = dom;
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -221,4 +253,66 @@ it('leaves focus, Tab, Escape and entry motion to the host in page mode', async 
   expect((await press('Escape')).defaultPrevented).toBe(false);
   expect(onClose).not.toHaveBeenCalled();
   expect(animateDialog).not.toHaveBeenCalled();
+});
+
+it('shows the paused-today star-order status badge only when star_orders is 3/3 today and enabled', async () => {
+  await i18n.changeLanguage('zh-CN');
+  const now = Date.now();
+  const renderPage = async () => {
+    await act(async () => root.render(createElement(ResidentAssistModal, {
+      open: true, variant: 'page', onClose: vi.fn(), hotkeyLabel: 'F9',
+    })));
+  };
+  const pausedBadge = () =>
+    dom.document.body.elements().find((el) => el.getAttribute('data-star-order-paused-today') === 'true');
+  const expectedText = i18n.t('residentAssist.features.AssistStarOrder.pausedByChecklist', {
+    done: STAR_ORDERS_MAX_STEPS,
+    max: STAR_ORDERS_MAX_STEPS,
+  });
+
+  // 0/3 -> hidden
+  await renderPage();
+  expect(pausedBadge()).toBeUndefined();
+
+  // 2/3 -> still hidden
+  await act(async () => {
+    useDailyChecklistStore.getState().setItemCount(
+      STAR_ORDERS_CHECKLIST_ITEM_ID, 2, STAR_ORDERS_MAX_STEPS, 'server_daily', 'cn', now,
+    );
+  });
+  expect(pausedBadge()).toBeUndefined();
+
+  // 3/3 -> live-updates to show subtle status hint without altering mute state
+  await act(async () => {
+    useDailyChecklistStore.getState().setItemCount(
+      STAR_ORDERS_CHECKLIST_ITEM_ID, 3, STAR_ORDERS_MAX_STEPS, 'server_daily', 'cn', now,
+    );
+  });
+  expect(pausedBadge()).toBeDefined();
+  expect(pausedBadge()!.textContent).toContain(expectedText);
+
+  // Uncheck back to 2/3 -> hides immediately
+  await act(async () => {
+    useDailyChecklistStore.getState().clickStep(
+      STAR_ORDERS_CHECKLIST_ITEM_ID, 3, STAR_ORDERS_MAX_STEPS, 'server_daily', 'cn', now,
+    );
+  });
+  expect(pausedBadge()).toBeUndefined();
+
+  // Mark 3/3 again, then verify server isolation (asia != cn) and toggle-off behavior
+  await act(async () => {
+    useDailyChecklistStore.getState().setItemCount(
+      STAR_ORDERS_CHECKLIST_ITEM_ID, 3, STAR_ORDERS_MAX_STEPS, 'server_daily', 'cn', now,
+    );
+  });
+  expect(pausedBadge()).toBeDefined();
+
+  appMock.gameServer = 'asia';
+  await renderPage();
+  expect(pausedBadge()).toBeUndefined();
+
+  appMock.gameServer = 'cn';
+  appMock.explorationSettings = { AssistStarOrder: false, starOrderMuted: false };
+  await renderPage();
+  expect(pausedBadge()).toBeUndefined();
 });

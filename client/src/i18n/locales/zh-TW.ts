@@ -3128,6 +3128,7 @@ export default {
         planet: '未知星球',
         hidden: '未知料理',
         preferences: '提醒設定',
+        pausedByChecklist: '今日已完成 {{done}}/{{max}}，新訂單提醒已暫停，明日重置後恢復',
         hint: '手動遊玩時僅整點提醒。自動查單限繁簡中文遊戲，報酬不含速遞費。',
       },
       AssistEncyclopedia: {

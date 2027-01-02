@@ -91,6 +91,8 @@ export const DAILY_CHECKLIST_CATEGORIES: readonly DailyChecklistCategoryId[] = [
 ] as const;
 
 export const HOYOLAB_UTC_HOURS = 8;
+export const STAR_ORDERS_CHECKLIST_ITEM_ID = 'star_orders';
+export const STAR_ORDERS_MAX_STEPS = 3;
 
 export const BUILTIN_CHECKLIST_ITEMS: readonly BuiltinChecklistItem[] = [
   // ── Quick Utilities (8) ──
@@ -124,12 +126,12 @@ export const BUILTIN_CHECKLIST_ITEMS: readonly BuiltinChecklistItem[] = [
     autoSyncTaskEntries: ['MaaPetit_ClaimEvents'],
   },
   {
-    id: 'star_orders',
+    id: STAR_ORDERS_CHECKLIST_ITEM_ID,
     category: 'quick',
     titleKey: 'dailyChecklist.items.starOrders.title',
     descKey: 'dailyChecklist.items.starOrders.desc',
     icon: 'dish',
-    maxSteps: 3,
+    maxSteps: STAR_ORDERS_MAX_STEPS,
     resetKind: 'server_daily',
   },
   {
@@ -470,4 +472,14 @@ export function clampStepCount(count: number, maxSteps: number): number {
 
 export function isItemComplete(count: number, maxSteps: number): boolean {
   return clampStepCount(count, maxSteps) >= maxSteps;
+}
+
+export function isStarOrdersCompletedToday(
+  progressByBucket: Readonly<Record<string, Readonly<Record<string, number>>>>,
+  server: GameServer = 'cn',
+  now = Date.now(),
+): boolean {
+  const key = checklistBucketKey('server_daily', server, now);
+  const count = progressByBucket[key]?.[STAR_ORDERS_CHECKLIST_ITEM_ID] ?? 0;
+  return isItemComplete(count, STAR_ORDERS_MAX_STEPS);
 }
