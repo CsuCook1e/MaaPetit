@@ -90,6 +90,9 @@ pub(in crate::commands::overlay) fn tick(
         host.hide();
         return Some(o.watch_harvest);
     }
+    if host.closing() {
+        return Some(o.watch_harvest);
+    }
     if changed {
         host.wake_if_suspended();
     }
@@ -217,6 +220,22 @@ pub(super) fn desktop_avoid(
     (!preview).then_some(game_foreground_rect).flatten()
 }
 
+fn resolve_menu_labels(words: Option<&serde_json::Value>, locked: bool) -> [String; 4] {
+    let get = |key: &str| {
+        words
+            .and_then(|w| w[key].as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(32).collect::<String>())
+            .unwrap_or_default()
+    };
+    [
+        get("menuTop"),
+        get(if locked { "menuUnlock" } else { "menuLock" }),
+        get("menuCollapse"),
+        get("menuCloseIsland"),
+    ]
+}
+
 fn compose(
     host: &mut Host,
     app: Option<&tauri::AppHandle>,
@@ -300,6 +319,12 @@ fn compose(
                 false,
                 source["more"].as_str().unwrap_or("…"),
             );
+            if let Some(drawer) = f.drawer.as_mut() {
+                drawer.menu_labels = resolve_menu_labels(
+                    o.native_summary.as_ref().and_then(|s| s.get("words")),
+                    f.locked,
+                );
+            }
             if matches!(tab, 2 | 3) {
                 host.input.offset = offset;
             }
@@ -479,6 +504,65 @@ fn session_drawer_uses_exact_logical_height() {
         .unwrap();
         assert_eq!(frame.height, expected);
     }
+}
+
+#[test]
+fn compose_populates_localized_menu_labels_from_words() {
+    let mut o = FishingOverlayOptions {
+        click_through_locked: false,
+        native_summary: Some(serde_json::json!({
+            "scene": "fish",
+            "more": "More",
+            "words": {
+                "menuTop": "Top",
+                "menuLock": "Lock",
+                "menuUnlock": "Unlock",
+                "menuCollapse": "Collapse",
+                "menuCloseIsland": "Close Island"
+            },
+            "analysis": { "tab": 0 }
+        })),
+        ..Default::default()
+    };
+    let mut host = Host::default();
+    host.switch_scene("fish");
+    host.input.expanded = true;
+    let frame = compose(
+        &mut host,
+        None,
+        &o,
+        Capsule {
+            height: 115,
+            locked: false,
+            ..Default::default()
+        },
+        o.native_summary.as_ref().unwrap(),
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        frame.drawer.as_ref().unwrap().menu_labels,
+        ["Top", "Lock", "Collapse", "Close Island"]
+    );
+
+    o.click_through_locked = true;
+    let locked_frame = compose(
+        &mut host,
+        None,
+        &o,
+        Capsule {
+            height: 115,
+            locked: true,
+            ..Default::default()
+        },
+        o.native_summary.as_ref().unwrap(),
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        locked_frame.drawer.as_ref().unwrap().menu_labels,
+        ["Top", "Unlock", "Collapse", "Close Island"]
+    );
 }
 
 #[derive(Default)]

@@ -140,12 +140,63 @@ pub(super) fn make_frame(
     }
 }
 
+fn debug_menu_labels(language: Option<&str>, locked: bool) -> [String; 4] {
+    let lang = language.unwrap_or("zh").to_ascii_lowercase();
+    let labels = if lang.starts_with("zh-tw")
+        || lang.starts_with("zh-hk")
+        || lang.starts_with("zh-hant")
+    {
+        [
+            "返回頂部",
+            if locked { "解鎖" } else { "鎖定" },
+            "收合",
+            "關閉靈動島",
+        ]
+    } else if lang.starts_with("zh") {
+        [
+            "返回顶部",
+            if locked { "解锁" } else { "锁定" },
+            "收起",
+            "关闭灵动岛",
+        ]
+    } else if lang.starts_with("ja") {
+        [
+            "先頭へ",
+            if locked { "ロック解除" } else { "ロック" },
+            "折りたたむ",
+            "島を閉じる",
+        ]
+    } else if lang.starts_with("ko") {
+        [
+            "맨 위로",
+            if locked { "잠금 해제" } else { "잠금" },
+            "접기",
+            "아일랜드 닫기",
+        ]
+    } else if lang.starts_with("vi") {
+        [
+            "Lên đầu",
+            if locked { "Mở khóa" } else { "Khóa" },
+            "Thu gọn",
+            "Tắt đảo",
+        ]
+    } else {
+        [
+            "Top",
+            if locked { "Unlock" } else { "Lock" },
+            "Collapse",
+            "Close Island",
+        ]
+    };
+    labels.map(str::to_owned)
+}
+
 pub(in crate::commands::overlay) fn tick(
     host: &mut Host,
     o: &DebugOverlayOptions,
     app: &tauri::AppHandle,
 ) {
-    if !host.available() {
+    if !host.available() || host.closing() {
         return;
     }
     let (rect, avoid) = if o.desktop {
@@ -322,6 +373,7 @@ pub(in crate::commands::overlay) fn tick(
         f.height = 438;
         host.input.offset = offset;
         if let Some(drawer) = &mut f.drawer {
+            drawer.menu_labels = debug_menu_labels(o.language.as_deref(), f.locked);
             drawer.details = details;
             drawer.selection = host.input.selection.clone().or_else(|| {
                 drawer.rows.first().map(|r| {
@@ -376,5 +428,33 @@ mod tests {
             mismatch[k] = json!(v);
             assert!(!matches_success(&mismatch, &failure));
         }
+    }
+
+    #[test]
+    fn debug_menu_labels_cover_supported_locales_and_lock_state() {
+        assert_eq!(
+            debug_menu_labels(Some("zh-CN"), false),
+            ["返回顶部", "锁定", "收起", "关闭灵动岛"]
+        );
+        assert_eq!(
+            debug_menu_labels(Some("zh-TW"), true),
+            ["返回頂部", "解鎖", "收合", "關閉靈動島"]
+        );
+        assert_eq!(
+            debug_menu_labels(Some("en-US"), false),
+            ["Top", "Lock", "Collapse", "Close Island"]
+        );
+        assert_eq!(
+            debug_menu_labels(Some("ja-JP"), false),
+            ["先頭へ", "ロック", "折りたたむ", "島を閉じる"]
+        );
+        assert_eq!(
+            debug_menu_labels(Some("ko-KR"), false),
+            ["맨 위로", "잠금", "접기", "아일랜드 닫기"]
+        );
+        assert_eq!(
+            debug_menu_labels(Some("vi-VN"), true),
+            ["Lên đầu", "Mở khóa", "Thu gọn", "Tắt đảo"]
+        );
     }
 }

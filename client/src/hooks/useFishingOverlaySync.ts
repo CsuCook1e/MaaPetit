@@ -514,6 +514,14 @@ export function useFishingOverlaySync(ready: boolean) {
       else unlisteners.push(fn);
     });
 
+    void listen<{ enabled?: boolean }>('fishing-overlay-enabled-changed', (event) => {
+      if (disposed || typeof event.payload?.enabled !== 'boolean') return;
+      setFishingOverlay({ enabled: event.payload.enabled });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
+
     return () => {
       disposed = true;
       unlisteners.forEach((fn) => fn());

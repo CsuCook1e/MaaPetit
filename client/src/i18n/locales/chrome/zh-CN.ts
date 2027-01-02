@@ -316,6 +316,11 @@ export default {
     beachTargetSpinyLobster: '龙虾',
     beachSpeciesMeta: '{{kinds}} 种 · {{total}} 只',
     beachMissSummary: '捕获率 {{rate}} · 未确认 {{unconfirmed}}',
+    menuTop: '返回顶部',
+    menuLock: '锁定',
+    menuUnlock: '解锁',
+    menuCollapse: '收起',
+    menuCloseIsland: '关闭灵动岛',
   },
   chrome: {
     task: {

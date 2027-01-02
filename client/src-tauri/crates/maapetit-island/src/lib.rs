@@ -222,7 +222,25 @@ pub struct Drawer {
     pub status: String,
     pub scroll_hover: bool,
     pub menu: bool,
+    pub menu_labels: [String; 4],
     pub more: String,
+}
+
+/// Text color for each segment in the floating bottom-right quick-action menu.
+/// The 4th item ("Close Island") uses semantic rose instead of muted gray so it
+/// always reads as an active, clickable action across light, dark, aurora, and chuxi themes.
+pub fn menu_item_color(index: usize, light: bool) -> u32 {
+    if index == 3 {
+        if light {
+            0xe11d48
+        } else {
+            0xfb7185
+        }
+    } else if light {
+        0x0f172a
+    } else {
+        0xf1f5f9
+    }
 }
 
 impl Capsule {
@@ -272,6 +290,32 @@ pub struct Scrollbar {
 }
 
 impl Drawer {
+    pub fn resolved_menu_labels(&self, locked: bool) -> [String; 4] {
+        let fallback = if self.more.chars().any(|c| ('一'..='鿿').contains(&c)) {
+            [
+                "返回顶部",
+                if locked { "解锁" } else { "锁定" },
+                "收起",
+                "关闭灵动岛",
+            ]
+        } else {
+            [
+                "Top",
+                if locked { "Unlock" } else { "Lock" },
+                "Collapse",
+                "Close Island",
+            ]
+        };
+        std::array::from_fn(|i| {
+            let custom = self.menu_labels[i].trim();
+            if custom.is_empty() {
+                fallback[i].to_owned()
+            } else {
+                custom.to_owned()
+            }
+        })
+    }
+
     pub fn scrollbar(&self) -> Option<Scrollbar> {
         let (offset, count, limit, start, height) = if let Some(v) = &self.versions {
             (v.offset, v.count, 4, 71., 298.)
@@ -569,5 +613,70 @@ mod tests {
         let pixels = crate::render(&f1).unwrap();
         assert_eq!(pixels.len(), (4 * f1.width * f1.height) as usize);
         assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 200));
+
+        // Floating menu renders cleanly across light, dark, aurora, and chuxi themes.
+        for (theme, chuxi) in [
+            ("light", false),
+            ("dark", false),
+            ("aurora", false),
+            ("dark", true),
+            ("light", true),
+        ] {
+            f1.theme = theme.into();
+            f1.chuxi = chuxi;
+            let pixels = crate::render(&f1).unwrap();
+            assert_eq!(pixels.len(), (4 * f1.width * f1.height) as usize);
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 200));
+        }
+    }
+
+    #[test]
+    fn menu_close_item_uses_active_semantic_color_and_explicit_labels() {
+        // Muted gray values from paint.rs (light: 0x64748b, dark: 0x94a3b8) must never be used for item 4.
+        assert_ne!(menu_item_color(3, true), 0x64748b);
+        assert_ne!(menu_item_color(3, false), 0x94a3b8);
+        assert_eq!(menu_item_color(3, true), 0xe11d48);
+        assert_eq!(menu_item_color(3, false), 0xfb7185);
+        for i in 0..3 {
+            assert_eq!(menu_item_color(i, true), 0x0f172a);
+            assert_eq!(menu_item_color(i, false), 0xf1f5f9);
+        }
+
+        let zh_drawer = Drawer {
+            more: "更多".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            zh_drawer.resolved_menu_labels(false),
+            ["返回顶部", "锁定", "收起", "关闭灵动岛"]
+        );
+        assert_eq!(
+            zh_drawer.resolved_menu_labels(true),
+            ["返回顶部", "解锁", "收起", "关闭灵动岛"]
+        );
+
+        let en_drawer = Drawer {
+            more: "More".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            en_drawer.resolved_menu_labels(false),
+            ["Top", "Lock", "Collapse", "Close Island"]
+        );
+
+        let custom_drawer = Drawer {
+            more: "その他".into(),
+            menu_labels: [
+                "先頭へ".into(),
+                "ロック".into(),
+                "折りたたむ".into(),
+                "島を閉じる".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_drawer.resolved_menu_labels(false),
+            ["先頭へ", "ロック", "折りたたむ", "島を閉じる"]
+        );
     }
 }

@@ -316,6 +316,11 @@ export default {
     beachTargetSpinyLobster: 'ロブスター',
     beachSpeciesMeta: '{{kinds}} 種 · {{total}} 匹',
     beachMissSummary: '捕獲率 {{rate}} · 未確認 {{unconfirmed}}',
+    menuTop: '先頭へ',
+    menuLock: 'ロック',
+    menuUnlock: 'ロック解除',
+    menuCollapse: '折りたたむ',
+    menuCloseIsland: '島を閉じる',
   },
   chrome: {
     task: {

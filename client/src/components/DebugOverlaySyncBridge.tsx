@@ -70,6 +70,14 @@ function DebugOverlayActiveBridge() {
       else unlisteners.push(fn);
     });
 
+    void listen<{ enabled?: boolean }>('debug-overlay-enabled-changed', (event) => {
+      if (disposed || typeof event.payload?.enabled !== 'boolean') return;
+      setDebugOverlay({ enabled: event.payload.enabled });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
+
     return () => {
       disposed = true;
       unlisteners.forEach((fn) => fn());

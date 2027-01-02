@@ -316,6 +316,11 @@ export default {
     beachTargetSpinyLobster: 'Lobster',
     beachSpeciesMeta: '{{kinds}} kinds · {{total}} caught',
     beachMissSummary: 'Capture rate {{rate}} · unconfirmed {{unconfirmed}}',
+    menuTop: 'Top',
+    menuLock: 'Lock',
+    menuUnlock: 'Unlock',
+    menuCollapse: 'Collapse',
+    menuCloseIsland: 'Close Island',
   },
   chrome: {
     task: {

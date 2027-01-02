@@ -316,6 +316,11 @@ export default {
     beachTargetSpinyLobster: '랍스터',
     beachSpeciesMeta: '{{kinds}}종 · {{total}}마리',
     beachMissSummary: '포획률 {{rate}} · 미확인 {{unconfirmed}}',
+    menuTop: '맨 위로',
+    menuLock: '잠금',
+    menuUnlock: '잠금 해제',
+    menuCollapse: '접기',
+    menuCloseIsland: '아일랜드 닫기',
   },
   chrome: {
     task: {

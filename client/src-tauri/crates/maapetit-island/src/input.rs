@@ -6,6 +6,7 @@ pub enum Action {
     Lock,
     Expand,
     More,
+    Close,
     Scope(bool),
     Start,
     Ignore,
@@ -42,7 +43,7 @@ pub fn hit(f: &Capsule, x: i32, y: i32) -> Action {
                     0 => Action::Start,
                     1 => Action::Lock,
                     2 => Action::Expand,
-                    _ => Action::More,
+                    _ => Action::Close,
                 }
             } else {
                 Action::More
@@ -280,9 +281,10 @@ mod tests {
         assert_eq!(hit(&frame, 180, menu_y), Action::Start);
         assert_eq!(hit(&frame, 260, menu_y), Action::Lock);
         assert_eq!(hit(&frame, 340, menu_y), Action::Expand);
-        assert_eq!(hit(&frame, 430, menu_y), Action::More);
-        // Clicking outside dismisses the menu
+        assert_eq!(hit(&frame, 430, menu_y), Action::Close);
+        // Clicking outside or clicking the "More" button below dismisses the menu without closing the island
         assert_eq!(hit(&frame, 80, menu_y), Action::More);
         assert_eq!(hit(&frame, 200, 130), Action::More);
+        assert_eq!(hit(&frame, 435, 542 - 15), Action::More);
     }
 }

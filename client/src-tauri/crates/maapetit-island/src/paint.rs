@@ -3420,7 +3420,6 @@ fn draw_drawer(ctx: &DrawerPaint<'_>, drawer: &crate::Drawer, f: &Capsule) -> Re
         solid,
         text,
         bold,
-        ink,
         surface,
         ..
     } = *ctx;
@@ -3561,21 +3560,7 @@ fn draw_drawer(ctx: &DrawerPaint<'_>, drawer: &crate::Drawer, f: &Capsule) -> Re
             ],
             false,
         )?;
-        let labels = if drawer.more.chars().any(|c| ('一'..='鿿').contains(&c)) {
-            [
-                "返回顶部",
-                if f.locked { "解锁" } else { "锁定" },
-                "收起",
-                "关闭",
-            ]
-        } else {
-            [
-                "Top",
-                if f.locked { "Unlock" } else { "Lock" },
-                "Collapse",
-                "Close",
-            ]
-        };
+        let labels = drawer.resolved_menu_labels(f.locked);
         let seg_w = 314. / 4.;
         for (i, label) in labels.iter().enumerate() {
             if i > 0 {
@@ -3591,7 +3576,7 @@ fn draw_drawer(ctx: &DrawerPaint<'_>, drawer: &crate::Drawer, f: &Capsule) -> Re
                 rect(152. + i as f32 * seg_w, ctx.h - 66., seg_w, 32.),
                 9.8,
                 bold,
-                if i == 3 { muted } else { ink },
+                crate::menu_item_color(i, ctx.light),
                 true,
             )?;
         }

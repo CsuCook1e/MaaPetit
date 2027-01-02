@@ -17,6 +17,9 @@ describe('native island configuration', () => {
     expect(words.beachCaughtLabel).toBeTruthy();
     expect(words.beachLiveClawWarn).toBeTruthy();
     expect(words.beachClampOrdinal).toContain('{{n}}');
+    for (const key of ['menuTop', 'menuLock', 'menuUnlock', 'menuCollapse', 'menuCloseIsland'] as const) {
+      expect(words[key]).toBeTruthy();
+    }
     expect(Object.keys(prices).length).toBeGreaterThan(100);
     expect(prices['蓝带荷包鱼'].prices).toHaveLength(3);
     expect(prices['黄金突额隆头鱼'].book).toBe(192);

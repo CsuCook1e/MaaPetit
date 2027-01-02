@@ -316,6 +316,11 @@ export default {
     beachTargetSpinyLobster: 'Tôm hùm gai',
     beachSpeciesMeta: '{{kinds}} loài · {{total}} con',
     beachMissSummary: 'Tỉ lệ bắt thành công {{rate}} · {{unconfirmed}} lần chưa xác nhận',
+    menuTop: 'Lên đầu',
+    menuLock: 'Khóa',
+    menuUnlock: 'Mở khóa',
+    menuCollapse: 'Thu gọn',
+    menuCloseIsland: 'Tắt đảo',
   },
   chrome: {
     task: {

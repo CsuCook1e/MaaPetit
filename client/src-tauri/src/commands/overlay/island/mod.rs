@@ -27,6 +27,7 @@ pub(super) struct Host {
     protected: Option<bool>,
     retry_at: Option<std::time::Instant>,
     retry_count: u32,
+    close_pending: Option<std::time::Instant>,
     basic: bool,
     rebuild_attempted: bool,
     input: input::Input,
@@ -120,10 +121,28 @@ impl Host {
         self.release_surface();
         self.retry_at = None;
         self.retry_count = 0;
+        self.close_pending = None;
         self.basic = false;
         self.rebuild_attempted = false;
         self.input = Default::default();
         self.placement.end_preview();
+    }
+
+    pub(super) fn begin_close(&mut self) {
+        self.hide();
+        self.close_pending = Some(std::time::Instant::now());
+    }
+
+    pub(super) fn closing(&mut self) -> bool {
+        let Some(since) = self.close_pending else {
+            return false;
+        };
+        if since.elapsed() < std::time::Duration::from_secs(2) {
+            true
+        } else {
+            self.close_pending = None;
+            false
+        }
     }
 
     fn switch_scene(&mut self, scene: &str) {
