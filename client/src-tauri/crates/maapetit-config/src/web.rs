@@ -50,6 +50,7 @@ const SETTINGS: &[&str] = &[
     "hotkeys",
     "hdrCaptureMode",
     "hdrBrightness",
+    "selectedWindow",
     "maxLogsPerInstance",
     "preActionConnectDelaySec",
     "preflightAcks",
@@ -119,6 +120,37 @@ const ROOT: &[&str] = &[
     "newTaskNames",
 ];
 const DEVICE: &[&str] = &["windowName", "adbDeviceName"];
+/// A browser may choose the window by identity, but the executable path and
+/// process id of the host's window are local details it neither needs nor sets.
+const WINDOW_IDENTITY: &[&str] = &["handle", "windowName", "className"];
+
+fn window_selection_view(value: &Value) -> Value {
+    match value {
+        Object(_) => select(value, WINDOW_IDENTITY),
+        Null => Null,
+        _ => json!({}),
+    }
+}
+
+/// Keep the host-only process details of an unchanged selection when a browser
+/// sends back only the identity it was shown. Omitting the selection or
+/// changing its identity still clears them.
+fn preserve_window_process_details(previous: &Value, incoming: &Value) -> Value {
+    let mut next = incoming.clone();
+    let same_identity = WINDOW_IDENTITY
+        .iter()
+        .all(|key| previous.get(key) == incoming.get(key));
+    if same_identity {
+        if let Some(object) = next.as_object_mut() {
+            for key in ["processPath", "processId"] {
+                if let Some(value) = previous.get(key) {
+                    object.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+    }
+    next
+}
 const UPDATE: &[&str] = &["channel", "autoUpdate", "autoCheckIntervalMinutes"];
 const STATUS: &[&str] = &[
     "cdkConfigured",
@@ -415,6 +447,12 @@ impl AppConfigState {
         let mut view = select(data, ROOT);
         view["version"] = data["version"].clone();
         view["settings"] = select(&data["settings"], SETTINGS);
+        // Show the window identity to a browser, never the host's executable
+        // path or process id. A browser keeps the host's process details when it
+        // saves an unchanged selection back (see `merge`).
+        if let Some(selection) = data["settings"].get("selectedWindow") {
+            view["settings"]["selectedWindow"] = window_selection_view(selection);
+        }
         view["settings"]["gameServer"] = json!(crate::game_server(data));
         replace(&mut view["settings"], &data["settings"], DISPLAY);
         let notify = &data["settings"]["externalNotification"];
@@ -550,6 +588,15 @@ impl ConfigChange {
         let mut config = previous_config.clone();
         replace(&mut config, incoming, ROOT);
         replace(&mut config["settings"], &incoming["settings"], SETTINGS);
+        if let Some(selection) = incoming["settings"].get("selectedWindow") {
+            // A browser may send more than it was shown; only the identity
+            // fields are accepted from it.
+            let selection = window_selection_view(selection);
+            config["settings"]["selectedWindow"] = preserve_window_process_details(
+                &previous_config["settings"]["selectedWindow"],
+                &selection,
+            );
+        }
         // Older clients omit the clock setting. Keep the host's selection in that case.
         if let Some(server) = incoming["settings"].get("gameServer") {
             match server.as_str() {
@@ -725,6 +772,49 @@ mod tests {
         let view = task_view(&task, Some(&project));
         assert!(!view.to_string().contains("secret"));
         assert_eq!(view["optionValues"]["form"]["values"]["label"], "visible");
+    }
+
+    #[test]
+    fn manual_window_projection_hides_host_path_and_keeps_it_on_same_identity_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = AppConfigState::open(root, root);
+        let selected = json!({
+            "handle": 4321, "windowName": "PetitPlanet - Moonlight", "className": "SDL_app",
+            "processPath": "C:\\Moonlight\\Moonlight.exe", "processId": 987
+        });
+        store
+            .save_config(
+                0,
+                json!({ "version": "1.0", "instances": [], "settings": { "selectedWindow": selected } }),
+            )
+            .unwrap();
+        let view = store.web_config()["config"].take();
+        assert_eq!(
+            view["settings"]["selectedWindow"],
+            json!({ "handle": 4321, "windowName": "PetitPlanet - Moonlight", "className": "SDL_app" })
+        );
+        assert!(!view.to_string().contains("Moonlight.exe"));
+        assert!(!view.to_string().contains("987"));
+        store
+            .apply_web(ConfigChange { _locks: None, revision: 1, config: view, change: None })
+            .unwrap();
+        let saved = store.snapshot().value["settings"]["selectedWindow"].clone();
+        assert_eq!(saved["processPath"], "C:\\Moonlight\\Moonlight.exe");
+        assert_eq!(saved["processId"], 987);
+
+        // A browser can change the window identity, which drops the old path.
+        let mut edit = store.web_config()["config"].take();
+        edit["settings"]["selectedWindow"] = json!({
+            "handle": 99, "windowName": "Other", "className": "SDL_app"
+        });
+        store
+            .apply_web(ConfigChange { _locks: None, revision: 2, config: edit, change: None })
+            .unwrap();
+        let saved = store.snapshot().value["settings"]["selectedWindow"].clone();
+        assert_eq!(saved["handle"], 99);
+        assert!(saved.get("processPath").is_none());
+        assert!(saved.get("processId").is_none());
     }
 
     #[test]

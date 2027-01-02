@@ -1,8 +1,11 @@
 import type { ControllerItem, ControllerType, SavedDeviceInfo } from '@/types/interface';
 import type { AdbDevice, ControllerConfig, GamescopeInstance } from '@/types/maa';
 import { maaService } from '@/services/maaService';
+import { useAppStore } from '@/stores/appStore';
+import { findSelectedWindow } from '@/utils/selectedWindow';
 import { loggers } from '@/utils/logger';
 import { isTauri } from '@/utils/paths';
+import i18n from '@/i18n';
 import {
   LinuxInputMethod,
   LinuxScreencapMethod,
@@ -15,6 +18,14 @@ import {
 } from '@/types/maa';
 
 export type DesktopWindowControllerType = Extract<ControllerType, 'Win32' | 'MacOS' | 'Gamepad'>;
+
+/** 手动选中的窗口当前不存在；调用方应提示用户，而不是回退到其他窗口。 */
+export class SelectedWindowNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SelectedWindowNotFoundError';
+  }
+}
 
 /**
  * 选择快捷服务使用的控制器：优先当前实例所选，其次 Win32，最后首个 Linux。
@@ -31,6 +42,11 @@ export function resolvePreferredController(
     controllers.find((item) => item.type === 'MacOS') ??
     controllers.find((item) => item.type === 'Linux')
   );
+}
+
+/** 手动选择窗口仅对 Win32 桌面采集生效（设置项与宿主发现都按这一范围实现）。 */
+export function supportsManualWindowSelection(type: ControllerType | undefined): boolean {
+  return type === 'Win32';
 }
 
 /** 使用 MaaToolkit 桌面窗口发现流程的控制器类型。 */
@@ -322,11 +338,27 @@ export async function connectPreferredController(
   controller: ControllerItem,
   savedDevice: SavedDeviceInfo | undefined,
   hdrOptions?: { mode?: 'auto' | 'force' | 'off'; brightness?: number },
-  options?: { quiet?: boolean },
+  options?: { quiet?: boolean; selectedWindow?: import('@/types/config').SelectedWindowInfo },
 ): Promise<PreferredControllerConnection | null> {
   if (isDesktopWindowControllerType(controller.type)) {
-    const { classRegex, titleRegex } = getDesktopWindowFilters(controller);
-    const windows = await maaService.findWin32Windows(classRegex, titleRegex, options?.quiet);
+    const selectedWindow = supportsManualWindowSelection(controller.type)
+      ? (options?.selectedWindow ?? useAppStore.getState().selectedWindow)
+      : undefined;
+    let windows;
+    if (selectedWindow) {
+      // The manually chosen window may be a streaming host such as Moonlight,
+      // so do not filter by the controller's game class/title regexes. If the
+      // selection is missing, fail with an explicit error instead of guessing.
+      const allWindows = await maaService.findWin32Windows(undefined, undefined, options?.quiet);
+      const matched = findSelectedWindow(allWindows, selectedWindow);
+      if (!matched) {
+        throw new SelectedWindowNotFoundError(i18n.t('settings.selectedWindowNotFound'));
+      }
+      windows = [matched];
+    } else {
+      const { classRegex, titleRegex } = getDesktopWindowFilters(controller);
+      windows = await maaService.findWin32Windows(classRegex, titleRegex, options?.quiet);
+    }
     if (!windows[0]) return null;
     const config = buildDesktopWindowControllerConfig(controller, windows[0].handle, hdrOptions);
     if (!config) return null;

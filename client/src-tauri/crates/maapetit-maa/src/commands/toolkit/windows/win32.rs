@@ -54,6 +54,7 @@ extern "system" {
     fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
     fn GetWindowTextLengthW(hwnd: *mut c_void) -> i32;
     fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
     fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
     fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
     fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
@@ -154,11 +155,14 @@ unsafe fn read_window_candidate(hwnd: *mut c_void) -> DesktopWindowCandidate {
     };
 
     let primary_monitor = monitor_info_for_hwnd(hwnd).map(|(is_primary, _)| is_primary);
+    let mut process_id = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut process_id);
 
     DesktopWindowCandidate {
         handle: hwnd as usize as u64,
         class_name,
         window_name,
+        process_id,
         visible: IsWindowVisible(hwnd) != 0,
         iconic: IsIconic(hwnd) != 0,
         cloaked: is_cloaked(hwnd),

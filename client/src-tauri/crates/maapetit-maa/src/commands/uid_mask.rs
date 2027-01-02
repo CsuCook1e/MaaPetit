@@ -190,6 +190,15 @@ struct GameFinder {
 
 impl GameFinder {
     fn find(&mut self, now: Instant) -> Option<u64> {
+        // A manually selected window (e.g. Moonlight) takes precedence over the
+        // game's own class/title patterns, and is resolved again whenever the
+        // saved handle is gone. While a selection exists, never silently target
+        // a different window if the selected one is not on the desktop.
+        if super::window_selection::active_window().is_some() {
+            let handle = super::window_selection::active_window_handle();
+            self.handle = handle;
+            return handle;
+        }
         if let Some(handle) = self.handle {
             // SAFETY: IsWindow accepts stale handles, including a game closed since.
             if unsafe { IsWindow(Some(HWND(handle as _))) }.as_bool() {

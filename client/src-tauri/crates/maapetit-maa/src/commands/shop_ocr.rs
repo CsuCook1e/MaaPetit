@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use maapetit_hdr::ManagedController;
 
-use super::types::MaaState;
+use super::types::{ControllerConfig, MaaState};
 use maapetit_storage as utils;
 
 pub const ERR_MAA_UNAVAILABLE: &str = "SHOP_OCR_MAA_UNAVAILABLE";
@@ -31,13 +31,14 @@ pub struct ShopOcrCaptureResult {
     pub raw_texts: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OcrBox {
     pub text: String,
     pub x: i32,
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    pub score: f64,
 }
 
 struct CachedOcrEngine {
@@ -121,7 +122,7 @@ fn find_loaded_instance_resource(state: &MaaState) -> Option<Resource> {
         .cloned()
 }
 
-fn ensure_ocr_tasker(state: &MaaState) -> Result<Tasker, String> {
+pub(crate) fn ensure_ocr_tasker(state: &MaaState) -> Result<Tasker, String> {
     let mut guard = runtime()
         .engine
         .lock()
@@ -181,7 +182,10 @@ fn is_petit_planet_window(name: &str, class_name: &str) -> bool {
     lower_class == "unitywndclass" && lower_name.contains("petit")
 }
 
-fn capture_via_existing_instance(state: &MaaState) -> Option<MaaImageBuffer> {
+fn capture_via_existing_instance(
+    state: &MaaState,
+    selected_handle: Option<u64>,
+) -> Option<MaaImageBuffer> {
     let (controller, is_busy) = {
         let instances = state.instances.lock().ok()?;
         instances
@@ -190,6 +194,16 @@ fn capture_via_existing_instance(state: &MaaState) -> Option<MaaImageBuffer> {
                 let ctrl = inst.controller.as_ref()?;
                 if !ctrl.connected() {
                     return None;
+                }
+                // With a manually selected window, only reuse the instance
+                // that is actually connected to it; capturing another
+                // instance's stream (e.g. the game's own window) would read
+                // the wrong screen.
+                if let Some(selected) = selected_handle {
+                    match inst.controller_config.as_ref() {
+                        Some(ControllerConfig::Win32 { handle, .. }) if *handle == selected => {}
+                        _ => return None,
+                    }
                 }
                 Some((ctrl.clone(), inst.busy()))
             })
@@ -214,13 +228,23 @@ fn capture_via_existing_instance(state: &MaaState) -> Option<MaaImageBuffer> {
 }
 
 fn capture_via_win32_window() -> Result<MaaImageBuffer, String> {
-    let windows = catch_toolkit_ffi(Toolkit::find_desktop_windows)?
-        .map_err(|_| ERR_TOOLKIT_UNAVAILABLE.to_string())?;
-    let target = windows
-        .iter()
-        .find(|w| is_petit_planet_window(&w.window_name, &w.class_name))
-        .ok_or_else(|| ERR_WINDOW_NOT_FOUND.to_string())?;
-    let hwnd = target.hwnd;
+    // A manually selected window (e.g. Moonlight) wins over the game's own
+    // class/title, exactly as it does for discovery and connection. While a
+    // selection exists, do not fall back to guessing a different window.
+    let manual = super::window_selection::active_window();
+    let hwnd = if manual.is_some() {
+        super::window_selection::active_resolved_window()
+            .ok_or_else(|| ERR_WINDOW_NOT_FOUND.to_string())?
+            .handle as usize
+    } else {
+        let windows = catch_toolkit_ffi(Toolkit::find_desktop_windows)?
+            .map_err(|_| ERR_TOOLKIT_UNAVAILABLE.to_string())?;
+        let target = windows
+            .iter()
+            .find(|w| is_petit_planet_window(&w.window_name, &w.class_name))
+            .ok_or_else(|| ERR_WINDOW_NOT_FOUND.to_string())?;
+        target.hwnd
+    };
 
     let mut guard = runtime()
         .capture
@@ -313,7 +337,14 @@ fn parse_ocr_boxes(detail: &Value) -> Vec<OcrBox> {
         let y = rect[1].as_i64().unwrap_or(0) as i32;
         let w = rect[2].as_i64().unwrap_or(0) as i32;
         let h = rect[3].as_i64().unwrap_or(0) as i32;
-        out.push(OcrBox { text, x, y, w, h });
+        out.push(OcrBox {
+            text,
+            x,
+            y,
+            w,
+            h,
+            score: entry.get("score").and_then(Value::as_f64).unwrap_or(1.0),
+        });
     }
     out
 }
@@ -592,7 +623,7 @@ pub fn extract_selected_card_item_name(boxes: &[OcrBox]) -> Option<String> {
     }
 }
 
-fn run_ocr_on_roi(
+pub fn run_ocr_on_roi(
     tasker: &Tasker,
     image: &MaaImageBuffer,
     roi: [i32; 4],
@@ -650,7 +681,16 @@ pub async fn aggregator_capture_shop_item_impl(
     let state = state.clone();
     tokio::task::spawn_blocking(move || {
         state.library.ensure_loaded().map_err(|_| ERR_MAA_UNAVAILABLE.to_string())?;
-        let image = match capture_via_existing_instance(&state) {
+        let selected_handle = if super::window_selection::active_window().is_some() {
+            Some(
+                super::window_selection::active_resolved_window()
+                    .ok_or_else(|| ERR_WINDOW_NOT_FOUND.to_string())?
+                    .handle,
+            )
+        } else {
+            None
+        };
+        let image = match capture_via_existing_instance(&state, selected_handle) {
             Some(img) if img.width() > 0 && img.height() > 0 => img,
             _ => capture_via_win32_window()?,
         };
@@ -711,6 +751,7 @@ mod tests {
                 y: 382,
                 w: 150,
                 h: 26,
+                score: 1.0,
             },
             OcrBox {
                 text: "F".into(),
@@ -718,6 +759,7 @@ mod tests {
                 y: 438,
                 w: 16,
                 h: 20,
+                score: 1.0,
             },
             OcrBox {
                 text: "购买".into(),
@@ -725,6 +767,7 @@ mod tests {
                 y: 434,
                 w: 48,
                 h: 26,
+                score: 1.0,
             },
             OcrBox {
                 text: "1,100".into(),
@@ -732,6 +775,7 @@ mod tests {
                 y: 434,
                 w: 62,
                 h: 26,
+                score: 1.0,
             },
             OcrBox {
                 text: "试穿".into(),
@@ -739,6 +783,7 @@ mod tests {
                 y: 492,
                 w: 48,
                 h: 26,
+                score: 1.0,
             },
             OcrBox {
                 text: "查看服装详情".into(),
@@ -746,6 +791,7 @@ mod tests {
                 y: 548,
                 w: 132,
                 h: 26,
+                score: 1.0,
             },
         ];
         assert_eq!(
@@ -763,6 +809,7 @@ mod tests {
                 y: 380,
                 w: 60,
                 h: 24,
+                score: 1.0,
             },
             OcrBox {
                 text: "运动短上衣".into(),
@@ -770,6 +817,7 @@ mod tests {
                 y: 382,
                 w: 105,
                 h: 24,
+                score: 1.0,
             },
             OcrBox {
                 text: "购买".into(),
@@ -777,6 +825,7 @@ mod tests {
                 y: 435,
                 w: 48,
                 h: 26,
+                score: 1.0,
             },
         ];
         assert_eq!(
@@ -794,6 +843,7 @@ mod tests {
                 y: 590,
                 w: 40,
                 h: 20,
+                score: 1.0,
             },
             OcrBox {
                 text: "背包".into(),
@@ -801,6 +851,7 @@ mod tests {
                 y: 60,
                 w: 40,
                 h: 22,
+                score: 1.0,
             },
             OcrBox {
                 text: "1,100".into(),
@@ -808,6 +859,7 @@ mod tests {
                 y: 434,
                 w: 62,
                 h: 26,
+                score: 1.0,
             },
         ];
         assert_eq!(extract_shop_item_name(&boxes), None);
@@ -852,6 +904,7 @@ mod tests {
                 y: 205,
                 w: 108,
                 h: 18,
+                score: 1.0,
             },
             OcrBox {
                 text: "200".into(),
@@ -859,6 +912,7 @@ mod tests {
                 y: 228,
                 w: 36,
                 h: 16,
+                score: 1.0,
             },
         ];
         assert_eq!(
@@ -873,6 +927,7 @@ mod tests {
                 y: 205,
                 w: 18,
                 h: 18,
+                score: 1.0,
             },
             OcrBox {
                 text: "10".into(),
@@ -880,6 +935,7 @@ mod tests {
                 y: 228,
                 w: 24,
                 h: 16,
+                score: 1.0,
             },
         ];
         assert_eq!(

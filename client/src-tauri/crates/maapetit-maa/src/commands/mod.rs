@@ -13,6 +13,7 @@ pub(crate) mod run;
 pub(crate) mod state;
 pub(crate) mod toolkit;
 pub(crate) mod window_hold;
+pub mod window_selection;
 
 #[cfg(windows)]
 mod task_power;
@@ -21,3 +22,4 @@ mod uid_mask;
 mod uid_mask_style;
 
 pub mod shop_ocr;
+pub mod market_image_ocr;

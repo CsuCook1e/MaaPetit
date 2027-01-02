@@ -17,6 +17,8 @@ export interface Win32Window {
   handle: number;
   class_name: string;
   window_name: string;
+  /** 拥有该窗口的进程 ID（跨平台回退为 0） */
+  process_id?: number;
 }
 
 /** gamescope 实例（同一 display 上的截图节点 + libei 输入 socket） */

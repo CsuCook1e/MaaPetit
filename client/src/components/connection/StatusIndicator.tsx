@@ -1,6 +1,9 @@
 import { useTranslation } from 'react-i18next';
 import { Loader2, Wifi, WifiOff, CheckCircle } from 'lucide-react';
-import { getLinuxDeviceName } from '@/services/controller';
+import {
+  getLinuxDeviceName,
+  supportsManualWindowSelection,
+} from '@/services/controller';
 import type { ConnectionPanelModel } from './useConnectionPanel';
 
 export function StatusIndicator({
@@ -14,6 +17,7 @@ export function StatusIndicator({
   activeInstance,
   controllerType,
   linuxNeeds,
+  manualWindow,
 }: ConnectionPanelModel['statusIndicator']) {
   const { t } = useTranslation();
   // 截断文本并添加省略号
@@ -27,6 +31,14 @@ export function StatusIndicator({
     const savedDevice = activeInstance?.savedDevice;
     if (savedDevice?.adbDeviceName) {
       return truncateText(savedDevice.adbDeviceName, 6);
+    }
+    if (supportsManualWindowSelection(controllerType) && manualWindow) {
+      // 设置页里选的窗口不一定已经连接，也不一定写入 savedDevice；
+      // 状态栏仍应显示已选窗口，而不是「未连接」。
+      return truncateText(
+        manualWindow.windowName || manualWindow.className || `#${manualWindow.handle}`,
+        6,
+      );
     }
     if (savedDevice?.windowName) {
       return truncateText(savedDevice.windowName, 6);
@@ -64,6 +76,7 @@ export function StatusIndicator({
   // 判断是否有历史设备记录（按当前控制器配置筛选：不依赖 gamescope 的配置不把残留的 gamescopeDisplayNo 视为历史设备）
   const hasHistoricalDevice = () => {
     const s = activeInstance?.savedDevice;
+    if (supportsManualWindowSelection(controllerType) && manualWindow) return true;
     if (!s) return false;
     return (
       s.adbDeviceName ||

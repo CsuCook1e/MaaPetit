@@ -29,6 +29,8 @@ function probeInstance(instanceId: string): IdleProbe | null {
     connected: state.instanceConnectionStatus[instanceId] === 'Connected',
     running: instance.isRunning,
     reserved: dailyWindowReserved(),
+    // 手动选择的窗口是用户的显式选择，不要因空闲断开让它看起来像掉线。
+    manualSelected: Boolean(state.selectedWindow),
   };
 }
 

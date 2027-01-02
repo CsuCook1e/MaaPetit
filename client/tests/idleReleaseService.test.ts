@@ -245,6 +245,7 @@ describe('idle release', () => {
     ['the window is not connected', { connected: false }],
     ['a task is running', { running: true }],
     ['a task is starting', { reserved: true }],
+    ['a window was manually selected', { manualSelected: true }],
   ])('keeps the connection and resets the countdown when %s', (_name, patch) => {
     const probe = { ...idle, ...patch };
     expect(isIdle(probe)).toBe(false);

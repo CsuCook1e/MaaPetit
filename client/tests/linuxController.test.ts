@@ -49,6 +49,17 @@ const win32: ControllerItem = {
   win32: { class_regex: 'UnityWndClass', window_regex: 'Petit' },
 };
 
+const macos: ControllerItem = {
+  name: 'petit_macos',
+  type: 'MacOS',
+  display_short_side: 720,
+  macos: {
+    title_regex: 'Petit Planet',
+    screencap: 'ScreenCaptureKit',
+    input: 'GlobalEvent',
+  },
+};
+
 describe('resolvePreferredController', () => {
   it('prefers the selected controller', () => {
     expect(resolvePreferredController([win32, gamescope, portal], portal.name)).toBe(portal);
@@ -210,6 +221,53 @@ describe('connectPreferredController', () => {
   it('returns null without a matching window', async () => {
     mocks.findWin32Windows.mockResolvedValue([]);
     expect(await connectPreferredController(win32, undefined)).toBeNull();
+  });
+
+  it('uses the manual selection only for Win32', async () => {
+    mocks.findWin32Windows.mockResolvedValue([
+      { handle: 9, class_name: 'SDL_app', window_name: 'PetitPlanet - Moonlight' },
+    ]);
+    const selectedWindow = {
+      handle: 9,
+      windowName: 'PetitPlanet - Moonlight',
+      className: 'SDL_app',
+    };
+    const connection = await connectPreferredController(win32, undefined, undefined, {
+      quiet: true,
+      selectedWindow,
+    });
+    expect(connection?.config).toMatchObject({ type: 'Win32', handle: 9 });
+    expect(mocks.findWin32Windows).toHaveBeenCalledWith(undefined, undefined, true);
+
+    mocks.findWin32Windows.mockClear();
+    mocks.findWin32Windows.mockResolvedValue([
+      { handle: 21, class_name: 'GameWindow', window_name: 'Petit Planet' },
+    ]);
+    const macConnection = await connectPreferredController(macos, undefined, undefined, {
+      quiet: true,
+      selectedWindow,
+    });
+    expect(macConnection?.config).toMatchObject({ type: 'MacOS', handle: 21 });
+    expect(mocks.findWin32Windows).toHaveBeenCalledWith(
+      undefined,
+      'Petit Planet',
+      true,
+    );
+  });
+
+  it('does not fall back to another window when the manual selection is missing', async () => {
+    mocks.findWin32Windows.mockResolvedValue([
+      { handle: 9, class_name: 'UnityWndClass', window_name: '星布谷地' },
+    ]);
+    await expect(
+      connectPreferredController(win32, undefined, undefined, {
+        selectedWindow: {
+          handle: 7,
+          windowName: 'PetitPlanet - Moonlight',
+          className: 'SDL_app',
+        },
+      }),
+    ).rejects.toThrow();
   });
 
   it('uses Linux discovery for Linux controllers', async () => {

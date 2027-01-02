@@ -9,6 +9,7 @@ import { SwitchButton } from '@/components/ui/FormControls';
 import { HelpTip } from '@/components/ui/HelpTip';
 import { TaskSettingsSection } from './TaskSettingsSection';
 import { Segmented } from '@/components/ui/Segmented';
+import { SelectedWindowSetting } from './SelectedWindowSetting';
 
 export function GameEngineSection() {
   const show = useSettingMatch();
@@ -47,7 +48,7 @@ export function GameEngineSection() {
   return (
     <section id="section-game-engine" className="@container space-y-4">
       <h2 className="text-base font-bold text-text-primary">{t('settings.nav.gameEngine')}</h2>
-      <div hidden={!show('settings.cards.displayAndCapture', 'settings.hdrCapture', 'settings.hdrBrightness', 'settings.win32CaptureCompatibility', 'settings.releaseWindowWhenIdle', 'GameDisplayProfile')} className="mp-card">
+      <div hidden={!show('settings.cards.displayAndCapture', 'settings.selectedWindow', 'settings.hdrCapture', 'settings.hdrBrightness', 'settings.win32CaptureCompatibility', 'settings.releaseWindowWhenIdle', 'GameDisplayProfile')} className="mp-card">
         <div className="mp-card-head">
           <h3 className="mp-card-title">{t('settings.cards.displayAndCapture')}</h3>
         </div>
@@ -57,6 +58,11 @@ export function GameEngineSection() {
           embedded
           cardKey="settings.cards.displayAndCapture"
         />
+        {isWindowsOS(backendOS) && (
+          <div hidden={!show('settings.selectedWindow', 'settings.cards.displayAndCapture')}>
+            <SelectedWindowSetting />
+          </div>
+        )}
         {/* HDR 截取与色调映射只在 Windows WGC 采集链路上存在，
               非 Windows 平台显示这两个开关只会让人以为打开了什么。 */}
         {isWindowsOS(backendOS) && (

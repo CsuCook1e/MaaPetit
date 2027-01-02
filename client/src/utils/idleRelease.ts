@@ -12,11 +12,20 @@ export interface IdleProbe {
   running: boolean;
   /** 正在开始任务（前置动作、连接、加载资源期间都持有预留） */
   reserved: boolean;
+  /** 用户手动选定了游戏窗口：显式选择优先，保持连接不要空闲断开 */
+  manualSelected?: boolean;
 }
 
 /** 已连接、没有任务、也没有正在开始的任务，且设置允许断开。 */
 export function isIdle(probe: IdleProbe): boolean {
-  return probe.enabled && probe.win32 && probe.connected && !probe.running && !probe.reserved;
+  return (
+    probe.enabled &&
+    probe.win32 &&
+    probe.connected &&
+    !probe.running &&
+    !probe.reserved &&
+    !probe.manualSelected
+  );
 }
 
 /** 计算实例的空闲起点，以及是否已到断开时间。 */

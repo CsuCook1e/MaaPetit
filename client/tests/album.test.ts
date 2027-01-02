@@ -429,7 +429,7 @@ describe('album sync lifecycle', () => {
       { type: 'Win32' },
       'run-album-42',
     );
-    expect(mocks.syncDisplayProfile).toHaveBeenCalledWith('maapetit-album-sync');
+    expect(mocks.syncDisplayProfile).toHaveBeenCalledWith('maapetit-album-sync', undefined, false);
     expect(mocks.maaService.loadResource).toHaveBeenCalledWith(
       'maapetit-album-sync',
       ['resource'],

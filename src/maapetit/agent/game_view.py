@@ -51,6 +51,7 @@ import numpy as np
 from maapetit.agent.img_types import Frame
 from maapetit.agent.client_config import node_action_params
 from maapetit.agent.navigation.models import NavigationError
+from maapetit.agent.selected_window import selected_window
 
 
 DISPLAY_PROFILE_NODE = "MaaPetit_DisplayProfile"
@@ -481,6 +482,73 @@ def _uniform_titlebar(band: Frame) -> bool:
     return float(shoulders.std(axis=1).mean()) < 8.0 and float(shoulders.std(axis=(0, 1)).mean()) < 12.0
 
 
+_CHROME_MIN_HEIGHT = 8
+# A remote-client chrome bar is a small fraction of the frame. Keeping this
+# below the 10% a native 16:10 render would need to become 16:9 after cropping
+# means a native 16:10 sky/horizon edge can never be mistaken for chrome.
+_CHROME_MAX_FRACTION = 0.08
+_CHROME_MIN_CONTRAST = 18.0
+
+
+def _top_chrome_edge(frame: Frame) -> int:
+    """Return the row where a captured client chrome bar ends, or 0.
+
+    Remote-desktop clients (Moonlight, UU Remote, ...) capture their own window:
+    a tab/controls bar above the 16:9 game picture. The bar is mostly one flat
+    colour and ends with a hard horizontal edge. A flat sky inside the game has
+    no such edge, and a plain black letterbox bar is rejected by its darkness.
+    """
+    height, width = frame.shape[:2]
+    limit = min(int(round(height * _CHROME_MAX_FRACTION)), height - 64)
+    if limit <= _CHROME_MIN_HEIGHT or width < 64:
+        return 0
+    luminance = frame[: limit + 1, :, :3].astype(np.float32).mean(axis=2)
+    diffs = np.abs(np.diff(luminance, axis=0)).mean(axis=1)
+    if diffs.size == 0:
+        return 0
+    edge = int(np.argmax(diffs)) + 1
+    if edge < _CHROME_MIN_HEIGHT:
+        return 0
+    contrast = float(diffs[edge - 1])
+    internal = diffs[: edge - 1]
+    typical = max(1.0, float(np.median(internal))) if internal.size else 1.0
+    if contrast < _CHROME_MIN_CONTRAST or contrast < 4.0 * typical:
+        return 0
+    # A chrome bar is one flat colour over most of its area; game scenes are not.
+    band = frame[:edge, :, :3].astype(np.int32) // 16
+    flat = band[:, :, 0] * 256 + band[:, :, 1] * 16 + band[:, :, 2]
+    values, counts = np.unique(flat, return_counts=True)
+    if float(counts.max()) / float(flat.size) < 0.5:
+        return 0
+    dominant = int(values[int(np.argmax(counts))])
+    quantised = ((dominant // 256) + ((dominant // 16) % 16) + (dominant % 16)) / 3.0
+    # A (near) black band is a letterbox bar painted over by a HUD, not chrome.
+    return edge if quantised * 16 >= 24.0 else 0
+
+
+def _stream_client_viewport(
+    frame: Frame, left: int, right: int,
+) -> GameViewport | None:
+    """Crop a remote-client chrome bar (and black padding) when 16:9 remains."""
+    height, width = frame.shape[:2]
+    right = right or width
+    content_width = right - left
+    edge = _top_chrome_edge(frame)
+    if edge <= 0:
+        return None
+    top, bottom = edge, height
+    column = frame[:, left:right]
+    while top < bottom - 64 and _dark_bar(column[top:top + 1]):
+        top += 1
+    while bottom - top > 64 and _dark_bar(column[bottom - 1:bottom]):
+        bottom -= 1
+    if top < _CHROME_MIN_HEIGHT or bottom - top <= 0:
+        return None
+    if abs((content_width / (bottom - top)) / REFERENCE_ASPECT - 1.0) > 0.01:
+        return None
+    return GameViewport((width, height), top, bottom - top, left, content_width)
+
+
 def parse_game_frame(
     frame: Frame | None, profile: DisplayProfile = DisplayProfile.WINDOWED,
 ) -> tuple[GameViewport, Frame]:
@@ -503,6 +571,20 @@ def parse_game_frame(
     content_width = right - left if right else width
     if content_width == REFERENCE_SIZE[0] and height == REFERENCE_SIZE[1] and left == 0:
         return (REFERENCE_VIEWPORT, frame)
+
+    # Remote-desktop stream windows (Moonlight, UU Remote, ...) include the
+    # client's own chrome bar and often black padding around the 16:9 game
+    # picture. Crop that frame before judging the aspect ratio; a native 16:9
+    # or 16:10 game frame has no such hard edge below a flat bar.
+    #
+    # Only a manually selected window can be a streaming client. In automatic
+    # mode the frame is the game's own window, where a bright band over a black
+    # bar is a letterbox covered by another window, not client chrome.
+    if selected_window() is not None:
+        stream_viewport = _stream_client_viewport(frame, left, right)
+        if stream_viewport is not None:
+            return (stream_viewport, frame)
+
     aspect = content_width / height
     ratio_dev = aspect / REFERENCE_ASPECT
 

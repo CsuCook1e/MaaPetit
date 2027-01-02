@@ -210,6 +210,15 @@
                 "zh-cn": "交互星图、丰饶宝箱标记、星屿资料与跨手册跳转。",
                 "en-us": "The interactive star map, bountiful chest marks, and islet details linked to the other handbooks."
               }
+            },
+            {
+              "slug": "manual/features/market-image-import",
+              "file": "manual/features/market-image-import.md",
+              "title": { "zh-cn": "市集分享图导入", "en-us": "Market Share Picture Import" },
+              "description": {
+                "zh-cn": "拖拽或粘贴好星友市集分享图，仅在本机 OCR 识别（不上传）并自动填写商店商品与今日菜价发布表单。",
+                "en-us": "Drag or paste Star Friends Market share pictures for on-device OCR (never uploaded) that fills the shop items and daily crop price forms."
+              }
             }
           ]
         },

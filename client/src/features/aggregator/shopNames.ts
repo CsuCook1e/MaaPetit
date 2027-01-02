@@ -1,6 +1,7 @@
 /** The names in the form for 格连商店: one text, a line or a comma between them */
 
-export const splitShopItemNames = (value: string) => [...new Set(value.split(/[\n,，]+/).map(v => v.trim()).filter(Boolean))];
+import { splitShopItemNames } from '@/utils/shopItemNames';
+export { splitShopItemNames };
 
 /**
  * Replace one exact item token inside a newline/comma-separated shop item list

@@ -3,6 +3,12 @@ mod pi;
 use maapetit_config::AppConfigState;
 use maapetit_maa::{AgentConfig, TaskStart};
 
+/// Publish only the manual window selection (cheap; no capture reconfiguration).
+pub fn apply_window_selection(project: &AppConfigState) {
+    let snapshot = project.snapshot();
+    maapetit_maa::apply_settings_window(&snapshot.value["settings"]);
+}
+
 /// Apply the host snapshot even when no WebView is present to initialize capture.
 pub fn apply_capture_settings(project: &AppConfigState) {
     let snapshot = project.snapshot();
@@ -15,6 +21,9 @@ pub fn apply_capture_settings(project: &AppConfigState) {
     if let Err(error) = maapetit_maa::set_hdr_capture_settings(mode, brightness) {
         log::warn!("Applying capture settings: {error}");
     }
+    // Publish the manual window so overlay anchoring, the UID cover and other
+    // in-process helpers follow the same window as discovery and connection.
+    maapetit_maa::apply_settings_window(settings);
 }
 
 /// Developer-only and game-launch tasks cannot be appended to an existing queue.
@@ -53,6 +62,20 @@ fn environment(project: &AppConfigState, request: &mut TaskStart) {
     let settings = &snapshot.value["settings"];
     let pi = project.project();
     let version = pi.as_ref().and_then(|p| p.version).unwrap_or_default();
+    let controller_type = request
+        .pi_envs
+        .as_ref()
+        .and_then(|env| env.get("PI_CONTROLLER"))
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| request.controller_info.as_ref().and_then(|info| info.type_name.clone()));
+    let selected_window_env =
+        maapetit_maa::selected_window_env(controller_type.as_deref(), settings);
     let env = request.pi_envs.get_or_insert_with(Default::default);
     env.retain(|key, _| {
         matches!(
@@ -84,6 +107,9 @@ fn environment(project: &AppConfigState, request: &mut TaskStart) {
             .into(),
     );
     env.insert("PI_MAAPETIT_APP_VERSION".into(), version.into());
+    for (key, value) in selected_window_env {
+        env.insert(key, value);
+    }
 }
 
 /// One mid-queue launch segment executed after the preceding segment finishes.

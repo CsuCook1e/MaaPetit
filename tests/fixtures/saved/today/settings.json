@@ -46,6 +46,7 @@
   "rightPanelWidth": 400,
   "scanMultiFrame": false,
   "scanOverlay": false,
+  "selectedWindow": {"className":"SDL_app","handle":4321,"processId":987,"processPath":"C:\\Moonlight\\Moonlight.exe","windowName":"PetitPlanet - Moonlight"},
   "setupVersion": 1,
   "showOptionPreview": false,
   "sidePanelExpanded": false,

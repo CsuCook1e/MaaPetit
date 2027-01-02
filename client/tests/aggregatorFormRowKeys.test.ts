@@ -66,6 +66,13 @@ vi.mock('@/components/ui/Modal', () => ({ ModalPortal: ({ children }: { children
 vi.mock('@/components/ui/Tooltip', () => ({ Tooltip: ({ children }: { children: unknown }) => children }));
 vi.mock('@/utils/paths', () => ({ isTauri: () => false }));
 
+vi.mock('@/stores/appStore', () => ({
+  useAppStore: Object.assign(
+    (select: (state: { gameServer: string }) => unknown) => select({ gameServer: 'cn' }),
+    { getState: () => ({ gameServer: 'cn' }) },
+  ),
+}));
+
 vi.mock('@/services/aggregatorService', async importOriginal => {
   const actual = await importOriginal<typeof import('@/services/aggregatorService')>();
   return {

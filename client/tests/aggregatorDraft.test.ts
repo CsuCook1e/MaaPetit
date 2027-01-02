@@ -150,8 +150,9 @@ describe('R96 storage and recovery', () => {
   });
   it('sanitizes length, row count, crop and flower enumerations and counts', () => {
     useStorage();
-    savePublishDraft('shop', { names: 'x'.repeat(5000), identity: { starCode: 'ab-12cd34', authorName: 'n'.repeat(40), authorUid: '123456789012' } });
-    expect(savedPublishDraft('shop')).toMatchObject({ names: 'x'.repeat(4000), identity: { starCode: 'AB12CD34', authorName: 'n'.repeat(30), authorUid: '123456789' } });
+    savePublishDraft('shop', { names: 'x'.repeat(5000), identity: { starCode: 'ab-12cd34', authorName: 'n'.repeat(40), authorUid: '1'.repeat(40) } });
+    // F3: UID draft preserves user input up to 32 chars (never sliced to 9 digits); submit validation enforces 9 digits
+    expect(savedPublishDraft('shop')).toMatchObject({ names: 'x'.repeat(4000), identity: { starCode: 'AB12CD34', authorName: 'n'.repeat(30), authorUid: '1'.repeat(32) } });
     savePublishDraft('vegetable_price', { vegetables: Array.from({ length: 55 }, (_, i) => ({ ...saved, gameUid: saved.authorUid, cropName: i ? '小麦' : '__proto__', price: '6'.repeat(50), note: 'n'.repeat(600) })) });
     const vegetables = savedPublishDraft('vegetable_price');
     expect(vegetables?.channel === 'vegetable_price' && vegetables.vegetables).toHaveLength(50);

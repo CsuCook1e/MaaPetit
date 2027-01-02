@@ -180,6 +180,7 @@ grep -n "^| 一个页面 |" docs/zh-cn/develop/layered-framework.md
 - 不给 `pyproject.toml` 的 `[project].dependencies` 加 `torch`、`onnxruntime` 这样的大包，推理用 `src/maapetit/agent/ort_ctypes.py`。改了依赖，`uv.lock` 一起改；换了 `resource/model/ocr/`，`build/resource-models.lock.json` 和 `THIRD_PARTY_NOTICES.md` 一起改。
 - 游戏截图和诊断图，提交或保存以前涂黑玩家的 UID，两处都要：画面右下角，和游戏内手机标题里名字下面的一行。代码里用 `diagnostics.diagnostic_image(frame, full_frame=True)`。
 - 不提交这些：`.build/`、`artifacts/`、`config/`、`logs/`、`debug/`；密钥；本机路径；没有涂黑 UID 的图；你自己的 AI 配置，例如 `CLAUDE*.md`、`AGENTS.override.md`、`.cursor/`、`.mcp.json`。
+- 提交信息和作者字段里不带 `Co-Authored-By: Claude` / `noreply@anthropic.com` 等 AI 自动署名（CI 预检会自动拦截）。
 
 ## 5. 跑哪些检查
 

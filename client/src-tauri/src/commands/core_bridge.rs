@@ -1429,6 +1429,9 @@ pub fn save_config(
 ) -> Result<maapetit_config::CommitReceipt, maapetit_config::CommitError> {
     require_main_commit(&window)?;
     let next = state.save_desktop(revision, config, degraded.unwrap_or(false))?;
+    // Keep the process-wide manual window in step with the saved settings so
+    // overlay/UID-cover helpers follow the same window immediately.
+    maapetit_app::apply_window_selection(&state);
     maapetit_maa::emit_config_changed(&events, next.revision, change);
     Ok(next)
 }
@@ -1497,6 +1500,7 @@ pub fn config_import(
 ) -> Result<u64, maapetit_config::CommitError> {
     require_main_commit(&window)?;
     let revision = state.apply_web(payload)?.revision;
+    maapetit_app::apply_capture_settings(&state);
     maapetit_maa::emit_config_changed(&events, revision, None);
     Ok(revision)
 }
@@ -1508,6 +1512,18 @@ pub async fn aggregator_capture_shop_item(
 ) -> Result<maapetit_maa::shop_ocr::ShopOcrCaptureResult, String> {
     require_main_window(&window)?;
     maapetit_maa::shop_ocr::aggregator_capture_shop_item_impl(state.inner()).await
+}
+
+#[tauri::command]
+pub async fn aggregator_market_image_ocr(
+    window: WebviewWindow,
+    state: State<'_, Arc<MaaState>>,
+    image_b64: String,
+    rois: Option<Vec<[i32; 4]>>,
+) -> Result<maapetit_maa::market_image_ocr::MarketImageOcrResult, String> {
+    require_main_window(&window)?;
+    maapetit_maa::market_image_ocr::aggregator_market_image_ocr_impl(state.inner(), image_b64, rois)
+        .await
 }
 
 #[tauri::command]

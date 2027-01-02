@@ -10,9 +10,11 @@ import {
   findMatchingAdbDevice,
   getLinuxDiscoveryNeeds,
   isDesktopWindowControllerType,
+  supportsManualWindowSelection,
 } from '@/services/controller';
 import { autoReconnectAttempted } from '@/services/callbackCache';
 import { isEligibleGamescopeInstance, isLinuxReady } from './connectionLogic';
+import { findSelectedWindow } from '@/utils/selectedWindow';
 
 type Store = ReturnType<typeof useAppStore.getState>;
 interface DiscoveryOptions {
@@ -32,7 +34,10 @@ interface DiscoveryOptions {
   isActiveInstance: (id: string) => boolean;
   handleConnect: () => void;
   handleSelectAdbDevice: (device: AdbDevice) => void;
-  handleSelectWindow: (window: Win32Window) => void;
+  handleSelectWindow: (
+    window: Win32Window,
+    options?: { manual?: boolean },
+  ) => void | Promise<void>;
   handleSelectWlrootsSocket: (socket: string) => void;
   connectLinuxDevice: (instance: GamescopeInstance | null, socket: string | null) => void;
 }
@@ -88,6 +93,7 @@ export function useDeviceDiscovery({
   );
   const controllerType = currentController?.type;
   const isDesktopWindowController = isDesktopWindowControllerType(controllerType);
+  const manualSelectionSupported = supportsManualWindowSelection(controllerType);
   const { classRegex: desktopWindowClassRegex, titleRegex: desktopWindowTitleRegex } =
     getDesktopWindowFilters(currentController);
   const linuxNeeds = controllerType === 'Linux' ? getLinuxDiscoveryNeeds(currentController) : null;
@@ -127,16 +133,18 @@ export function useDeviceDiscovery({
     if (autoReconnectAttempted.has(instanceId)) return;
 
     const savedDevice = activeInstance.savedDevice;
+    const manualSelection = useAppStore.getState().selectedWindow;
     const hasHistoricalDevice =
-      savedDevice &&
-      ((controllerType === 'Adb' && savedDevice.adbDeviceName) ||
-        (isDesktopWindowController && savedDevice.windowName) ||
-        (controllerType === 'WlRoots' && savedDevice.wlrSocketPath) ||
-        (controllerType === 'Linux' &&
-          ((savedDevice.gamescopeDisplayNo !== undefined &&
-            (linuxNeeds?.needGamescopeNode || linuxNeeds?.needEisSocket)) ||
-            (savedDevice.wlrSocketPath && linuxNeeds?.needWlrSocket))) ||
-        (controllerType === 'PlayCover' && savedDevice.playcoverAddress));
+      (manualSelectionSupported && Boolean(manualSelection)) ||
+      (savedDevice &&
+        ((controllerType === 'Adb' && savedDevice.adbDeviceName) ||
+          (isDesktopWindowController && savedDevice.windowName) ||
+          (controllerType === 'WlRoots' && savedDevice.wlrSocketPath) ||
+          (controllerType === 'Linux' &&
+            ((savedDevice.gamescopeDisplayNo !== undefined &&
+              (linuxNeeds?.needGamescopeNode || linuxNeeds?.needEisSocket)) ||
+              (savedDevice.wlrSocketPath && linuxNeeds?.needWlrSocket))) ||
+          (controllerType === 'PlayCover' && savedDevice.playcoverAddress)));
 
     if (hasHistoricalDevice && needsDeviceSearch) {
       // 标记该实例已尝试过自动重连
@@ -149,6 +157,27 @@ export function useDeviceDiscovery({
       handleConnect();
     }
   }, [instanceId, activeInstance, currentController, isConnected, isConnecting, isSearching]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 设置里点「恢复自动识别」时重新走一次自动发现，让窗口/连接状态回到自动模式，
+  // 不用再手动点一次窗口或重启 MAA。自动重连只尝试一次，这里必须主动触发。
+  const manualSelection = useAppStore((state) => state.selectedWindow);
+  const prevManualSelectionRef = useRef(manualSelection);
+  useEffect(() => {
+    const previous = prevManualSelectionRef.current;
+    prevManualSelectionRef.current = manualSelection;
+    if (!manualSelectionSupported) return;
+    if (!previous || manualSelection) return;
+    // A search/connect in flight, or a running task, owns the connection. The
+    // next task start rediscovers; do not yank the window out from under it.
+    if (isSearching || isConnecting || activeInstance?.isRunning) return;
+    void handleSearch();
+  }, [
+    manualSelection,
+    manualSelectionSupported,
+    isSearching,
+    isConnecting,
+    activeInstance,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 搜索设备
   const handleSearch = async () => {
@@ -199,16 +228,30 @@ export function useDeviceDiscovery({
           setShowDeviceDropdown(true);
         }
       } else if (isDesktopWindowController) {
-        const windows = await maaService.findWin32Windows(
-          desktopWindowClassRegex,
-          desktopWindowTitleRegex,
-        );
+        const selectedWindow = manualSelectionSupported
+          ? useAppStore.getState().selectedWindow
+          : undefined;
+        let windows: Win32Window[];
+        let autoSelected: Win32Window | null = null;
+        if (selectedWindow) {
+          // 手动选择的窗口优先，且不受游戏类名/标题正则限制（Moonlight 等）。
+          const allWindows = await maaService.findWin32Windows(undefined, undefined);
+          windows = allWindows;
+          autoSelected = findSelectedWindow(allWindows, selectedWindow) ?? null;
+        } else {
+          windows = await maaService.findWin32Windows(
+            desktopWindowClassRegex,
+            desktopWindowTitleRegex,
+          );
+        }
         setCachedWin32Windows(windows);
         if (!isActiveInstance(instanceId)) return;
 
-        // 自动连接策略（与 Adb 一致；若仅发现 1 个匹配游戏窗口则直接回退选中，避免标题细微变化误报未找到）
-        let autoSelected: Win32Window | null = null;
-        if (savedDevice?.windowName) {
+        if (selectedWindow) {
+          if (!autoSelected) {
+            setDeviceError(t('settings.selectedWindowNotFound'));
+          }
+        } else if (savedDevice?.windowName) {
           const matched = windows.filter((w) => w.window_name === savedDevice.windowName);
           if (matched.length === 1) {
             autoSelected = matched[0];
@@ -230,11 +273,11 @@ export function useDeviceDiscovery({
         }
 
         if (autoSelected) {
-          handleSelectWindow(autoSelected);
+          handleSelectWindow(autoSelected, { manual: Boolean(selectedWindow) });
         } else if (windows.length > 0) {
           // 有保存窗口但匹配失败，显示下拉框让用户选择
           setShowDeviceDropdown(true);
-        } else {
+        } else if (!selectedWindow) {
           const hint = await maaService.diagnoseWin32WindowSearch(
             desktopWindowClassRegex,
             desktopWindowTitleRegex,
@@ -372,12 +415,26 @@ export function useDeviceDiscovery({
           setShowDeviceDropdown(true);
         }
       } else if (isDesktopWindowController) {
-        const windows = await maaService.findWin32Windows(
-          desktopWindowClassRegex,
-          desktopWindowTitleRegex,
-        );
+        const selectedWindow = manualSelectionSupported
+          ? useAppStore.getState().selectedWindow
+          : undefined;
+        const windows = selectedWindow
+          ? await maaService.findWin32Windows(undefined, undefined)
+          : await maaService.findWin32Windows(desktopWindowClassRegex, desktopWindowTitleRegex);
         setCachedWin32Windows(windows);
         if (!isActiveInstance(instanceId)) return;
+
+        if (selectedWindow) {
+          const matched = findSelectedWindow(windows, selectedWindow);
+          if (matched) {
+            setIsSearching(false);
+            handleSelectWindow(matched);
+            return;
+          }
+          setDeviceError(t('settings.selectedWindowNotFound'));
+          setShowDeviceDropdown(true);
+          return;
+        }
 
         // 尝试匹配保存的窗口名称；若当前仅存在唯一匹配游戏窗口则直接连接
         if (savedDevice?.windowName) {
@@ -387,7 +444,7 @@ export function useDeviceDiscovery({
           if (matched) {
             // 找到匹配的，自动连接
             setIsSearching(false);
-            handleSelectWindow(matched);
+            handleSelectWindow(matched, { manual: false });
             return;
           }
           if (windows.length > 0) setDeviceError(t('controller.savedWindowNotFound'));

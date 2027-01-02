@@ -146,3 +146,4 @@ Add these from **Add Task -> Game Control** and reorder them freely for unattend
 - [Auto Tree Chopping](tree-chopping.md): Chops trees along a white-line route; route layout and options.
 - [Resident Assist (11 Items)](resident-assist.md): Lightweight helpers for manual exploration, global hotkeys, dialogue menu protection, and pickup filters.
 - [Planning Workbenches](workbenches.md): Offline calculators and trackers for crops & N-P-K compost, flower hybridizing, and all 165 cooking recipes.
+- [Market Share Picture Import](market-image-import.md): Drop or paste a Star Friends Market share picture into the publish dialog; on-device OCR fills the form and the image never leaves your machine.

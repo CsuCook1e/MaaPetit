@@ -15,6 +15,7 @@ Before starting implementation, please coordinate briefly so multiple contributo
 1. Fork `architect9331/MaaPetit` and create a focused topic branch off `main` (for example, `fix/fishing-bite-roi` or `docs/hdr-troubleshooting`).
 2. Keep each pull request scoped to **one logical change**. Do not bundle unrelated formatting sweeps, dependency bumps, or opportunistic refactors into a feature or bug-fix PR.
 3. Never commit personal AI editor instructions or workspace scratch files (`AGENTS.override.md`, `AGENTS.local.md`, `CLAUDE*.md`, `GEMINI*.md`, `SKILL.md`, `.claude/`, `.cursor/`, `.codex/`, `.mcp.json`, `.build/`, `artifacts/`). `scripts/release.py` explicitly excludes local helper patterns; root `AGENTS.md` is the repository's shared public development guide, and `ai/` is reserved solely for MaaPetit's shipped user setup MCP server.
+4. Do not include Claude/Anthropic AI agent attribution in commit author/committer fields or `Co-Authored-By` trailers (CI preflight checks reject them). When using Claude Code, set `"includeCoAuthoredBy": false` in `~/.claude/settings.json` to disable automatic trailers.
 
 ## Version, Lockfile & Localization Rules
 

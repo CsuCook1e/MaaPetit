@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { maaService } from '@/services/maaService';
 import { queueWindowWork } from '@/services/explorationService';
+import { releaseIdleWin32Connections } from '@/services/manualWindowConnections';
 import { syncDisplayProfile } from '@/services/displayProfileService';
 import { useAppStore } from '@/stores/appStore';
 import { isControllerAllowed } from '@/tasks';
@@ -19,6 +20,7 @@ import {
   getLinuxDeviceName,
   getLinuxDiscoveryNeeds,
   isDesktopWindowControllerType,
+  supportsManualWindowSelection,
 } from '@/services/controller';
 import { getInterfaceLangKey } from '@/i18n';
 import {
@@ -34,6 +36,7 @@ import {
 } from '@/services/callbackCache';
 import { useDeviceDiscovery, ensureMaaInitialized } from './useDeviceDiscovery';
 import { isEligibleGamescopeInstance, isLinuxReady, parseUinputDimension } from './connectionLogic';
+import { findSelectedWindow, toSelectedWindowInfo } from '@/utils/selectedWindow';
 
 class DestroyInstanceError extends Error {
   constructor(cause: unknown, fallback: string) {
@@ -71,6 +74,7 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
     registerResBatch,
     addLog,
     releaseWindowWhenIdle,
+    manualWindow,
   } = useAppStore(
     useShallow((state) => ({
       projectInterface: state.projectInterface,
@@ -99,6 +103,7 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
       registerResBatch: state.registerResBatch,
       addLog: state.addLog,
       releaseWindowWhenIdle: state.releaseWindowWhenIdle,
+      manualWindow: state.selectedWindow,
     })),
   );
 
@@ -376,7 +381,15 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
       setSelectedAdbDevice(null);
     }
 
-    if (savedDevice?.windowName && cachedWin32Windows.length > 0) {
+    // 全局手动选择的窗口仅对 Win32 生效，并优先于实例保存的窗口名称。
+    const manualSelection = useAppStore.getState().selectedWindow;
+    if (
+      supportsManualWindowSelection(controllerType) &&
+      manualSelection &&
+      cachedWin32Windows.length > 0
+    ) {
+      setSelectedWindow(findSelectedWindow(cachedWin32Windows, manualSelection) || null);
+    } else if (savedDevice?.windowName && cachedWin32Windows.length > 0) {
       // 从缓存中找到匹配的窗口
       const matchedWindow = cachedWin32Windows.find(
         (w) => w.window_name === savedDevice.windowName,
@@ -418,6 +431,34 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
       setConnectionPanelExpanded(true);
     }
   }, [activeInstanceId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 在设置页切换手动窗口时，同步连接面板的当前窗口 / 设备状态。
+  // 设置页只会写全局 selectedWindow（和自动发现的过滤条件），不负责连接；
+  // 这里按最新的全局选择刷新本地选中窗口，避免面板继续显示旧窗口。
+  const manualWindowRef = useRef(manualWindow);
+  useEffect(() => {
+    const previous = manualWindowRef.current;
+    manualWindowRef.current = manualWindow;
+    if (!supportsManualWindowSelection(controllerType)) {
+      // 其他控制器只使用它们自己保存的本地窗口，不能被全局手动选窗覆盖。
+      const state = useAppStore.getState();
+      const savedName = state.instances.find((item) => item.id === instanceId)?.savedDevice
+        ?.windowName;
+      setSelectedWindow(
+        savedName
+          ? (state.cachedWin32Windows.find((window) => window.window_name === savedName) ?? null)
+          : null,
+      );
+      return;
+    }
+    if (previous === manualWindow) return;
+    if (!manualWindow) {
+      setSelectedWindow(null);
+      return;
+    }
+    const cached = useAppStore.getState().cachedWin32Windows;
+    setSelectedWindow(findSelectedWindow(cached, manualWindow) ?? null);
+  }, [manualWindow, controllerType, instanceId]);
 
   // 监听 store 中连接状态变化（当 Toolbar 自动连接时同步状态）
   useEffect(() => {
@@ -465,7 +506,11 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
 
     if (result === 'succeeded') {
       // 连接到游戏窗口后立即识别画面比例，并把结果写回应用设置。
-      await syncDisplayProfile(instanceId);
+      await syncDisplayProfile(
+        instanceId,
+        undefined,
+        controllerType === 'Win32' && Boolean(useAppStore.getState().selectedWindow),
+      );
       if (stillActive) {
         setIsConnected(true);
         setIsConnecting(false);
@@ -526,16 +571,78 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
 
   // 只断开游戏窗口，日志、任务结果和已加载的资源都保留。
   // 和空闲断开、开始任务排同一个队列；有任务在运行或正在开始时后端会拒绝。返回是否已断开。
-  const releaseWindow = async (): Promise<boolean> => {
+  const releaseWindow = useCallback(async (): Promise<boolean> => {
     const outcome = await queueWindowWork(() => maaService.releaseController(instanceId));
     if (outcome === 'busy') {
-      if (isActiveInstance(instanceId)) setDeviceError(t('controller.disconnectBusy'));
+      if ((useAppStore.getState().activeInstanceId || '') === instanceId) {
+        setDeviceError(t('controller.disconnectBusy'));
+      }
       return false;
     }
     setInstanceConnectionStatus(instanceId, 'Disconnected', { keepRuntimeState: true });
-    if (isActiveInstance(instanceId)) setIsConnected(false);
+    if ((useAppStore.getState().activeInstanceId || '') === instanceId) setIsConnected(false);
     return true;
-  };
+  }, [instanceId, setDeviceError, setInstanceConnectionStatus, setIsConnected, t]);
+
+  // 已连接到旧窗口时切换手动选择（或恢复自动识别）：空闲连接先释放，
+  // 下一次开始任务会按最新选择重新连接，不能让任务继续使用旧窗口。
+  const connectedManualWindowRef = useRef<{
+    instanceId: string;
+    selection: typeof manualWindow;
+  }>({ instanceId, selection: manualWindow });
+  useEffect(() => {
+    const tracked = connectedManualWindowRef.current;
+    if (tracked.instanceId !== instanceId) {
+      // 切换活动实例时采用当前全局选择作为基线，不释放新实例刚建立的连接。
+      connectedManualWindowRef.current = { instanceId, selection: manualWindow };
+      return;
+    }
+    const previous = tracked.selection;
+    if (!supportsManualWindowSelection(controllerType) || previous === manualWindow) {
+      tracked.selection = manualWindow;
+      return;
+    }
+    if (!isConnected) {
+      // 正在连接旧窗口时先等连接结束，随后再释放它并让下次任务重连。
+      if (isConnecting) return;
+      tracked.selection = manualWindow;
+      return;
+    }
+    // 任务运行中不能打断；保留旧选择，等任务结束后的重渲染再释放旧连接。
+    if (isRunning) return;
+    tracked.selection = manualWindow;
+    const selectionChanged =
+      previous?.handle !== manualWindow?.handle ||
+      previous?.windowName !== manualWindow?.windowName ||
+      previous?.className !== manualWindow?.className;
+    if (!selectionChanged) return;
+    void releaseWindow()
+      .then((released) => {
+        if (
+          !released &&
+          connectedManualWindowRef.current === tracked &&
+          tracked.selection === manualWindow
+        ) {
+          tracked.selection = previous;
+        }
+      })
+      .catch((err) => {
+        if (connectedManualWindowRef.current === tracked && tracked.selection === manualWindow) {
+          tracked.selection = previous;
+        }
+        if ((useAppStore.getState().activeInstanceId || '') === instanceId) {
+          setDeviceError(err instanceof Error ? err.message : String(err));
+        }
+      });
+  }, [
+    manualWindow,
+    controllerType,
+    instanceId,
+    isConnected,
+    isConnecting,
+    isRunning,
+    releaseWindow,
+  ]);
 
   // 手动断开：任务没在跑时才显示按钮
   const handleDisconnect = async () => {
@@ -552,10 +659,20 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
     }
   };
 
-  // 开了「空闲时断开游戏窗口」时，Win32 只在开始任务时连接：扫描和点选窗口都只记住窗口。
-  const connectOnTaskStartOnly = controllerType === 'Win32' && releaseWindowWhenIdle;
+  // 同一个窗口重新写入手动选择时，保留之前查到的进程路径；换了窗口则由
+  // 后续的 fetchAndStoreProcessPath 重新查询。进程路径只用于后端二次匹配，
+  // 不能因为一次重连就丢掉。
+  const manualProcessPath = (win: Win32Window): string | undefined => {
+    const previous = useAppStore.getState().selectedWindow;
+    return previous?.handle === win.handle ? previous.processPath : undefined;
+  };
 
-  const rememberWindow = async (win: Win32Window) => {
+  // 开了「空闲时断开游戏窗口」时，Win32 只在开始任务时连接：扫描和点选窗口都只记住窗口。
+  // 手动选过窗口时不再走空闲断开（见 idleReleaseService），此时点选窗口直接连接。
+  const connectOnTaskStartOnly =
+    controllerType === 'Win32' && releaseWindowWhenIdle && !manualWindow;
+
+  const rememberWindow = async (win: Win32Window, manual = true) => {
     setShowDeviceDropdown(false);
     setDeviceError(null);
     // 已连接其他窗口时先断开，避免任务使用旧窗口
@@ -571,6 +688,13 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
     }
     if (isActiveInstance(instanceId)) {
       setSelectedWindow(win);
+    }
+    // 连接面板选中的窗口也是手动选择，统一写入设置，自动流与各任务共享。
+    // 自动发现/自动重连得到的窗口不是用户的手动选择，不能写进全局设置，
+    // 否则「恢复自动识别」后仍会被当成手动选窗。
+    if (manual && controllerType === 'Win32') {
+      useAppStore.getState().setSelectedWindow(toSelectedWindowInfo(win, manualProcessPath(win)));
+      void releaseIdleWin32Connections();
     }
     const prevSaved = useAppStore.getState().instances.find((i) => i.id === instanceId)
       ?.savedDevice;
@@ -614,17 +738,34 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
         deviceName = selectedAdbDevice.name || selectedAdbDevice.address;
         targetType = 'device';
       } else if (isDesktopWindowController && selectedWindow) {
+        let window = selectedWindow;
+        if (controllerType === 'Win32') {
+          const manualSelection = useAppStore.getState().selectedWindow;
+          if (manualSelection) {
+            // 连接前重新解析手动选择：窗口可能已经关闭，或 HWND 已被重新创建。
+            // 不重新解析就可能连接到缓存中的旧句柄，甚至一个复用了句柄的其他窗口。
+            const allWindows = await maaService.findWin32Windows(undefined, undefined);
+            const matched = findSelectedWindow(allWindows, manualSelection);
+            if (!matched) {
+              throw new Error(t('settings.selectedWindowNotFound'));
+            }
+            window = matched;
+            if (isActiveInstance(instanceId)) {
+              setSelectedWindow(matched);
+            }
+          }
+        }
         const { hdrCaptureMode, hdrBrightness } = useAppStore.getState();
         const desktopConfig = buildDesktopWindowControllerConfig(
           currentController,
-          selectedWindow.handle,
+          window.handle,
           { mode: hdrCaptureMode, brightness: hdrBrightness },
         );
         if (!desktopConfig) {
           throw new Error(t('controller.selectWindow'));
         }
         config = desktopConfig;
-        deviceName = selectedWindow.window_name || selectedWindow.class_name;
+        deviceName = window.window_name || window.class_name;
         targetType = 'window';
       } else if (controllerType === 'WlRoots' && selectedWlrootsSocket) {
         config = {
@@ -885,15 +1026,22 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
       if (!programPath) return;
 
       updateSavedDevice(instanceId, { connectedProgramPath: programPath });
+
+      // 窗口选择面板的手动选择需要进程路径，才能在重启后按进程重新匹配。
+      const manual = useAppStore.getState().selectedWindow;
+      if (manual && manual.handle === hwnd && programPath !== manual.processPath) {
+        useAppStore.getState().setSelectedWindow({ ...manual, processPath: programPath });
+      }
     } catch {
       // best-effort, 静默忽略
     }
   };
 
   // 选择 Win32 窗口并自动连接（如已连接会先断开旧连接，销毁失败时不改写原窗口与进程路径）
-  const handleSelectWindow = async (win: Win32Window) => {
+  const handleSelectWindow = async (win: Win32Window, options?: { manual?: boolean }) => {
+    const manual = options?.manual !== false;
     if (connectOnTaskStartOnly) {
-      await rememberWindow(win);
+      await rememberWindow(win, manual);
       return;
     }
     setShowDeviceDropdown(false);
@@ -907,6 +1055,14 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
 
       if (isActiveInstance(instanceId)) {
         setSelectedWindow(win);
+      }
+      if (manual && controllerType === 'Win32') {
+        const nextSelection = toSelectedWindowInfo(win, manualProcessPath(win));
+        // 这次全局选择变化由连接面板自己发起，先记录目标窗口，
+        // 避免连接成功后的释放副作用把刚建立的新连接断开。
+        connectedManualWindowRef.current = { instanceId, selection: nextSelection };
+        useAppStore.getState().setSelectedWindow(nextSelection);
+        void releaseIdleWin32Connections();
       }
       const prevSaved = useAppStore.getState().instances.find((i) => i.id === instanceId)
         ?.savedDevice;
@@ -1422,6 +1578,7 @@ export function useConnectionPanel(headless: boolean, portalTarget?: HTMLElement
       activeInstance,
       controllerType,
       linuxNeeds,
+      manualWindow,
     },
   };
 }

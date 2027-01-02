@@ -13,6 +13,7 @@ import {
   getLinuxDiscoveryNeeds,
   requiresUnlockedWorkstation,
   resolvePreferredController,
+  SelectedWindowNotFoundError,
 } from './controller';
 import { computeResourcePaths } from '@/utils/resourcePath';
 import { generateTaskPipelineOverride } from '@/tasks';
@@ -223,12 +224,24 @@ async function reconcile() {
   check();
   // This runs every second while waiting, so nothing visible or costly happens before a window exists.
   const preConnect = useAppStore.getState();
-  const connection = await connectPreferredController(
-    controller,
-    activeInstance?.savedDevice,
-    { mode: preConnect.hdrCaptureMode, brightness: preConnect.hdrBrightness },
-    { quiet: true },
-  );
+  let connection;
+  try {
+    connection = await connectPreferredController(
+      controller,
+      activeInstance?.savedDevice,
+      { mode: preConnect.hdrCaptureMode, brightness: preConnect.hdrBrightness },
+      { quiet: true },
+    );
+  } catch (error) {
+    if (!(error instanceof SelectedWindowNotFoundError)) throw error;
+    await stop(true);
+    useExplorationStore.setState({
+      status: 'waiting',
+      pauseReason: null,
+      error: error.message,
+    });
+    return;
+  }
   if (!connection) {
     await stop(true);
     useExplorationStore.setState({ status: 'waiting', pauseReason: null, error: '' });
@@ -252,7 +265,11 @@ async function reconcile() {
   const ctrlId = await maaService.connectController(instanceId, connection.config, pendingRun);
   useAppStore.getState().registerCtrlIdName(instanceId, ctrlId, connection.deviceName, connection.targetType);
   if (await waitForCtrlResult(ctrlId) !== 'succeeded') throw new Error(i18n.t('residentAssist.error.connectFailed'));
-  await syncDisplayProfile(instanceId);
+  await syncDisplayProfile(
+    instanceId,
+    undefined,
+    controller.type === 'Win32' && Boolean(useAppStore.getState().selectedWindow),
+  );
   check();
   // Re-read store after init() and syncDisplayProfile() so updated display profile
   // globalOptionValues, maaVersion, and basePath are never lost to an earlier snapshot.

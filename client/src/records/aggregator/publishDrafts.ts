@@ -32,9 +32,10 @@ const forbiddenKey = (value: unknown): boolean => {
   return Object.entries(value).some(([key, child]) => ['__proto__', 'constructor', 'prototype'].includes(key) || forbiddenKey(child));
 };
 const clipped = (value: unknown, max: number): string => typeof value === 'string' ? Array.from(value).slice(0, max).join('') : '';
+const MAX_DRAFT_UID_LENGTH = 32;
 const identityOf = (value: unknown): AggregatorIdentity | null => {
   if (!ownObject(value)) return null;
-  return { starCode: normalizeStarCode(clipped(value.starCode, 64)), authorName: clipped(value.authorName, 30), authorUid: clipped(value.authorUid ?? value.gameUid, 9) };
+  return { starCode: normalizeStarCode(clipped(value.starCode, 64)), authorName: clipped(value.authorName, 30), authorUid: clipped(value.authorUid ?? value.gameUid, MAX_DRAFT_UID_LENGTH) };
 };
 const sameIdentity = (a: AggregatorIdentity, b: AggregatorIdentity) =>
   a.starCode === b.starCode && a.authorName === b.authorName && a.authorUid === b.authorUid;
@@ -61,7 +62,7 @@ export function readPublishDraft(channel: AggregatorChannel, value: unknown): Pu
         return [{
           starCode: normalizeStarCode(clipped(row.starCode, 64)),
           authorName: clipped(row.authorName, 30),
-          gameUid: clipped(row.gameUid ?? row.authorUid, 9),
+          gameUid: clipped(row.gameUid ?? row.authorUid, MAX_DRAFT_UID_LENGTH),
           cropName: crop(row.cropName),
           price: clipped(row.price, 32),
           note: clipped(row.note, 500),
@@ -124,7 +125,7 @@ export function buildPublishDraftIfDirty(channel: AggregatorChannel, form: unkno
         return {
           starCode: normalizeStarCode(clipped(row.starCode, 64)),
           authorName: clipped(row.authorName, 30),
-          gameUid: clipped(row.gameUid ?? row.authorUid, 9),
+          gameUid: clipped(row.gameUid ?? row.authorUid, MAX_DRAFT_UID_LENGTH),
           cropName: crop(row.cropName),
           price: clipped(row.price, 32),
           note: clipped(row.note, 500),

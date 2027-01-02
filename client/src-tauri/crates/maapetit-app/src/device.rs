@@ -5,6 +5,11 @@ use serde_json::{json, Value};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 
+/// Reported when the user has selected a window but it is not on the desktop.
+/// The host must not wait for it or silently use another window.
+pub(crate) const SELECTED_WINDOW_NOT_FOUND: &str =
+    "已选窗口当前未找到，请确认窗口已打开并尝试刷新";
+
 fn desktop(kind: &Value, locked: impl FnOnce() -> bool) -> Result<(), String> {
     match kind.as_str() {
         Some("Linux" | "WlRoots" | "Adb" | "PlayCover" | "MacOS") => Ok(()),
@@ -41,7 +46,7 @@ pub(super) async fn ready(
     wait_for_device(
         delay,
         || stop.requested() || maa.runs.is_closed(),
-        || discover(Arc::clone(maa), controller, device, win32_compat),
+        || discover(Arc::clone(maa), controller, device, win32_compat, settings),
     )
     .await
 }
@@ -110,6 +115,7 @@ async fn discover(
     definition: &Value,
     device: &Value,
     win32_compat: bool,
+    settings: &Value,
 ) -> Result<Option<ControllerConfig>, String> {
     let side = definition["display_short_side"]
         .as_i64()
@@ -117,23 +123,38 @@ async fn discover(
     match definition["type"].as_str() {
         Some("Win32") => {
             let win = &definition["win32"];
-            let windows = maa::find_win32_windows(
-                maa,
-                win["class_regex"].as_str().map(str::to_owned),
-                win["window_regex"].as_str().map(str::to_owned),
-            )
-            .await?;
-            let mut candidates = windows.iter().filter(|v| {
-                device["windowName"]
-                    .as_str()
-                    .is_none_or(|s| s.is_empty() || s == v.window_name)
-            });
-            let Some(window) = candidates.next() else {
+            // A manually selected window is authoritative, even when it is a
+            // streaming host such as Moonlight whose class/title are not the
+            // game's own. Regex discovery is only the fallback when nothing
+            // has been selected.
+            let window = if maa::selected_window_from_settings(settings).is_some() {
+                // Do not wait for a selected window that is not open, and do
+                // not let the generic discovery error stand in for it.
+                Some(
+                    maa::resolve_settings_window(settings)?
+                        .ok_or_else(|| SELECTED_WINDOW_NOT_FOUND.to_string())?,
+                )
+            } else {
+                let windows = maa::find_win32_windows(
+                    maa,
+                    win["class_regex"].as_str().map(str::to_owned),
+                    win["window_regex"].as_str().map(str::to_owned),
+                )
+                .await?;
+                let mut candidates = windows.iter().filter(|v| {
+                    device["windowName"]
+                        .as_str()
+                        .is_none_or(|s| s.is_empty() || s == v.window_name)
+                });
+                let window = candidates.next().cloned();
+                if candidates.next().is_some() {
+                    return Err("多个窗口匹配，无法自动选择".into());
+                }
+                window
+            };
+            let Some(window) = window else {
                 return Ok(None);
             };
-            if candidates.next().is_some() {
-                return Err("多个窗口匹配，无法自动选择".into());
-            }
             let (screencap_method, screencap_fallbacks) =
                 win32_screencap_order(win, win32_compat)?;
             let input = |name: &Value| match name.as_str() {

@@ -67,6 +67,7 @@ const CHANGED = {
   },
   allowLanHttp: true, webServerEnabled: true, webServerPort: 18080, autoStartInstanceId: 'first', autoRunOnLaunch: true, autoStartRemovedInstanceName: '周末', minimizeToTray: true,
   win32CaptureCompatibility: true, releaseWindowWhenIdle: false, multiAccountStats: false, hdrCaptureMode: 'force', hdrBrightness: 120,
+  selectedWindow: { handle: 4321, windowName: 'PetitPlanet - Moonlight', className: 'SDL_app', processPath: 'C:\\Moonlight\\Moonlight.exe', processId: 987 },
   fishingOverlay: {
     enabled: true, showMode: 'always', placementMode: 'desktop', position: 'custom', customX: 10, customY: 20, desktopCustomX: 30, desktopCustomY: 40, collapsed: true, clickThroughLocked: true, antiCapture: false,
     opacity: 70, uiMode: 'classic', islandScene: 'shore', islandTheme: 'aurora', islandCollapseMode: 'never', islandAutoCollapseSec: 30, islandAutoExpandOnFishing: true, islandRareCatchToast: false,

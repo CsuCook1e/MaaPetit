@@ -35,6 +35,20 @@ export interface SavedTask {
 }
 
 // 保存的设备信息
+/** 手动选择的游戏窗口（可指向 Moonlight 等串流窗口） */
+export interface SelectedWindowInfo {
+  /** 上次连接的 HWND，重启后可能失效，用于优先复用 */
+  handle?: number;
+  /** 窗口标题，HWND 失效后用于重新匹配 */
+  windowName?: string;
+  /** 窗口类名，配合标题验证 HWND 是否被复用 */
+  className?: string;
+  /** 窗口所属进程的可执行文件路径，用于重启后匹配 */
+  processPath?: string;
+  /** 窗口所属进程 ID（仅供参考，重启后会变化） */
+  processId?: number;
+}
+
 export interface SavedDeviceInfo {
   // ADB 设备：保存设备名称
   adbDeviceName?: string;
@@ -704,6 +718,8 @@ export interface AppSettings {
   helpImproveCoastalSamples?: boolean;
   /** 独立调试信息悬浮窗配置（默认关闭） */
   debugOverlay?: DebugOverlaySettings;
+  /** 手动选择的游戏窗口（画面与窗口采集）；缺省时保持原有自动识别 */
+  selectedWindow?: SelectedWindowInfo;
   /** Legacy import only. */
   aggregatorSource?: AggregatorSource;
   /** 玩的是哪个区服：游戏里的一天从什么时候开始，社区市场看哪边的数据，都跟着它 */

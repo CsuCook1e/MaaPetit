@@ -8,6 +8,11 @@ import type { DownloadStatus, InstallStatus, UpdateInfo } from '@/stores/types';
 
 const Panel = lazy(async () => ({ default: (await import('./UpdatePanel')).UpdatePanel }));
 
+/**
+ * 是否由前端自绘窗口按钮（最小化 / 最大化 / 关闭）。
+ * 只有 Windows 在建窗时关掉了系统标题栏，因此走这一套三大金刚；
+ * macOS 保留系统标题栏与红绿灯，由 AppKit 绘制，不渲染自绘按钮。
+ */
 export function hasCustomTitleBar(): boolean {
   return isTauri() && /windows|win32|win64/i.test(navigator.userAgent);
 }

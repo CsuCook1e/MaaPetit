@@ -793,18 +793,28 @@ mod win32_overlay {
         pub client_rect: Option<ScreenRect>,
     }
 
-    unsafe extern "system" fn find_game_window_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
-        find_game_window_cb_guarded(hwnd, lparam)
+    fn is_auto_game_class(class: &[u16]) -> bool {
+        ["UnityWndClass", "UnrealWindow"]
+            .iter()
+            .any(|name| class.iter().copied().eq(name.encode_utf16()))
     }
 
-    fn find_game_window_cb_guarded(hwnd: *mut c_void, lparam: isize) -> i32 {
+    unsafe extern "system" fn find_game_window_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        find_game_window_cb_guarded(hwnd, lparam, false)
+    }
+
+    fn find_game_window_cb_guarded(hwnd: *mut c_void, lparam: isize, selected: bool) -> i32 {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            find_game_window_cb_inner(hwnd, lparam)
+            find_game_window_cb_inner(hwnd, lparam, selected)
         }))
         .unwrap_or(1)
     }
 
-    unsafe fn find_game_window_cb_inner(hwnd: *mut c_void, lparam: isize) -> i32 {
+    unsafe fn find_game_window_cb_inner(
+        hwnd: *mut c_void,
+        lparam: isize,
+        selected: bool,
+    ) -> i32 {
         if hwnd.is_null() || lparam == 0 {
             return 1;
         }
@@ -817,24 +827,23 @@ mod win32_overlay {
             return 1;
         }
         let class = &class_buf[..class_len as usize];
-        let class_name = if class.iter().copied().eq("UnityWndClass".encode_utf16()) {
-            "UnityWndClass"
-        } else if class.iter().copied().eq("UnrealWindow".encode_utf16()) {
-            "UnrealWindow"
-        } else {
+        if !selected && !is_auto_game_class(class) {
             return 1;
-        };
+        }
+        let class_name = String::from_utf16_lossy(class);
         let title_len = GetWindowTextLengthW(hwnd);
-        if title_len <= 0 || title_len > 256 {
+        // A manually selected window may have no title at all; only automatic
+        // detection requires a readable game title.
+        if title_len < 0 || (title_len == 0 && !selected) || title_len > 256 {
             return 1;
         }
         let mut title_buf = [0u16; 257];
         let copied = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-        if copied <= 0 {
+        if copied < 0 || (copied == 0 && !selected) {
             return 1;
         }
-        let title = String::from_utf16_lossy(&title_buf[..copied as usize]);
-        if !matches_game_window(class_name, &title) {
+        let title: String = String::from_utf16_lossy(&title_buf[..copied.max(0) as usize]);
+        if !selected && !matches_game_window(&class_name, &title) {
             return 1;
         }
 
@@ -872,6 +881,19 @@ mod win32_overlay {
 
     pub(super) fn probe_game_window() -> Option<GameWindowAnchor> {
         let _dpi = PerMonitorDpiGuard::enter();
+        // The manually selected window always wins, even when another window
+        // happens to match the game's class/title or is enumerated first.
+        // While a selection exists, never silently anchor to a different window.
+        if maapetit_maa::active_window().is_some() {
+            let handle = maapetit_maa::active_window_handle()?;
+            let mut found: Option<GameWindowAnchor> = None;
+            find_game_window_cb_guarded(
+                handle as *mut c_void,
+                (&mut found as *mut Option<GameWindowAnchor>) as isize,
+                true,
+            );
+            return found;
+        }
         let mut found: Option<GameWindowAnchor> = None;
         unsafe {
             EnumWindows(
@@ -886,10 +908,24 @@ mod win32_overlay {
         let _dpi = PerMonitorDpiGuard::enter();
         let mut found: Option<GameWindowAnchor> = None;
         let foreground = unsafe { GetForegroundWindow() };
-        find_game_window_cb_guarded(
-            foreground,
-            (&mut found as *mut Option<GameWindowAnchor>) as isize,
-        );
+        // The manually selected window is authoritative for overlays too; the
+        // callback is told once instead of taking the selection lock per window.
+        if maapetit_maa::active_window().is_some() {
+            if maapetit_maa::active_window_handle() != Some(foreground as usize as u64) {
+                return None;
+            }
+            find_game_window_cb_guarded(
+                foreground,
+                (&mut found as *mut Option<GameWindowAnchor>) as isize,
+                true,
+            );
+        } else {
+            find_game_window_cb_guarded(
+                foreground,
+                (&mut found as *mut Option<GameWindowAnchor>) as isize,
+                false,
+            );
+        }
         found
             .filter(|game| !game.minimized && game.is_foreground)
             .and_then(|game| game.client_rect)

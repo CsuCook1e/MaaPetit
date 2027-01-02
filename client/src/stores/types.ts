@@ -516,6 +516,9 @@ export interface AppState extends Settings {
   setHdrCaptureMode: (mode: 'auto' | 'force' | 'off') => void;
   setHdrBrightness: (brightness: number) => void;
 
+  // 手动选择的游戏窗口（可指向 Moonlight 等串流窗口）；为空时沿用自动识别
+  setSelectedWindow: (selected: import('@/types/config').SelectedWindowInfo | undefined) => void;
+
   // 钓鱼数据悬浮窗
   fishingOverlayPreview: boolean;
   fishingOverlayPreviewResetNonce: number;

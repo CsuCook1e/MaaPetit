@@ -148,11 +148,19 @@ jobs:
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
+      - name: Check PR commits for disallowed AI attribution
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/pr_commit_attribution_check.py
       - name: Verify source manifests & model hashes
         run: uv run --no-project python scripts/release.py check
       - name: Check what the languages read of each other, and the names in the framework docs

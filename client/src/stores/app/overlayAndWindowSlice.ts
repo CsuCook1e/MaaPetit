@@ -101,6 +101,9 @@ export function createOverlayAndWindowSlice(set: AppStore['setState'], get: AppS
       });
     },
 
+    // 手动选择的游戏窗口（可指向 Moonlight 等串流窗口）；为空时沿用自动识别
+    setSelectedWindow: (selected) => set({ selectedWindow: selected }),
+
     // 钓鱼数据悬浮窗设置
     fishingOverlayPreview: false,
     fishingOverlayPreviewResetNonce: 0,

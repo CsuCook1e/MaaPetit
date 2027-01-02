@@ -20,6 +20,7 @@
 
 - **最小改动原则**：不要在功能 PR 中对未触及的文件批量运行格式化工具、重排无关导入或重命名既有的公开配置键名（修改 `tasks/*.json` 与 `options/*.json` 中已发布的 `name` 会导致老用户 `config/mxu-MaaPetit.json` 中的保存项失效）。
 - **禁止提交个人本地 AI 辅助文件**：`scripts/release.py` 定义了严格的 `LOCAL_HELPER_PATTERNS` 过滤表。仓库根目录的 `AGENTS.md` 是面向所有协作者公开维护的项目规范，`ai/` 是随发行包公开给终端用户使用的标准 MCP 组件；除此之外，请勿向仓库提交个人开发环境生成的 `AGENTS.override.md`、`AGENTS.local.md`、`CLAUDE*.md`、`GEMINI*.md`、`.agents/`、`.codex/`、`.claude/`、`.gemini/`、`.cursor/`、`.windsurf/`、`.mcp.json` 或 `.github/copilot-instructions.md` 等个人规则与临时文件。
+- **禁止携带 AI 代理自动署名**：提交信息（如 `Co-Authored-By: Claude ... <noreply@anthropic.com>`）及提交作者字段中不得包含 Claude / Anthropic 等 AI 代理自动署名，CI 预检会自动拦截。使用 Claude Code 时，可在 `~/.claude/settings.json` 中设置 `"includeCoAuthoredBy": false` 关闭自动追加。
 - **禁止提交运行期产物与隐私数据**：确认 `git status` 中不包含 `.build/`、`artifacts/`、`config/`、`logs/`、`debug/`、测试生成的临时截图，以及任何硬编码的 Token、Webhook URL、本地绝对路径或未涂黑右下角玩家 UID 的游戏画面。
 
 ## 版本号与锁文件一致性规则

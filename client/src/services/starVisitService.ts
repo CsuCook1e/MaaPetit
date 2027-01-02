@@ -336,7 +336,11 @@ async function runOneClickStarVisit(
     if (await waitForCtrlResult(ctrlId) !== 'succeeded') {
       throw new Error(i18n.t('aggregator.starVisit.connectFailed'));
     }
-    await syncDisplayProfile(STAR_VISIT_INSTANCE_ID);
+    await syncDisplayProfile(
+      STAR_VISIT_INSTANCE_ID,
+      undefined,
+      controller.type === 'Win32' && Boolean(useAppStore.getState().selectedWindow),
+    );
     checkAborted();
 
     // Re-read store after init() and syncDisplayProfile() so updated display profile

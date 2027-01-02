@@ -595,11 +595,13 @@ pub fn run() {
                 }
                 #[cfg(target_os = "macos")]
                 {
+                    // macOS 保留系统标题栏、红绿灯与 Sidebar 毛玻璃，毛玻璃材质跟随
+                    // NSApplication.appearance，由前端 nativeAppearance.ts 同步。
                     builder = builder
                         .effects(EffectsBuilder::new().effect(Effect::Sidebar).build())
                         .title_bar_style(TitleBarStyle::Overlay)
                         .hidden_title(true)
-                        .traffic_light_position(LogicalPosition::new(12.0, 12.0));
+                        .traffic_light_position(LogicalPosition::new(12.0, 18.0));
                     builder = builder.transparent(true).initialization_script(
                         "document.addEventListener('DOMContentLoaded', () => document.documentElement.dataset.systemBackdrop = 'vibrancy', { once: true });",
                     );

@@ -26,6 +26,7 @@ import type { LockedSecretEntry } from '@/utils/lockedSecrets';
 import { loadExternalNotificationSettings, serializeExternalNotificationSettings } from '@/utils/notificationConfig';
 import { DEFAULT_LOG_RETENTION_DAYS, resolveLogRetentionPolicy } from '@/utils/storagePolicy';
 import { clampBackgroundBlur } from '@/utils/wallpaper';
+import { normalizeSelectedWindow } from '@/utils/selectedWindow';
 import { patchWebUIAppearance, patchWebUILayout, type WebUIAppearance, type WebUILayout } from './appearanceStorage';
 import { isChuxiFestivalSeason } from '@/utils/chuxiFestival';
 import { hasValidTelemetryConsent, isTelemetryBlockedByBuild, normalizeTelemetryConsent } from './telemetrySwitch';
@@ -40,7 +41,8 @@ type AsIs<Key extends keyof AppSettings> = Own<Key> & {
   | {
       /** What it is where the file says nothing. `undefined`: it may be missing */
       fallback: undefined extends AppSettings[Key] ? AppSettings[Key] : never;
-      check?: never;
+      /** Optional settings may also be dropped when what was saved is malformed. */
+      check?: (saved: AppSettings[Key]) => AppSettings[Key];
     }
   | {
       /** Or what makes something that will do of whatever stands there: a number out of range, a word that is none any more, nothing at all */
@@ -100,6 +102,8 @@ export const SAVED_AS_IS = {
   hdrBrightness: { check: clampHdrBrightness },
   fishingOverlay: { check: normalizeFishingOverlaySettings },
   debugOverlay: { check: normalizeDebugOverlaySettings },
+  // 手动选择的游戏窗口（如 Moonlight 等串流窗口）；缺省时保持自动识别
+  selectedWindow: { fallback: undefined, check: normalizeSelectedWindow },
 } satisfies { [Key in Exclude<keyof AppSettings, (typeof SAVED_OTHERWISE)[keyof typeof SAVED_OTHERWISE]['keys'][number]>]-?: AsIs<Key> };
 
 /** What is at hand when a file is read */

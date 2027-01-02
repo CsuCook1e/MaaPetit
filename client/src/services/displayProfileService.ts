@@ -28,6 +28,7 @@ const ULTRAWIDE_MAX_ASPECT = 2.62;
 export function displayProfileFromFrameSize(
   width: number,
   height: number,
+  manualSelection = false,
 ): DisplayProfileCase | null {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
     return null;
@@ -38,6 +39,18 @@ export function displayProfileFromFrameSize(
   }
   const dev = aspect / REFERENCE_ASPECT;
   if (Math.abs(dev - 1) <= RATIO_TOLERANCE) {
+    return 'Windowed16x9';
+  }
+  // Mirror `game_view.py` `_stream_client_viewport`: only a manually selected
+  // window can be a streaming client. Remote-desktop clients (Moonlight, UU
+  // Remote) include a chrome bar and black padding, so the raw frame is a bit
+  // narrower than 16:9 even though the game picture is 16:9. In automatic mode
+  // the frame is the game's own window; a bright band over a black bar is a
+  // letterbox covered by another window, not client chrome.
+  // Only accept a small chrome fraction; a real 16:10 window (1152x720) loses
+  // 10% of the height and must stay Fullscreen16x10 instead.
+  const chromeHeight = height - (width * 9) / 16;
+  if (manualSelection && chromeHeight >= 8 && chromeHeight <= height * 0.08) {
     return 'Windowed16x9';
   }
   // Mirror game_view.py: accept only the 16:10 tolerance window. An unbounded
@@ -63,12 +76,17 @@ function profileLabel(profile: DisplayProfileCase): string {
 export async function syncDisplayProfile(
   instanceId: string,
   onFrameSize?: (size: string) => void,
+  manualWindowSelection = false,
 ): Promise<DisplayProfileCase | null> {
   try {
     const size = await maaService.captureFrameSize(instanceId);
     if (!size) return null;
     if (size.width > 0 && size.height > 0) onFrameSize?.(`${size.width}×${size.height}`);
-    const profile = displayProfileFromFrameSize(size.width, size.height);
+    const profile = displayProfileFromFrameSize(
+      size.width,
+      size.height,
+      manualWindowSelection,
+    );
     if (!profile) {
       log.warn(`画面尺寸 ${size.width}×${size.height} 不在支持的显示配置内，保留当前设置。`);
       return null;

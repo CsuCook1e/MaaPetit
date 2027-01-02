@@ -10,10 +10,11 @@ The app follows the game account by default. Choosing a UID switches the handboo
 
 The **Connection Settings** panel defaults to the **Petit Planet PC (Windows)** controller and **Default Resource (Simplified Chinese)**. When you start a task queue or toggle **Resident Assist**, MaaPetit automatically locates the active game window (`UnityWndClass` or `UnrealWindow` titled `Petit Planet`, `PetitPlanet` (international build, no space), or `星布谷地`), attaches to it, and scales captured frames to a `720`-pixel short side.
 
-Keep two Windows rules in mind during any run:
+Keep three Windows rules in mind during any run:
 
 - **Never minimize the game window**: Minimizing *Petit Planet* to the taskbar stops Windows from rendering new frames, causing frozen or black captures. In **Background Mode**, other normal windows can sit in front of the game, as long as the game window itself stays unminimized on the current virtual desktop.
 - **Match Administrator privileges**: When the game client runs elevated (as Administrator), a standard-privilege `MaaPetit.exe` can still capture frames, but Windows User Interface Privilege Isolation (UIPI) silently drops simulated clicks and keystrokes. Right-click `MaaPetit.exe` and choose **Run as administrator** to restore input control.
+- **Choose the game window manually (Windows)**: In **Settings → Display & Engine → Display & Window Capture → Game window**, you can pick the window to capture and control, including streaming hosts such as Moonlight. Automated flows, the connection panel, capture and input all use the chosen window. Leave it unset to keep automatic detection. When the saved window handle is gone, the window is matched again by the saved title and class name; if the chosen window is not currently available, MaaPetit does not silently fall back to another window and reports it as not found.
 
 ## Game Display Profiles (16:9 / 16:10 / 21:9)
 

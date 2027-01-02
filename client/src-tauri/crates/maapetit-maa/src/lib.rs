@@ -32,6 +32,11 @@ pub use pipeline_guard::{
 pub use screenshot_service::{screenshot_subscribe, screenshot_unsubscribe};
 
 pub use commands::discovery::{AdbDevice, GamescopeInstance, Win32Window};
+pub use commands::window_selection::{
+    active_resolved_window, active_window, active_window_handle, apply_settings_window,
+    resolve_selected_window, resolve_selected_window_from, resolve_settings_window,
+    selected_window_env, selected_window_from_settings, set_active_window, SelectedWindow,
+};
 pub use commands::library_diagnostics::FailureNotice;
 pub use commands::library_path::maa_library_filename;
 #[cfg(windows)]
@@ -80,7 +85,7 @@ pub use events::{
     CoreEvent, EventBus, EventSink, FertilizerStart, MaaCallbackEvent, StateChangedEvent,
 };
 
-pub use commands::{maa_core::capture_frame_size, shop_ocr};
+pub use commands::{maa_core::capture_frame_size, market_image_ocr, shop_ocr};
 
 #[cfg(test)]
 pub(crate) use commands::maa_core::stop_from_action;

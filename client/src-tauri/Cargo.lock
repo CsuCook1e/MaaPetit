@@ -3263,6 +3263,7 @@ version = "2.7.1-maapetit.37"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "image",
  "libc",
  "libloading 0.8.9",
  "log",

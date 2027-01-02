@@ -341,14 +341,21 @@ impl<'a> Saved<'a> {
         maa: &MaaState,
     ) -> Result<std::collections::HashMap<String, String>, String> {
         let locale = super::pi::language(self.snapshot.value["settings"]["language"].as_str());
-        super::pi::environment(
+        let mut env = super::pi::environment(
             maa,
             locale,
             self.store.translation_for(locale),
             self.options.controller,
             self.options.resource,
             self.options.project.version,
-        )
+        )?;
+        for (key, value) in maapetit_maa::selected_window_env(
+            self.options.controller["type"].as_str(),
+            &self.snapshot.value["settings"],
+        ) {
+            env.insert(key, value);
+        }
+        Ok(env)
     }
 
     fn split_queue_segments(&self, queue: super::options::Queue) -> Result<SplitQueue, String> {
