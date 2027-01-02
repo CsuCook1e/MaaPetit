@@ -38,7 +38,7 @@ describe('creatureEncyclopedia catalog', () => {
     }
   });
 
-  it('splits zh-CN into 289 domestic no-VPN links (281 baidu + 8 kuaidong) and 28 foreign-only fallbacks', () => {
+  it('splits zh-CN into 282 domestic no-VPN links (275 baidu + 7 kuaidong) and 35 foreign-only fallbacks', () => {
     let baidu = 0;
     let kuaidong = 0;
     let foreignOnly = 0;
@@ -58,9 +58,9 @@ describe('creatureEncyclopedia catalog', () => {
         expect(alt.requiresForeignNetwork).toBe(true);
       }
     }
-    expect(baidu).toBe(281);
-    expect(kuaidong).toBe(8);
-    expect(foreignOnly).toBe(28);
+    expect(baidu).toBe(275);
+    expect(kuaidong).toBe(7);
+    expect(foreignOnly).toBe(35);
   });
 
   it('preserves exact homonym disambiguation and alias mappings in zh-CN', () => {
@@ -163,6 +163,58 @@ describe('creatureEncyclopedia catalog', () => {
       `https://zh.wikipedia.org/wiki/${encodeURIComponent('蓝鳍金枪鱼')}`,
       'https://www.inaturalist.org/taxa/114124',
     ]);
+  });
+
+  it('aligns domestic lemmas and scientific names at exact species level across audited species', () => {
+    // 41302 海草龙鱼 -> Novaculoides/Novaculichthys macrolepidotus (大鳞似美鳍鱼), not N. taeniourus (角龙鱼)
+    const seagrassWrasse = resolveCreatureEncyclopedia('41302', 'zh-CN')!;
+    expect(seagrassWrasse.scientificName).toBe('Novaculoides macrolepidotus');
+    expect(seagrassWrasse.primary.title).toBe('大鳞似美鳍鱼');
+    expect(seagrassWrasse.primary.url).toBe(
+      `https://baike.baidu.com/item/${encodeURIComponent('大鳞似美鳍鱼')}/4425976`,
+    );
+
+    // 41005 金球鲀 -> Arothron meleagris (黄狗头), not A. stellatus
+    const goldenPuffer = resolveCreatureEncyclopedia('41005', 'zh-CN')!;
+    expect(goldenPuffer.scientificName).toBe('Arothron meleagris');
+    expect(goldenPuffer.primary.title).toBe('黄狗头');
+    expect(goldenPuffer.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('黄狗头')}/1233815`);
+
+    // 43031 蜜蜂虾 (marine Striped Bumblebee Shrimp) -> Gnathophyllum americanum (海蜜蜂虾), not freshwater Caridina
+    const bumblebeeShrimp = resolveCreatureEncyclopedia('43031', 'zh-CN')!;
+    expect(bumblebeeShrimp.scientificName).toBe('Gnathophyllum americanum');
+    expect(bumblebeeShrimp.primary.title).toBe('海蜜蜂虾');
+    expect(bumblebeeShrimp.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('海蜜蜂虾')}/1173689`);
+
+    // 43072 秀丽硬壳寄居蟹 -> Calcinus elegans (Baidu 环指硬壳寄居蟹), not Clibanarius tricolor
+    const hermit = resolveCreatureEncyclopedia('43072', 'zh-CN')!;
+    expect(hermit.scientificName).toBe('Calcinus elegans');
+    expect(hermit.primary.source).toBe('baidu');
+    expect(hermit.primary.title).toBe('环指硬壳寄居蟹');
+    expect(hermit.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('环指硬壳寄居蟹')}/15419272`);
+
+    // 41318 角扳机鲀 -> Melichthys vidua (黑边角鳞鲀), not M. niger
+    const pinktail = resolveCreatureEncyclopedia('41318', 'zh-CN')!;
+    expect(pinktail.primary.title).toBe('黑边角鳞鲀');
+    expect(pinktail.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('黑边角鳞鲀')}/10392811`);
+
+    // 43115 皇金鲍 -> Haliotis fulgens (绿鲍); 43061 太阳海星 -> Solaster dawsoni (陶氏太阳海星)
+    expect(resolveCreatureEncyclopedia('43115', 'zh-CN')!.primary.title).toBe('绿鲍');
+    expect(resolveCreatureEncyclopedia('43061', 'zh-CN')!.primary.title).toBe('陶氏太阳海星');
+    expect(resolveCreatureEncyclopedia('41011', 'zh-CN')!.primary.title).toBe('蓝鳃太阳鱼');
+    expect(resolveCreatureEncyclopedia('41285', 'zh-CN')!.primary.title).toBe('木瓜鱼');
+
+    // Foreign scientific names aligned with exact Chinese species (no wrong Japanese common-name drift)
+    expect(resolveCreatureEncyclopedia('44063', 'zh-CN')!.scientificName).toBe('Rhomborrhina unicolor');
+    expect(resolveCreatureEncyclopedia('44081', 'zh-CN')!.scientificName).toBe('Platycorynus parryi');
+    expect(resolveCreatureEncyclopedia('44155', 'zh-CN')!.scientificName).toBe('Cyphochilus');
+    expect(resolveCreatureEncyclopedia('41100', 'zh-CN')!.scientificName).toBe('Aphyosemion celiae');
+    expect(resolveCreatureEncyclopedia('44162', 'zh-CN')!.scientificName).toBe('Loepa anthera');
+
+    // Species lacking exact domestic pages degrade explicitly to verified foreign pages rather than wrong relatives
+    for (const id of ['41267', '41322', '44121', '44137', '44117', '43117', '44116']) {
+      expect(resolveCreatureEncyclopedia(id, 'zh-CN')!.primary.requiresForeignNetwork, id).toBe(true);
+    }
   });
 
   it('marks foreign-only species explicitly in zh-CN with zh Wiki -> en Wiki -> iNaturalist priority', () => {
