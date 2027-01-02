@@ -8,6 +8,7 @@ import { isStarOrdersCompletedToday } from '@/records/dailyChecklist';
 import { useDailyChecklistStore, useStarOrdersCompletedToday } from '@/records/dailyChecklist/store';
 import { canRemindStarOrder, defaultStarOrderOptions } from '@/types/exploration';
 import { beginSubscriptionNotification } from '@/services/subscriptionNotification';
+import { nextGameDay } from '@/catalog/gameClock';
 import { localizedPackName } from '@/catalog/gameNames';
 import { loggers } from '@/utils/logger';
 
@@ -68,9 +69,11 @@ export function useStarOrderReminder() {
   const muted = useAppStore(s => !!s.explorationSettings.starOrderMuted);
   const server = useAppStore(s => s.gameServer) ?? 'cn';
   const settings = useAppStore(s => s.explorationSettings.starOrderOptions) ?? defaultStarOrderOptions;
-  const reminderActive = master && !!selected;
-  const completedToday = useStarOrdersCompletedToday(server, canRemindStarOrder && reminderActive);
-  const enabled = reminderActive && !completedToday;
+  const enabled = master && !!selected;
+  const completedToday = useStarOrdersCompletedToday(server, canRemindStarOrder && enabled);
+  const pausedUntilHour = completedToday
+    ? Math.floor(nextGameDay(Date.now(), server) / 3_600_000)
+    : null;
 
   useEffect(() => {
     if (!canRemindStarOrder) return;
@@ -112,7 +115,7 @@ export function useStarOrderReminder() {
 
   useEffect(() => {
     if (!canRemindStarOrder) return;
-    void invoke('sync_star_order_reminder', { enabled, muted, settings })
+    void invoke('sync_star_order_reminder', { enabled, muted, settings, pausedUntilHour })
       .catch(error => loggers.app.warn('StarDash timer', error));
-  }, [enabled, muted, settings]);
+  }, [enabled, muted, settings, pausedUntilHour]);
 }

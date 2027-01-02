@@ -354,10 +354,10 @@ export const useDailyChecklistStore = create<DailyChecklistStore>((set, get) => 
  * automatically resume once the game server day resets without mutating user settings.
  */
 export function useStarOrdersCompletedToday(server: GameServer, active = true): boolean {
-  const progressByBucket = useDailyChecklistStore((s) => s.progressByBucket);
   const [, setRolloverTick] = useState(0);
-  const now = Date.now();
-  const completedToday = isStarOrdersCompletedToday(progressByBucket, server, now);
+  const completedToday = useDailyChecklistStore((s) =>
+    isStarOrdersCompletedToday(s.progressByBucket, server),
+  );
 
   useEffect(() => {
     if (!active || !completedToday) return;
@@ -372,6 +372,7 @@ export function useStarOrdersCompletedToday(server: GameServer, active = true): 
       // Cap each sleep to 60s so waking from machine sleep still resumes promptly after rollover.
       timer = setTimeout(schedule, Math.min(remaining + 50, 60_000));
     };
+    const now = Date.now();
     const remaining = Math.max(nextGameDay(now, server) - now, 0);
     timer = setTimeout(schedule, Math.min(remaining + 50, 60_000));
     return () => {

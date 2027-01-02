@@ -574,7 +574,7 @@ export function ResidentAssistModal({
                                 <StatusBadge
                                   tone="success"
                                   icon={<CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />}
-                                  className="!h-auto max-w-full !whitespace-normal !leading-tight py-0.5"
+                                  className="!h-auto max-w-full !whitespace-normal !leading-tight !rounded-lg py-1"
                                 >
                                   {t('residentAssist.features.AssistStarOrder.pausedByChecklist', {
                                     done: STAR_ORDERS_MAX_STEPS,

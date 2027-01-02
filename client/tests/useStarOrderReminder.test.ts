@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const host = vi.hoisted(() => ({
   listen: vi.fn().mockResolvedValue(() => {}),
@@ -72,6 +72,7 @@ vi.mock('@/services/subscriptionNotification', () => ({
 vi.mock('@/utils/logger', () => ({ loggers: { app: { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() } } }));
 
 import { DebugOverlaySyncBridge } from '@/components/DebugOverlaySyncBridge';
+import { nextGameDay } from '@/catalog/gameClock';
 import i18n from '@/i18n';
 import { useStarOrderReminder, quoteText } from '@/hooks/app/useStarOrderReminder';
 import { STAR_ORDERS_CHECKLIST_ITEM_ID, STAR_ORDERS_MAX_STEPS } from '@/records/dailyChecklist';
@@ -82,7 +83,10 @@ let storageData: Map<string, string>;
 beforeEach(() => {
   while (host.cleanups.length > 0) host.cleanups.pop()?.();
   host.rerenderCount = 0;
+  host.master.enabled = true;
   host.app.gameServer = 'cn';
+  host.app.explorationSettings.AssistStarOrder = true;
+  host.app.explorationSettings.starOrderMuted = true;
   storageData = new Map<string, string>();
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storageData.get(key) ?? null,
@@ -98,6 +102,11 @@ beforeEach(() => {
     autoSyncTasks: true,
   });
   vi.clearAllMocks();
+});
+
+afterEach(() => {
+  while (host.cleanups.length > 0) host.cleanups.pop()?.();
+  vi.unstubAllGlobals();
 });
 
 function subscribe() {
@@ -274,7 +283,7 @@ it('keeps both hour and quote reminders active while daily star_orders count is 
       useStarOrderReminder();
       expect(host.invoke).toHaveBeenCalledWith(
         'sync_star_order_reminder',
-        expect.objectContaining({ enabled: true, muted: true }),
+        expect.objectContaining({ enabled: true, muted: true, pausedUntilHour: null }),
       );
       const onHour = host.listen.mock.calls.find(([event]) => event === 'star-order-hour')![1];
       const onQuote = host.listen.mock.calls.find(([event]) => event === 'star-order-quote')![1];
@@ -292,6 +301,7 @@ it('keeps both hour and quote reminders active while daily star_orders count is 
 it('pauses both hour and quote reminders at 3/3 without mutating user settings, and resumes on uncheck', async () => {
   host.begin.mockResolvedValue({ submit: host.submit, cancel: host.cancel });
   const day1NoonUtc = Date.UTC(2026, 4, 10, 4, 0, 0); // 12:00 UTC+8 (CN server)
+  const expectedPauseUntilHour = Math.floor(nextGameDay(day1NoonUtc, 'cn') / 3_600_000);
   const hour = day1NoonUtc / 3_600_000;
   const now = vi.spyOn(Date, 'now').mockReturnValue(day1NoonUtc + 5_000);
   const initialOptions = { fishing: true, minimum: 600, quiet: true, from: 23, until: 8 };
@@ -318,9 +328,10 @@ it('pauses both hour and quote reminders at 3/3 without mutating user settings, 
     useStarOrderReminder();
     expect(host.invoke).toHaveBeenCalledWith(
       'sync_star_order_reminder',
-      expect.objectContaining({ enabled: false, muted: false }),
+      expect.objectContaining({ enabled: true, muted: false, pausedUntilHour: expectedPauseUntilHour }),
     );
-    // User settings remain untouched
+    // User settings & F9 master remain untouched
+    expect(host.master.enabled).toBe(true);
     expect(host.app.explorationSettings.AssistStarOrder).toBe(true);
     expect(host.app.explorationSettings.starOrderMuted).toBe(false);
     expect(host.app.explorationSettings.starOrderOptions).toEqual(initialOptions);
@@ -349,7 +360,7 @@ it('pauses both hour and quote reminders at 3/3 without mutating user settings, 
     useStarOrderReminder();
     expect(host.invoke).toHaveBeenCalledWith(
       'sync_star_order_reminder',
-      expect.objectContaining({ enabled: true, muted: false }),
+      expect.objectContaining({ enabled: true, muted: false, pausedUntilHour: null }),
     );
     const resumedHour = host.listen.mock.calls.find(([event]) => event === 'star-order-hour')![1];
     const resumedQuote = host.listen.mock.calls.find(([event]) => event === 'star-order-quote')![1];
@@ -364,14 +375,18 @@ it('pauses both hour and quote reminders at 3/3 without mutating user settings, 
   }
 });
 
-it('rechecks daily star_orders completion after host recipient capture and cancels if completed mid-flight', async () => {
+it('rechecks daily star_orders completion after host recipient capture for both hour and quote events', async () => {
   const day1NoonUtc = Date.UTC(2026, 4, 10, 4, 0, 0);
   const hour = day1NoonUtc / 3_600_000;
   const now = vi.spyOn(Date, 'now').mockReturnValue(day1NoonUtc + 1_000);
+  host.app.explorationSettings.starOrderOptions = { fishing: true, minimum: 600 };
   const submit = vi.fn();
   const cancel = vi.fn();
   try {
-    const onHour = subscribe();
+    useStarOrderReminder();
+    const onHour = host.listen.mock.calls.find(([event]) => event === 'star-order-hour')![1];
+    const onQuote = host.listen.mock.calls.find(([event]) => event === 'star-order-quote')![1];
+
     host.begin.mockImplementationOnce(async () => {
       useDailyChecklistStore.getState().setItemCount(
         STAR_ORDERS_CHECKLIST_ITEM_ID,
@@ -386,8 +401,81 @@ it('rechecks daily star_orders completion after host recipient capture and cance
     await onHour({ payload: hour });
     expect(submit).not.toHaveBeenCalled();
     expect(cancel).toHaveBeenCalledTimes(1);
+
+    // Reset back to 2/3, then complete 3/3 mid-flight during star-order-quote delivery
+    useDailyChecklistStore.getState().setItemCount(
+      STAR_ORDERS_CHECKLIST_ITEM_ID,
+      2,
+      STAR_ORDERS_MAX_STEPS,
+      'server_daily',
+      'cn',
+      day1NoonUtc,
+    );
+    host.begin.mockImplementationOnce(async () => {
+      useDailyChecklistStore.getState().setItemCount(
+        STAR_ORDERS_CHECKLIST_ITEM_ID,
+        3,
+        STAR_ORDERS_MAX_STEPS,
+        'server_daily',
+        'cn',
+        day1NoonUtc,
+      );
+      return { submit, cancel };
+    });
+    await onQuote({
+      payload: {
+        hour,
+        remaining: 1,
+        partial: false,
+        orders: [{ price: 800, name: '云果', dish: '海鲜粥', stock: 1 }],
+      },
+    });
+    expect(submit).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(2);
   } finally {
+    delete host.app.explorationSettings.starOrderOptions;
     now.mockRestore();
+  }
+});
+
+it('schedules zero rollover timers when < 3/3 or inactive, and clears timers on unmount', () => {
+  vi.useFakeTimers();
+  const day1NoonUtc = Date.UTC(2026, 4, 10, 4, 0, 0);
+  try {
+    vi.setSystemTime(day1NoonUtc);
+    // Count < 3/3 -> zero timers
+    useDailyChecklistStore.getState().setItemCount(
+      STAR_ORDERS_CHECKLIST_ITEM_ID,
+      2,
+      STAR_ORDERS_MAX_STEPS,
+      'server_daily',
+      'cn',
+      day1NoonUtc,
+    );
+    useStarOrderReminder();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Count 3/3 but master disabled -> zero timers
+    useDailyChecklistStore.getState().setItemCount(
+      STAR_ORDERS_CHECKLIST_ITEM_ID,
+      3,
+      STAR_ORDERS_MAX_STEPS,
+      'server_daily',
+      'cn',
+      day1NoonUtc,
+    );
+    host.master.enabled = false;
+    useStarOrderReminder();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Master enabled + 3/3 -> exactly 1 timer, cleared on unmount cleanup
+    host.master.enabled = true;
+    useStarOrderReminder();
+    expect(vi.getTimerCount()).toBe(1);
+    while (host.cleanups.length > 0) host.cleanups.pop()?.();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
   }
 });
 
@@ -399,6 +487,7 @@ it('resumes automatically after server-daily reset rollover (including server ti
   // Next game day begins at 2026-05-10 06:00 UTC+8 = 2026-05-09 22:00 UTC
   const beforeReset = Date.UTC(2026, 4, 9, 21, 59, 0);
   const resetAt = Date.UTC(2026, 4, 9, 22, 0, 0);
+  const resetHour = resetAt / 3_600_000;
   try {
     vi.setSystemTime(beforeReset);
     useDailyChecklistStore.getState().setItemCount(
@@ -413,7 +502,7 @@ it('resumes automatically after server-daily reset rollover (including server ti
     useStarOrderReminder();
     expect(host.invoke).toHaveBeenLastCalledWith(
       'sync_star_order_reminder',
-      expect.objectContaining({ enabled: false }),
+      expect.objectContaining({ enabled: true, pausedUntilHour: resetHour }),
     );
     const onHour = host.listen.mock.calls.find(([event]) => event === 'star-order-hour')![1];
     const onQuote = host.listen.mock.calls.find(([event]) => event === 'star-order-quote')![1];
@@ -440,21 +529,20 @@ it('resumes automatically after server-daily reset rollover (including server ti
     vi.advanceTimersByTime(60_100);
     expect(host.rerenderCount).toBeGreaterThanOrEqual(1);
 
-    // At 06:00 UTC+8 (new game day) -> enabled: true and both events send
+    // At 06:00 UTC+8 (new game day) -> enabled: true, pausedUntilHour: null, and both events send
     vi.setSystemTime(resetAt + 1_000);
     vi.clearAllMocks();
     useStarOrderReminder();
     expect(host.invoke).toHaveBeenLastCalledWith(
       'sync_star_order_reminder',
-      expect.objectContaining({ enabled: true }),
+      expect.objectContaining({ enabled: true, pausedUntilHour: null }),
     );
-    const hour6 = resetAt / 3_600_000;
     const onHourAfter = host.listen.mock.calls.find(([event]) => event === 'star-order-hour')![1];
     const onQuoteAfter = host.listen.mock.calls.find(([event]) => event === 'star-order-quote')![1];
-    await onHourAfter({ payload: hour6 });
+    await onHourAfter({ payload: resetHour });
     await onQuoteAfter({
       payload: {
-        hour: hour6,
+        hour: resetHour,
         remaining: 3,
         partial: false,
         orders: [{ price: 800, name: '云果', dish: '海鲜粥', stock: 1 }],
@@ -466,7 +554,7 @@ it('resumes automatically after server-daily reset rollover (including server ti
     // Clock skew edge case: WebView clock lags 500ms behind 06:00:00 rollover
     vi.clearAllMocks();
     vi.setSystemTime(resetAt - 500);
-    await onHourAfter({ payload: hour6 });
+    await onHourAfter({ payload: resetHour });
     expect(host.submit).toHaveBeenCalledTimes(1);
 
     // Server isolation: US server (UTC-5) uses its own server_daily bucket
@@ -476,7 +564,7 @@ it('resumes automatically after server-daily reset rollover (including server ti
     useStarOrderReminder();
     expect(host.invoke).toHaveBeenLastCalledWith(
       'sync_star_order_reminder',
-      expect.objectContaining({ enabled: true }),
+      expect.objectContaining({ enabled: true, pausedUntilHour: null }),
     );
   } finally {
     delete host.app.explorationSettings.starOrderOptions;

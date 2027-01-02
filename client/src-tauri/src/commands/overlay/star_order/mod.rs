@@ -3,7 +3,7 @@ mod chime;
 mod patrol;
 
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, Weak,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,9 +17,25 @@ struct Timer {
 }
 
 static TIMER: Mutex<Option<Timer>> = Mutex::new(None);
+static PAUSED_UNTIL_HOUR: AtomicU64 = AtomicU64::new(0);
+
+fn hour_paused(hour: u64, paused_until_hour: u64) -> bool {
+    hour < paused_until_hour
+}
+
+fn is_hour_paused(hour: u64) -> bool {
+    hour_paused(hour, PAUSED_UNTIL_HOUR.load(Ordering::Relaxed))
+}
+
+fn valid_at(generation: &Weak<()>, hour: u64, time: Duration, paused_until_hour: u64) -> bool {
+    generation.strong_count() > 0
+        && !hour_paused(hour, paused_until_hour)
+        && time.as_secs() / HOUR == hour
+        && time.as_secs() % HOUR < 60
+}
 
 fn valid(generation: &Weak<()>, hour: u64, time: Duration) -> bool {
-    generation.strong_count() > 0 && time.as_secs() / HOUR == hour && time.as_secs() % HOUR < 60
+    valid_at(generation, hour, time, PAUSED_UNTIL_HOUR.load(Ordering::Relaxed))
 }
 
 pub(in crate::commands) fn claim() -> Option<impl Fn() -> bool + Send + Sync> {
@@ -95,11 +111,13 @@ pub(crate) fn sync_star_order_reminder(
     enabled: bool,
     muted: bool,
     settings: Settings,
+    paused_until_hour: Option<u64>,
 ) {
     if window.label() != "main" || !cfg!(windows) {
         return;
     }
     MUTED.store(muted, Ordering::Relaxed);
+    PAUSED_UNTIL_HOUR.store(paused_until_hour.unwrap_or(0), Ordering::Relaxed);
     if !enabled {
         stop_timer();
         return;
@@ -152,7 +170,7 @@ async fn schedule(app: AppHandle, generation: Weak<()>, settings: Settings) {
         let Some(hour) = take_hour(&mut previous, now()) else {
             continue;
         };
-        if settings.silent(chrono::Local::now().hour()) {
+        if is_hour_paused(hour) || settings.silent(chrono::Local::now().hour()) {
             continue;
         }
         let outcome = if settings.fishing {
@@ -160,7 +178,10 @@ async fn schedule(app: AppHandle, generation: Weak<()>, settings: Settings) {
         } else {
             patrol::basic()
         };
-        if matches!(outcome, patrol::Outcome::Quiet) || !valid(&generation, hour, now()) {
+        if matches!(outcome, patrol::Outcome::Quiet)
+            || is_hour_paused(hour)
+            || !valid(&generation, hour, now())
+        {
             continue;
         }
         // Only a confirmed alert may reserve the official single-use notification.
@@ -172,6 +193,9 @@ async fn schedule(app: AppHandle, generation: Weak<()>, settings: Settings) {
             else {
                 return;
             };
+            if is_hour_paused(hour) {
+                continue;
+            }
             active.hour = Some(hour);
         }
         match outcome {
@@ -200,7 +224,7 @@ async fn schedule(app: AppHandle, generation: Weak<()>, settings: Settings) {
             });
         }
         #[cfg(windows)]
-        if let Err(err) = follow_game(&app, bell, now()).await {
+        if let Err(err) = follow_game(&app, bell, now(), hour).await {
             log::warn!("StarDash bell: {err}");
         }
     }
@@ -331,10 +355,11 @@ async fn follow_game(
     app: &AppHandle,
     mut bell: Option<Bell>,
     shown: Duration,
+    hour: u64,
 ) -> tauri::Result<()> {
     use super::win32_overlay::foreground_game_rect;
     let mut z_order = super::z_order::Tracker::default();
-    while badge_active(shown, now()) {
+    while badge_active(shown, now()) && !is_hour_paused(hour) {
         if let Some(area) = foreground_game_rect() {
             if bell.is_none() {
                 bell = show_bell(app, Some(shown)).await?;
@@ -483,6 +508,29 @@ mod tests {
             };
             assert_eq!(bell_rect(r), (x - 900, y + 42, size));
         }
+    }
+
+    #[test]
+    fn paused_until_hour_suppresses_current_day_and_fires_at_exact_rollover() {
+        let rollover_hour = 493_990; // e.g. 06:00 server reset boundary
+        // Unpaused (0): every hour is active.
+        assert!(!hour_paused(rollover_hour - 1, 0));
+        assert!(!hour_paused(rollover_hour, 0));
+        // Paused until rollover_hour: earlier hours (including 05:00) are suppressed,
+        // while exact 06:00 rollover and later hours fire cleanly.
+        assert!(hour_paused(rollover_hour - 12, rollover_hour));
+        assert!(hour_paused(rollover_hour - 1, rollover_hour));
+        assert!(!hour_paused(rollover_hour, rollover_hour));
+        assert!(!hour_paused(rollover_hour + 1, rollover_hour));
+
+        // Grant validation also respects paused_until_hour for mid-flight completion.
+        let timer = Arc::new(());
+        let grant = Arc::downgrade(&timer);
+        let at_five = Duration::from_secs((rollover_hour - 1) * HOUR + 10);
+        let at_six = Duration::from_secs(rollover_hour * HOUR + 10);
+        assert!(valid_at(&grant, rollover_hour - 1, at_five, 0));
+        assert!(!valid_at(&grant, rollover_hour - 1, at_five, rollover_hour));
+        assert!(valid_at(&grant, rollover_hour, at_six, rollover_hour));
     }
 }
 

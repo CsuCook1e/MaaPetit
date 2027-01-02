@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ResidentAssistModal } from '@/features/assist/ResidentAssistModal';
 import i18n from '@/i18n';
 import { STAR_ORDERS_CHECKLIST_ITEM_ID, STAR_ORDERS_MAX_STEPS } from '@/records/dailyChecklist';
-import { useDailyChecklistStore } from '@/records/dailyChecklist/store';
+import { useDailyChecklistStore, useStarOrdersCompletedToday } from '@/records/dailyChecklist/store';
 import { animateDialog } from '@/utils/dialogMotion';
 import { makeWorkbenchDom, WorkbenchEvent, type WorkbenchElement } from './stubs/workbenchDom';
 
@@ -13,6 +13,11 @@ const appMock = vi.hoisted(() => ({
   gameServer: 'cn' as 'cn' | 'asia' | 'us' | 'eu' | 'cht',
   explorationSettings: { AssistStarOrder: true, starOrderMuted: false },
   globalOptionValues: {},
+}));
+const explorationMock = vi.hoisted(() => ({
+  enabled: false,
+  status: 'off' as 'off' | 'running' | 'paused' | 'error',
+  error: '',
 }));
 
 vi.mock('@/utils/logger', () => {
@@ -35,7 +40,7 @@ vi.mock('@/stores/appStore', () => ({
 }));
 vi.mock('@/services/explorationService', () => ({
   getExplorationStatusLabel: (status: string) => status,
-  useExplorationStore: () => ({ enabled: false, status: 'off', error: '' }),
+  useExplorationStore: () => explorationMock,
 }));
 
 let dom: ReturnType<typeof makeWorkbenchDom>;
@@ -49,6 +54,9 @@ beforeEach(async () => {
   appMock.language = 'en-US';
   appMock.gameServer = 'cn';
   appMock.explorationSettings = { AssistStarOrder: true, starOrderMuted: false };
+  explorationMock.enabled = false;
+  explorationMock.status = 'off';
+  explorationMock.error = '';
   const storageData = new Map<string, string>();
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storageData.get(key) ?? null,
@@ -257,6 +265,8 @@ it('leaves focus, Tab, Escape and entry motion to the host in page mode', async 
 
 it('shows the paused-today star-order status badge only when star_orders is 3/3 today and enabled', async () => {
   await i18n.changeLanguage('zh-CN');
+  explorationMock.enabled = true;
+  explorationMock.status = 'running';
   const now = Date.now();
   const renderPage = async () => {
     await act(async () => root.render(createElement(ResidentAssistModal, {
@@ -265,24 +275,32 @@ it('shows the paused-today star-order status badge only when star_orders is 3/3 
   };
   const pausedBadge = () =>
     dom.document.body.elements().find((el) => el.getAttribute('data-star-order-paused-today') === 'true');
+  const starOrderActiveDot = () => {
+    const label = dom.document.body.elements('span').find(
+      (el) => el.textContent === i18n.t('residentAssist.features.AssistStarOrder.label'),
+    );
+    return label?.parentNode?.elements('span').find((el) => el.getAttribute('class')?.includes('bg-accent'));
+  };
   const expectedText = i18n.t('residentAssist.features.AssistStarOrder.pausedByChecklist', {
     done: STAR_ORDERS_MAX_STEPS,
     max: STAR_ORDERS_MAX_STEPS,
   });
 
-  // 0/3 -> hidden
+  // 0/3 -> hidden, live running dot shown
   await renderPage();
   expect(pausedBadge()).toBeUndefined();
+  expect(starOrderActiveDot()).toBeDefined();
 
-  // 2/3 -> still hidden
+  // 2/3 -> still hidden, live running dot still shown
   await act(async () => {
     useDailyChecklistStore.getState().setItemCount(
       STAR_ORDERS_CHECKLIST_ITEM_ID, 2, STAR_ORDERS_MAX_STEPS, 'server_daily', 'cn', now,
     );
   });
   expect(pausedBadge()).toBeUndefined();
+  expect(starOrderActiveDot()).toBeDefined();
 
-  // 3/3 -> live-updates to show subtle status hint without altering mute state
+  // 3/3 -> live-updates to show subtle status hint, hides live accent dot, and keeps mute untouched
   await act(async () => {
     useDailyChecklistStore.getState().setItemCount(
       STAR_ORDERS_CHECKLIST_ITEM_ID, 3, STAR_ORDERS_MAX_STEPS, 'server_daily', 'cn', now,
@@ -290,14 +308,17 @@ it('shows the paused-today star-order status badge only when star_orders is 3/3 
   });
   expect(pausedBadge()).toBeDefined();
   expect(pausedBadge()!.textContent).toContain(expectedText);
+  expect(starOrderActiveDot()).toBeUndefined();
+  expect(appMock.explorationSettings.starOrderMuted).toBe(false);
 
-  // Uncheck back to 2/3 -> hides immediately
+  // Uncheck back to 2/3 -> hides badge and restores live accent dot immediately
   await act(async () => {
     useDailyChecklistStore.getState().clickStep(
       STAR_ORDERS_CHECKLIST_ITEM_ID, 3, STAR_ORDERS_MAX_STEPS, 'server_daily', 'cn', now,
     );
   });
   expect(pausedBadge()).toBeUndefined();
+  expect(starOrderActiveDot()).toBeDefined();
 
   // Mark 3/3 again, then verify server isolation (asia != cn) and toggle-off behavior
   await act(async () => {
@@ -310,9 +331,37 @@ it('shows the paused-today star-order status badge only when star_orders is 3/3 
   appMock.gameServer = 'asia';
   await renderPage();
   expect(pausedBadge()).toBeUndefined();
+  expect(starOrderActiveDot()).toBeDefined();
 
   appMock.gameServer = 'cn';
   appMock.explorationSettings = { AssistStarOrder: false, starOrderMuted: false };
   await renderPage();
   expect(pausedBadge()).toBeUndefined();
+});
+
+it('does not re-render useStarOrdersCompletedToday subscribers on unrelated checklist updates', async () => {
+  let renders = 0;
+  const now = Date.now();
+  function Probe() {
+    renders += 1;
+    useStarOrdersCompletedToday('cn', false);
+    return null;
+  }
+  await act(async () => root.render(createElement(Probe)));
+  expect(renders).toBe(1);
+
+  await act(async () => {
+    useDailyChecklistStore.getState().toggleItem('buy_star_anchors', 1, 'server_daily', 'cn', now);
+    useDailyChecklistStore.getState().setItemCount(
+      STAR_ORDERS_CHECKLIST_ITEM_ID, 2, STAR_ORDERS_MAX_STEPS, 'server_daily', 'cn', now,
+    );
+  });
+  expect(renders).toBe(1);
+
+  await act(async () => {
+    useDailyChecklistStore.getState().setItemCount(
+      STAR_ORDERS_CHECKLIST_ITEM_ID, 3, STAR_ORDERS_MAX_STEPS, 'server_daily', 'cn', now,
+    );
+  });
+  expect(renders).toBe(2);
 });
