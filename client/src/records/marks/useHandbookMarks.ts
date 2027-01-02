@@ -22,11 +22,12 @@ export function useMarks<Id extends MarkId>(handbook: Handbook<Id> | undefined):
  * What the page of a handbook works with. `marked` is null before anything was read; when it cannot be read any more, it is what was there before. A tick
  * shows at once, and no more when it could not be saved: whoever speaks of it waits until it is. `notice`: what the page says of the marks.
  */
-export function useEditableMarks<Id extends MarkId>(handbook: Handbook<Id>, open: boolean, change: typeof tick<Id> = tick) {
-  const record = lastRead(useMarksRecord(open));
+export function useEditableMarks<Id extends MarkId>(handbook: Handbook<Id> | undefined, open: boolean, change: typeof tick<Id> = tick) {
+  const record = lastRead(useMarksRecord(open && handbook !== undefined));
   const notice = useRecordNotice(useMarksStore);
-  const marked = useMemo((): Marked<Id> => record && marksOf(record, handbook).marked, [handbook, record]);
+  const marked = useMemo((): Marked<Id> => (handbook && record ? marksOf(record, handbook).marked : null), [handbook, record]);
   const setMarked = useCallback((next: ReadonlySet<Id> | ((previous: ReadonlySet<Id>) => ReadonlySet<Id>)): Promise<boolean> => {
+    if (!handbook) return Promise.resolve(false);
     // Several ticks may come before the page is drawn again
     const now = lastRead(useMarksStore.getState());
     const before = now ? marksOf(now, handbook).marked : new Set<Id>();
@@ -34,6 +35,7 @@ export function useEditableMarks<Id extends MarkId>(handbook: Handbook<Id>, open
   }, [handbook]);
   const accountKey = record?.accountKey;
   const mark = useCallback(async (ids: readonly Id[], on: boolean, expected = accountKey) => {
+    if (!handbook) return null;
     const now = useMarksStore.getState().record;
     if (!now || now.accountKey !== accountKey || accountKey !== expected) return null;
     const changed = changedMarkIds(marksOf(now, handbook).marked, ids, on);
@@ -41,7 +43,7 @@ export function useEditableMarks<Id extends MarkId>(handbook: Handbook<Id>, open
     const saved = await change(handbook, on ? { add: changed, remove: [] } : { add: [], remove: changed }, accountKey);
     return saved ? changed : null;
   }, [accountKey, handbook, change]);
-  const unmarked = useMemo(() => record && handbook.unmarked ? marksOf(record, handbook.unmarked).marked : null, [handbook, record]);
+  const unmarked = useMemo(() => (handbook?.unmarked && record ? marksOf(record, handbook.unmarked).marked : null), [handbook, record]);
   return { marked, unmarked, setMarked, mark, accountKey, notice };
 }
 
@@ -57,17 +59,17 @@ export function ticked<Id extends MarkId>(marked: ReadonlySet<Id>, ids: Iterable
 
 /** The ticks on the page of a handbook. A single one can be undone in the message about it, where `getLabel` names the thing. `marked` and `notice`: as above */
 export function useHandbookMarks(
-  handbook: Handbook, open: boolean, getLabel?: (id: string) => string | undefined,
+  handbook: Handbook | undefined, open: boolean, getLabel?: (id: string) => string | undefined,
   // An additional rule for this handbook must apply to single ticks, batches and undo alike.
   change: typeof tick<string> = tick,
 ) {
   const { t } = useTranslation();
   const { marked, unmarked, mark: markBatch, notice, accountKey: whose } = useEditableMarks(handbook, open, change);
   const openRef = useRef(false);
-  const toastId = `workbench-progress-${handbook.id}`;
+  const toastId = handbook ? `workbench-progress-${handbook.id}` : '';
   const toastActive = useRef(false);
   const dismissToast = () => {
-    if (!toastActive.current) return;
+    if (!toastActive.current || !toastId) return;
     toastActive.current = false;
     toast.dismiss?.(toastId);
   };
@@ -82,9 +84,10 @@ export function useHandbookMarks(
 
   /** Whose marks are shown. Whoever undoes a tick does so for that account, though the page may show another one by then */
   const mark = useCallback((ids: readonly string[], on: boolean): Promise<boolean> =>
-    change(handbook, { add: on ? ids : [], remove: on ? [] : ids }, whose), [change, handbook, whose]);
+    (handbook ? change(handbook, { add: on ? ids : [], remove: on ? [] : ids }, whose) : Promise.resolve(false)), [change, handbook, whose]);
 
   const markWithUndo = useCallback(async (ids: readonly string[], on: boolean): Promise<false | (() => Promise<boolean>)> => {
+    if (!handbook) return false;
     const undo = handbook.unmarked ? rememberOverrides(handbook, ids, whose) : () => mark(ids, !on);
     if (!undo || !(await mark(ids, on))) return false;
     return undo;
@@ -92,6 +95,7 @@ export function useHandbookMarks(
 
   /** Some handbooks also infer a mark from other records and have their own wording for a change. */
   const toggle = useCallback(async (id: string, item?: string | { inferred: boolean; message: string }) => {
+    if (!handbook) return;
     const now = lastRead(useMarksStore.getState());
     const was = (typeof item === 'object' && item.inferred) || (now !== null && marksOf(now, handbook).marked.has(id));
     const undo = await markWithUndo([id], !was);

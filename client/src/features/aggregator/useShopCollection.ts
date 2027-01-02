@@ -1,16 +1,23 @@
-/** 格连商店的「只看没收集的」：两本图鉴，和里面标着的 */
-import { useEffect, useMemo, useState } from 'react';
-import { useMarks } from '@/records/marks/store';
+/** 格连商店的「只看没收集的」与卡片标记：两本图鉴，和里面标着的 */
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useHandbookMarks, useMarks } from '@/records/marks/store';
 import type { LivingCatalog } from '@/catalog/livingCatalog';
-import { shopCollection, type ShopCollection } from '@/records/listingFilters';
+import { shopCollection, type ShopCollection, type ShopCollectionEntry } from '@/records/listingFilters';
 
 type Catalog = Pick<LivingCatalog, 'id' | 'items' | 'ids'>;
 
-/** 打开开关时才加载两份物品表；它们和收集记录都读到之前是 null。收集记录变了会跟着更新 */
-export function useShopCollection(enabled: boolean): ShopCollection | null {
+export interface ShopCollectionHandle {
+  collection: ShopCollection | null;
+  toggle: (entry: ShopCollectionEntry, displayName?: string) => Promise<void>;
+}
+
+/** 处于商店频道时加载两份物品表；它们和收集记录都读到之前 collection 是 null。收集记录变了会跟着更新 */
+export function useShopCollection(enabled: boolean): ShopCollectionHandle {
   const [catalogs, setCatalogs] = useState<readonly Catalog[]>([]);
   const [furniture, clothing] = enabled ? catalogs : [];
   const [furnished, dressed] = [useMarks(furniture), useMarks(clothing)];
+  const { toggle: toggleFurniture } = useHandbookMarks(furniture, enabled);
+  const { toggle: toggleClothing } = useHandbookMarks(clothing, enabled);
 
   useEffect(() => {
     if (!enabled) return;
@@ -22,8 +29,15 @@ export function useShopCollection(enabled: boolean): ShopCollection | null {
     return () => { active = false; };
   }, [enabled]);
 
-  return useMemo(
+  const collection = useMemo(
     () => (furnished && dressed ? shopCollection([[furniture, furnished], [clothing, dressed]]) : null),
     [furniture, clothing, furnished, dressed],
   );
+
+  const toggle = useCallback(async (entry: ShopCollectionEntry, displayName?: string) => {
+    if (entry.catalog === 'furniture') await toggleFurniture(entry.id, displayName);
+    else await toggleClothing(entry.id, displayName);
+  }, [toggleFurniture, toggleClothing]);
+
+  return { collection, toggle };
 }

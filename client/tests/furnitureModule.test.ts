@@ -151,4 +151,35 @@ describe('furniture workbench details, shop lookup and clothing isolation', () =
     expect(marksHost.marked(furnitureCatalog.id)).toEqual([]);
     expect(marksHost.marked(clothingCatalog.id)).toEqual(['60270']);
   });
+
+  it('preserves open item detail when hiding to search aggregator and returning with updated marks', async () => {
+    const [chair, other] = furnitureCatalog.items;
+    const id = String(chair.id);
+    marksHost.mark(furnitureCatalog.id, [String(other.id)]);
+    const onSearchAggregator = vi.fn();
+    const page = (open: boolean) => React.createElement(FurnitureWorkbenchModal, {
+      open,
+      variant: 'page',
+      onClose: vi.fn(),
+      onSearchAggregator,
+    });
+    await render(page(true));
+
+    const missingFacet = elements().find((el) => el.getAttribute('data-facet') === 'progress' && el.getAttribute('data-value') === 'missing')!;
+    await click(missingFacet);
+    const titleBtn = elements().find((el) => el.tagName.toLowerCase() === 'button' && el.textContent.includes(chair.name))!;
+    await click(titleBtn);
+    expect(elements().find((el) => el.getAttribute('data-living-detail') === id)).toBeDefined();
+
+    // Hide handbook while visiting aggregator and marking the item as collected there.
+    await render(page(false));
+    expect(elements().find((el) => el.getAttribute('data-living-detail') === id)).toBeUndefined();
+    marksHost.mark(furnitureCatalog.id, [String(other.id), id]);
+
+    // Returning via Back reopens the same item detail with the newly collected state.
+    await render(page(true));
+    const detail = elements().find((el) => el.getAttribute('data-living-detail') === id);
+    expect(detail).toBeDefined();
+    expect(detail!.elements('button').some((el) => el.getAttribute('aria-pressed') === 'true')).toBe(true);
+  });
 });

@@ -60,7 +60,7 @@ export function useAggregatorShopFilters({ channel, source }: { channel: Aggrega
   const isShop = channel === 'shop';
   const canFilterCollection = isShop && source === 'cn';
   const filterCollection = canFilterCollection && activeUncollectedOnly;
-  const collection = useShopCollection(filterCollection);
+  const { collection, toggle: toggleCollection } = useShopCollection(isShop);
   const hasFilters = isShop && (filterCollection || hasActiveShopFilters(activeFilters));
 
   const reset = useCallback((closePanel = false) => {
@@ -97,6 +97,7 @@ export function useAggregatorShopFilters({ channel, source }: { channel: Aggrega
     canFilterCollection,
     filterCollection,
     collection,
+    toggleCollection,
     open: activeOpen,
     setOpen,
     setUncollectedOnly,

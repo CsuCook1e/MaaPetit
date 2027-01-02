@@ -8,7 +8,7 @@ import { clothingCatalog } from '@/catalog/clothingCatalog';
 import { furnitureCatalog } from '@/catalog/furnitureCatalog';
 import { AggregatorShopFilterBar } from '../src/features/aggregator/AggregatorShopFilterBar';
 import { collectAggregatorShopFacets, EMPTY_SHOP_FILTERS } from '../src/catalog/shopTags';
-import { buildAggregatorPageView, isUncollected, shopCollection } from '@/records/listingFilters/listingFilters';
+import { buildAggregatorPageView, isUncollected, shopCollection, shopCollectionEntry } from '@/records/listingFilters/listingFilters';
 
 const [ownedChair, missingChair] = furnitureCatalog.items;
 const [ownedCoat, missingCoat] = clothingCatalog.items;
@@ -53,6 +53,36 @@ describe('shopCollection', () => {
     expect(collected().unmarked).toEqual(['furniture', 'clothing']);
     mark(furnitureCatalog, String(ownedChair.id));
     expect(collected().unmarked).toEqual(['clothing']);
+  });
+
+  it('resolves matched furniture and clothing entries with collected state, and returns null for unmatched items', () => {
+    mark(furnitureCatalog, String(ownedChair.id));
+    mark(clothingCatalog, String(ownedCoat.id));
+    const collection = collected();
+
+    expect(shopCollectionEntry(listing('1', ownedChair.name), collection)).toEqual({
+      catalog: 'furniture',
+      id: String(ownedChair.id),
+      collected: true,
+    });
+    expect(shopCollectionEntry(listing('2', ` ${missingChair.name} `), collection)).toEqual({
+      catalog: 'furniture',
+      id: String(missingChair.id),
+      collected: false,
+    });
+    expect(shopCollectionEntry(listing('3', ownedCoat.name), collection)).toEqual({
+      catalog: 'clothing',
+      id: String(ownedCoat.id),
+      collected: true,
+    });
+    expect(shopCollectionEntry(listing('4', missingCoat.name), collection)).toEqual({
+      catalog: 'clothing',
+      id: String(missingCoat.id),
+      collected: false,
+    });
+    expect(shopCollectionEntry(listing('5', '不在图鉴里的种子'), collection)).toBeNull();
+    expect(shopCollectionEntry({ id: '6' } as AggregatorItem, collection)).toBeNull();
+    expect(shopCollectionEntry(listing('1', ownedChair.name), null)).toBeNull();
   });
 });
 

@@ -132,7 +132,7 @@ export function LivingHandbook({
     view.sortBy, owned, inventory, wishes ? new Set(Object.keys(wishes)) : null) : null,
     [tab, catalog, view.selection, query, language, view.sortBy, owned, inventory, wishes]);
   const waiting = !!result?.waiting.length;
-  useEffect(() => { if (waiting) setItemId(null); }, [waiting]);
+  useEffect(() => { if (open && waiting) setItemId(null); }, [open, waiting]);
   const item = !waiting && itemId ? catalog.byId.get(itemId) ?? null : null;
   const detail = item && (
     <>

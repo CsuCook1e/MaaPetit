@@ -177,8 +177,8 @@ export function ShellProvider({
   }, [setCurrentPage]);
 
   const openAggregatorSearch = useCallback<SearchAggregator>(
-    (search, channel = 'shop') => navigateRootPage('aggregator', { search, channel }),
-    [navigateRootPage],
+    (search, channel = 'shop') => openPage('aggregator', { search, channel }),
+    [openPage],
   );
 
   const value = useMemo<ShellContextValue>(

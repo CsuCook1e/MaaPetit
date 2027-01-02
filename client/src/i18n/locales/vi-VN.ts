@@ -728,6 +728,8 @@ export default {
     "shoppingEmpty": "Nhấn vào giỏ hàng trong cửa hàng Glenn để thêm vật phẩm.",
     "addShoppingItem": "Thêm vào danh sách mua sắm",
     "removeShoppingItem": "Xóa khỏi danh sách mua sắm",
+    "markCollected": "Đánh dấu đã thu thập",
+    "unmarkCollected": "Đã thu thập (nhấn để bỏ đánh dấu)",
     "draftRestored": "Đã khôi phục bản nháp lưu trên thiết bị này.",
     "clearDraft": "Xóa bản nháp",
     "backdropCloseHint": "Bản nháp này chưa được đăng. Dùng Hủy hoặc nút đóng để giữ lại.",

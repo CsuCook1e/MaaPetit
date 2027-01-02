@@ -24,7 +24,7 @@ import { toast } from 'sonner';
 import { useAppStore } from '@/stores/appStore';
 import { isTauri } from '@/utils/paths';
 import { maskUid } from '@/utils/uid';
-import { Clock, FunnelX, RefreshCw, Plus, ExternalLink, LayoutGrid, List, UserRound, Heart, ShoppingCart, Copy, HandHeart, Check, PackageX, Flag, ClipboardList, TrendingUp, House, Globe, Search } from 'lucide-react';
+import { Clock, FunnelX, RefreshCw, Plus, ExternalLink, LayoutGrid, List, UserRound, Heart, ShoppingCart, Copy, HandHeart, Check, CheckCircle2, PackageX, Flag, ClipboardList, TrendingUp, House, Globe, Search } from 'lucide-react';
 import { useIsMobile, useMediaQuery } from '@/hooks/useIsMobile';
 import { useStarVisitAvailability } from '@/hooks/useStarVisitAvailability';
 import { aggregatorFetch, aggregatorMutate, getAggregatorClientToken, setAggregatorOwnerToken } from '@/services/aggregatorService';
@@ -47,6 +47,7 @@ import { AggregatorShopFilterBar } from './AggregatorShopFilterBar';
 import { extractShopItemMetadata, formatShopClassificationBadge, SHOP_COLOR_SWATCHES } from '@/catalog/shopTags';
 import { StarCode, StarVisitButton } from '@/components/items/StarCode';
 import { aggregatorLikeKey } from '@/records/aggregator';
+import { shopCollectionEntry } from '@/records/listingFilters';
 import { savedIdentities, savedIdentity, type AggregatorViewMode } from '@/records/aggregator/store';
 import { normalizeShoppingName } from '@/records/shoppingList';
 import { QuantityControl, ShoppingList } from './ShoppingList';
@@ -253,6 +254,27 @@ const AggregatorPage = memo(function AggregatorPage({ target }: { target?: Aggre
     }
     if (channel === 'shop' && !updateSeller) {
       const name = String(item.item_name ?? '').trim();
+      const collectionEntry = shopCollectionEntry(item, shop.collection);
+      if (collectionEntry) {
+        const collected = collectionEntry.collected;
+        const collectLabel = t(collected ? 'aggregator.unmarkCollected' : 'aggregator.markCollected');
+        const displayName = name ? gameItemName(name, i18n.language) : '';
+        buttons.push(
+          <Button
+            key="collect"
+            variant="quiet"
+            iconOnly
+            icon={<CheckCircle2 size={18} strokeWidth={collected ? 2.25 : 2} aria-hidden="true" />}
+            ariaLabel={displayName ? `${collectLabel} ${displayName}` : collectLabel}
+            tooltip={collectLabel}
+            aria-pressed={collected}
+            data-shop-collect-toggle={collectionEntry.catalog}
+            data-collected={collected ? 'true' : 'false'}
+            className={collected ? 'bg-[var(--color-success-bg)] border-[var(--color-success-border)] text-success hover:text-success' : undefined}
+            onClick={() => void shop.toggleCollection(collectionEntry, displayName)}
+          />,
+        );
+      }
       if (name) {
         const quantity = quantities.get(normalizeShoppingName(name)) ?? 0;
         const product = {
@@ -331,7 +353,7 @@ const AggregatorPage = memo(function AggregatorPage({ target }: { target?: Aggre
       buttons.push(<span key="completed" className="text-xs text-text-muted">{t('aggregator.completed')}</span>);
     }
     if (!buttons.length) return null;
-    return <div className={channel === 'vegetable_price' ? 'flex flex-wrap justify-center items-center' : 'flex flex-wrap items-center gap-1.5 min-w-0'}>{buttons}</div>;
+    return <div className={channel === 'vegetable_price' ? 'flex flex-wrap justify-center items-center' : channel === 'shop' && !updateSeller ? 'flex items-center gap-1.5 shrink-0' : 'flex flex-wrap items-center gap-1.5 min-w-0'}>{buttons}</div>;
   };
   const localName = (name: string) => gameItemName(name, i18n.language);
   const itemName = (item: AggregatorItem) => {

@@ -852,6 +852,8 @@ export default {
     "shoppingEmpty": "点击格连商店里的购物车，把物品加入清单。",
     "addShoppingItem": "加入购物清单",
     "removeShoppingItem": "移出购物清单",
+    "markCollected": "标记已收集",
+    "unmarkCollected": "已收集（点击取消标记）",
     "draftRestored": "已恢复本机保存的草稿。",
     "clearDraft": "清空草稿",
     "backdropCloseHint": "草稿尚未发布，点击“取消”或右上角关闭可保留内容。",

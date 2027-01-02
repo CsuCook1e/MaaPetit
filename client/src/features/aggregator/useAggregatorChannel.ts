@@ -207,7 +207,7 @@ export function useAggregatorChannel({ target, isDesktopRuntime, language, t }: 
     () => buildAggregatorPageView(activeChannel, displayResponse, {
       search: clientSearch,
       shopFilters: useShopCatalog ? localFilters : undefined,
-      shopCollection: shop.collection,
+      shopCollection: shop.filterCollection ? shop.collection : null,
       localOrder,
       cropOrder: sortCrop ? { crop: sortCrop, ascending } : undefined,
       localSearchPaginated: effectiveLocalSearchPaginated,
@@ -217,7 +217,7 @@ export function useAggregatorChannel({ target, isDesktopRuntime, language, t }: 
       source,
     }),
     [
-      activeChannel, source, displayResponse, clientSearch, useShopCatalog, localFilters, shop.collection,
+      activeChannel, source, displayResponse, clientSearch, useShopCatalog, localFilters, shop.filterCollection, shop.collection,
       localOrder, sortCrop, ascending, effectiveLocalSearchPaginated, windowStart, language,
     ],
   );
@@ -345,6 +345,7 @@ export function useAggregatorChannel({ target, isDesktopRuntime, language, t }: 
       canFilterCollection: shop.canFilterCollection,
       filterCollection: shop.filterCollection,
       collection: shop.collection,
+      toggleCollection: shop.toggleCollection,
       open: shop.open,
       setOpen: shop.setOpen,
       setUncollectedOnly: shop.setUncollectedOnly,

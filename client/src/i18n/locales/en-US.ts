@@ -852,6 +852,8 @@ export default {
     "shoppingEmpty": "Use the cart in Glenn Shop to add items.",
     "addShoppingItem": "Add to shopping list",
     "removeShoppingItem": "Remove from shopping list",
+    "markCollected": "Mark as collected",
+    "unmarkCollected": "Collected (click to unmark)",
     "draftRestored": "Restored the draft saved on this device.",
     "clearDraft": "Clear draft",
     "backdropCloseHint": "This draft is not published. Use Cancel or the close button to keep it.",

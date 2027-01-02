@@ -9,12 +9,20 @@ import type { LivingCatalog, LivingCatalogId } from '@/catalog/livingCatalog';
 import { fillShopCatalogTags } from '@/catalog/shopCatalog';
 import { filterAggregatorShopItems, hasActiveShopFilters, type AggregatorShopFilters } from '@/catalog/shopTags';
 
+export interface ShopCollectionEntry {
+  readonly catalog: LivingCatalogId;
+  readonly id: string;
+  readonly collected: boolean;
+}
+
 /** 格连商店里哪些东西没收集：按名字对照家具图鉴和服饰图鉴里标的。图鉴里没有的（种子、杂货、路面等）判断不了，不算没收集 */
 export interface ShopCollection {
   /** 图鉴里有、还没标成已收集的物品名 */
   missing: ReadonlySet<string>;
   /** 一件都没标过的图鉴：里面的物品会全部算成没收集 */
   unmarked: readonly LivingCatalogId[];
+  /** 图鉴里能对上的格连商店物品（按原始中文名索引）：用于在聚合站卡片上直接标记或取消已收集 */
+  byName: ReadonlyMap<string, ShopCollectionEntry>;
 }
 
 type Catalog = Pick<LivingCatalog, 'id' | 'items' | 'ids'>;
@@ -23,11 +31,23 @@ type Catalog = Pick<LivingCatalog, 'id' | 'items' | 'ids'>;
 export function shopCollection(catalogs: readonly (readonly [Catalog, ReadonlySet<string>])[]): ShopCollection {
   const missing = new Set<string>();
   const unmarked: LivingCatalogId[] = [];
+  const byName = new Map<string, ShopCollectionEntry>();
   for (const [catalog, owned] of catalogs) {
     if (!owned.size) unmarked.push(catalog.id);
-    for (const item of catalog.items) if (!owned.has(String(item.id))) missing.add(item.name);
+    for (const item of catalog.items) {
+      const id = String(item.id);
+      const collected = owned.has(id);
+      if (!collected) missing.add(item.name);
+      byName.set(item.name, { catalog: catalog.id, id, collected });
+    }
   }
-  return { missing, unmarked };
+  return { missing, unmarked, byName };
+}
+
+export function shopCollectionEntry(item: AggregatorItem, collection: ShopCollection | null): ShopCollectionEntry | null {
+  if (!collection) return null;
+  const name = String(item.item_name ?? '').trim();
+  return name ? collection.byName.get(name) ?? null : null;
 }
 
 export function isUncollected(item: AggregatorItem, collection: ShopCollection): boolean {

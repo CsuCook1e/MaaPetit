@@ -339,15 +339,42 @@ describe('going from page to page', () => {
     expect(wayBack()).toEqual([]);
   });
 
-  it.each(['flower', 'neighbor', 'furniture', 'clothing'])('%s searches the market without a way back', async (from) => {
+  it.each<[PageView, string]>([
+    ['flower', '花朵杂交'],
+    ['neighbor', '友邻手册'],
+    ['furniture', '家具'],
+    ['clothing', '服饰'],
+  ])('%s searches the market with a way back, and sidebar visit clears the trail', async (from, name) => {
     await start();
     await visit(from);
+    await click(inPage('data-clicks'));
     await follow('onSearchAggregator');
     expect(shown()).toEqual(['aggregator']);
     expect(followed()).toEqual([{ target: { search: 'wheat', channel: 'shop' } }]);
+    expect(new Set(wayBack().map((element) => element.textContent))).toEqual(new Set([i18n.t('handbook.backTo', { label: name })]));
+    await back();
+    expect(shown()).toEqual([from]);
+    expect(inPage('data-clicks').getAttribute('data-clicks')).toBe('1');
     expect(wayBack()).toEqual([]);
     await visit('aggregator');
-    expect(followed()).toHaveLength(1);
+    expect(shown()).toEqual(['aggregator']);
+    expect(wayBack()).toEqual([]);
+    expect(followed()).toEqual([]);
+  });
+
+  it('retraces multi-step trail through the aggregator back to the origin handbook', async () => {
+    await start();
+    await visit('flower');
+    await follow('onJumpToNeighbor');
+    await follow('onSearchAggregator');
+    expect(shown()).toEqual(['aggregator']);
+    expect(new Set(wayBack().map((element) => element.textContent))).toEqual(new Set([i18n.t('handbook.backTo', { label: '友邻手册' })]));
+    await back();
+    expect(shown()).toEqual(['neighbor']);
+    expect(new Set(wayBack().map((element) => element.textContent))).toEqual(new Set([i18n.t('handbook.backTo', { label: '花朵杂交' })]));
+    await back();
+    expect(shown()).toEqual(['flower']);
+    expect(wayBack()).toEqual([]);
   });
 
   it('closes a page to the home page', async () => {

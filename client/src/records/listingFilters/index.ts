@@ -1,1 +1,9 @@
-export { buildAggregatorPageView, shopCollection, type AggregatorListing, type AggregatorPageView, type ShopCollection } from './listingFilters';
+export {
+  buildAggregatorPageView,
+  shopCollection,
+  shopCollectionEntry,
+  type AggregatorListing,
+  type AggregatorPageView,
+  type ShopCollection,
+  type ShopCollectionEntry,
+} from './listingFilters';
