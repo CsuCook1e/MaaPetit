@@ -2,8 +2,10 @@ import * as React from 'react';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { toast } from 'sonner';
-import { setLanguage } from '@/i18n';
+import i18n, { setLanguage } from '@/i18n';
 import * as externalUrl from '@/utils/externalUrl';
+import { creatureById } from '@/catalog/handbookCreatures';
+import { CreatureCard } from '@/features/creatures/CreatureCard';
 import { CreatureEncyclopediaButton } from '@/features/creatures/CreatureEncyclopediaButton';
 import { CreatureWorkbenchModal } from '@/features/creatures/CreatureWorkbenchModal';
 import { freshMarks } from './stubs/marks';
@@ -337,6 +339,121 @@ describe('CreatureEncyclopediaButton', () => {
 
     // Second Escape closes the detail dialog
     await escape();
+    expect(byTestId('creature-encyclopedia-primary')).toBeUndefined();
+  });
+
+  it('renders quick-jump encyclopedia button next to creature name on Grid CreatureCard without nesting buttons or triggering onOpen', async () => {
+    const beetle = creatureById.get('44052')!;
+    const onOpen = vi.fn();
+    const onToggle = vi.fn();
+
+    await render(
+      React.createElement(CreatureCard, {
+        item: beetle,
+        checked: false,
+        onOpen,
+        onToggle,
+      }),
+    );
+
+    const card = dom.document.body.elements('article')[0];
+    const quick = byTestId('creature-encyclopedia-quick-link')!;
+    expect(quick).toBeDefined();
+    expect(quick.getAttribute('data-creature-encyclopedia-quick')).toBe('44052');
+    expect(quick.getAttribute('data-encyclopedia-source')).toBe('baidu');
+    expect(quick.getAttribute('data-mp-tooltip')).toContain('双叉犀金龟');
+    expect(quick.getAttribute('aria-label')).toContain('独角仙');
+    expect(quick.getAttribute('aria-label')).toContain('双叉犀金龟');
+
+    // Quick-link button is a sibling of the name button (never nested inside another button)
+    const nameBtn = card.elements('button').find((btn) => btn.textContent.trim() === '独角仙')!;
+    expect(nameBtn).toBeDefined();
+    expect(nameBtn.parentNode).toBe(quick.parentNode);
+    for (const btn of card.elements('button')) {
+      expect(btn.elements('button')).toHaveLength(0);
+    }
+
+    // Clicking quick link opens Baidu URL and does NOT open detail modal
+    await click(quick);
+    expect(openUrlSpy).toHaveBeenCalledWith(
+      'https://baike.baidu.com/item/%E5%8F%8C%E5%8F%89%E7%8A%80%E9%87%91%E9%BE%9F/8712983',
+    );
+    expect(onOpen).not.toHaveBeenCalled();
+
+    // Clicking name button still triggers onOpen
+    await click(nameBtn);
+    expect(onOpen).toHaveBeenCalledWith('44052');
+
+    // Foreign-only species card shows explicit foreign hint in tooltip and aria-label
+    const reefLobster = creatureById.get('43076')!;
+    openUrlSpy.mockClear();
+    onOpen.mockClear();
+    await render(
+      React.createElement(CreatureCard, {
+        item: reefLobster,
+        checked: false,
+        onOpen,
+        onToggle,
+      }),
+    );
+    const foreignQuick = byTestId('creature-encyclopedia-quick-link')!;
+    expect(foreignQuick.getAttribute('data-encyclopedia-source')).toBe('inaturalist');
+    expect(foreignQuick.getAttribute('data-mp-tooltip')).toContain('iNaturalist');
+    expect(foreignQuick.getAttribute('data-mp-tooltip')).toContain('需外网');
+    expect(foreignQuick.getAttribute('aria-label')).toContain('紫礁螯虾');
+    await click(foreignQuick);
+    expect(openUrlSpy).toHaveBeenCalledWith('https://www.inaturalist.org/taxa/100003');
+    expect(onOpen).not.toHaveBeenCalled();
+
+    // Compact album tile omits quick-link icon to keep dense 6-col tiles uncluttered
+    await render(
+      React.createElement(CreatureCard, {
+        item: beetle,
+        slot: 1,
+        compact: true,
+        checked: false,
+        onOpen,
+        onToggle,
+      }),
+    );
+    expect(byTestId('creature-encyclopedia-quick-link')).toBeUndefined();
+  });
+
+  it('renders quick-jump encyclopedia button next to creature name in List view rows without opening detail', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 0, 15).getTime());
+    await render(
+      React.createElement(CreatureWorkbenchModal, {
+        open: true,
+        variant: 'page',
+        onClose: vi.fn(),
+      }),
+    );
+
+    const listBtn = dom.document.body
+      .elements('button')
+      .find((btn) => btn.getAttribute('aria-label') === i18n.t('handbook.list'))!;
+    await click(listBtn);
+
+    const rows = dom.document.body
+      .elements('article')
+      .filter((el) => el.getAttribute('data-creature-list-row') !== null);
+    expect(rows.length).toBeGreaterThan(0);
+
+    const firstRow = rows[0];
+    const creatureId = firstRow.getAttribute('data-creature-list-row')!;
+    const quick = firstRow
+      .elements('button')
+      .find((btn) => btn.getAttribute('data-testid') === 'creature-encyclopedia-quick-link')!;
+    expect(quick).toBeDefined();
+    expect(quick.getAttribute('data-creature-encyclopedia-quick')).toBe(creatureId);
+
+    for (const btn of firstRow.elements('button')) {
+      expect(btn.elements('button')).toHaveLength(0);
+    }
+
+    await click(quick);
+    expect(openUrlSpy).toHaveBeenCalledTimes(1);
+    // Detail dialog did not open
     expect(byTestId('creature-encyclopedia-primary')).toBeUndefined();
   });
 });

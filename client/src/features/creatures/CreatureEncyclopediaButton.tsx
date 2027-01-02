@@ -20,7 +20,16 @@ export interface CreatureEncyclopediaButtonProps {
   language: string;
 }
 
-function sourceName(link: EncyclopediaLink, t: (key: string) => string): string {
+export interface CreatureEncyclopediaQuickLinkProps {
+  creatureId: string;
+  displayName: string;
+  zhName: string;
+  language: string;
+}
+
+type Translator = (key: string, options?: Record<string, unknown>) => string;
+
+function sourceName(link: EncyclopediaLink, t: Translator): string {
   switch (link.source) {
     case 'baidu':
       return t('handbook.encyclopedia.baidu');
@@ -33,7 +42,7 @@ function sourceName(link: EncyclopediaLink, t: (key: string) => string): string 
   }
 }
 
-function localizedWikiName(wikiLang: WikiLang | undefined, t: (key: string) => string): string {
+function localizedWikiName(wikiLang: WikiLang | undefined, t: Translator): string {
   if (wikiLang === 'zh') return t('handbook.encyclopedia.wikipediaZh');
   if (wikiLang === 'en') return t('handbook.encyclopedia.wikipediaEn');
   if (wikiLang === 'ja') return t('handbook.encyclopedia.wikipediaJa');
@@ -44,7 +53,7 @@ function localizedWikiName(wikiLang: WikiLang | undefined, t: (key: string) => s
 function primaryTooltipSourceName(
   link: EncyclopediaLink,
   language: string,
-  t: (key: string) => string,
+  t: Translator,
 ): string {
   if (link.source === 'wikipedia' && link.wikiLang) {
     const lower = language.trim().toLowerCase();
@@ -54,7 +63,7 @@ function primaryTooltipSourceName(
   return sourceName(link, t);
 }
 
-function primaryButtonLabel(link: EncyclopediaLink, t: (key: string) => string): string {
+function primaryButtonLabel(link: EncyclopediaLink, t: Translator): string {
   if (link.requiresForeignNetwork) {
     if (link.source === 'wikipedia') return t('handbook.encyclopedia.wikipediaForeign');
     if (link.source === 'inaturalist') return t('handbook.encyclopedia.inaturalistForeign');
@@ -65,7 +74,7 @@ function primaryButtonLabel(link: EncyclopediaLink, t: (key: string) => string):
 function alternativeLabel(
   link: EncyclopediaLink,
   language: string,
-  t: (key: string) => string,
+  t: Translator,
 ): string {
   if (link.source === 'wikipedia') {
     const lower = language.trim().toLowerCase();
@@ -76,6 +85,68 @@ function alternativeLabel(
     return t('handbook.encyclopedia.wikipedia');
   }
   return sourceName(link, t);
+}
+
+function isDomesticSource(link: EncyclopediaLink): boolean {
+  return link.source === 'baidu' || link.source === 'kuaidong';
+}
+
+function buildPrimaryTooltip(
+  primary: EncyclopediaLink,
+  zhName: string,
+  language: string,
+  t: Translator,
+): { tooltip: string; hasMappedDomesticTitle: boolean } {
+  const hasMappedDomesticTitle =
+    isDomesticSource(primary) && Boolean(primary.title) && primary.title !== zhName;
+  const tooltipSource = primaryTooltipSourceName(primary, language, t);
+  const tooltip = hasMappedDomesticTitle
+    ? t('handbook.encyclopedia.openMappedTooltip', {
+        source: tooltipSource,
+        title: primary.title,
+      })
+    : primary.requiresForeignNetwork
+      ? t('handbook.encyclopedia.openForeignTooltip', { source: tooltipSource })
+      : t('handbook.encyclopedia.openTooltip', { source: tooltipSource });
+  return { tooltip, hasMappedDomesticTitle };
+}
+
+function openEncyclopediaUrl(url: string, t: Translator): void {
+  void openExternalUrl(url).catch(() => {
+    toast.error(t('handbook.encyclopedia.openFailed'));
+  });
+}
+
+export function CreatureEncyclopediaQuickLink({
+  creatureId,
+  displayName,
+  zhName,
+  language,
+}: CreatureEncyclopediaQuickLinkProps) {
+  const { t } = useTranslation();
+  const resolved = resolveCreatureEncyclopedia(creatureId, language);
+  if (!resolved) return null;
+
+  const { primary } = resolved;
+  const { tooltip } = buildPrimaryTooltip(primary, zhName, language, t);
+
+  return (
+    <button
+      type="button"
+      data-testid="creature-encyclopedia-quick-link"
+      data-creature-encyclopedia-quick={creatureId}
+      data-encyclopedia-source={primary.source}
+      aria-label={`${displayName} · ${tooltip}`}
+      data-mp-tooltip={tooltip}
+      onClick={(event) => {
+        event.stopPropagation();
+        openEncyclopediaUrl(primary.url, t);
+      }}
+      className="relative z-10 inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors hover:bg-bg-hover hover:text-accent focus-visible:outline-2 focus-visible:outline-accent"
+    >
+      <ExternalLink size={12} aria-hidden="true" />
+    </button>
+  );
 }
 
 export function CreatureEncyclopediaButton({
@@ -121,26 +192,18 @@ export function CreatureEncyclopediaButton({
   if (!resolved) return null;
 
   const { primary, alternatives, scientificName } = resolved;
-  const isDomesticPrimary = primary.source === 'baidu' || primary.source === 'kuaidong';
-  const hasMappedDomesticTitle =
-    isDomesticPrimary && Boolean(primary.title) && primary.title !== zhName;
+  const isDomesticPrimary = isDomesticSource(primary);
+  const { tooltip: primaryTooltip, hasMappedDomesticTitle } = buildPrimaryTooltip(
+    primary,
+    zhName,
+    language,
+    t,
+  );
   const hasPopover = hasActions || Boolean(scientificName) || hasMappedDomesticTitle;
-
-  const tooltipSource = primaryTooltipSourceName(primary, language, t);
-  const primaryTooltip = hasMappedDomesticTitle
-    ? t('handbook.encyclopedia.openMappedTooltip', {
-        source: tooltipSource,
-        title: primary.title,
-      })
-    : primary.requiresForeignNetwork
-      ? t('handbook.encyclopedia.openForeignTooltip', { source: tooltipSource })
-      : t('handbook.encyclopedia.openTooltip', { source: tooltipSource });
 
   const openLink = (url: string) => {
     setOpen(false);
-    void openExternalUrl(url).catch(() => {
-      toast.error(t('handbook.encyclopedia.openFailed'));
-    });
+    openEncyclopediaUrl(url, t);
   };
 
   const primaryButton = (
