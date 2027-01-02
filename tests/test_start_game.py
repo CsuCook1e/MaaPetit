@@ -631,6 +631,7 @@ def test_launch_game_existing_hyp_switch_error_aborts_without_clicking_wrong_gam
     with pytest.raises(RuntimeError, match="切换官方启动器至星布谷地页面失败") as exc_info:
         start_game.launch_game(exe, 30, {})
     assert "AlicePrivate" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
     assert runtime_constructed == []
 
 
@@ -899,14 +900,12 @@ def test_fallback_when_no_petitplanet_registry_subkey_exists(
 def test_ambiguous_dual_install_with_unrecognized_launcher_omits_game_arg(
     registry, monkeypatch, tmp_path
 ):
-    cn_exe = launcher(tmp_path / "miHoYo Launcher")
     cn_game = _make_game(tmp_path / "CN" / "PetitPlanet Game")
-    registry[HYP + r"\1_1", "InstallPath"] = str(cn_exe.parent)
+    registry[HYP + r"\1_1", "InstallPath"] = str(tmp_path / "removed-cn")
     registry[HYP + r"\1_1\hyg_cn", "GameInstallPath"] = str(cn_game)
 
-    global_exe = launcher(tmp_path / "HoYoPlay")
     global_game = _make_game(tmp_path / "Global" / "PetitPlanet Game")
-    registry[HYP_GLOBAL + r"\1_1", "InstallPath"] = str(global_exe.parent)
+    registry[HYP_GLOBAL + r"\1_1", "InstallPath"] = str(tmp_path / "removed-global")
     registry[HYP_GLOBAL + r"\1_1\hyg_global", "GameInstallPath"] = str(global_game)
 
     custom_exe = launcher(tmp_path / "PortableLauncher")
@@ -914,6 +913,148 @@ def test_ambiguous_dual_install_with_unrecognized_launcher_omits_game_arg(
     assert popen_calls == [([str(custom_exe)], str(custom_exe.parent))]
     assert record["hyp_game_biz"] is None
     assert record["hyp_biz_source"] == "ambiguous"
+
+
+def test_nested_install_path_dual_install_prefers_exact_and_deepest_ancestor(
+    registry, monkeypatch, tmp_path
+):
+    cn_root = tmp_path / "Games"
+    cn_exe = launcher(cn_root)
+    cn_game = _make_game(tmp_path / "CNData" / "PetitPlanet Game")
+    registry[HYP + r"\1_1", "InstallPath"] = str(cn_root)
+    registry[HYP + r"\1_1\hyg_cn", "GameInstallPath"] = str(cn_game)
+
+    global_root = cn_root / "HoYoPlay"
+    global_exe = launcher(global_root)
+    global_hyp = global_root / "1.1.4" / "HYP.exe"
+    global_hyp.parent.mkdir(parents=True)
+    global_hyp.touch()
+    global_game = _make_game(tmp_path / "GlobalData" / "PetitPlanet Game")
+    registry[HYP_GLOBAL + r"\1_1", "InstallPath"] = str(global_root)
+    registry[HYP_GLOBAL + r"\1_1\hyg_global", "GameInstallPath"] = str(global_game)
+
+    # Exact match beats shallower CN ancestor.
+    global_calls, global_record = _run_launch_game_stub(monkeypatch, global_exe, existing_hwnd=None)
+    assert global_calls == [([str(global_exe), "--game=hyg_global"], str(global_exe.parent))]
+    assert global_record["hyp_game_biz"] == "hyg_global"
+    assert global_record["hyp_registry_hive"] == r"HKCU\Software\Cognosphere\HYP\1_1"
+
+    # Deepest ancestor beats shallower CN ancestor for nested HYP.exe.
+    hyp_calls, hyp_record = _run_launch_game_stub(monkeypatch, global_hyp, existing_hwnd=None)
+    assert hyp_calls == [([str(global_hyp), "--game=hyg_global"], str(global_hyp.parent))]
+    assert hyp_record["hyp_game_biz"] == "hyg_global"
+    assert hyp_record["hyp_registry_hive"] == r"HKCU\Software\Cognosphere\HYP\1_1"
+
+    # CN root still resolves CN biz.
+    cn_calls, cn_record = _run_launch_game_stub(monkeypatch, cn_exe, existing_hwnd=None)
+    assert cn_calls == [([str(cn_exe), "--game=hyg_cn"], str(cn_exe.parent))]
+    assert cn_record["hyp_game_biz"] == "hyg_cn"
+
+
+def test_step3_cross_hive_and_live_launcher_isolation(registry, monkeypatch, tmp_path):
+    # 1. CN path hint must NOT pick explicit global biz (_os) under miHoYo\HYP.
+    os_game = _make_game(tmp_path / "OSData" / "PetitPlanet Game")
+    registry[HYP + r"\1_1\hyg_os", "GameInstallPath"] = str(os_game)
+    cn_exe = launcher(tmp_path / "miHoYo Launcher")
+    cn_calls, cn_record = _run_launch_game_stub(monkeypatch, cn_exe, existing_hwnd=None)
+    assert cn_calls == [([str(cn_exe)], str(cn_exe.parent))]
+    assert cn_record["hyp_game_biz"] is None
+
+    # 2. Global path hint must NOT pick arbitrary non-_cn biz (e.g. hyg_bilibili) under miHoYo\HYP.
+    registry.clear()
+    bili_game = _make_game(tmp_path / "BiliData" / "PetitPlanet Game")
+    registry[HYP + r"\1_1\hyg_bilibili", "GameInstallPath"] = str(bili_game)
+    global_exe = launcher(tmp_path / "HoYoPlay")
+    global_calls, global_record = _run_launch_game_stub(monkeypatch, global_exe, existing_hwnd=None)
+    assert global_calls == [([str(global_exe)], str(global_exe.parent))]
+    assert global_record["hyp_game_biz"] is None
+
+    # 3. Neutral custom-folder launcher must NOT steal hyg_cn owned by a different live CN launcher.
+    registry.clear()
+    live_cn_exe = launcher(tmp_path / "LiveCNLauncher")
+    cn_game = _make_game(tmp_path / "CNData" / "PetitPlanet Game")
+    registry[HYP + r"\1_1", "InstallPath"] = str(live_cn_exe.parent)
+    registry[HYP + r"\1_1\hyg_cn", "GameInstallPath"] = str(cn_game)
+    custom_exe = launcher(tmp_path / "CustomClient")
+    custom_calls, custom_record = _run_launch_game_stub(monkeypatch, custom_exe, existing_hwnd=None)
+    assert custom_calls == [([str(custom_exe)], str(custom_exe.parent))]
+    assert custom_record["hyp_game_biz"] is None
+    assert custom_record["hyp_biz_source"] == "none"
+
+
+@pytest.mark.parametrize("is_launcher", [True, False])
+def test_cold_start_popen_error_redacts_path_and_strips_cause(
+    registry, monkeypatch, tmp_path, is_launcher
+):
+    clock = {"t": 0.0}
+    _patch_launch_game_env(monkeypatch, clock=clock)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    if is_launcher:
+        exe = launcher(tmp_path / "AlicePrivate" / "HoYoPlay")
+        game = _make_game(exe.parent / "games" / "PetitPlanet Game")
+        registry[HYP_GLOBAL + r"\1_0", "InstallPath"] = str(exe.parent)
+        registry[HYP_GLOBAL + r"\1_0\hyg_global", "GameInstallPath"] = str(game)
+        expected_msg = "启动官方启动器失败"
+    else:
+        exe = tmp_path / "AlicePrivate" / "games" / "PetitPlanet Game" / "PetitPlanet.exe"
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        expected_msg = "启动游戏程序失败"
+
+    def denied(*_args, **_kwargs):
+        raise PermissionError(13, "Access is denied", str(exe))
+
+    monkeypatch.setattr(start_game.subprocess, "Popen", denied)
+
+    with pytest.raises(RuntimeError, match=expected_msg) as exc_info:
+        start_game._launch_windows_program(exe, existing_launcher=False, timeout=30)
+    assert "AlicePrivate" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
+
+def test_nested_hyp_exe_and_case_slash_install_path_resolution(registry, tmp_path):
+    # Case A: InstallPath uses different casing and forward slashes; nested HYP.exe resolves via InstallPath.
+    root = tmp_path / "HoYoPlay"
+    launcher(root)
+    hyp_exe = root / "1.1.4" / "HYP.exe"
+    hyp_exe.parent.mkdir(parents=True)
+    hyp_exe.touch()
+    game = _make_game(root / "games" / "PetitPlanet Game")
+
+    slash_path = str(root).replace("\\", "/").swapcase()
+    registry[HYP_GLOBAL + r"\1_0", "InstallPath"] = slash_path
+    registry[HYP_GLOBAL + r"\1_1\hyg_global", "GameInstallPath"] = str(game)
+
+    res = start_game._resolve_hyp_game_biz(hyp_exe)
+    assert res.biz == "hyg_global"
+    assert res.source == "registry_game_nearby"
+
+    # Case B: No InstallPath at all; Step 2 checks parent of nested HYP.exe next to launcher.exe.
+    registry.clear()
+    registry[HYP_GLOBAL + r"\1_1\hyg_global", "GameInstallPath"] = str(game)
+    res2 = start_game._resolve_hyp_game_biz(hyp_exe)
+    assert res2.biz == "hyg_global"
+    assert res2.source == "registry_game_nearby"
+
+
+def test_step2_never_matches_drive_root_as_nearby_launcher(registry, tmp_path):
+    drive_root = tmp_path.parents[-1]
+    game = _make_game(tmp_path / "games" / "PetitPlanet Game")
+    registry[HYP_GLOBAL + r"\1_0", "InstallPath"] = str(launcher(tmp_path / "OtherLauncher").parent)
+    registry[HYP_GLOBAL + r"\1_0\hyg_global", "GameInstallPath"] = str(game)
+
+    res = start_game._resolve_hyp_game_biz(drive_root / "launcher.exe")
+    assert res.biz is None
+    assert res.source == "none"
+
+
+def test_non_windows_without_winreg_returns_none_gracefully(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "winreg", None)
+    exe = launcher(tmp_path / "HoYoPlay")
+    res = start_game._resolve_hyp_game_biz(exe)
+    assert res.biz is None
+    assert res.source == "none"
 
 
 def test_game_biz_resolution_when_biz_enumeration_denied(registry, monkeypatch, tmp_path):

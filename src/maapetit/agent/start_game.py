@@ -259,6 +259,20 @@ def _is_petitplanet_biz(biz: str) -> bool:
     return lower == "hyg" or lower.startswith("hyg_")
 
 
+def _is_explicit_global_biz(biz: str) -> bool:
+    lower = biz.lower()
+    return lower.endswith("_global") or lower.endswith("_os")
+
+
+def _has_live_other_launcher(install_path: Path | None) -> bool:
+    if install_path is None:
+        return False
+    try:
+        return install_path.is_dir() or (install_path / "launcher.exe").is_file()
+    except OSError:
+        return False
+
+
 def _looks_like_petitplanet_dir(folder: Path) -> bool:
     try:
         if (folder / "PetitPlanet_Data").is_dir():
@@ -422,12 +436,33 @@ def _resolve_hyp_game_biz(program_path: Path) -> _HypBizResolution:
     entries = _scan_hyp_registry()
     launcher_dir = program_path.parent
 
-    # 1. Direct match against a registered launcher InstallPath.
-    matched_versions = [
+    # 1. Direct match against a registered launcher InstallPath:
+    #    exact folder match takes priority; otherwise keep only the deepest ancestor(s).
+    exact_matches = [
         entry for entry in entries
         if _same_folder(entry.install_path, launcher_dir)
-        or _is_under_folder(launcher_dir, entry.install_path)
     ]
+    if exact_matches:
+        matched_versions = exact_matches
+    else:
+        ancestor_matches = [
+            entry for entry in entries
+            if entry.install_path is not None and _is_under_folder(launcher_dir, entry.install_path)
+        ]
+        if ancestor_matches:
+            deepest_len = max(
+                len(_norm_path_str(entry.install_path))
+                for entry in ancestor_matches
+                if entry.install_path is not None
+            )
+            matched_versions = [
+                entry for entry in ancestor_matches
+                if entry.install_path is not None
+                and len(_norm_path_str(entry.install_path)) == deepest_len
+            ]
+        else:
+            matched_versions = []
+
     if matched_versions:
         direct_games = [game for entry in matched_versions for game in entry.games]
         best = _best_game_entry(direct_games)
@@ -439,11 +474,19 @@ def _resolve_hyp_game_biz(program_path: Path) -> _HypBizResolution:
                 source="registry_launcher_match",
             )
         matched_roots = {entry.registry_root for entry in matched_versions}
+        search_roots = [launcher_dir]
+        for entry in matched_versions:
+            if entry.install_path is not None:
+                search_roots.append(entry.install_path)
         nearby_same_hive = [
             game for entry in entries
             if entry.registry_root in matched_roots
             for game in entry.games
-            if game.game_path is not None and _is_under_folder(game.game_path, launcher_dir)
+            if game.game_path is not None
+            and any(
+                base != base.parent and _is_under_folder(game.game_path, base)
+                for base in search_roots
+            )
         ]
         best = _best_game_entry(nearby_same_hive)
         if best is not None:
@@ -475,11 +518,23 @@ def _resolve_hyp_game_biz(program_path: Path) -> _HypBizResolution:
             source="registry_hive_without_game",
         )
 
-    # 2. Launcher InstallPath not registered: match PetitPlanet GameInstallPath under launcher_dir.
+    # 2. Launcher InstallPath not registered: match PetitPlanet GameInstallPath under launcher_dir
+    #    (or parent folder for nested hyp.exe next to launcher.exe), never climbing to drive root.
+    nearby_bases: list[Path] = []
+    if launcher_dir != launcher_dir.parent:
+        nearby_bases.append(launcher_dir)
+    if program_path.name.lower() == "hyp.exe":
+        parent = launcher_dir.parent
+        try:
+            if parent != parent.parent and (parent / "launcher.exe").is_file():
+                nearby_bases.append(parent)
+        except OSError:
+            pass
     all_games = [game for entry in entries for game in entry.games]
     nearby_games = [
         game for game in all_games
-        if game.game_path is not None and _is_under_folder(game.game_path, launcher_dir)
+        if game.game_path is not None
+        and any(_is_under_folder(game.game_path, base) for base in nearby_bases)
     ]
     best = _best_game_entry(nearby_games)
     if best is not None:
@@ -490,17 +545,25 @@ def _resolve_hyp_game_biz(program_path: Path) -> _HypBizResolution:
             source="registry_game_nearby",
         )
 
-    # 3. Unlinked launcher path: narrow by path hint (Global vs CN) and require unambiguous biz.
+    # 3. Unlinked launcher path: exclude entries owned by a different live launcher directory,
+    #    narrow strictly by path hint (Global vs CN), and require an unambiguous biz.
     is_global_path = _looks_like_global_launcher_path(program_path)
     is_cn_path = _looks_like_cn_launcher_path(program_path) and not is_global_path
-    valid_games = [game for game in all_games if game.has_executable or game.is_valid_dir]
+    valid_games = [
+        game for game in all_games
+        if (game.has_executable or game.is_valid_dir)
+        and not _has_live_other_launcher(game.install_path)
+    ]
     if is_global_path:
         scoped = [
             game for game in valid_games
-            if game.registry_root == HYP_GLOBAL_REGISTRY or not game.biz.lower().endswith("_cn")
+            if game.registry_root == HYP_GLOBAL_REGISTRY or _is_explicit_global_biz(game.biz)
         ]
     elif is_cn_path:
-        scoped = [game for game in valid_games if game.registry_root == HYP_REGISTRY]
+        scoped = [
+            game for game in valid_games
+            if game.registry_root == HYP_REGISTRY and not _is_explicit_global_biz(game.biz)
+        ]
     else:
         scoped = valid_games
 
@@ -525,18 +588,19 @@ def _resolve_hyp_game_biz(program_path: Path) -> _HypBizResolution:
 
 
 def _log_hyp_biz_resolution(resolution: _HypBizResolution) -> None:
+    hive = resolution.hive_label
     if resolution.biz is not None:
         _LOG.info(
             "Resolved HoYoPlay game_biz=%s from %s (%s)",
             resolution.biz,
-            resolution.hive_label or "unknown",
+            hive if hive is not None else "unknown",
             resolution.source,
         )
     else:
         _LOG.info(
             "No matching PetitPlanet game_biz resolved (%s, hive=%s); launching without --game",
             resolution.source,
-            resolution.hive_label or "none",
+            hive if hive is not None else "none",
         )
 
 
@@ -836,19 +900,20 @@ def _launch_windows_program(
         resolved_biz = resolution.biz
     else:
         resolved_biz = game_biz if isinstance(game_biz, str) and game_biz else None
-    if existing_launcher and not resolved_biz:
+    if existing_launcher and resolved_biz is None:
         return
     command = (
         [str(program_path), f"--game={resolved_biz}"]
-        if is_launcher and resolved_biz
+        if is_launcher and resolved_biz is not None
         else [str(program_path)]
     )
     try:
         proc = subprocess.Popen(command, cwd=str(program_path.parent))
     except OSError as error:
         if existing_launcher:
-            raise RuntimeError(f"切换官方启动器至星布谷地页面失败：{file_error_reason(error)}") from error
-        raise
+            raise RuntimeError(f"切换官方启动器至星布谷地页面失败：{file_error_reason(error)}") from None
+        label = "官方启动器" if is_launcher else "游戏程序"
+        raise RuntimeError(f"启动{label}失败：{file_error_reason(error)}") from None
     if existing_launcher:
         # HoYoPlay is single-instance: re-invoking with --game=<biz> forwards the
         # game selection to the running launcher and exits once the handoff completes.
