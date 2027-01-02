@@ -89,7 +89,7 @@ export function useAggregatorChannel({ target, isDesktopRuntime, language, t }: 
     setOverlay(null);
   }
 
-  const shop = useAggregatorShopFilters({ channel: activeChannel, source });
+  const shop = useAggregatorShopFilters({ channel: activeChannel, source, channelActive: activePanel === 'channel' });
   const resetShop = shop.reset;
 
   const searchTimer = useRef<number | null>(null);

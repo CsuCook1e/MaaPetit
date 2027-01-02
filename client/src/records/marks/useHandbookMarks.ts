@@ -94,12 +94,13 @@ export function useHandbookMarks(
   }, [handbook, mark, whose]);
 
   /** Some handbooks also infer a mark from other records and have their own wording for a change. */
-  const toggle = useCallback(async (id: string, item?: string | { inferred: boolean; message: string }) => {
-    if (!handbook) return;
+  const toggle = useCallback(async (id: string, item?: string | { inferred: boolean; message: string }): Promise<boolean> => {
+    if (!handbook) return false;
     const now = lastRead(useMarksStore.getState());
     const was = (typeof item === 'object' && item.inferred) || (now !== null && marksOf(now, handbook).marked.has(id));
     const undo = await markWithUndo([id], !was);
-    if (!undo || !openRef.current) return;
+    if (!undo) return false;
+    if (!openRef.current) return true;
     const itemLabel = typeof item === 'string' ? item : getLabel?.(id);
     toastActive.current = true;
     toast(typeof item === 'object' ? item.message : itemLabel
@@ -114,6 +115,7 @@ export function useHandbookMarks(
           },
         },
       });
+    return true;
   }, [getLabel, handbook, markWithUndo, t, toastId]);
 
   return { marked, unmarked, notice, toggle, mark, markWithUndo, accountKey: whose, markBatch };

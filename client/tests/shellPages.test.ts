@@ -377,6 +377,34 @@ describe('going from page to page', () => {
     expect(wayBack()).toEqual([]);
   });
 
+  it('does not push a duplicate self entry onto the trail when opening the current page again', async () => {
+    await start();
+    await visit('aggregator');
+    expect(wayBack()).toEqual([]);
+
+    await React.act(async () => shell.openAggregatorSearch('apple', 'shop'));
+    await settled();
+    expect(shown()).toEqual(['aggregator']);
+    expect(followed()).toEqual([{ target: { search: 'apple', channel: 'shop' } }]);
+    expect(wayBack()).toEqual([]);
+
+    // From a handbook, another same-page search updates the target while keeping the handbook as back target.
+    await visit('furniture');
+    await follow('onSearchAggregator');
+    expect(new Set(wayBack().map((element) => element.textContent))).toEqual(new Set([i18n.t('handbook.backTo', { label: '家具' })]));
+    await React.act(async () => shell.openAggregatorSearch('chair', 'shop'));
+    await settled();
+    expect(shown()).toEqual(['aggregator']);
+    expect(followed()).toEqual([
+      { target: { search: 'wheat', channel: 'shop' } },
+      { target: { search: 'chair', channel: 'shop' } },
+    ]);
+    expect(new Set(wayBack().map((element) => element.textContent))).toEqual(new Set([i18n.t('handbook.backTo', { label: '家具' })]));
+    await back();
+    expect(shown()).toEqual(['furniture']);
+    expect(wayBack()).toEqual([]);
+  });
+
   it('closes a page to the home page', async () => {
     await start();
     await visit('starsea');

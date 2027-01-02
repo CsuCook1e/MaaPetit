@@ -20,6 +20,7 @@ const hostState = vi.hoisted(() => ({
   marks: { marks: {}, whole: {}, old_lists: {} } as MarksRecord,
   accountKey: 'CN:1',
   shopItems: [] as AggregatorItem[],
+  failWrite: false,
 }));
 
 vi.mock('sonner', () => ({ toast: toastMock }));
@@ -43,10 +44,12 @@ vi.mock('@/utils/hostClient', async () => {
   return withRecords({
     read: (record) => {
       if (record === 'marks') return toldRecord(hostState.accountKey, hostState.marks);
+      if (record === 'neighbors') return toldRecord(hostState.accountKey, { found: {}, sent: {} });
       return toldRecord(hostState.accountKey, {});
     },
     change: (record, accountKey, changes: MarksChanges) => {
       if (record === 'marks') {
+        if (hostState.failWrite) throw new Error('host write failed');
         hostState.marks = withChanges(hostState.marks, changes, '2026-12-22T10:00:00Z');
         return toldRecord(accountKey, hostState.marks);
       }
@@ -84,6 +87,7 @@ vi.mock('@/services/aggregatorService', async (importOriginal) => {
 
 import i18n, { setLanguage } from '@/i18n';
 import AggregatorPage from '@/features/aggregator/AggregatorPage';
+import { notSavedText } from '@/records/account/store';
 import { keepViewMode } from '@/records/aggregator/store';
 import { useMarksStore } from '@/records/marks/handbookMarksStore';
 import { useAppStore } from '@/stores/appStore';
@@ -106,8 +110,10 @@ const click = async (el: WorkbenchElement) => {
 beforeEach(async () => {
   await setLanguage('zh-CN');
   toastMock.mockClear();
+  toastMock.error.mockClear();
   toastMock.dismiss.mockClear();
   hostState.accountKey = 'CN:1';
+  hostState.failWrite = false;
   hostState.marks = {
     marks: {
       furniture: { [String(ownedChair.id)]: '2026-12-01T00:00:00Z' },
@@ -151,8 +157,11 @@ async function mountPage() {
 
 describe('Aggregator Glenn Shop direct collected toggle', () => {
   it.each(['card', 'list'] as const)('shows collected toggle only for matched furniture/clothing items in %s view', async (viewMode) => {
-    keepViewMode(viewMode);
     await mountPage();
+    if (viewMode === 'list') {
+      const listViewBtn = elements().find((el) => el.getAttribute('aria-label') === i18n.t('aggregator.listView'))!;
+      await click(listViewBtn);
+    }
 
     const ownedCard = cardByName(ownedChair.name)!;
     const missingFurnitureCard = cardByName(missingChair.name)!;
@@ -163,6 +172,7 @@ describe('Aggregator Glenn Shop direct collected toggle', () => {
     expect(missingFurnitureCard).toBeDefined();
     expect(missingClothingCard).toBeDefined();
     expect(seedCard).toBeDefined();
+    expect(ownedCard.getAttribute(viewMode === 'card' ? 'data-aggregator-card' : 'data-aggregator-list-row')).toBe('shop');
 
     const ownedBtn = collectToggleIn(ownedCard)!;
     const missingFurnitureBtn = collectToggleIn(missingFurnitureCard)!;
@@ -179,6 +189,10 @@ describe('Aggregator Glenn Shop direct collected toggle', () => {
     expect(missingClothingBtn.getAttribute('aria-pressed')).toBe('false');
 
     expect(collectToggleIn(seedCard)).toBeUndefined();
+    if (viewMode === 'list') {
+      expect(ownedCard.elements('div').some((div) => div.className.includes('w-[134px]'))).toBe(true);
+      expect(seedCard.elements('div').some((div) => div.className.includes('w-[134px]'))).toBe(true);
+    }
   });
 
   it('toggles collected state in useMarks, removes item immediately under uncollected filter, and restores on 5s undo toast', async () => {
@@ -231,5 +245,29 @@ describe('Aggregator Glenn Shop direct collected toggle', () => {
     await React.act(async () => { await Promise.resolve(); await Promise.resolve(); });
     expect(useMarksStore.getState().record?.marks.furniture?.[String(ownedChair.id)]).toBeDefined();
     expect(collectToggleIn(cardByName(ownedChair.name)!)!.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('shows an error toast and no undo toast when saving the mark fails', async () => {
+    await mountPage();
+    hostState.failWrite = true;
+
+    const missingBtn = collectToggleIn(cardByName(missingChair.name)!)!;
+    await click(missingBtn);
+
+    expect(toastMock.error).toHaveBeenCalledWith(notSavedText('marks'));
+    expect(toastMock).not.toHaveBeenCalled();
+    expect(useMarksStore.getState().record?.marks.furniture?.[String(missingChair.id)]).toBeUndefined();
+  });
+
+  it('dismisses active collection undo toast when leaving shop channel for shopping list', async () => {
+    await mountPage();
+
+    const missingBtn = collectToggleIn(cardByName(missingChair.name)!)!;
+    await click(missingBtn);
+    expect(toastMock).toHaveBeenCalledTimes(1);
+
+    const shoppingListTab = elements().find((el) => el.getAttribute('id') === 'aggregator-tab-shopping-list')!;
+    await click(shoppingListTab);
+    expect(toastMock.dismiss).toHaveBeenCalledWith('workbench-progress-furniture');
   });
 });

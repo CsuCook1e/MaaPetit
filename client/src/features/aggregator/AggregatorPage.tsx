@@ -270,7 +270,7 @@ const AggregatorPage = memo(function AggregatorPage({ target }: { target?: Aggre
             aria-pressed={collected}
             data-shop-collect-toggle={collectionEntry.catalog}
             data-collected={collected ? 'true' : 'false'}
-            className={collected ? 'bg-[var(--color-success-bg)] border-[var(--color-success-border)] text-success hover:text-success' : undefined}
+            className={collected ? 'bg-[var(--color-success-bg)] border-[var(--color-success-border)] text-success hover:brightness-95' : undefined}
             onClick={() => void shop.toggleCollection(collectionEntry, displayName)}
           />,
         );
@@ -353,7 +353,12 @@ const AggregatorPage = memo(function AggregatorPage({ target }: { target?: Aggre
       buttons.push(<span key="completed" className="text-xs text-text-muted">{t('aggregator.completed')}</span>);
     }
     if (!buttons.length) return null;
-    return <div className={channel === 'vegetable_price' ? 'flex flex-wrap justify-center items-center' : channel === 'shop' && !updateSeller ? 'flex items-center gap-1.5 shrink-0' : 'flex flex-wrap items-center gap-1.5 min-w-0'}>{buttons}</div>;
+    const actionsClass = channel === 'vegetable_price'
+      ? 'flex flex-wrap justify-center items-center'
+      : isProductCatalog && !updateSeller
+        ? clsx('flex items-center gap-1.5 shrink-0', view === 'list' && shop.collection !== null && 'w-[134px] justify-end')
+        : 'flex flex-wrap items-center gap-1.5 min-w-0';
+    return <div className={actionsClass}>{buttons}</div>;
   };
   const localName = (name: string) => gameItemName(name, i18n.language);
   const itemName = (item: AggregatorItem) => {

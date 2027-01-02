@@ -36,7 +36,15 @@ const EMPTY_SHOP_SNAPSHOT: ShopSnapshot = { scopeKey: '', response: null, items:
 /** Between the two steps, and nobody else's */
 const SHOP_INTERNAL = Symbol('shopFiltersInternal');
 
-export function useAggregatorShopFilters({ channel, source }: { channel: AggregatorChannel; source: AggregatorSource }) {
+export function useAggregatorShopFilters({
+  channel,
+  source,
+  channelActive = true,
+}: {
+  channel: AggregatorChannel;
+  source: AggregatorSource;
+  channelActive?: boolean;
+}) {
   const [trackedSource, setTrackedSource] = useState(source);
   const [filters, setFilters] = useState<AggregatorShopFilters>(EMPTY_SHOP_FILTERS);
   const [uncollectedOnly, setUncollectedOnly] = useState(false);
@@ -60,7 +68,7 @@ export function useAggregatorShopFilters({ channel, source }: { channel: Aggrega
   const isShop = channel === 'shop';
   const canFilterCollection = isShop && source === 'cn';
   const filterCollection = canFilterCollection && activeUncollectedOnly;
-  const { collection, toggle: toggleCollection } = useShopCollection(isShop);
+  const { collection, toggle: toggleCollection } = useShopCollection(isShop && channelActive);
   const hasFilters = isShop && (filterCollection || hasActiveShopFilters(activeFilters));
 
   const reset = useCallback((closePanel = false) => {

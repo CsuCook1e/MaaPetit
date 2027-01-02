@@ -158,7 +158,9 @@ export function ShellProvider({
 
   const openPage = useCallback<ShellContextValue['openPage']>((page, target) => {
     const here = useAppStore.getState().currentPage;
-    setTrail((pages) => [...(pages[pages.length - 1] === here ? pages.slice(-12) : [here]), page]);
+    if (here !== page) {
+      setTrail((pages) => [...(pages[pages.length - 1] === here ? pages.slice(-12) : [here]), page]);
+    }
     setJump({ page, target: target ?? null, seq: ++jumpCount.current });
     setCurrentPage(page);
   }, [setCurrentPage]);

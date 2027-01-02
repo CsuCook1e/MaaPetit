@@ -1,5 +1,7 @@
 /** 格连商店的「只看没收集的」与卡片标记：两本图鉴，和里面标着的 */
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { toast } from 'sonner';
+import { notSavedText } from '@/records/account/store';
 import { useHandbookMarks, useMarks } from '@/records/marks/store';
 import type { LivingCatalog } from '@/catalog/livingCatalog';
 import { shopCollection, type ShopCollection, type ShopCollectionEntry } from '@/records/listingFilters';
@@ -35,8 +37,10 @@ export function useShopCollection(enabled: boolean): ShopCollectionHandle {
   );
 
   const toggle = useCallback(async (entry: ShopCollectionEntry, displayName?: string) => {
-    if (entry.catalog === 'furniture') await toggleFurniture(entry.id, displayName);
-    else await toggleClothing(entry.id, displayName);
+    const saved = entry.catalog === 'furniture'
+      ? await toggleFurniture(entry.id, displayName)
+      : await toggleClothing(entry.id, displayName);
+    if (!saved) toast.error(notSavedText('marks'));
   }, [toggleFurniture, toggleClothing]);
 
   return { collection, toggle };
