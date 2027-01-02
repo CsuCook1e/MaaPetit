@@ -85,7 +85,7 @@ pub use events::{
     CoreEvent, EventBus, EventSink, FertilizerStart, MaaCallbackEvent, StateChangedEvent,
 };
 
-pub use commands::{maa_core::capture_frame_size, shop_ocr};
+pub use commands::{maa_core::capture_frame_size, market_image_ocr, shop_ocr};
 
 #[cfg(test)]
 pub(crate) use commands::maa_core::stop_from_action;

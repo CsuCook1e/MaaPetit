@@ -910,6 +910,27 @@ export default {
     "sync": {
         "stale_fallback": "Dùng dữ liệu đệm dự phòng"
     },
+    "marketImage": {
+      "read": "Đọc từ Chợ Star Friends",
+      "dropHint": "Đăng nhập chợ Star Friends, nhấn Chia sẻ tạo ảnh chia sẻ, rồi kéo thả hoặc Ctrl+V dán ảnh vào ô nhập",
+      "unsupportedType": "Chỉ hỗ trợ ảnh PNG/JPEG",
+      "tooLarge": "Ảnh vượt giới hạn 16MiB",
+      "ocrFailed": "Nhận dạng thất bại; hãy thử lại với ảnh chia sẻ rõ hơn",
+      "not_market_image": "Không phải ảnh chia sẻ của Chợ Star Friends",
+      "type_mismatch": "Loại ảnh không khớp với hộp thoại này ({{expected}})",
+      "no_data": "Không nhận dạng được dữ liệu có thể nhập từ ảnh",
+      "expired": "Ảnh chia sẻ đã hết hạn; hãy tạo ảnh chia sẻ mới trên trang Chợ Star Friends",
+      "truncated": "Vượt giới hạn 50 món; đã cắt ngắn",
+      "identity_conflict": "Mã Star của ảnh khác danh tính hiện tại; đã giữ nguyên — hãy kiểm tra",
+      "uid_invalid": "UID nhận dạng không phải 9 chữ số; đã để trống — hãy kiểm tra",
+      "copiedShop": "Đã nhập {{count}} món đồ cửa hàng",
+      "copiedVegetable": "Đã nhập {{count}} giá rau củ",
+      "duplicates": "Đã bỏ qua {{count}} mục trùng lặp",
+      "rejected": "Đã bỏ qua {{count}} mục không hợp lệ",
+      "capacityFullShop": "Đã đạt giới hạn 50 món; không thêm mặt hàng cửa hàng",
+      "capacityFullVeg": "Đã đạt giới hạn 50 dòng; không thêm dòng giá rau",
+      "capacityTruncated": "Vượt dung lượng còn lại; {{count}} dòng chưa được nhập",
+    },
     "validation": {
         "invalid_star_code": "Dùng 8 chữ cái in hoa/chữ số, có ít nhất một chữ cái.",
         "invalid_uid": "UID phải gồm 9 chữ số hoặc để trống.",

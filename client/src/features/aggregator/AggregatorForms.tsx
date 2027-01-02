@@ -24,6 +24,7 @@ import { SwitchTrack } from '@/components/ui/SwitchTrack';
 import { AggregatorItemVisual } from './AggregatorItemVisual';
 import { listingIcons } from './listingIcons';
 import { SelectDropdown } from '@/components/ui/SelectDropdown';
+import { useMarketImportLifecycle, withRowId, nextRowId, type KeyedVegetableRow } from './useMarketImportFill';
 import { validateIdentityInput } from './formRules';
 import { buildPublishRequests, validatePublishPayload } from './publishRequests';
 import { extractOwnerEntriesFromMutationResponse, extractWantedMatches } from '@/services/aggregatorPosts';
@@ -38,14 +39,8 @@ const MAX_SHOP_CATALOG_CHECK_ITEMS = 50;
 // Serialize native global-shortcut register/unregister across hotkey switches & StrictMode remounts.
 let shopOcrHotkeyPending: Promise<void> = Promise.resolve();
 
-let nextFormRowSeq = 0;
-const nextRowId = () => `row-${++nextFormRowSeq}`;
-
-type KeyedVegetableRow = VegetableRowInput & { rowId: string };
 type KeyedFlowerRow = { flower: string; starCode: string; rowId: string };
 type KeyedConsignmentRow = { itemName: string; itemCount: string; rowId: string };
-
-const withRowId = <T extends object>(row: T): T & { rowId: string } => ({ ...row, rowId: nextRowId() });
 
 const sameIdentity = (a: AggregatorIdentity, b: AggregatorIdentity) =>
   normalizeStarCode(a.starCode) === normalizeStarCode(b.starCode) &&
@@ -57,7 +52,7 @@ export function IdentityFields({ value, onChange }: { value: AggregatorIdentity;
   return <div className="grid grid-cols-1 sm:grid-cols-3 items-end gap-3">
     <Field label={t('aggregator.starCode')}><input className={inputClass} value={value.starCode} placeholder="AB12CD34" maxLength={20} onChange={e => onChange({ ...value, starCode: normalizeStarCode(e.target.value) })} autoComplete="off" /></Field>
     <Field label={t('aggregator.authorName')}><input className={inputClass} value={value.authorName} maxLength={30} onChange={e => onChange({ ...value, authorName: e.target.value })} /></Field>
-    <Field label={t('aggregator.authorUid')}><input className={inputClass} inputMode="numeric" value={value.authorUid} maxLength={9} onChange={e => onChange({ ...value, authorUid: e.target.value })} /></Field>
+    <Field label={t('aggregator.authorUid')}><input className={inputClass} inputMode="numeric" value={value.authorUid} maxLength={32} onChange={e => onChange({ ...value, authorUid: e.target.value })} /></Field>
   </div>;
 }
 
@@ -321,7 +316,7 @@ export function PublishDialog({ channel, onClose, onPublished }: { channel: Aggr
   }, [t]);
 
   useEffect(() => {
-    if (channel !== 'shop' || !isTauri()) return;
+    if ((channel !== 'shop' && channel !== 'vegetable_price') || !isTauri()) return;
     return () => {
       void releaseShopOcrSession().catch(() => {});
     };
@@ -468,12 +463,16 @@ export function PublishDialog({ channel, onClose, onPublished }: { channel: Aggr
     setIdentity(latestIdentity); setNames(''); setVegetables([withRowId({ starCode: latestIdentity.starCode, authorName: latestIdentity.authorName, gameUid: latestIdentity.authorUid, cropName: '小麦', price: '', note: '' })]);
     setFlowers([withRowId({ flower: FEATURED_FLOWER_TYPES[0], starCode: latestIdentity.starCode })]); setConsignments([withRowId({ itemName: '', itemCount: '1' })]);
     setItemName(''); setItemCount('1'); setPost(''); setError(''); setCatalogChecks([]); setCatalogChecking(false); setRestoredFromDraft(false); keepPublishDraft(channel, null);
+    marketImport.bump();
   };
   const changeVegetable = (rowId: string, patch: Partial<VegetableRowInput>) => setVegetables(rows => rows.map(row => row.rowId === rowId ? { ...row, ...patch } : row));
   const changeFlower = (rowId: string, patch: Partial<{ flower: string; starCode: string }>) => setFlowers(rows => rows.map(row => row.rowId === rowId ? { ...row, ...patch } : row));
   const changeConsignment = (rowId: string, patch: Partial<{ itemName: string; itemCount: string }>) => setConsignments(rows => rows.map(row => row.rowId === rowId ? { ...row, ...patch } : row));
+  const marketImport = useMarketImportLifecycle({ t, identity, setIdentity, setNames, namesRef, setVegetables, vegetables, starterIdentity: savedIdentityRef.current, busy });
   const publish = async () => {
     if (lock.current) return; setError('');
+    // Anything recognized in flight must not land into a form being submitted.
+    marketImport.bump();
     const payload = { identity, names, vegetables, flowers, consignments, itemName, itemCount, post };
     const { error: issue, shopItemNames } = validatePublishPayload(channel, payload);
     if (issue) { setError(`${t(`aggregator.validation.${issue.code}`)}${issue.detail ? ` · ${issue.detail}` : ''}`); return; }
@@ -566,25 +565,26 @@ export function PublishDialog({ channel, onClose, onPublished }: { channel: Aggr
     width={channel === 'featured_flower' && flowerProfiles.length <= 1 ? 480 : 600}
     title={<span className="flex items-center gap-2"><ChannelIcon size={19} className="text-accent" />{t(`aggregator.publishTitles.${channel}`, { shop: t('aggregator.channels.shop') })}</span>}
     headerMeta={<HelpTip alwaysVisible content={help.join('\n')} />}
-    busy={busy} onClose={onClose} closeOnBackdrop={!hasUnsavedDraft}
+    busy={busy} onClose={() => { marketImport.bump(); onClose(); }} closeOnBackdrop={!hasUnsavedDraft}
     onBackdropBlocked={() => toast.info(t('aggregator.backdropCloseHint'), { id: 'aggregator-publish-backdrop-hint' })}
     footer={<>
       {hasUnsavedDraft && <button type="button" className="mp-btn mp-btn-sm mp-btn-ghost mr-auto" disabled={busy} onClick={resetDraft}>
         <Trash2 size={14} />{t('aggregator.clearDraft')}
       </button>}
       <button className={buttonClass} disabled={busy} onClick={onClose}>{t('common.cancel')}</button>
-      <button className={primaryClass} disabled={busy} type="submit" form={id}>{busy ? t('common.loading') : t('aggregator.publish')}</button>
+      <button className={primaryClass} disabled={busy || marketImport.importing} type="submit" form={id}>{busy ? t('common.loading') : t('aggregator.publish')}</button>
     </>}>
     <form id={id} onSubmit={event => { event.preventDefault(); void publish(); }}>
-      <fieldset disabled={busy} className="@container space-y-4 min-w-0">
+      <fieldset disabled={busy || marketImport.importing} className="@container space-y-4 min-w-0">
         {restoredFromDraft && <p role="status" className="text-xs text-accent">{t('aggregator.draftRestored')}</p>}
         {channel === 'shop' && <div className="space-y-2">
           <div className="flex items-center gap-2 text-xs text-text-secondary">
             <label htmlFor={id + '-names'} className="font-medium">{t('aggregator.batchNames')}</label>
             <span className="ml-auto tabular-nums text-text-muted">{splitShopItemNames(names).length}/50</span>
           </div>
-          <textarea id={id + '-names'} className={`${inputClass} block min-h-32 resize-y`}
+          <textarea id={id + '-names'} data-market-drop="shop" className={`${inputClass} block min-h-32 resize-y`}
             value={names} onChange={e => { setError(''); setNames(e.target.value); }} placeholder={t('aggregator.batchHint')} />
+          {marketImport.shop}
           {isTauri() && <div className="flex flex-wrap items-center gap-2">
             <button type="button" disabled={busy || ocrBusy} className="mp-btn mp-btn-sm" onClick={() => void triggerShopOcrCapture()}>
               <Camera size={15} />{t(ocrBusy ? 'aggregator.ocr.capturing' : 'aggregator.ocr.captureNow')}
@@ -647,7 +647,8 @@ export function PublishDialog({ channel, onClose, onPublished }: { channel: Aggr
             </div>
           )}
         </div>}
-        {channel === 'vegetable_price' && <div className="space-y-3">
+        {channel === 'vegetable_price' && <div className="space-y-3" data-market-drop="vegetable_price">
+          {marketImport.vegetable_price}
           {vegetables.map((row, i) => {
             const range = getCropPriceRange(row.cropName);
             const owner = { starCode: row.starCode, authorName: row.authorName, authorUid: row.gameUid };

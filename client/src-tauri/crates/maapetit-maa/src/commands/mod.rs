@@ -22,3 +22,4 @@ mod uid_mask;
 mod uid_mask_style;
 
 pub mod shop_ocr;
+pub mod market_image_ocr;

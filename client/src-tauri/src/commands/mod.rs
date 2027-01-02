@@ -191,6 +191,7 @@ pub(super) fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         core_bridge::read_background,
         core_bridge::config_import,
         core_bridge::aggregator_capture_shop_item,
+        core_bridge::aggregator_market_image_ocr,
         core_bridge::aggregator_release_shop_ocr,
         overlay::fishing::window::begin_fishing_overlay_sync_session,
         window_pin::sync_window_pin,

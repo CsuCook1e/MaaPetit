@@ -1034,6 +1034,27 @@ export default {
     "sync": {
         "stale_fallback": "キャッシュで代替"
     },
+    "marketImage": {
+      "read": "スターフレンドマーケットから読み取り",
+      "dropHint": "好星友マーケットにログインし、分享でシェア画像を生成後、入力欄へドラッグ／Ctrl+V 貼り付け",
+      "unsupportedType": "PNG/JPEG 画像のみ対応",
+      "tooLarge": "画像が 16MiB の上限を超えています",
+      "ocrFailed": "認識に失敗しました。より鮮明な共有画像で再試行してください",
+      "not_market_image": "スターフレンドマーケットの共有画像ではありません",
+      "type_mismatch": "画像の種類がこのダイアログと一致しません（{{expected}}）",
+      "no_data": "画像からインポート可能なデータを読み取れませんでした",
+      "expired": "シェア画像の有効期限が切れています。スターフレンドマーケットで新しいシェア画像を生成してください",
+      "truncated": "50 件の上限を超えたため切り捨てました",
+      "identity_conflict": "シェア画像のスターコードは現在の身元と異なるため、元の身元を保持しました。ご確認ください",
+      "uid_invalid": "認識した UID は 9 桁の数字ではないため空白にしました。ご確認ください",
+      "copiedShop": "{{count}} 件の商品をインポートしました",
+      "copiedVegetable": "{{count}} 件の野菜価格をインポートしました",
+      "duplicates": "重複 {{count}} 件をスキップしました",
+      "rejected": "ルールに適合しない {{count}} 件をスキップしました",
+      "capacityFullShop": "上限の 50 件に達したため、商品は追加されませんでした",
+      "capacityFullVeg": "上限の 50 行に達したため、菜価行は追加されませんでした",
+      "capacityTruncated": "残り容量を超えたため {{count}} 行は追加されませんでした",
+    },
     "validation": {
         "invalid_star_code": "星空コードは英大文字・数字8文字で、英字を1文字以上含めてください。",
         "invalid_uid": "UIDは数字9桁、または空欄にしてください。",

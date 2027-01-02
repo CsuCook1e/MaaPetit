@@ -1034,6 +1034,27 @@ export default {
     "sync": {
         "stale_fallback": "降級快取"
     },
+    "marketImage": {
+      "read": "從好星友市集讀取",
+      "dropHint": "登入好星友市集，點擊分享產生分享圖後，拖曳 / 複製Ctrl+V 貼上 分享圖至輸入框",
+      "unsupportedType": "僅支援 PNG/JPEG 圖片",
+      "tooLarge": "圖片超過 16MiB 上限",
+      "ocrFailed": "辨識失敗，請重試或改用清晰分享圖",
+      "not_market_image": "非好星友市集分享圖",
+      "type_mismatch": "圖片類型與目前對話框不符（{{expected}}）",
+      "no_data": "圖中未辨識到可匯入資料",
+      "expired": "分享圖已過期，請在好星友市集重新產生最新分享圖",
+      "truncated": "超過 50 件上限，已截斷",
+      "identity_conflict": "分享圖星空碼與目前身分不同，已保留原身分，請核對",
+      "uid_invalid": "辨識到的 UID 不是 9 位數字，已留空，請核對",
+      "copiedShop": "已匯入 {{count}} 件商品",
+      "copiedVegetable": "已匯入 {{count}} 條菜價",
+      "duplicates": "{{count}} 件重複已略過",
+      "rejected": "{{count}} 項不符合規則已略過",
+      "capacityFullShop": "已達 50 件上限，未新增商品",
+      "capacityFullVeg": "已達 50 行上限，未新增菜價行",
+      "capacityTruncated": "超出剩餘容量，{{count}} 行未匯入",
+    },
     "validation": {
         "invalid_star_code": "星空碼須為8位大寫英數字，且至少含1個字母。",
         "invalid_uid": "UID須為9位數字，或留空。",

@@ -1103,6 +1103,16 @@ pub async fn aggregator_capture_shop_item(
 }
 
 #[tauri::command]
+pub async fn aggregator_market_image_ocr(
+    state: State<'_, Arc<MaaState>>,
+    image_b64: String,
+    rois: Option<Vec<[i32; 4]>>,
+) -> Result<maapetit_maa::market_image_ocr::MarketImageOcrResult, String> {
+    maapetit_maa::market_image_ocr::aggregator_market_image_ocr_impl(state.inner(), image_b64, rois)
+        .await
+}
+
+#[tauri::command]
 pub async fn aggregator_release_shop_ocr() -> Result<(), String> {
     maapetit_maa::shop_ocr::aggregator_release_shop_ocr_impl().await;
     Ok(())
