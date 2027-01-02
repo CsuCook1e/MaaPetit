@@ -7,8 +7,10 @@ import configparser
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 from datetime import datetime
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -18,9 +20,10 @@ import time
 from threading import Timer
 
 
-from maapetit.agent.file_io import write_json
+from maapetit.agent.file_io import file_error_reason, write_json
 from maapetit.paths import app_root
 
+_LOG = logging.getLogger(__name__)
 ROOT = app_root()
 REPORT = data_directory(ROOT) / "logs/startup" / (datetime.now().strftime("%Y%m%d-%H%M%S-%f")+"-launch.json")
 
@@ -30,6 +33,46 @@ GAME_TITLE_PATTERN = re.compile(r"\s*(Petit\s*Planet|星布谷地)\s*")
 LAUNCHER_EXECUTABLES = {"hyp.exe", "launcher.exe"}
 HYP_GAME_BIZ = "hyg_cn"
 HYP_REGISTRY = r"Software\miHoYo\HYP"
+HYP_GLOBAL_REGISTRY = r"Software\Cognosphere\HYP"
+HYP_REGISTRIES = (HYP_REGISTRY, HYP_GLOBAL_REGISTRY)
+HYP_FALLBACK_VERSION_KEYS = ("1_1", "1_0")
+HYP_FALLBACK_BIZ_NAMES = (HYP_GAME_BIZ, "hyg_global", "hyg_os")
+_UNSET = object()
+
+
+@dataclass(frozen=True)
+class _HypGameEntry:
+    registry_root: str
+    version_key: str
+    biz: str
+    install_path: Path | None
+    game_path: Path | None
+    has_executable: bool
+    is_valid_dir: bool
+
+
+@dataclass(frozen=True)
+class _HypVersionEntry:
+    registry_root: str
+    version_key: str
+    install_path: Path | None
+    games: tuple[_HypGameEntry, ...]
+
+
+@dataclass(frozen=True)
+class _HypBizResolution:
+    biz: str | None
+    registry_root: str | None = None
+    version_key: str | None = None
+    source: str = "none"
+
+    @property
+    def hive_label(self) -> str | None:
+        if self.registry_root is None:
+            return None
+        if self.version_key is None:
+            return rf"HKCU\{self.registry_root}"
+        return rf"HKCU\{self.registry_root}\{self.version_key}"
 
 
 def save_record(record):
@@ -186,8 +229,71 @@ def game_window():
     return found[0] if found else None
 
 
+def _norm_path_str(path: Path) -> str:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
+def _same_folder(a: Path | None, b: Path | None) -> bool:
+    if a is None or b is None:
+        return False
+    return _norm_path_str(a) == _norm_path_str(b)
+
+
+def _is_under_folder(child: Path | None, parent: Path | None) -> bool:
+    if child is None or parent is None:
+        return False
+    child_norm = _norm_path_str(child)
+    parent_norm = _norm_path_str(parent)
+    if child_norm == parent_norm:
+        return True
+    prefix = parent_norm if parent_norm.endswith(os.sep) else parent_norm + os.sep
+    return child_norm.startswith(prefix)
+
+
+def _is_petitplanet_biz(biz: str) -> bool:
+    lower = biz.lower()
+    return lower == "hyg" or lower.startswith("hyg_")
+
+
+def _looks_like_petitplanet_dir(folder: Path) -> bool:
+    try:
+        if (folder / "PetitPlanet_Data").is_dir():
+            return True
+    except OSError:
+        pass
+    name = folder.name.lower()
+    return "petitplanet" in name or "petit planet" in name or "星布谷地" in name
+
+
+def _looks_like_global_launcher_path(path: Path) -> bool:
+    return any("hoyoplay" in part.lower() or "cognosphere" in part.lower() for part in path.parts)
+
+
+def _looks_like_cn_launcher_path(path: Path) -> bool:
+    return any("mihoyo" in part.lower() or "米哈游" in part for part in path.parts)
+
+
+def _registry_key_exists(subkey: str) -> bool:
+    try:
+        import winreg
+    except ImportError:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey):
+            return True
+    except OSError:
+        return False
+
+
 def _read_registry_folder(subkey, name):
-    import winreg
+    try:
+        import winreg
+    except ImportError:
+        return None
 
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as key:
@@ -202,13 +308,16 @@ def _read_registry_folder(subkey, name):
     return folder if folder.is_absolute() and folder != folder.parent else None
 
 
-def _hyp_registry_keys():
-    import winreg
-
-    # Keep the original key available even if enumeration is denied.
-    keys = {"1_1"}
+def _hyp_registry_keys(registry_root: str = HYP_REGISTRY) -> list[str]:
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, HYP_REGISTRY) as root:
+        import winreg
+    except ImportError:
+        return []
+
+    # Keep known default version keys available even if enumeration is denied.
+    keys = set(HYP_FALLBACK_VERSION_KEYS)
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_root) as root:
             for index in range(winreg.QueryInfoKey(root)[0]):
                 try:
                     keys.add(winreg.EnumKey(root, index))
@@ -218,6 +327,217 @@ def _hyp_registry_keys():
         pass
     # Stable tie-break only. The key names need not represent version numbers.
     return sorted(keys, key=lambda name: (name != "1_1", name))
+
+
+def _hyp_biz_keys(subkey: str) -> tuple[list[str], bool]:
+    """Enumerate game_biz child subkeys under a HYP version key."""
+    try:
+        import winreg
+    except ImportError:
+        return [], False
+
+    keys: set[str] = set()
+    had_error = False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as root:
+            count = winreg.QueryInfoKey(root)[0]
+            for index in range(count):
+                try:
+                    keys.add(winreg.EnumKey(root, index))
+                except OSError:
+                    had_error = True
+    except FileNotFoundError:
+        return [], True
+    except OSError:
+        had_error = True
+
+    if had_error:
+        keys.update(HYP_FALLBACK_BIZ_NAMES)
+    return sorted(keys, key=lambda name: (name != HYP_GAME_BIZ, name)), not had_error
+
+
+def _scan_hyp_registry() -> list[_HypVersionEntry]:
+    try:
+        import winreg  # noqa: F401
+    except ImportError:
+        return []
+
+    entries: list[_HypVersionEntry] = []
+    for registry_root in HYP_REGISTRIES:
+        for version_key in _hyp_registry_keys(registry_root):
+            subkey = rf"{registry_root}\{version_key}"
+            install_path = _read_registry_folder(subkey, "InstallPath")
+            biz_names, enumerated_all = _hyp_biz_keys(subkey)
+            games: list[_HypGameEntry] = []
+            for biz in biz_names:
+                biz_subkey = rf"{subkey}\{biz}"
+                game_path = _read_registry_folder(biz_subkey, "GameInstallPath")
+                is_valid_dir = False
+                has_executable = False
+                if game_path is not None:
+                    try:
+                        if game_path.is_dir():
+                            is_valid_dir = True
+                            has_executable = any((game_path / name).is_file() for name in PROGRAMS)
+                    except OSError:
+                        pass
+                if has_executable:
+                    matched = True
+                elif is_valid_dir and game_path is not None:
+                    matched = _is_petitplanet_biz(biz) or _looks_like_petitplanet_dir(game_path)
+                elif _is_petitplanet_biz(biz) and (
+                    enumerated_all or game_path is not None or _registry_key_exists(biz_subkey)
+                ):
+                    matched = True
+                else:
+                    matched = False
+                if matched:
+                    games.append(_HypGameEntry(
+                        registry_root=registry_root,
+                        version_key=version_key,
+                        biz=biz,
+                        install_path=install_path,
+                        game_path=game_path,
+                        has_executable=has_executable,
+                        is_valid_dir=is_valid_dir,
+                    ))
+            if install_path is not None or games:
+                entries.append(_HypVersionEntry(
+                    registry_root=registry_root,
+                    version_key=version_key,
+                    install_path=install_path,
+                    games=tuple(games),
+                ))
+    return entries
+
+
+def _best_game_entry(entries: list[_HypGameEntry]) -> _HypGameEntry | None:
+    if not entries:
+        return None
+    return min(entries, key=lambda item: (not item.has_executable, not item.is_valid_dir))
+
+
+def _resolve_hyp_game_biz(program_path: Path) -> _HypBizResolution:
+    """Resolve the HoYoPlay --game=<biz> argument for the chosen launcher."""
+    entries = _scan_hyp_registry()
+    launcher_dir = program_path.parent
+
+    # 1. Direct match against a registered launcher InstallPath.
+    matched_versions = [
+        entry for entry in entries
+        if _same_folder(entry.install_path, launcher_dir)
+        or _is_under_folder(launcher_dir, entry.install_path)
+    ]
+    if matched_versions:
+        direct_games = [game for entry in matched_versions for game in entry.games]
+        best = _best_game_entry(direct_games)
+        if best is not None:
+            return _HypBizResolution(
+                biz=best.biz,
+                registry_root=best.registry_root,
+                version_key=best.version_key,
+                source="registry_launcher_match",
+            )
+        matched_roots = {entry.registry_root for entry in matched_versions}
+        nearby_same_hive = [
+            game for entry in entries
+            if entry.registry_root in matched_roots
+            for game in entry.games
+            if game.game_path is not None and _is_under_folder(game.game_path, launcher_dir)
+        ]
+        best = _best_game_entry(nearby_same_hive)
+        if best is not None:
+            return _HypBizResolution(
+                biz=best.biz,
+                registry_root=best.registry_root,
+                version_key=best.version_key,
+                source="registry_game_nearby",
+            )
+        unowned_same_hive = [
+            game for entry in entries
+            if entry.registry_root in matched_roots and entry.install_path is None
+            for game in entry.games
+            if game.has_executable or game.is_valid_dir
+        ]
+        best = _best_game_entry(unowned_same_hive)
+        if best is not None:
+            return _HypBizResolution(
+                biz=best.biz,
+                registry_root=best.registry_root,
+                version_key=best.version_key,
+                source="registry_hive_match",
+            )
+        first_match = matched_versions[0]
+        return _HypBizResolution(
+            biz=None,
+            registry_root=first_match.registry_root,
+            version_key=first_match.version_key,
+            source="registry_hive_without_game",
+        )
+
+    # 2. Launcher InstallPath not registered: match PetitPlanet GameInstallPath under launcher_dir.
+    all_games = [game for entry in entries for game in entry.games]
+    nearby_games = [
+        game for game in all_games
+        if game.game_path is not None and _is_under_folder(game.game_path, launcher_dir)
+    ]
+    best = _best_game_entry(nearby_games)
+    if best is not None:
+        return _HypBizResolution(
+            biz=best.biz,
+            registry_root=best.registry_root,
+            version_key=best.version_key,
+            source="registry_game_nearby",
+        )
+
+    # 3. Unlinked launcher path: narrow by path hint (Global vs CN) and require unambiguous biz.
+    is_global_path = _looks_like_global_launcher_path(program_path)
+    is_cn_path = _looks_like_cn_launcher_path(program_path) and not is_global_path
+    valid_games = [game for game in all_games if game.has_executable or game.is_valid_dir]
+    if is_global_path:
+        scoped = [
+            game for game in valid_games
+            if game.registry_root == HYP_GLOBAL_REGISTRY or not game.biz.lower().endswith("_cn")
+        ]
+    elif is_cn_path:
+        scoped = [game for game in valid_games if game.registry_root == HYP_REGISTRY]
+    else:
+        scoped = valid_games
+
+    installed_scoped = [game for game in scoped if game.has_executable]
+    pool = installed_scoped if installed_scoped else scoped
+    distinct_biz = {game.biz for game in pool}
+    if len(distinct_biz) == 1:
+        best = _best_game_entry(pool)
+        if best is not None:
+            return _HypBizResolution(
+                biz=best.biz,
+                registry_root=best.registry_root,
+                version_key=best.version_key,
+                source="registry_single",
+            )
+    if len(distinct_biz) > 1:
+        return _HypBizResolution(biz=None, source="ambiguous")
+
+    # 4. No matching PetitPlanet registry subkey exists. Do not blindly pass
+    #    --game=hyg_cn, which triggers a "game removed" dialog on Global HoYoPlay.
+    return _HypBizResolution(biz=None, source="none")
+
+
+def _log_hyp_biz_resolution(resolution: _HypBizResolution) -> None:
+    if resolution.biz is not None:
+        _LOG.info(
+            "Resolved HoYoPlay game_biz=%s from %s (%s)",
+            resolution.biz,
+            resolution.hive_label or "unknown",
+            resolution.source,
+        )
+    else:
+        _LOG.info(
+            "No matching PetitPlanet game_biz resolved (%s, hive=%s); launching without --game",
+            resolution.source,
+            resolution.hive_label or "none",
+        )
 
 
 def _nearby_launchers(folder):
@@ -232,25 +552,27 @@ def _windows_launcher_candidates():
     unassociated = []
     installed_games = []
     incomplete_games = []
-    for key in _hyp_registry_keys():
-        subkey = rf"{HYP_REGISTRY}\{key}"
-        install = _read_registry_folder(subkey, "InstallPath")
-        game = _read_registry_folder(rf"{subkey}\{HYP_GAME_BIZ}", "GameInstallPath")
-        try:
-            if game and game.is_dir():
-                if any((game / name).is_file() for name in PROGRAMS):
-                    installed_games.append(game)
-                    if install:
-                        yield install / "launcher.exe"
-                else:
-                    incomplete_games.append(game)
-                    if install:
-                        incomplete.append(install / "launcher.exe")
-                continue
-        except OSError:
-            pass
-        if install:
-            unassociated.append(install / "launcher.exe")
+    for entry in _scan_hyp_registry():
+        entry_installed = [
+            game.game_path for game in entry.games
+            if game.has_executable and game.game_path is not None
+        ]
+        if entry_installed:
+            installed_games.extend(entry_installed)
+            if entry.install_path:
+                yield entry.install_path / "launcher.exe"
+            continue
+        entry_incomplete = [
+            game.game_path for game in entry.games
+            if not game.has_executable and game.is_valid_dir and game.game_path is not None
+        ]
+        if entry_incomplete:
+            incomplete_games.extend(entry_incomplete)
+            if entry.install_path:
+                incomplete.append(entry.install_path / "launcher.exe")
+            continue
+        if entry.install_path:
+            unassociated.append(entry.install_path / "launcher.exe")
 
     # A game library can contain unrelated launchers. Exhaust explicit paths first.
     yield from incomplete
@@ -494,20 +816,41 @@ def _is_launcher_executable(program) -> bool:
     return Path(program).name.lower() in LAUNCHER_EXECUTABLES
 
 
-def _launch_windows_program(program: Path | str, *, existing_launcher: bool, timeout: float) -> None:
+def _launch_windows_program(
+    program: Path | str,
+    *,
+    existing_launcher: bool,
+    timeout: float,
+    game_biz: str | None | object = _UNSET,
+) -> None:
     program_path = Path(program)
     is_launcher = _is_launcher_executable(program_path)
     if existing_launcher and not is_launcher:
         return
-    command = [str(program_path), f"--game={HYP_GAME_BIZ}"] if is_launcher else [str(program_path)]
+    resolved_biz: str | None
+    if not is_launcher:
+        resolved_biz = None
+    elif game_biz is _UNSET:
+        resolution = _resolve_hyp_game_biz(program_path)
+        _log_hyp_biz_resolution(resolution)
+        resolved_biz = resolution.biz
+    else:
+        resolved_biz = game_biz if isinstance(game_biz, str) and game_biz else None
+    if existing_launcher and not resolved_biz:
+        return
+    command = (
+        [str(program_path), f"--game={resolved_biz}"]
+        if is_launcher and resolved_biz
+        else [str(program_path)]
+    )
     try:
         proc = subprocess.Popen(command, cwd=str(program_path.parent))
     except OSError as error:
         if existing_launcher:
-            raise RuntimeError(f"切换官方启动器至星布谷地页面失败：{error}") from error
+            raise RuntimeError(f"切换官方启动器至星布谷地页面失败：{file_error_reason(error)}") from error
         raise
     if existing_launcher:
-        # HoYoPlay is single-instance: re-invoking with --game=hyg_cn forwards the
+        # HoYoPlay is single-instance: re-invoking with --game=<biz> forwards the
         # game selection to the running launcher and exits once the handoff completes.
         switch_started = time.monotonic()
         wait_limit = min(3.0, max(0.5, float(timeout)))
@@ -558,16 +901,32 @@ def launch_game(program, timeout, record):
         if not hwnd:
             active().launch_game(program)
     elif not hwnd or _is_launcher_executable(program):
+        resolution = _resolve_hyp_game_biz(Path(program)) if _is_launcher_executable(program) else None
+        if resolution is not None:
+            _log_hyp_biz_resolution(resolution)
+            record["hyp_game_biz"] = resolution.biz
+            if resolution.hive_label is not None:
+                record["hyp_registry_hive"] = resolution.hive_label
+            record["hyp_biz_source"] = resolution.source
         switched = bool(hwnd)
-        if switched:
-            record["stage"] = "switch_launcher"
-            record["launcher_switched"] = True
+        if switched and resolution is not None and resolution.biz is None:
+            record["launcher_switched"] = False
             save_record(record)
-        _launch_windows_program(program, existing_launcher=switched, timeout=remaining)
-        if switched:
-            now = time.monotonic()
-            remaining = max(0.0, remaining - (now - last_tick))
-            last_tick = now
+        else:
+            if switched:
+                record["stage"] = "switch_launcher"
+                record["launcher_switched"] = True
+                save_record(record)
+            _launch_windows_program(
+                program,
+                existing_launcher=switched,
+                timeout=remaining,
+                game_biz=resolution.biz if resolution is not None else None,
+            )
+            if switched:
+                now = time.monotonic()
+                remaining = max(0.0, remaining - (now - last_tick))
+                last_tick = now
     record["stage"] = "wait_launcher"
     save_record(record)
     runtime = None

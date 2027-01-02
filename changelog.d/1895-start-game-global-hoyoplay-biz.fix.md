@@ -1,0 +1,1 @@
+- (启动游戏) 修复国际服 HoYoPlay 启动器因硬编码 `--game=hyg_cn` 弹出「遊戲已移除」导致无人值守启动失败的问题：改为动态扫描 `HKCU\Software\miHoYo\HYP` 与 `HKCU\Software\Cognosphere\HYP` 注册表子键，按所选启动器目录与 `PetitPlanet.exe` 安装目录自动解析对应 `game_biz`（并在无匹配子键时省略 `--game=` 参数以避免错误弹窗）。 @CsuCook1e
