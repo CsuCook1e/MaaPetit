@@ -113,7 +113,11 @@ pub fn handle_task_callback(
         if event == Cancelled {
             // OnceLock preserves the original stop reason when the client stopped first.
             instance.stop.set(crate::StopReason::User);
-            state.cancel_unfinished();
+            if instance.stop.hard_reason() == Some(crate::StopReason::CleanupTimeout) {
+                state.fail_unfinished();
+            } else {
+                state.cancel_unfinished();
+            }
             state.pending_task_ids.clear();
             true
         } else if event == Starting {

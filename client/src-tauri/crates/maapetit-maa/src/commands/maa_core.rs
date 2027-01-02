@@ -186,6 +186,9 @@ fn update_instance_controller(
         let replaced =
             cache.then(|| pool.insert(new_config.clone(), (controller.clone(), isolated_window)));
         runtime.start_generation = runtime.start_generation.wrapping_add(1);
+        if let Some(flag) = runtime.tasker_sink_active.take() {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
         let old_tasker = runtime.tasker.take();
         runtime.isolated_window = isolated_window;
         let old_ctrl = runtime.controller.replace(controller);
@@ -1257,8 +1260,12 @@ fn stop_matching(
     instance.pending = None;
     instance.connection = None;
     instance.start_generation = instance.start_generation.wrapping_add(1);
-    // Keep native IDs until the callback has delivered the scan receipt.
-    instance.task_run_state.cancel_unfinished();
+    if reason == StopReason::CleanupTimeout {
+        instance.task_run_state.fail_unfinished();
+    } else {
+        // Keep native IDs until the callback has delivered the scan receipt.
+        instance.task_run_state.cancel_unfinished();
+    }
 
     // 遥测：用户取消，以 cancelled 结束当前运行的 Transaction（幂等，仅首次生效）
     on_run_cancelled(instance_id);

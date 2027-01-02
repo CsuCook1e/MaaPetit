@@ -176,6 +176,15 @@ impl TaskRunState {
         self.overall_status = None;
     }
 
+    pub(super) fn fail_unfinished(&mut self) {
+        for status in self.statuses.values_mut() {
+            if matches!(status.as_str(), "running" | "pending") {
+                *status = "failed".into();
+            }
+        }
+        self.overall_status = Some("Failed".into());
+    }
+
     pub(super) fn register(&mut self, id: i64, selected: Option<&str>) {
         self.pending_task_ids.push(id);
         if let Some(key) = selected {
@@ -344,6 +353,12 @@ pub struct InstanceRuntime {
     /// Actual native window capture target, never inferred from the preferred method.
     pub(super) isolated_window: Option<u64>,
     pub tasker: Option<BoundTasker>,
+    /// Gates callbacks from the currently attached `tasker`; flipped to `false` when
+    /// replaced or detached so late native callbacks cannot corrupt a successor run.
+    pub(super) tasker_sink_active: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Weak handle to the active run's harvest session so emergency reclaim can retire
+    /// stdout pipe readers immediately without waiting for the abandoned future to drop.
+    pub(super) harvest: Option<std::sync::Weak<crate::harvest_events::Run>>,
     pub(super) agents: Vec<Agent>,
     /// 启动批次代数（用于识别 Agent 启动期间穿插的 stop/重启请求）
     pub start_generation: u64,
@@ -449,6 +464,9 @@ impl InstanceRuntime {
 
 impl Drop for InstanceRuntime {
     fn drop(&mut self) {
+        if let Some(flag) = self.tasker_sink_active.take() {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
         self.agents.clear();
 
         if let Some(tasker) = self.tasker.take() {

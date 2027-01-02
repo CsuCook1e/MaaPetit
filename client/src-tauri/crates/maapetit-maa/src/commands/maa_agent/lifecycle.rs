@@ -102,6 +102,9 @@ pub(in super::super) async fn start_tasks(
             Some(t) => !t.inited(),
         };
         if needs_new_tasker {
+            if let Some(flag) = instance.tasker_sink_active.take() {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
             if instance.tasker.is_some() {
                 warn!("[start_tasks] Existing tasker is not initialized, discarding and rebuilding...");
                 stale_tasker = instance.tasker.take();
@@ -111,12 +114,18 @@ pub(in super::super) async fn start_tasks(
             let t = Tasker::new().map_err(|e| e.to_string())?;
             debug!("[start_tasks] Tasker created");
 
+            let sink_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
             // 添加回调 Sink，用于接收任务状态通知并更新后端 TaskRunState
             debug!("[start_tasks] Adding tasker sink...");
             let events_for_sink = Arc::clone(&events);
             let maa_state_for_sink = Arc::clone(maa_state);
             let inst_id_for_sink = instance_id.clone();
+            let sink_active_for_task = Arc::clone(&sink_active);
             t.add_sink(move |msg, detail| {
+                if !sink_active_for_task.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 let msg = crate::commands::utils::task_message(msg, detail);
                 // 先更新后端 TaskRunState（单一真相来源）
                 handle_task_callback(
@@ -136,7 +145,11 @@ pub(in super::super) async fn start_tasks(
             debug!("[start_tasks] Adding tasker context sink...");
             let events_for_ctx_sink = Arc::clone(&events);
             let inst_id_for_ctx_sink = instance_id.clone();
+            let sink_active_for_ctx = Arc::clone(&sink_active);
             t.add_context_sink(move |msg, detail| {
+                if !sink_active_for_ctx.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 // 遥测：把失败节点挂到任务 Span 下，形成失败链路
                 maapetit_telemetry::on_node_event(&inst_id_for_ctx_sink, msg, detail);
                 emit_instance_callback(&events_for_ctx_sink, &inst_id_for_ctx_sink, msg, detail);
@@ -149,6 +162,7 @@ pub(in super::super) async fn start_tasks(
             debug!("[start_tasks] Resource and controller bound");
 
             instance.tasker = Some(BoundTasker::new(t, ctrl.clone()));
+            instance.tasker_sink_active = Some(sink_active);
             debug!("[start_tasks] Tasker created and stored");
         } else {
             debug!("[start_tasks] Using existing initialized tasker");
@@ -379,6 +393,28 @@ pub fn stop_agent(maa_state: &Arc<MaaState>, instance_id: &str) -> Result<(), St
     Ok(())
 }
 
+/// 仅当指定 `run_id` 仍为实例当前活动运行时才停止其 Agent。
+/// 防止此前因超时被回收的旧后台清理任务延迟返回时误伤后续新运行的 Agent。
+pub fn stop_agent_for_run(
+    maa_state: &Arc<MaaState>,
+    instance_id: &str,
+    run_id: &str,
+) -> Result<(), String> {
+    let agents = {
+        let mut instances = maa_state.instances.lock().map_err(|e| e.to_string())?;
+        let Some(instance) = instances.get_mut(instance_id) else {
+            return Ok(());
+        };
+        if instance.active_run.as_ref().map(|r| r.id.as_str()) != Some(run_id) {
+            return Ok(());
+        }
+        instance.start_generation = instance.start_generation.wrapping_add(1);
+        std::mem::take(&mut instance.agents)
+    };
+    crate::agent::disconnect_agents(&maa_state.runs, agents);
+    Ok(())
+}
+
 /// 仅终止实例当前关联的 Agent 子进程，而不提前断开或销毁 SDK Client。
 /// 用于强制停止超时场景：先关闭 IPC 对端让 `MaaTasker` 尽快退出运行态，
 /// 待 `group.running()` 返回 false 后再由 `stop_agent` 安全断开并销毁 Client。
@@ -392,6 +428,25 @@ pub fn terminate_agent_processes(
     );
     let mut instances = maa_state.instances.lock().map_err(|e| e.to_string())?;
     let instance = instances.get_mut(instance_id).ok_or("Instance not found")?;
+    for agent in &mut instance.agents {
+        agent.kill_process();
+    }
+    Ok(())
+}
+
+/// 仅当指定 `run_id` 仍为实例当前活动运行时才强制终止其 Agent 子进程。
+pub fn terminate_agent_processes_for_run(
+    maa_state: &Arc<MaaState>,
+    instance_id: &str,
+    run_id: &str,
+) -> Result<(), String> {
+    let mut instances = maa_state.instances.lock().map_err(|e| e.to_string())?;
+    let Some(instance) = instances.get_mut(instance_id) else {
+        return Ok(());
+    };
+    if instance.active_run.as_ref().map(|r| r.id.as_str()) != Some(run_id) {
+        return Ok(());
+    }
     for agent in &mut instance.agents {
         agent.kill_process();
     }

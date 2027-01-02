@@ -392,6 +392,7 @@ impl Reservation {
             runtime.privileged_task_ids.clear();
             runtime.runtime_privileged_nodes.clear();
             runtime.stop = reservation.stop.clone();
+            runtime.harvest = Some(Arc::downgrade(&reservation.harvest));
             runtime.active_run = Some(run);
             runtime.preparing = true;
             runtime.connection = None;
@@ -484,11 +485,13 @@ impl Reservation {
         if tasker.running() {
             return None;
         }
-        let runtime = instances.get(&self.instance)?;
-        debug_assert_eq!(
-            runtime.active_run.as_ref().map(|run| &run.id),
-            Some(&self.id)
-        );
+        let Some(runtime) = instances.get(&self.instance) else {
+            return Some(SegmentTasks::default());
+        };
+        if runtime.active_run.as_ref().map(|run| run.id.as_str()) != Some(self.id.as_str()) {
+            // The reservation was already reclaimed (e.g. after an unresponsive cleanup timeout).
+            return Some(SegmentTasks::default());
+        }
         Some(runtime.segment_tasks.clone())
     }
 }
@@ -519,6 +522,7 @@ impl Drop for Reservation {
                 if runtime.active_run.as_ref().is_some_and(|v| v.id == self.id) {
                     runtime.pending = None;
                     runtime.active_run = None;
+                    runtime.harvest = None;
                     runtime.preparing = false;
                     runtime.connection = None;
                     runtime.remaining_segments = 0;
@@ -570,6 +574,9 @@ impl Reservation {
             runtime.privileged_task_ids.clear();
             runtime.runtime_privileged_nodes.clear();
             runtime.start_generation = runtime.start_generation.wrapping_add(1);
+            if let Some(flag) = runtime.tasker_sink_active.take() {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
             let old_tasker = runtime.tasker.take();
             let old_ctrl = runtime.controller.take();
             let old_config = runtime.controller_config.take();
@@ -606,11 +613,6 @@ impl Reservation {
             (false, true) => Some("controller disconnected"),
             (true, false) => Some("resource not loaded"),
         }
-    }
-
-    /// Return whether the instance currently retains a connected controller and loaded resource.
-    pub fn session_ready(&self) -> bool {
-        self.session_unavailable_reason().is_none()
     }
 
     /// Transition an active run into its trailing cleanup segment (e.g. `close_game`).
@@ -659,6 +661,9 @@ impl Reservation {
             }
             runtime.task_run_state.overall_status = Some("Running".to_owned());
 
+            if let Some(flag) = runtime.tasker_sink_active.take() {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
             runtime.tasker.take()
         };
         drop(retired_tasker);
@@ -692,6 +697,8 @@ impl Reservation {
 
     /// Record whether this run currently has a deferred trailing cleanup segment queued after
     /// the active body segment (mirrors `TaskGroup::submit_inner` for host-level tests).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn set_trailing_cleanup(&self, has_trailing_cleanup: bool) {
         if let Ok(mut instances) = self.state.instances.lock() {
             if let Some(runtime) = instances.get_mut(&self.instance) {
@@ -722,8 +729,12 @@ impl Reservation {
                 runtime.remaining_segments = 0;
                 runtime.has_trailing_cleanup = false;
                 runtime.preparing = false;
-                if stopped {
+                if stopped && runtime.stop.hard_reason() != Some(crate::StopReason::CleanupTimeout) {
                     runtime.task_run_state.cancel_unfinished();
+                    return Some(());
+                }
+                if stopped {
+                    runtime.task_run_state.fail_unfinished();
                     return Some(());
                 }
                 if let Some(sel) = failed_selected_id {
@@ -1045,8 +1056,9 @@ impl TaskGroup {
                 }
                 let state = Arc::clone(&reservation.state);
                 let instance = reservation.instance.clone();
+                let run_id = reservation.id.clone();
                 match tokio::task::spawn_blocking(move || {
-                    super::maa_agent::stop_agent(&state, &instance)
+                    super::maa_agent::stop_agent_for_run(&state, &instance, &run_id)
                 })
                 .await
                 {
@@ -1265,6 +1277,133 @@ impl TaskGroup {
         drop(jobs);
         reservation
     }
+}
+
+/// Native handles detached from an instance whose trailing cleanup ignored hard stop.
+/// Keeping this handle alive in a background drain task prevents premature FFI teardown
+/// while the stuck `MaaTasker` or blocking submission call is still in-flight.
+pub struct DetachedCleanupHandles {
+    tasker: Option<maapetit_hdr::BoundTasker>,
+    agents: Vec<crate::agent::Agent>,
+    controller: Option<maapetit_hdr::ManagedController>,
+    pooled_controller: Option<(maapetit_hdr::ManagedController, Option<u64>)>,
+    resource: Option<maa_framework::resource::Resource>,
+}
+
+impl DetachedCleanupHandles {
+    /// Wait until any detached native `Tasker` stops reporting `running() == true`,
+    /// then disconnect agents and drop native handles off Tokio worker threads.
+    pub async fn drain_and_drop(mut self, state: Arc<MaaState>, instance_id: String) {
+        let mut retry = tokio::time::Instant::now();
+        while self.tasker.as_ref().is_some_and(|t| t.running()) {
+            let now = tokio::time::Instant::now();
+            if now >= retry {
+                if let Some(tasker) = self.tasker.as_ref() {
+                    let _ = tasker.post_stop();
+                }
+                retry = now + std::time::Duration::from_secs(2);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let agents = std::mem::take(&mut self.agents);
+        let tasker = self.tasker.take();
+        let controller = self.controller.take();
+        let pooled_controller = self.pooled_controller.take();
+        let resource = self.resource.take();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::agent::disconnect_agents(&state.runs, agents);
+            drop(tasker);
+            drop(controller);
+            drop(pooled_controller);
+            drop(resource);
+        })
+        .await;
+        log::info!(
+            "Previously unresponsive cleanup native handles finally drained for {instance_id}"
+        );
+    }
+}
+
+/// Atomically reclaim an instance's run reservation when trailing cleanup ignores hard stop
+/// past its bounded grace period.
+///
+/// Detaches (without dropping) the in-use `Tasker`, `Agent`s, `Controller`, and `Resource`
+/// into [`DetachedCleanupHandles`] so subsequent runs can immediately acquire admission and
+/// build a fresh native session without touching or prematurely destroying in-flight FFI state.
+pub fn reclaim_unresponsive_cleanup(
+    state: &Arc<MaaState>,
+    events: &crate::EventBus,
+    instance_id: &str,
+    run_id: &str,
+) -> Option<DetachedCleanupHandles> {
+    let (harvest, detached) = {
+        let mut instances = state.instances.lock().ok()?;
+        let runtime = instances.get_mut(instance_id)?;
+        if runtime.active_run.as_ref().map(|r| r.id.as_str()) != Some(run_id) {
+            return None;
+        }
+        let mut pool = state
+            .controller_pool
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        runtime.stop.set(crate::StopReason::CleanupTimeout);
+        let harvest = runtime.harvest.take().and_then(|w| w.upgrade());
+        if let Some(flag) = runtime.tasker_sink_active.take() {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+
+        // Terminate child OS processes without disconnecting SDK clients while
+        // a native Tasker may still be running.
+        for agent in &mut runtime.agents {
+            agent.kill_process();
+        }
+        let tasker = runtime.tasker.take();
+        let agents = std::mem::take(&mut runtime.agents);
+        let controller = runtime.controller.take();
+        let old_config = runtime.controller_config.take();
+        let pooled_controller = old_config.and_then(|old| pool.remove(&old));
+        let resource = runtime.resource.take();
+        runtime.bundles.clear();
+        runtime.resource_privileged_nodes.clear();
+        runtime.isolated_window = None;
+
+        runtime.task_run_state.fail_unfinished();
+        runtime.task_run_state.pending_task_ids.clear();
+
+        runtime.pending = None;
+        runtime.active_run = None;
+        runtime.preparing = false;
+        runtime.connection = None;
+        runtime.remaining_segments = 0;
+        runtime.has_trailing_cleanup = false;
+        runtime.segment_tasks = Default::default();
+        runtime.privileged_task_ids.clear();
+        runtime.runtime_privileged_nodes.clear();
+        runtime.sessions.clear();
+        runtime.start_generation = runtime.start_generation.wrapping_add(1);
+
+        (
+            harvest,
+            DetachedCleanupHandles {
+                tasker,
+                agents,
+                controller,
+                pooled_controller,
+                resource,
+            },
+        )
+    };
+
+    if let Some(harvest) = harvest {
+        harvest.retire();
+    }
+    #[cfg(windows)]
+    state.wake_uid_mask();
+    maapetit_telemetry::on_run_cancelled(instance_id);
+    crate::emit_state_changed(events, instance_id, "task-progress");
+    crate::emit_state_changed(events, instance_id, "tasks-completed");
+    Some(detached)
 }
 
 #[cfg(test)]
@@ -2136,9 +2275,9 @@ mod update_activity_tests {
         assert!(matches!(snap.phase, RunPhase::Stopping));
         assert_eq!(
             snap.task_run_state.statuses.get("t-close").map(String::as_str),
-            Some("failed")
+            Some("idle")
         );
-        assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Failed"));
+        assert_eq!(snap.task_run_state.overall_status.as_deref(), None);
     }
 
     #[test]
@@ -2568,5 +2707,92 @@ mod update_activity_tests {
             assert!(kinds.contains(&"task-progress".to_string()));
             assert!(kinds.contains(&"tasks-completed".to_string()));
         }
+    }
+
+    #[test]
+    fn reclaim_unresponsive_cleanup_releases_reservation_and_isolates_successor_run() {
+        let state = Arc::new(MaaState::default());
+        let events = Arc::new(crate::EventBus::new(16));
+        let mut rx = events.subscribe();
+        let run1 = crate::ActiveRun {
+            id: "run-stuck".into(),
+            trigger: crate::RunTrigger::Schedule,
+            started_at: 100,
+            policy: Some("night".into()),
+        };
+        let permit1 = Reservation::acquire(&state, "inst", run1, &events).unwrap();
+        let sink_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("inst").unwrap();
+            rt.tasker_sink_active = Some(Arc::clone(&sink_flag));
+            rt.task_run_state
+                .statuses
+                .insert("t-body".into(), "succeeded".into());
+            rt.task_run_state
+                .statuses
+                .insert("t-close".into(), "running".into());
+            rt.task_run_state.pending_task_ids.push(999);
+            rt.task_run_state.overall_status = Some("Running".into());
+        }
+        while rx.try_recv().is_ok() {}
+
+        let detached = reclaim_unresponsive_cleanup(&state, &events, "inst", "run-stuck")
+            .expect("reclaim must succeed for active stuck run");
+        assert!(!sink_flag.load(std::sync::atomic::Ordering::Acquire));
+        assert!(permit1.signal().hard_stopped());
+        assert_eq!(
+            permit1.signal().hard_reason(),
+            Some(crate::StopReason::CleanupTimeout)
+        );
+        // Second reclaim for same run is a no-op.
+        assert!(reclaim_unresponsive_cleanup(&state, &events, "inst", "run-stuck").is_none());
+
+        let snap = crate::get_instance_state(&state, "inst").unwrap();
+        assert!(!snap.is_running);
+        assert!(snap.active_run.is_none());
+        assert_eq!(
+            snap.task_run_state.statuses.get("t-body").map(String::as_str),
+            Some("succeeded")
+        );
+        assert_eq!(
+            snap.task_run_state.statuses.get("t-close").map(String::as_str),
+            Some("failed")
+        );
+        assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Failed"));
+
+        let mut kinds = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let crate::CoreEvent::StateChanged { kind, .. } = evt {
+                kinds.push(kind);
+            }
+        }
+        assert!(kinds.contains(&"task-progress".to_string()));
+        assert!(kinds.contains(&"tasks-completed".to_string()));
+
+        // A successor run can immediately acquire admission while `permit1` and `detached`
+        // are still held alive in a parked drain task.
+        let run2 = crate::ActiveRun {
+            id: "run-next".into(),
+            trigger: crate::RunTrigger::Schedule,
+            started_at: 200,
+            policy: Some("morning".into()),
+        };
+        let permit2 = Reservation::acquire(&state, "inst", run2, &events)
+            .expect("successor run must acquire reservation immediately after reclaim");
+
+        // Late drop of `permit1` and late run-scoped agent calls must NOT touch `run2`.
+        crate::stop_agent_for_run(&state, "inst", "run-stuck").unwrap();
+        crate::terminate_agent_processes_for_run(&state, "inst", "run-stuck").unwrap();
+        drop(permit1);
+        drop(detached);
+
+        let snap_after = crate::get_instance_state(&state, "inst").unwrap();
+        assert!(snap_after.is_running);
+        assert_eq!(
+            snap_after.active_run.as_ref().map(|r| r.id.as_str()),
+            Some("run-next")
+        );
+        drop(permit2);
     }
 }
