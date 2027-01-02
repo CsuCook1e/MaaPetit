@@ -317,6 +317,17 @@ impl SegmentDriver for FakeDriver {
             let aborted_early = statuses
                 .iter()
                 .any(|status| matches!(status, maa::TaskStatus::Pending));
+            let fishing_entries = maapetit_config::FishingScene::ALL
+                .map(maapetit_config::FishingScene::entry);
+            let fishing_tasks: Vec<i64> = ids
+                .iter()
+                .zip(group.tasks.iter())
+                .filter_map(|(&tid, task)| {
+                    fishing_entries
+                        .contains(&task.entry.as_str())
+                        .then_some(tid)
+                })
+                .collect();
             let exit_requested = group.permit.signal().reason() == Some(maa::StopReason::Exit);
             (
                 group.permit,
@@ -325,7 +336,7 @@ impl SegmentDriver for FakeDriver {
                     statuses,
                     submitted: maa::SubmittedJobs::default(),
                     expected,
-                    fishing_tasks: Some(Vec::new()),
+                    fishing_tasks: Some(fishing_tasks),
                     start_game_failed,
                     aborted_early,
                     interrupted,
@@ -1993,4 +2004,80 @@ async fn close_game_only_run_ignoring_hard_stop_reclaims_reservation_within_boun
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(Arc::strong_count(&native_handle), 1);
     drop(next_permit);
+}
+
+#[tokio::test]
+async fn skipped_trailing_close_game_after_deadline_preserves_body_fishing_stats_evidence() {
+    let maa = Arc::new(MaaState::default());
+    let events = Arc::new(EventBus::new(16));
+    let run = Run::new("inst", Trigger::Schedule);
+    let run_id = run.id().to_owned();
+    let permit =
+        maa::Reservation::acquire(&maa, "inst", run.active(Some("night".into())), &events).unwrap();
+    permit.set_trailing_cleanup(true);
+
+    // Body has 1 fishing task + 1 skipped body continuation (2 tasks) + 1 skipped trailing close_game.
+    let cont = crate::Continuation {
+        launch: crate::options::LaunchSpec {
+            path: String::new(),
+            timeout: 120,
+            selected_task_id: Some("t2".into()),
+        },
+        tasks: vec![
+            test_task("t2", "start_game", "MaaPetit_StartGame"),
+            test_task("t3", "tree_chopping", "MaaPetit_TreeChopping"),
+        ],
+    };
+    let plan = Some(ContinuationPlan {
+        continuations: vec![cont],
+        reconnect: None,
+        trailing_cleanup: vec![test_task("t4", "close_game", "MaaPetit_CloseGame")],
+        template: test_template("inst"),
+    });
+
+    let mut driver = FakeDriver::new(
+        "inst",
+        &run_id,
+        Arc::clone(&maa),
+        Arc::clone(&events),
+        vec![FakeStep::WaitForStop {
+            active_index: 0,
+            active_status: maa::TaskStatus::Succeeded,
+            on_running: Some(|state, id, run_id| {
+                maa::stop_scheduled_task(state, id, run_id).unwrap();
+            }),
+        }],
+    );
+    driver.session_ready = false;
+    driver.session_unavailable_reason = "controller disconnected";
+
+    let (evidence, permit) = execute_segments(
+        &mut driver,
+        FakeGroup::new(
+            permit,
+            vec![test_task("t1", "fishing_coastal", "MaaPetit_CoastalFishing")],
+            false,
+        ),
+        plan,
+    )
+    .await;
+
+    assert!(evidence.stopped);
+    assert!(evidence.fishing_complete);
+    // 1 executed body task + 2 skipped continuation tasks + 1 skipped trailing cleanup task = 4.
+    assert_eq!(evidence.expected, 4);
+    assert_eq!(evidence.tasks.len(), 1);
+    assert_eq!(evidence.unsubmitted_on_stop, 3);
+    assert_eq!(evidence.fishing_tasks, vec![101]);
+
+    let record = run.finish(Ok(&evidence));
+    assert_eq!(record.outcome, Outcome::Stopped);
+    let mut summary = Summary::final_run(&record, Some(&evidence.submitted));
+    summary.final_fishing_evidence(&record, &evidence);
+    assert_eq!(
+        summary.fishing_task_ids(),
+        Some(&[101][..]),
+        "fishing evidence must be preserved when both body continuations and trailing cleanup are skipped on deadline"
+    );
+    drop(permit);
 }

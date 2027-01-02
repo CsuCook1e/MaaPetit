@@ -477,6 +477,11 @@ impl Reservation {
     }
 
     fn finished_segment(&self, tasker: &maapetit_hdr::BoundTasker) -> Option<SegmentTasks> {
+        if self.stop.hard_stopped() && tasker.running() {
+            // Once hard-stopped, no new task can be appended via `run_task`, so skip
+            // acquiring the global `instances` mutex while a wedged Tasker drains.
+            return None;
+        }
         let instances = self
             .state
             .instances
@@ -574,10 +579,7 @@ impl Reservation {
             runtime.privileged_task_ids.clear();
             runtime.runtime_privileged_nodes.clear();
             runtime.start_generation = runtime.start_generation.wrapping_add(1);
-            if let Some(flag) = runtime.tasker_sink_active.take() {
-                flag.store(false, std::sync::atomic::Ordering::Release);
-            }
-            let old_tasker = runtime.tasker.take();
+            let old_tasker = runtime.take_tasker();
             let old_ctrl = runtime.controller.take();
             let old_config = runtime.controller_config.take();
             let unused = old_config
@@ -661,10 +663,7 @@ impl Reservation {
             }
             runtime.task_run_state.overall_status = Some("Running".to_owned());
 
-            if let Some(flag) = runtime.tasker_sink_active.take() {
-                flag.store(false, std::sync::atomic::Ordering::Release);
-            }
-            runtime.tasker.take()
+            runtime.take_tasker()
         };
         drop(retired_tasker);
         crate::emit_state_changed(events, &self.instance, "task-progress");
@@ -1282,9 +1281,14 @@ impl TaskGroup {
 /// Native handles detached from an instance whose trailing cleanup ignored hard stop.
 /// Keeping this handle alive in a background drain task prevents premature FFI teardown
 /// while the stuck `MaaTasker` or blocking submission call is still in-flight.
+///
+/// Drop order invariant: `agents` MUST be declared before `tasker`, `controller`,
+/// `pooled_controller`, and `resource` (matching `InstanceRuntime::drop` and
+/// `drain_and_drop`) so even an abrupt Tokio runtime shutdown drops SDK agent clients
+/// before tearing down `BoundTasker`.
 pub struct DetachedCleanupHandles {
-    tasker: Option<maapetit_hdr::BoundTasker>,
     agents: Vec<crate::agent::Agent>,
+    tasker: Option<maapetit_hdr::BoundTasker>,
     controller: Option<maapetit_hdr::ManagedController>,
     pooled_controller: Option<(maapetit_hdr::ManagedController, Option<u64>)>,
     resource: Option<maa_framework::resource::Resource>,
@@ -1349,19 +1353,20 @@ pub fn reclaim_unresponsive_cleanup(
 
         runtime.stop.set(crate::StopReason::CleanupTimeout);
         let harvest = runtime.harvest.take().and_then(|w| w.upgrade());
-        if let Some(flag) = runtime.tasker_sink_active.take() {
-            flag.store(false, std::sync::atomic::Ordering::Release);
-        }
 
         // Terminate child OS processes without disconnecting SDK clients while
         // a native Tasker may still be running.
         for agent in &mut runtime.agents {
             agent.kill_process();
         }
-        let tasker = runtime.tasker.take();
         let agents = std::mem::take(&mut runtime.agents);
+        let tasker = runtime.take_tasker();
+        runtime.stream = None;
         let controller = runtime.controller.take();
         let old_config = runtime.controller_config.take();
+        // Evict unconditionally from `controller_pool` so no future run can reuse a
+        // `ManagedController` still bound to the detached/wedged native `Tasker`; any
+        // other instance that already cloned the handle keeps its own reference safely.
         let pooled_controller = old_config.and_then(|old| pool.remove(&old));
         let resource = runtime.resource.take();
         runtime.bundles.clear();
@@ -1386,8 +1391,8 @@ pub fn reclaim_unresponsive_cleanup(
         (
             harvest,
             DetachedCleanupHandles {
-                tasker,
                 agents,
+                tasker,
                 controller,
                 pooled_controller,
                 resource,

@@ -62,20 +62,55 @@ enum TaskEvent {
 /// 应在 tasker sink 中调用，在 `emit_callback_event` 之前处理任务状态变更。
 /// 负责跟踪 Tasker.Task.Starting / Succeeded / Failed，并在所有任务完成后
 /// 更新 `overall_status` 并发射 `tasks-completed` 事件。
-pub fn handle_task_callback(
+#[cfg(test)]
+pub(super) fn handle_task_callback(
     maa_state: &Arc<MaaState>,
     events: &EventBus,
     instance_id: &str,
     message: &str,
     details: &str,
 ) {
+    let _ = handle_task_callback_inner(maa_state, events, instance_id, message, details, None);
+}
+
+/// 带活跃 Sink 校验的回调入口：在持有 `instances` 锁期间复核当前 Tasker Sink 未被替换或摘除，
+/// 彻底消除 `take_tasker()` 与回调之间的 TOCTOU 窗口。返回 `false` 表示该 Sink 已失活，调用方应放弃转发。
+pub(super) fn handle_task_callback_for_sink(
+    maa_state: &Arc<MaaState>,
+    events: &EventBus,
+    instance_id: &str,
+    message: &str,
+    details: &str,
+    sink_active: &Arc<std::sync::atomic::AtomicBool>,
+) -> bool {
+    handle_task_callback_inner(
+        maa_state,
+        events,
+        instance_id,
+        message,
+        details,
+        Some(sink_active),
+    )
+}
+
+fn handle_task_callback_inner(
+    maa_state: &Arc<MaaState>,
+    events: &EventBus,
+    instance_id: &str,
+    message: &str,
+    details: &str,
+    sink_active: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> bool {
     use TaskEvent::*;
-    let mut event = match message {
+    let original_event = match message {
         "Tasker.Task.Starting" => Starting,
         "Tasker.Task.Succeeded" => Succeeded,
         "Tasker.Task.Failed" => Failed,
         "Tasker.Task.Cancelled" => Cancelled,
-        _ => return,
+        _ => {
+            return sink_active
+                .is_none_or(|active| active.load(std::sync::atomic::Ordering::Acquire));
+        }
     };
 
     // 解析 task_id
@@ -84,42 +119,76 @@ pub fn handle_task_callback(
         .and_then(|v| v.get("task_id").and_then(|id| id.as_i64()))
     {
         Some(id) => id,
-        None => return,
+        None => {
+            return sink_active
+                .is_none_or(|active| active.load(std::sync::atomic::Ordering::Acquire));
+        }
     };
 
+    let mut event = original_event;
     let session;
     let all_done = {
         let mut instances = match maa_state.instances.lock() {
             Ok(g) => g,
-            Err(_) => return,
+            Err(_) => return false,
         };
         let instance = match instances.get_mut(instance_id) {
             Some(i) => i,
-            None => return,
+            None => return false,
         };
+        if let Some(active) = sink_active {
+            if !active.load(std::sync::atomic::Ordering::Acquire)
+                || !instance
+                    .tasker_sink_active
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, active))
+            {
+                return false;
+            }
+        }
         let remaining_segments = instance.remaining_segments;
+        let has_trailing_cleanup = instance.has_trailing_cleanup;
         let state = &mut instance.task_run_state;
 
         if !state.pending_task_ids.contains(&task_id) {
-            return;
+            return true;
         }
         if instance.stop.requested() {
             if event == Starting {
-                return;
+                return true;
             }
             event = Cancelled;
         }
         session = instance.sessions.get(&task_id).cloned();
         if event == Cancelled {
-            // OnceLock preserves the original stop reason when the client stopped first.
-            instance.stop.set(crate::StopReason::User);
-            if instance.stop.hard_reason() == Some(crate::StopReason::CleanupTimeout) {
-                state.fail_unfinished();
+            if instance.stop.reason() == Some(crate::StopReason::ScheduledDeadline)
+                && has_trailing_cleanup
+            {
+                // 定时截止触发体任务收尾，但队列末尾仍有清理分段（如 close_game）：
+                // 严禁把定时截止升级为硬停 `User`，也不要清空清理任务状态或提前发射 `tasks-completed`。
+                if let Some(selected_id) = state.mappings.get(&task_id).cloned() {
+                    let status_str = if original_event == Succeeded {
+                        "succeeded"
+                    } else {
+                        "failed"
+                    };
+                    state.statuses.insert(selected_id, status_str.to_string());
+                }
+                state.pending_task_ids.clear();
+                false
             } else {
-                state.cancel_unfinished();
+                // 仅在宿主尚未记录硬停或定时截止时，才将原生发起的取消记为 `StopReason::User`。
+                if !instance.stop.hard_stopped() && !instance.stop.deadline_reached() {
+                    instance.stop.set(crate::StopReason::User);
+                }
+                if instance.stop.hard_reason() == Some(crate::StopReason::CleanupTimeout) {
+                    state.fail_unfinished();
+                } else {
+                    state.cancel_unfinished();
+                }
+                state.pending_task_ids.clear();
+                true
             }
-            state.pending_task_ids.clear();
-            true
         } else if event == Starting {
             // 任务开始：定位该任务在队列中的索引，更新当前索引和状态
             if let Some(idx) = state.pending_task_ids.iter().position(|&id| id == task_id) {
@@ -186,6 +255,7 @@ pub fn handle_task_callback(
     if all_done {
         emit_state_changed(events, instance_id, "tasks-completed");
     }
+    true
 }
 
 /// 发送配置变更事件（经统一事件总线分发到 WebSocket 与可选桌面宿主）
@@ -472,5 +542,280 @@ mod tests {
             }
             assert!(emitted.contains(&"tasks-completed".to_string()));
         }
+    }
+
+    #[test]
+    fn scheduled_deadline_body_callback_does_not_escalate_to_hard_stop_and_preserves_cleanup() {
+        for (native_msg, expected_body_status, expected_final_overall) in [
+            ("Tasker.Task.Failed", "failed", "Failed"),
+            ("Tasker.Task.Cancelled", "failed", "Failed"),
+            ("Tasker.Task.Succeeded", "succeeded", "Succeeded"),
+        ] {
+            let state = Arc::new(MaaState::default());
+            let events = EventBus::new(32);
+            let mut rx = events.subscribe();
+            let run = crate::ActiveRun {
+                id: "sched-cb".into(),
+                trigger: crate::RunTrigger::Schedule,
+                started_at: 100,
+                policy: Some("night".into()),
+            };
+            let permit = crate::Reservation::acquire(&state, "inst", run, &events).unwrap();
+            {
+                let mut instances = state.instances.lock().unwrap();
+                let rt = instances.get_mut("inst").unwrap();
+                rt.preparing = false;
+                rt.remaining_segments = 1;
+                rt.has_trailing_cleanup = true;
+                rt.task_run_state.register(101, Some("t-body"));
+                rt.task_run_state.register(102, Some("t-mid"));
+                rt.task_run_state
+                    .statuses
+                    .insert("t-body".into(), "running".into());
+                rt.task_run_state
+                    .statuses
+                    .insert("t-close".into(), "pending".into());
+                rt.task_run_state.overall_status = Some("Running".into());
+            }
+
+            assert_eq!(
+                crate::stop_scheduled_task(&state, "inst", "sched-cb").unwrap(),
+                crate::StopOutcome::Requested
+            );
+            assert!(permit.signal().deadline_reached());
+            assert!(!permit.signal().hard_stopped());
+            while rx.try_recv().is_ok() {}
+
+            // Native body task callback after scheduled deadline MUST NOT promote deadline to
+            // hard `User` stop, MUST preserve trailing cleanup as "pending", and MUST NOT emit
+            // premature `tasks-completed`.
+            handle_task_callback(&state, &events, "inst", native_msg, r#"{"task_id":101}"#);
+
+            assert!(
+                !permit.signal().hard_stopped(),
+                "deadline callback ({native_msg}) must never escalate to hard stop"
+            );
+            assert_eq!(
+                permit.signal().reason(),
+                Some(crate::StopReason::ScheduledDeadline)
+            );
+            let snap = crate::get_instance_state(&state, "inst").unwrap();
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-body").map(String::as_str),
+                Some(expected_body_status)
+            );
+            assert_eq!(
+                snap.task_run_state.statuses.get("t-close").map(String::as_str),
+                Some("pending")
+            );
+            assert_eq!(snap.task_run_state.overall_status.as_deref(), Some("Running"));
+            let mut body_events = Vec::new();
+            while let Ok(evt) = rx.try_recv() {
+                if let CoreEvent::StateChanged { kind, .. } = evt {
+                    body_events.push(kind);
+                }
+            }
+            assert!(body_events.contains(&"task-progress".to_string()));
+            assert!(!body_events.contains(&"tasks-completed".to_string()));
+
+            // Transition to trailing cleanup segment and complete close_game normally.
+            permit
+                .begin_cleanup_segment(&[Some("t-close")], &events)
+                .unwrap();
+            {
+                let mut instances = state.instances.lock().unwrap();
+                let rt = instances.get_mut("inst").unwrap();
+                rt.remaining_segments = 0;
+                rt.task_run_state.register(201, Some("t-close"));
+            }
+            while rx.try_recv().is_ok() {}
+
+            handle_task_callback(
+                &state,
+                &events,
+                "inst",
+                "Tasker.Task.Starting",
+                r#"{"task_id":201}"#,
+            );
+            handle_task_callback(
+                &state,
+                &events,
+                "inst",
+                "Tasker.Task.Succeeded",
+                r#"{"task_id":201}"#,
+            );
+
+            let final_snap = crate::get_instance_state(&state, "inst").unwrap();
+            assert_eq!(
+                final_snap.task_run_state.statuses.get("t-mid").map(String::as_str),
+                Some("idle")
+            );
+            assert_eq!(
+                final_snap.task_run_state.statuses.get("t-close").map(String::as_str),
+                Some("succeeded")
+            );
+            assert_eq!(
+                final_snap.task_run_state.overall_status.as_deref(),
+                Some(expected_final_overall)
+            );
+            let mut cleanup_events = Vec::new();
+            while let Ok(evt) = rx.try_recv() {
+                if let CoreEvent::StateChanged { kind, .. } = evt {
+                    cleanup_events.push(kind);
+                }
+            }
+            assert!(cleanup_events.contains(&"tasks-completed".to_string()));
+        }
+
+        // Subsequent manual stop during cleanup still escalates cleanly to `User` hard stop.
+        let state = Arc::new(MaaState::default());
+        let events = EventBus::new(32);
+        let run = crate::ActiveRun {
+            id: "sched-cb-manual".into(),
+            trigger: crate::RunTrigger::Schedule,
+            started_at: 200,
+            policy: Some("night".into()),
+        };
+        let permit = crate::Reservation::acquire(&state, "inst", run, &events).unwrap();
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("inst").unwrap();
+            rt.preparing = false;
+            rt.remaining_segments = 1;
+            rt.has_trailing_cleanup = true;
+            rt.task_run_state.register(101, Some("t-body"));
+            rt.task_run_state
+                .statuses
+                .insert("t-close".into(), "pending".into());
+            rt.task_run_state.overall_status = Some("Running".into());
+        }
+        crate::stop_scheduled_task(&state, "inst", "sched-cb-manual").unwrap();
+        handle_task_callback(
+            &state,
+            &events,
+            "inst",
+            "Tasker.Task.Failed",
+            r#"{"task_id":101}"#,
+        );
+        assert!(!permit.signal().hard_stopped());
+        permit
+            .begin_cleanup_segment(&[Some("t-close")], &events)
+            .unwrap();
+        assert_eq!(
+            crate::stop_task(&state, "inst", "sched-cb-manual").unwrap(),
+            crate::StopOutcome::Requested
+        );
+        assert!(permit.signal().hard_stopped());
+        assert_eq!(permit.signal().hard_reason(), Some(crate::StopReason::User));
+    }
+
+    #[test]
+    fn non_cleanup_scheduled_deadline_cancels_unfinished_to_idle_and_does_not_set_user_reason() {
+        let state = Arc::new(MaaState::default());
+        let events = EventBus::new(16);
+        let run = crate::ActiveRun {
+            id: "sched-plain".into(),
+            trigger: crate::RunTrigger::Schedule,
+            started_at: 300,
+            policy: Some("night".into()),
+        };
+        let permit = crate::Reservation::acquire(&state, "inst", run, &events).unwrap();
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.get_mut("inst").unwrap();
+            rt.preparing = false;
+            rt.has_trailing_cleanup = false;
+            rt.task_run_state.register(101, Some("t-body"));
+            rt.task_run_state
+                .statuses
+                .insert("t-body".into(), "running".into());
+            rt.task_run_state.overall_status = Some("Running".into());
+        }
+
+        assert_eq!(
+            crate::stop_scheduled_task(&state, "inst", "sched-plain").unwrap(),
+            crate::StopOutcome::Requested
+        );
+        let snap = crate::get_instance_state(&state, "inst").unwrap();
+        assert_eq!(
+            snap.task_run_state.statuses.get("t-body").map(String::as_str),
+            Some("idle")
+        );
+        assert_eq!(snap.task_run_state.overall_status.as_deref(), None);
+
+        handle_task_callback(
+            &state,
+            &events,
+            "inst",
+            "Tasker.Task.Failed",
+            r#"{"task_id":101}"#,
+        );
+        assert!(!permit.signal().hard_stopped());
+        assert_eq!(
+            permit.signal().reason(),
+            Some(crate::StopReason::ScheduledDeadline)
+        );
+        let snap_after = crate::get_instance_state(&state, "inst").unwrap();
+        assert_eq!(
+            snap_after
+                .task_run_state
+                .statuses
+                .get("t-body")
+                .map(String::as_str),
+            Some("idle")
+        );
+        assert_eq!(snap_after.task_run_state.overall_status.as_deref(), None);
+    }
+
+    #[test]
+    fn stale_or_replaced_tasker_sink_callback_is_rejected_under_lock() {
+        let state = Arc::new(MaaState::default());
+        let events = EventBus::new(16);
+        let stale_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let active_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        {
+            let mut instances = state.instances.lock().unwrap();
+            let rt = instances.entry("inst".into()).or_default();
+            rt.tasker_sink_active = Some(Arc::clone(&active_flag));
+            rt.task_run_state.register(101, Some("t1"));
+            rt.task_run_state
+                .statuses
+                .insert("t1".into(), "running".into());
+        }
+
+        // Even if a stale sink's flag is still true (or flipped to false), a replaced sink
+        // fails `Arc::ptr_eq` under the lock and cannot mutate the successor run's state.
+        assert!(!handle_task_callback_for_sink(
+            &state,
+            &events,
+            "inst",
+            "Tasker.Task.Failed",
+            r#"{"task_id":101}"#,
+            &stale_flag,
+        ));
+        let snap = crate::get_instance_state(&state, "inst").unwrap();
+        assert_eq!(
+            snap.task_run_state.statuses.get("t1").map(String::as_str),
+            Some("running")
+        );
+
+        // The currently attached sink succeeds.
+        assert!(handle_task_callback_for_sink(
+            &state,
+            &events,
+            "inst",
+            "Tasker.Task.Succeeded",
+            r#"{"task_id":101}"#,
+            &active_flag,
+        ));
+        let snap_after = crate::get_instance_state(&state, "inst").unwrap();
+        assert_eq!(
+            snap_after
+                .task_run_state
+                .statuses
+                .get("t1")
+                .map(String::as_str),
+            Some("succeeded")
+        );
     }
 }

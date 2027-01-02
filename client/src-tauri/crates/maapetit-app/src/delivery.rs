@@ -43,6 +43,11 @@ impl Summary {
             .map(|report| report.render(&chrono::Utc, Some("zh-CN"), true, false, None))
     }
 
+    #[cfg(test)]
+    pub(super) fn fishing_task_ids(&self) -> Option<&[i64]> {
+        self.fishing.as_ref().map(|f| f.tasks.as_slice())
+    }
+
     pub(super) fn final_run(
         record: &Record,
         submitted: Option<&maapetit_maa::SubmittedJobs>,
@@ -98,10 +103,11 @@ impl Summary {
         minutes: u64,
         count: Option<maapetit_maa::TreeCount>,
     ) -> Self {
-        Self::tree_progress_for(run.trigger, minutes, count)
+        Self::tree_progress_for(run.id(), run.trigger, minutes, count)
     }
 
     pub(super) fn tree_progress_for(
+        run_id: &str,
         trigger: Trigger,
         minutes: u64,
         count: Option<maapetit_maa::TreeCount>,
@@ -115,7 +121,7 @@ impl Summary {
             )),
             result: Report::TreeChopping,
             trigger,
-            run_id: None,
+            run_id: uuid::Uuid::parse_str(run_id).ok(),
             fishing: None,
         }
     }
@@ -1644,5 +1650,22 @@ mod tests {
             .fishing_stats(std::path::Path::new(""), &delivery)
             .await
             .is_none());
+    }
+
+    #[test]
+    fn tree_progress_for_preserves_run_id() {
+        let run = Run::new("tree", Trigger::Schedule);
+        let expected = uuid::Uuid::parse_str(run.id()).unwrap();
+        let summary = Summary::tree_progress_for(
+            run.id(),
+            run.trigger,
+            30,
+            Some(maapetit_maa::TreeCount::Points(42)),
+        );
+        assert_eq!(summary.run_id, Some(expected));
+        assert_eq!(
+            Summary::tree_progress(&run, 30, Some(maapetit_maa::TreeCount::Points(42))).run_id,
+            Some(expected)
+        );
     }
 }

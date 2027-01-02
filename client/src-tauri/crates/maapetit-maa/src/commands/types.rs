@@ -425,6 +425,13 @@ impl InstanceRuntime {
         self.sessions.get(tasks.pending_task_ids.get(tasks.current_task_index)?)
     }
 
+    pub(super) fn take_tasker(&mut self) -> Option<BoundTasker> {
+        if let Some(flag) = self.tasker_sink_active.take() {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+        self.tasker.take()
+    }
+
     pub(super) fn known_privileged_nodes(&self) -> HashSet<String> {
         let mut nodes = self.resource_privileged_nodes.clone();
         nodes.extend(self.runtime_privileged_nodes.iter().cloned());
@@ -464,12 +471,9 @@ impl InstanceRuntime {
 
 impl Drop for InstanceRuntime {
     fn drop(&mut self) {
-        if let Some(flag) = self.tasker_sink_active.take() {
-            flag.store(false, std::sync::atomic::Ordering::Release);
-        }
         self.agents.clear();
 
-        if let Some(tasker) = self.tasker.take() {
+        if let Some(tasker) = self.take_tasker() {
             drop(tasker);
         }
         if let Some(controller) = self.controller.take() {

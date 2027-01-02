@@ -183,7 +183,12 @@ impl Runner {
                 let minutes = timer.as_ref()?.elapsed_minutes();
                 let current = group.tree_progress_guard(key, native_id?);
                 Some((
-                    Summary::tree_progress_for(trigger, minutes, group.tree_count(native_id?)),
+                    Summary::tree_progress_for(
+                        run_id,
+                        trigger,
+                        minutes,
+                        group.tree_count(native_id?),
+                    ),
                     interval.guard(id, key, current),
                 ))
             }

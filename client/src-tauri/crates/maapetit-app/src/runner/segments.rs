@@ -540,12 +540,12 @@ pub(super) async fn execute_segments_with_deadline<D: SegmentDriver>(
             !hard_now && !evidence.exit_requested && (deadline_now || !aborted_early);
 
         if !allow_cleanup {
-            evidence.expected += cleanup_count;
             if hard_now {
                 evidence.stopped = true;
             } else if !evidence.stopped {
                 evidence.failed = true;
             }
+            evidence.skip_continuations(cleanup_count);
             permit.finalize_incomplete(None, evidence.stopped, driver.events());
             return (evidence, Some(permit));
         }
@@ -556,10 +556,10 @@ pub(super) async fn execute_segments_with_deadline<D: SegmentDriver>(
             .collect();
 
         let Some(template_ref) = template.as_ref() else {
-            evidence.expected += cleanup_count;
             if !evidence.stopped {
                 evidence.failed = true;
             }
+            evidence.skip_continuations(cleanup_count);
             permit.finalize_skipped_cleanup(
                 &cleanup_selected_ids,
                 evidence.stopped,
@@ -573,10 +573,10 @@ pub(super) async fn execute_segments_with_deadline<D: SegmentDriver>(
             log::warn!(
                 "Skipping trailing cleanup for {id} ({cleanup_count} unsubmitted task(s)): {reason}"
             );
-            evidence.expected += cleanup_count;
             if !evidence.stopped {
                 evidence.failed = true;
             }
+            evidence.skip_continuations(cleanup_count);
             permit.finalize_skipped_cleanup(
                 &cleanup_selected_ids,
                 evidence.stopped,
@@ -598,7 +598,7 @@ pub(super) async fn execute_segments_with_deadline<D: SegmentDriver>(
                     evidence.failed = true;
                 }
             }
-            evidence.expected += cleanup_count;
+            evidence.skip_continuations(cleanup_count);
             permit.finalize_incomplete(None, evidence.stopped, driver.events());
             return (evidence, Some(permit));
         }

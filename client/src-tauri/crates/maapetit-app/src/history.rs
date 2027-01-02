@@ -82,7 +82,7 @@ impl RunEvidence {
     pub(crate) fn skip_continuations(&mut self, count: usize) {
         self.expected += count;
         if self.stopped {
-            self.unsubmitted_on_stop = count;
+            self.unsubmitted_on_stop += count;
         }
     }
 }

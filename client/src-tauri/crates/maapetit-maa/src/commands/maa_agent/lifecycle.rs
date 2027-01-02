@@ -102,12 +102,11 @@ pub(in super::super) async fn start_tasks(
             Some(t) => !t.inited(),
         };
         if needs_new_tasker {
-            if let Some(flag) = instance.tasker_sink_active.take() {
-                flag.store(false, std::sync::atomic::Ordering::Release);
-            }
             if instance.tasker.is_some() {
                 warn!("[start_tasks] Existing tasker is not initialized, discarding and rebuilding...");
-                stale_tasker = instance.tasker.take();
+                stale_tasker = instance.take_tasker();
+            } else if let Some(flag) = instance.tasker_sink_active.take() {
+                flag.store(false, std::sync::atomic::Ordering::Release);
             }
 
             debug!("[start_tasks] Creating new tasker...");
@@ -127,14 +126,20 @@ pub(in super::super) async fn start_tasks(
                     return;
                 }
                 let msg = crate::commands::utils::task_message(msg, detail);
-                // 先更新后端 TaskRunState（单一真相来源）
-                handle_task_callback(
+                // 先更新后端 TaskRunState（单一真相来源）；持锁复核 sink_active 指针避免 TOCTOU
+                if !handle_task_callback_for_sink(
                     &maa_state_for_sink,
                     &events_for_sink,
                     &inst_id_for_sink,
                     msg,
                     detail,
-                );
+                    &sink_active_for_task,
+                ) {
+                    return;
+                }
+                if !sink_active_for_task.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 // 再转发原始回调到前端
                 emit_instance_callback(&events_for_sink, &inst_id_for_sink, msg, detail);
             })
@@ -152,6 +157,9 @@ pub(in super::super) async fn start_tasks(
                 }
                 // 遥测：把失败节点挂到任务 Span 下，形成失败链路
                 maapetit_telemetry::on_node_event(&inst_id_for_ctx_sink, msg, detail);
+                if !sink_active_for_ctx.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 emit_instance_callback(&events_for_ctx_sink, &inst_id_for_ctx_sink, msg, detail);
             })
             .map_err(|e| e.to_string())?;
