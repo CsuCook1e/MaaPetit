@@ -54,15 +54,55 @@ def _letter_mask(frame: Frame) -> Frame:
     return cv2.inRange(frame, np.full(3, 167, np.uint8), np.full(3, 255, np.uint8))
 
 
+def _has_narrow_nameplate_stroke(mask: Frame, gray: Frame, x: int, y: int, w: int, h: int) -> bool:
+    """窄名牌缺少宽度先验，须同时具备深色描边对比与多笔画水平跳变，排除头像栏亮边或纯色图标。"""
+    pad = 3
+    x1, y1 = max(0, x - pad), max(0, y - pad)
+    x2, y2 = min(mask.shape[1], x + w + pad), min(mask.shape[0], y + h + pad)
+    sub_mask = mask[y1:y2, x1:x2]
+    fg = sub_mask > 0
+    if not np.any(fg):
+        return False
+    ys, xs = np.nonzero(fg)
+    tight = fg[int(ys.min()):int(ys.max()) + 1, int(xs.min()):int(xs.max()) + 1]
+    if tight.shape[1] <= 1:
+        return False
+    h_trans = float(np.count_nonzero(tight[:, 1:] != tight[:, :-1])) / float(tight.shape[0])
+    if h_trans < 1.5:
+        return False
+    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    ring = (cv2.dilate(sub_mask, ring_kernel) > 0) & (~fg)
+    if not np.any(ring):
+        return False
+    sub_gray = gray[y1:y2, x1:x2]
+    fill_lum = float(sub_gray[fg].mean())
+    dark_ratio = float(np.mean(sub_gray[ring] < min(140.0, fill_lum - 50.0)))
+    return dark_ratio >= 0.45
+
+
 def bottom_nameplate_hint(frame: Frame, expected: Point) -> bool:
     """头像栏附近的白色字带只用于决定是否试拖，不能用作角色坐标。"""
-    mask = _letter_mask(frame[552:620])
+    strip = frame[552:620]
+    mask = _letter_mask(strip)
+    # 屏蔽左右固定边缘和左下页签文字（与 nameplates/MAP_TABS_ROI 保持一致）。
+    mask[:, :85] = mask[:, 1180:] = 0
+    mask[:36, :450] = 0
     grouped = cv2.dilate(mask, np.ones((4, 8), np.uint8))
     boxes = cv2.connectedComponentsWithStats(grouped, connectivity=8)[2][1:]
-    min_w, max_w = NAMEPLATE_CANDIDATE_WIDTH
+    min_w = NAMEPLATE_CANDIDATE_WIDTH[0]
+    reg_min_w, max_w = NAMEPLATE_REGULAR_WIDTH
     min_h, max_h = NAMEPLATE_HEIGHT
-    return any(min_w <= w <= max_w and min_h <= h <= max_h and abs(x + w / 2 - expected.x) < 85
-               for x, _, w, h, _ in boxes)
+    gray: Frame | None = None
+    for x, y, w, h, _ in boxes:
+        if not (min_w <= w <= max_w and min_h <= h <= max_h and abs(x + w / 2 - expected.x) < 85):
+            continue
+        if w >= reg_min_w:
+            return True
+        if gray is None:
+            gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+        if _has_narrow_nameplate_stroke(mask, gray, int(x), int(y), int(w), int(h)):
+            return True
+    return False
 
 
 def nameplates(frame: Frame) -> list[tuple[int, int, int, int]]:

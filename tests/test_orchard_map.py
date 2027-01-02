@@ -366,24 +366,26 @@ def test_short_or_long_name_needs_a_matching_player_arrow(glyphs):
     "snow_standard_arrow",
     "snow_washed_arrow",
     "snow_bright_glyph_fallback",
+    "snow_stage2_washed_fallback",
     "yellow_field_narrow",
     "pale_yellow_merged",
     "yellow_field_shifted_box",
 ])
 def test_two_char_narrow_nameplate_on_snow_and_yellow_field(mode):
+    from maapetit.agent.navigation.map_player_locator import locate_map_player
     from maapetit.agent.orchard import nameplates
     from tests.test_map_player_locator import _draw_in_view_player, _draw_nameplate, _draw_triangle
 
     scale720 = 720.0 / 1080.0
     if mode.startswith("snow"):
-        bg = (242, 245, 248) if mode == "snow_bright_glyph_fallback" else (238, 244, 240)
+        bg = (242, 245, 248) if mode in ("snow_bright_glyph_fallback", "snow_stage2_washed_fallback") else (238, 244, 240)
     elif mode == "pale_yellow_merged":
         bg = (172, 205, 225)
     else:
         bg = (120, 195, 225)
 
     frame = np.full((720, 1280, 3), bg, np.uint8)
-    if mode == "snow_bright_glyph_fallback":
+    if mode in ("snow_bright_glyph_fallback", "snow_stage2_washed_fallback"):
         for idx in range(2):
             gx = 630 + idx * 11
             cv2.rectangle(frame, (gx - 2, 293), (gx + 10, 309), (24, 48, 86), -1)
@@ -403,6 +405,15 @@ def test_two_char_narrow_nameplate_on_snow_and_yellow_field(mode):
             tip_len=14.0 * scale720, base_half=11.0 * scale720,
             fill_bgr=(115, 168, 246),
         )
+    elif mode == "snow_stage2_washed_fallback":
+        _draw_triangle(
+            frame, (640.0, 346.0), 90.0,
+            tip_len=14.0 * scale720, base_half=11.0 * scale720,
+            fill_bgr=(114, 156, 204),
+        )
+        res = locate_map_player(frame, enable_global_fallback=True)
+        assert res.primary is not None and res.primary.source == "snow_orange_plate_anchor"
+        assert 0.44 <= res.primary.confidence < 0.54
     else:
         _draw_in_view_player(frame, 640, 337, scale=scale720, facing_screen_deg=20, with_nameplate=False)
 
@@ -414,30 +425,37 @@ def test_two_char_narrow_nameplate_on_snow_and_yellow_field(mode):
     assert found.distance(Point(640, 338)) < 3.5
 
 
-@pytest.mark.parametrize("case", ["blank", "snow_empty", "off_screen", "narrow_no_arrow"])
+@pytest.mark.parametrize("case", ["blank", "snow_empty", "off_screen", "narrow_no_arrow", "outside_near"])
 def test_missing_player_marker_reports_distinct_error_and_diagnostics(caplog, case):
     import logging
-    from tests.test_map_player_locator import _blank_map, _draw_nameplate, _draw_off_screen_marker
+    from tests.test_map_player_locator import _blank_map, _draw_in_view_player, _draw_nameplate, _draw_off_screen_marker
 
     if case == "snow_empty":
         frame = np.full((720, 1280, 3), (238, 244, 240), np.uint8)
     else:
         frame = _blank_map(1280, 720)
+    near = None
     if case == "off_screen":
         _draw_off_screen_marker(frame, 1110, 310, arrow_offset=(54, 0), arrow_angle_deg=0.0, scale=.77)
     elif case == "narrow_no_arrow":
         _draw_nameplate(frame, 640, 300, glyph_count=2, scale=720.0 / 1080.0)
+    elif case == "outside_near":
+        _draw_nameplate(frame, 575, 254, glyph_count=2, scale=.77)
+        _draw_in_view_player(frame, 575, 290, scale=.77, facing_screen_deg=20, with_nameplate=False)
+        near = Point(882, 410)
 
-    with caplog.at_level(logging.WARNING, logger="maapetit.agent.navigation.orchard_view"):
+    with caplog.at_level(logging.DEBUG, logger="maapetit.agent.navigation.orchard_view"):
         with pytest.raises(OrchardError) as caught:
-            player(frame)
+            player(frame, near=near)
 
     message = str(caught.value)
     assert "未在地图上检测到角色标记" in message
     assert "不唯一" not in message
     notes = "".join(getattr(caught.value, "__notes__", ()))
     assert "nameplates=" in notes and "arrow_anchor=" in notes
-    assert any("nameplates=" in rec.message and "arrow_anchor=" in rec.message for rec in caplog.records)
+    if case == "outside_near":
+        assert "in_view_near=0/1" in notes
+    assert any(rec.levelno == logging.DEBUG and "nameplates=" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.parametrize("case", ["two_regular", "two_narrow_on_snow", "regular_plus_narrow"])
@@ -460,14 +478,154 @@ def test_multiple_player_markers_still_report_ambiguous_error(caplog, case):
         _draw_nameplate(frame, 840, 300, glyph_count=2, scale=scale720)
         _draw_in_view_player(frame, 840, 337, scale=scale720, facing_screen_deg=20, with_nameplate=False)
 
-    with caplog.at_level(logging.WARNING, logger="maapetit.agent.navigation.orchard_view"):
+    with caplog.at_level(logging.DEBUG, logger="maapetit.agent.navigation.orchard_view"):
         with pytest.raises(OrchardError) as caught:
             player(frame)
 
     message = str(caught.value)
     assert "地图上的角色标记不唯一" in message
     assert "未在地图上检测到" not in message
-    assert any("ambiguous" in rec.message and "nameplates=" in rec.message for rec in caplog.records)
+    assert any(rec.levelno == logging.DEBUG and "ambiguous" in rec.message and "nameplates=" in rec.message
+               for rec in caplog.records)
+
+
+def test_unanchored_orange_blobs_never_cause_false_ambiguity(monkeypatch):
+    from maapetit.agent.navigation import orchard_view
+    from maapetit.agent.navigation.map_player_locator import (
+        MapOrangeArrowInfo,
+        MapPlayerDetection,
+        MapPlayerLocateFrameResult,
+        MapPlayerLocateState,
+    )
+    from tests.test_map_player_locator import _blank_map
+
+    def _fake_arrow(cx: float, cy: float) -> MapOrangeArrowInfo:
+        return MapOrangeArrowInfo(
+            bbox=(int(cx) - 8, int(cy) - 8, 16, 16),
+            centroid=(cx, cy),
+            tip=(cx + 6.0, cy),
+            facing_vec=(1.0, 0.0),
+            facing_angle_deg=0.0,
+            compass_heading_deg=90.0,
+            area=90,
+            base_len=14.0,
+            height_len=10.0,
+            solidity=0.92,
+            mean_h=12.0,
+            mean_s=210.0,
+            mean_v=240.0,
+            mean_lab_a=160.0,
+            edge_sharpness=25.0,
+            is_blurred=False,
+            confidence=0.88,
+        )
+
+    blank = _blank_map(1280, 720)
+    # (a) 两个无名牌孤立橙色噪点 -> 应报「未检测到」而非「不唯一」。
+    two_unanchored = MapPlayerLocateFrameResult(
+        state=MapPlayerLocateState.IN_VIEW,
+        primary=None,
+        all_detections=(
+            MapPlayerDetection(
+                state=MapPlayerLocateState.IN_VIEW,
+                player_pos=(420.0, 320.0),
+                nameplate_bbox=None,
+                orange_arrow=_fake_arrow(430.0, 320.0),
+                confidence=0.85,
+                source="global_orange_fallback",
+            ),
+            MapPlayerDetection(
+                state=MapPlayerLocateState.IN_VIEW,
+                player_pos=(820.0, 320.0),
+                nameplate_bbox=None,
+                orange_arrow=_fake_arrow(830.0, 320.0),
+                confidence=0.85,
+                source="global_orange_fallback",
+            ),
+        ),
+        candidate_plate_count=0,
+        frame_width=1280,
+        frame_height=720,
+    )
+    monkeypatch.setattr(orchard_view, "locate_map_player", lambda *a, **k: two_unanchored)
+    with pytest.raises(OrchardError, match="未在地图上检测到角色标记") as caught:
+        player(blank)
+    assert "no_nameplate_bbox(rejected=2)" in "".join(caught.value.__notes__)
+
+    # (b) 1 个雪地互证真玩家 + 1 个无名牌孤立橙色噪点 -> 过滤噪点并准确定位真玩家。
+    snow_plus_stray = MapPlayerLocateFrameResult(
+        state=MapPlayerLocateState.IN_VIEW,
+        primary=None,
+        all_detections=(
+            MapPlayerDetection(
+                state=MapPlayerLocateState.IN_VIEW,
+                player_pos=(640.0, 336.0),
+                nameplate_bbox=(628, 293, 24, 17),
+                orange_arrow=_fake_arrow(648.0, 336.0),
+                confidence=0.86,
+                source="snow_orange_plate_anchor",
+            ),
+            two_unanchored.all_detections[1],
+        ),
+        candidate_plate_count=0,
+        frame_width=1280,
+        frame_height=720,
+    )
+    monkeypatch.setattr(orchard_view, "locate_map_player", lambda *a, **k: snow_plus_stray)
+    assert player(blank).distance(Point(640.0, 338.5)) < 1.0
+
+
+def test_distinct_verified_snow_anchor_with_regular_candidate_reports_ambiguous(monkeypatch):
+    from maapetit.agent.navigation import orchard_view
+    from maapetit.agent.navigation.map_player_locator import (
+        MapOrangeArrowInfo,
+        MapPlayerDetection,
+        MapPlayerLocateFrameResult,
+        MapPlayerLocateState,
+    )
+
+    # A 处有常规白框（无橙箭头），某处有无关窄噪点触发 uncertain，B 处另有互证雪地玩家锚点 -> 必须报不唯一而非静默返回 A。
+    frame = scene()
+    frame[410:422, 900:922] = 245  # 无关窄噪点进入 uncertain
+    fake_arrow = MapOrangeArrowInfo(
+        bbox=(352, 322, 16, 16),
+        centroid=(360.0, 330.0),
+        tip=(366.0, 330.0),
+        facing_vec=(1.0, 0.0),
+        facing_angle_deg=0.0,
+        compass_heading_deg=90.0,
+        area=90,
+        base_len=14.0,
+        height_len=10.0,
+        solidity=0.92,
+        mean_h=12.0,
+        mean_s=210.0,
+        mean_v=240.0,
+        mean_lab_a=160.0,
+        edge_sharpness=25.0,
+        is_blurred=False,
+        confidence=0.90,
+    )
+    distinct_snow = MapPlayerLocateFrameResult(
+        state=MapPlayerLocateState.IN_VIEW,
+        primary=None,
+        all_detections=(
+            MapPlayerDetection(
+                state=MapPlayerLocateState.IN_VIEW,
+                player_pos=(352.0, 330.0),
+                nameplate_bbox=(340, 286, 24, 17),
+                orange_arrow=fake_arrow,
+                confidence=0.88,
+                source="snow_orange_plate_anchor",
+            ),
+        ),
+        candidate_plate_count=0,
+        frame_width=1280,
+        frame_height=720,
+    )
+    monkeypatch.setattr(orchard_view, "locate_map_player", lambda *a, **k: distinct_snow)
+    with pytest.raises(OrchardError, match="地图上的角色标记不唯一"):
+        player(frame)
 
 
 @pytest.mark.parametrize("cx", [92, 1172])
@@ -490,3 +648,35 @@ def test_bottom_nameplate_hint_accepts_narrow_two_char_nameplate():
     _draw_nameplate(frame, 960, 588, glyph_count=2, scale=720.0 / 1080.0)
     assert bottom_nameplate_hint(frame, Point(960, 610))
     assert not bottom_nameplate_hint(frame, Point(640, 610))
+
+
+def test_bottom_nameplate_hint_rejects_tabs_edges_unstroked_highlights_and_wide_bars():
+    from maapetit.agent.orchard import bottom_nameplate_hint
+    from tests.test_map_player_locator import _blank_map, _draw_nameplate
+
+    # 1. 左下页签区的两字白字（x < 450, y = 552..588）与左右固定边缘（x < 85 / x >= 1180）必须被屏蔽。
+    tabs_frame = _blank_map(1280, 720)
+    _draw_nameplate(tabs_frame, 240, 570, glyph_count=2, scale=720.0 / 1080.0)
+    _draw_nameplate(tabs_frame, 55, 590, glyph_count=2, scale=720.0 / 1080.0)
+    _draw_nameplate(tabs_frame, 1215, 590, glyph_count=2, scale=720.0 / 1080.0)
+    assert not bottom_nameplate_hint(tabs_frame, Point(240, 610))
+    assert not bottom_nameplate_hint(tabs_frame, Point(55, 610))
+    assert not bottom_nameplate_hint(tabs_frame, Point(1215, 610))
+
+    # 2. 头像区无深描边亮斑（亮背景或深背景纯色白块/亮边弧线）不得触发误拖。
+    light_portrait = np.full((720, 1280, 3), (155, 162, 166), np.uint8)
+    cv2.rectangle(light_portrait, (950, 582), (972, 594), (240, 244, 248), -1)
+    assert not bottom_nameplate_hint(light_portrait, Point(960, 610))
+
+    rim_portrait = np.full((720, 1280, 3), (140, 155, 160), np.uint8)
+    cv2.ellipse(rim_portrait, (960, 610), (16, 16), 0, 200, 340, (240, 244, 248), 2)
+    assert not bottom_nameplate_hint(rim_portrait, Point(960, 610))
+
+    dark_solid_highlight = _blank_map(1280, 720)
+    cv2.rectangle(dark_solid_highlight, (950, 582), (972, 594), (240, 244, 248), -1)
+    assert not bottom_nameplate_hint(dark_solid_highlight, Point(960, 610))
+
+    # 3. 超过 120px 的宽底栏条（121..190px）不得被当作名牌。
+    wide_dock = _blank_map(1280, 720)
+    wide_dock[585:598, 880:1030] = 245
+    assert not bottom_nameplate_hint(wide_dock, Point(955, 610))
