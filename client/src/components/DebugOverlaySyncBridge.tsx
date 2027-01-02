@@ -202,12 +202,18 @@ export function DebugOverlaySyncBridge({ ready }: { ready: boolean }) {
   const taskRunning = anyInstanceRunning || (explorationEnabled && agentSelected);
 
   const hasActivatedRef = useRef(false);
+  const prevEnabledRef = useRef(false);
+  const enabledEpochRef = useRef(0);
   const isWindowsTauri = isTauri() && ready && backendOS === 'windows';
 
   // 同步最新配置与显示态到 Rust 调试悬浮窗控制器
   useEffect(() => {
     // 调试悬浮窗仅 Windows 支持；Linux/macOS 不创建窗口，也不发送同步请求。
     if (!isWindowsTauri) return;
+    if (debugOverlay.enabled && !prevEnabledRef.current) {
+      enabledEpochRef.current += 1;
+    }
+    prevEnabledRef.current = debugOverlay.enabled;
     if (!debugOverlay.enabled && !hasActivatedRef.current) return;
     if (debugOverlay.enabled) {
       hasActivatedRef.current = true;
@@ -220,6 +226,7 @@ export function DebugOverlaySyncBridge({ ready }: { ready: boolean }) {
     void invoke('sync_debug_overlay', {
       options: {
         enabled: debugOverlay.enabled,
+        enabledEpoch: enabledEpochRef.current,
         visible,
         island: !!debugOverlay.island,
         glassTheme: glassTheme === 'system'

@@ -81,6 +81,8 @@ pub struct DebugOverlayOptions {
     #[serde(default)]
     pub task_running: bool,
     #[serde(default)]
+    pub enabled_epoch: u64,
+    #[serde(default)]
     pub language: Option<String>,
 }
 
@@ -124,6 +126,7 @@ impl Default for DebugOverlayOptions {
             island_mode: None,
             max_log_lines: default_max_log_lines(),
             task_running: false,
+            enabled_epoch: 0,
             language: None,
         }
     }
@@ -192,6 +195,7 @@ impl TelemetryBuffer {
 struct OverlayState {
     options: DebugOverlayOptions,
     geometry: OverlayGeometryState,
+    enabled_gen: u64,
     dragging: bool,
     drag_seq: u64,
     hidden_by_minimize: bool,
@@ -210,6 +214,7 @@ impl Default for OverlayState {
                 DEFAULT_HEIGHT_LOGICAL,
                 default_header_height(),
             ),
+            enabled_gen: 0,
             dragging: false,
             drag_seq: 0,
             hidden_by_minimize: false,
@@ -308,11 +313,16 @@ fn apply_synced_options(st: &mut OverlayState, mut options: DebugOverlayOptions)
     if st.geometry.has_measured_size {
         options.header_height = st.geometry.last_request.header_css_height;
     }
+    let enabled_changed = st.options.enabled != options.enabled
+        || (options.enabled && st.options.enabled_epoch != options.enabled_epoch);
     if st.options.desktop != options.desktop || !options.enabled || !options.visible {
         st.dragging = false;
         st.last_placed = None;
     }
     st.options = options;
+    if enabled_changed {
+        st.enabled_gen = st.enabled_gen.wrapping_add(1);
+    }
 }
 
 fn endpoint_file_path() -> Option<PathBuf> {
@@ -752,9 +762,12 @@ fn ensure_tracker_running(app: &AppHandle) {
                         win32_overlay::hide_window(&old);
                         let _ = old.destroy();
                     } else {
-                        let options = lock_state().options.clone();
+                        let (options, enabled_gen) = {
+                            let st = lock_state();
+                            (st.options.clone(), st.enabled_gen)
+                        };
                         if options.enabled && options.visible && options.island {
-                            super::island::diagnostics::tick(&mut host, &options, &app_handle);
+                            super::island::diagnostics::tick(&mut host, &options, enabled_gen, &app_handle);
                         } else {
                             host.hide();
                         }
@@ -869,6 +882,9 @@ pub fn destroy_overlay(app: &AppHandle) {
     {
         let mut st = lock_state();
         stop_tracker_locked(&mut st);
+        if st.options.enabled {
+            st.enabled_gen = st.enabled_gen.wrapping_add(1);
+        }
         st.options.enabled = false;
         st.options.visible = false;
         st.geometry.reset();

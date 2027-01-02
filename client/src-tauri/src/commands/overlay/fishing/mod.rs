@@ -87,6 +87,8 @@ pub struct FishingOverlayOptions {
     #[serde(default)]
     pub sync_seq: Option<u64>,
     #[serde(default)]
+    pub enabled_epoch: u64,
+    #[serde(default)]
     pub config_seq: u64,
 }
 
@@ -168,6 +170,7 @@ impl Default for FishingOverlayOptions {
             app_theme: None,
             sync_session: None,
             sync_seq: None,
+            enabled_epoch: 0,
             config_seq: 0,
         }
     }

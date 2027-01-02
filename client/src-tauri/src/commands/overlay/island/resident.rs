@@ -465,6 +465,9 @@ fn summary(v: &Value, c: &Value) -> Value {
         .map(|x| name(&x[0]))
         .collect();
     let mut base = c["harvestBase"].clone();
+    if let Some(words) = c.get("words") {
+        base["words"] = words.clone();
+    }
     if waiting {
         base["attempt"] = json!(latest);
     }
@@ -819,9 +822,14 @@ mod tests {
 
 #[test]
 fn attempt_is_a_complete_capsule() {
-    let config = json!({"attempt":"attempt","harvestBase":{"width":484,"height":115,"theme":"dark","opacity":0.9,"today":false,"locked":false,"show_dot":false,"danger":false,"version":"","delta":"","labels":["","","",""],"values":["","","",""],"detail":"","progress":0,"accent":0}});
+    let config = json!({
+        "attempt":"attempt",
+        "words":{"menuTop":"先頭へ","menuLock":"ロック","menuUnlock":"ロック解除","menuCollapse":"折りたたむ","menuCloseIsland":"島を閉じる"},
+        "harvestBase":{"width":484,"height":115,"theme":"dark","opacity":0.9,"today":false,"locked":false,"show_dot":false,"danger":false,"version":"","delta":"","labels":["","","",""],"values":["","","",""],"detail":"","progress":0,"accent":0}
+    });
     for scene in ["shore", "insect"] {
         let v = summary(&json!({"scene":scene,"caught":false}), &config);
+        assert_eq!(v["words"], config["words"]);
         let frame: maapetit_island::Capsule = serde_json::from_value(v).unwrap();
         assert_eq!(frame.status, "");
         assert!(frame.session.contains("attempt"));

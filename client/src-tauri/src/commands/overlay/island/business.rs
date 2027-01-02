@@ -78,7 +78,7 @@ pub(in crate::commands::overlay) fn tick(
     feed: &mut super::feed::Feed,
     resident: &mut super::resident::Resident,
 ) -> Option<bool> {
-    let Some((o, changed)) = request.current() else {
+    let Some((o, changed, enabled_gen)) = request.current() else {
         *resident = Default::default();
         feed.clear();
         host.hide();
@@ -90,7 +90,7 @@ pub(in crate::commands::overlay) fn tick(
         host.hide();
         return Some(o.watch_harvest);
     }
-    if host.closing() {
+    if host.is_closed_for(enabled_gen) {
         return Some(o.watch_harvest);
     }
     if changed {
@@ -199,7 +199,7 @@ pub(in crate::commands::overlay) fn tick(
     if let Some((frame, _)) = &host.last {
         host.placement.measured(frame.width, host.scale);
     }
-    host.send(app, false, o.is_desktop_mode(), rect);
+    host.send(app, false, o.is_desktop_mode(), rect, enabled_gen);
     Some(o.watch_harvest || (host.last.is_some() && o.harvest.is_none()))
 }
 
@@ -563,6 +563,85 @@ fn compose_populates_localized_menu_labels_from_words() {
         locked_frame.drawer.as_ref().unwrap().menu_labels,
         ["Top", "Unlock", "Collapse", "Close Island"]
     );
+}
+
+#[test]
+fn harvest_scene_preserves_localized_words_and_reserves_non_overlapping_menu_height() {
+    let mut resident = super::resident::Resident::default();
+    let raw = FishingOverlayOptions {
+        island_scene: Some("insect".into()),
+        visible: true,
+        preview: true,
+        native_summary: Some(serde_json::json!({
+            "scene": "fish",
+            "insect": "捕虫",
+            "attempt": "等待捕虫",
+            "words": {
+                "menuTop": "先頭へ",
+                "menuLock": "ロック",
+                "menuUnlock": "ロック解除",
+                "menuCollapse": "折りたたむ",
+                "menuCloseIsland": "島を閉じる"
+            },
+            "harvestBase": {
+                "more": "その他",
+                "waiting": "等待中",
+                "width": 484,
+                "height": 115,
+                "theme": "dark",
+                "opacity": 0.9,
+                "today": false,
+                "locked": false,
+                "show_dot": false,
+                "danger": false,
+                "version": "",
+                "delta": "",
+                "labels": ["", "", "", ""],
+                "values": ["", "", "", ""],
+                "detail": "",
+                "progress": 0,
+                "accent": 0,
+                "metricLabels": ["今回", "種", "紫", "金", "輝彩"]
+            }
+        })),
+        ..Default::default()
+    };
+
+    let (derived, _) = resident.update(&raw, true);
+    let data = derived.native_summary.as_ref().unwrap();
+    let (base, rows) = from_source(derived, data).unwrap();
+    let mut host = Host::default();
+    host.input.expanded = true;
+    host.input.menu = true;
+    let frame = compose(&mut host, None, derived, base, data, rows).unwrap();
+    let drawer = frame.drawer.as_ref().unwrap();
+    assert_eq!(
+        drawer.menu_labels,
+        ["先頭へ", "ロック", "折りたたむ", "島を閉じる"]
+    );
+    let menu_top = drawer.menu_top(frame.height as i32);
+    assert!(menu_top >= drawer.top as i32 + 34);
+    assert!(menu_top + 32 <= frame.height as i32);
+
+    // Also verify 0-row caught harvest drawer reserves bottom space when menu is open.
+    let mut caught = derived.clone();
+    caught.harvest = Some(serde_json::json!({
+        "scene": "insect",
+        "caught": true,
+        "catches": 1,
+        "species": 1,
+        "purple": 0,
+        "gold": 0,
+        "radiant": 0,
+        "top": []
+    }));
+    let (base0, rows0) = from_source(&caught, data).unwrap();
+    assert!(rows0.is_empty());
+    let frame0 = compose(&mut host, None, &caught, base0, data, rows0).unwrap();
+    let drawer0 = frame0.drawer.as_ref().unwrap();
+    let menu_top0 = drawer0.menu_top(frame0.height as i32);
+    assert!(menu_top0 >= drawer0.top as i32 + 34);
+    assert!(menu_top0 + 32 <= frame0.height as i32);
 }
 
 #[derive(Default)]

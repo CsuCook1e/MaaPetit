@@ -27,7 +27,7 @@ pub(super) struct Host {
     protected: Option<bool>,
     retry_at: Option<std::time::Instant>,
     retry_count: u32,
-    close_pending: Option<std::time::Instant>,
+    closed_at_gen: Option<u64>,
     basic: bool,
     rebuild_attempted: bool,
     input: input::Input,
@@ -121,27 +121,29 @@ impl Host {
         self.release_surface();
         self.retry_at = None;
         self.retry_count = 0;
-        self.close_pending = None;
+        self.closed_at_gen = None;
         self.basic = false;
         self.rebuild_attempted = false;
         self.input = Default::default();
         self.placement.end_preview();
     }
 
-    pub(super) fn begin_close(&mut self) {
+    pub(super) fn begin_close(&mut self, enabled_gen: u64) {
         self.hide();
-        self.close_pending = Some(std::time::Instant::now());
+        self.closed_at_gen = Some(enabled_gen);
     }
 
-    pub(super) fn closing(&mut self) -> bool {
-        let Some(since) = self.close_pending else {
-            return false;
-        };
-        if since.elapsed() < std::time::Duration::from_secs(2) {
-            true
-        } else {
-            self.close_pending = None;
-            false
+    /// Returns true while the island was explicitly closed for `enabled_gen` and no newer
+    /// enable generation has arrived yet. Unlike a wall-clock timeout, this neither blocks
+    /// immediate re-enable nor resurrects the island if `emit_to("main", ...)` is delayed/fails.
+    pub(super) fn is_closed_for(&mut self, enabled_gen: u64) -> bool {
+        match self.closed_at_gen {
+            Some(closed_gen) if closed_gen == enabled_gen => true,
+            Some(_) => {
+                self.closed_at_gen = None;
+                false
+            }
+            None => false,
         }
     }
 
@@ -183,6 +185,11 @@ impl Host {
             .collect();
         let top = frame.height;
         frame.height += 60 + visible.len() as u32 * 23;
+        if !debug && controls.len() != 4 && self.input.menu {
+            // Ensure short non-rich harvest drawers have room below the top "More" bar
+            // (`top..top + 32`) for the 32px floating menu pill (`top + 34..top + 66`).
+            frame.height = frame.height.max(top + 74);
+        }
         frame.drawer = Some(native::Drawer {
             top,
             debug,
@@ -268,6 +275,9 @@ impl Host {
             if let Some(drawer) = frame.drawer.as_mut() {
                 drawer.scroll_hover = self.input.scroll_hover;
                 drawer.menu = self.input.menu;
+                if drawer.menu && !drawer.debug && drawer.controls.len() != 4 {
+                    frame.height = frame.height.max(drawer.top + 74);
+                }
             }
             if !IsWindow(Some(hwnd)).as_bool() {
                 return Err(E_FAIL.into());

@@ -72,6 +72,7 @@ struct OverlayState {
     drag_seq: u64,
     shutdown: bool,
     lifecycle_gen: u64,
+    enabled_gen: u64,
     last_sync_session: u64,
     last_sync_seq: Option<u64>,
     last_preview_reset_nonce: Option<u64>,
@@ -123,6 +124,7 @@ impl Default for OverlayState {
             drag_seq: 0,
             shutdown: false,
             lifecycle_gen: 0,
+            enabled_gen: 0,
             last_sync_session: 0,
             last_sync_seq: None,
             last_preview_reset_nonce: None,
@@ -851,6 +853,8 @@ impl OverlayState {
         if !options.anti_capture || !options.enabled {
             self.capture_retry_after = None;
         }
+        let enabled_changed = self.options.enabled != options.enabled
+            || (options.enabled && self.options.enabled_epoch != options.enabled_epoch);
         let lifecycle_changed = self.options.enabled != options.enabled
             || self.options.visible != options.visible
             || self.options.preview != options.preview
@@ -893,6 +897,9 @@ impl OverlayState {
         options.config_seq = self.config_seq;
         self.options = options;
 
+        if enabled_changed {
+            self.enabled_gen = self.enabled_gen.wrapping_add(1);
+        }
         if lifecycle_changed {
             self.lifecycle_gen = self.lifecycle_gen.wrapping_add(1);
             self.create_failure_count = 0;
@@ -1274,6 +1281,7 @@ pub(super) fn sync(options: FishingOverlayOptions) -> Option<bool> {
 #[derive(Default)]
 pub(in crate::commands::overlay) struct NativeRequest {
     pub(in crate::commands::overlay) changed: bool,
+    enabled_gen: u64,
     cached: Option<(u64, FishingOverlayOptions)>,
 }
 
@@ -1298,13 +1306,21 @@ impl NativeRequest {
         }
     }
 
-    pub(in crate::commands::overlay) fn current(&mut self) -> Option<(&FishingOverlayOptions, bool)> {
+    #[cfg(test)]
+    pub(in crate::commands::overlay) fn enabled_gen(&self) -> u64 {
+        self.enabled_gen
+    }
+
+    pub(in crate::commands::overlay) fn current(
+        &mut self,
+    ) -> Option<(&FishingOverlayOptions, bool, u64)> {
         self.read(&lock_unpoisoned(&state_pair().0))?;
-        Some((&self.cached.as_ref()?.1, self.changed))
+        Some((&self.cached.as_ref()?.1, self.changed, self.enabled_gen))
     }
 
     fn read(&mut self, st: &OverlayState) -> Option<&FishingOverlayOptions> {
         let o = &st.options;
+        self.enabled_gen = st.enabled_gen;
         if st.shutdown || !o.enabled || (!o.visible && !o.watch_harvest) || o.ui_mode != "dynamic-island" {
             self.cached = None;
             return None;
@@ -1351,6 +1367,52 @@ fn native_request_tracks_drag_revision_and_shutdown() {
     st.shutdown = true;
     assert!(cache.read(&st).is_none());
     assert!(cache.cached.is_none());
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn enabled_gen_advances_on_toggle_and_coalesced_epoch_not_unrelated_updates() {
+    let mut st = OverlayState::default();
+    let mut cache = NativeRequest::default();
+
+    let mut o = FishingOverlayOptions {
+        enabled: true,
+        visible: true,
+        ui_mode: "dynamic-island".into(),
+        enabled_epoch: 1,
+        ..Default::default()
+    };
+    assert!(st.apply_synced_options(o.clone()));
+    assert!(cache.read(&st).is_some());
+    let g1 = cache.enabled_gen();
+    assert_eq!(g1, 1);
+
+    // Unrelated update (e.g. opacity/summary) while enabled stays true and epoch stays 1 must NOT advance enabled_gen.
+    o.opacity = 0.72;
+    assert!(st.apply_synced_options(o.clone()));
+    assert!(cache.read(&st).is_some());
+    assert_eq!(cache.enabled_gen(), g1);
+
+    // Fast disable + re-enable coalesced by frontend queue increments enabled_epoch even when enabled remains true.
+    o.enabled_epoch = 2;
+    assert!(st.apply_synced_options(o.clone()));
+    assert!(cache.read(&st).is_some());
+    let g2 = cache.enabled_gen();
+    assert!(g2 > g1);
+
+    // Explicit disable -> re-enable also advances enabled_gen.
+    o.enabled = false;
+    o.visible = false;
+    assert!(st.apply_synced_options(o.clone()));
+    assert!(cache.read(&st).is_none());
+    let g3 = cache.enabled_gen();
+    assert!(g3 > g2);
+    o.enabled = true;
+    o.visible = true;
+    o.enabled_epoch = 3;
+    assert!(st.apply_synced_options(o));
+    assert!(cache.read(&st).is_some());
+    assert!(cache.enabled_gen() > g3);
 }
 
 pub(super) fn snapshot() -> FishingOverlayOptions {

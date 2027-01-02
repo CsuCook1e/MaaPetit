@@ -37,7 +37,7 @@ pub fn hit(f: &Capsule, x: i32, y: i32) -> Action {
     if let Some(drawer) = &f.drawer {
         if drawer.menu {
             let height = (f.height as f64 * 484. / f.width as f64).round() as i32;
-            let top = height - 66;
+            let top = drawer.menu_top(height);
             return if (152..466).contains(&x) && (top..top + 32).contains(&y) {
                 match ((x - 152) * 4 / 314).clamp(0, 3) {
                     0 => Action::Start,
@@ -286,5 +286,42 @@ mod tests {
         assert_eq!(hit(&frame, 80, menu_y), Action::More);
         assert_eq!(hit(&frame, 200, 130), Action::More);
         assert_eq!(hit(&frame, 435, 542 - 15), Action::More);
+    }
+
+    #[test]
+    fn short_harvest_drawer_menu_does_not_overlap_more_button() {
+        for (drawer_top, frame_height) in [(42u32, 125u32), (82, 156), (82, 165)] {
+            let mut frame = Capsule {
+                width: 484,
+                height: frame_height,
+                theme: "dark".into(),
+                opacity: 0.94,
+                ..Default::default()
+            };
+            frame.drawer = Some(Drawer {
+                top: drawer_top,
+                menu: true,
+                controls: vec![("本次".into(), true)],
+                ..Default::default()
+            });
+            let menu_top = frame.drawer.as_ref().unwrap().menu_top(frame_height as i32);
+            assert!(
+                menu_top >= drawer_top as i32 + 34,
+                "menu pill top {menu_top} must sit below top More bar ending at {}",
+                drawer_top + 32
+            );
+            assert!(
+                menu_top + 32 <= frame_height as i32,
+                "menu pill bottom {} must stay inside drawer height {frame_height}",
+                menu_top + 32
+            );
+            // Clicking the top "More" button dismisses the menu instead of closing the island.
+            assert_eq!(hit(&frame, 435, drawer_top as i32 + 14), Action::More);
+            // Clicking the 4th segment inside the menu pill still triggers Action::Close.
+            assert_eq!(hit(&frame, 430, menu_top + 16), Action::Close);
+            assert_eq!(hit(&frame, 180, menu_top + 16), Action::Start);
+            assert_eq!(hit(&frame, 260, menu_top + 16), Action::Lock);
+            assert_eq!(hit(&frame, 340, menu_top + 16), Action::Expand);
+        }
     }
 }

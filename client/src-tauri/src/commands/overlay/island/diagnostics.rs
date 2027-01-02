@@ -194,9 +194,10 @@ fn debug_menu_labels(language: Option<&str>, locked: bool) -> [String; 4] {
 pub(in crate::commands::overlay) fn tick(
     host: &mut Host,
     o: &DebugOverlayOptions,
+    enabled_gen: u64,
     app: &tauri::AppHandle,
 ) {
-    if !host.available() || host.closing() {
+    if !host.available() || host.is_closed_for(enabled_gen) {
         return;
     }
     let (rect, avoid) = if o.desktop {
@@ -402,7 +403,7 @@ pub(in crate::commands::overlay) fn tick(
     {
         host.presentation_failed();
     }
-    host.send(app, true, o.desktop, rect);
+    host.send(app, true, o.desktop, rect, enabled_gen);
 }
 
 #[cfg(test)]
