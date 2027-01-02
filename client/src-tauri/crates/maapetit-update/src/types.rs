@@ -38,6 +38,12 @@ pub struct DownloadResult {
     pub actual_save_path: String,
     /// 从 URL 或 Content-Disposition 提取的文件名（如果有）
     pub detected_filename: Option<String>,
+    /// 本次下载实际使用的 SHA-256 摘要信任来源（供桌面宿主更新会话校验，不透出给前端）
+    #[serde(skip_serializing)]
+    pub integrity_source: Option<crate::update_mirrors::IntegritySource>,
+    /// 实际文件字节是否直接来自原始请求 URL（而非第三方下载镜像）
+    #[serde(skip_serializing)]
+    pub downloaded_from_original: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

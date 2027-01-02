@@ -4,18 +4,20 @@ import type { Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { toast } from 'sonner';
 import i18n from '@/i18n';
-import { PhotoAlbumPage } from '@/components/PhotoAlbumPage';
-import { FileInput, normalizeDirectorySlot } from '@/components/FormControls';
-import { usePhotoAlbum } from '@/components/photoAlbum/usePhotoAlbum';
+import { PhotoAlbumPage } from '@/features/photo-album/PhotoAlbumPage';
+import { FileInput, normalizeDirectorySlot } from '@/components/ui/FormControls';
+import { usePhotoAlbum } from '@/features/photo-album/usePhotoAlbum';
 import {
+  checkAlbumDestination,
   checkDirectoryAuthorization,
   exportLocalPhotos,
   openExportDirectory,
   pickAlbumDirectory,
+  revokeAlbumDirectory,
   savePhotoAlbumPref,
   type PhotoAlbumExportResult,
 } from '@/services/photoAlbumService';
-import { makeWorkbenchDom } from './stubs/workbenchDom';
+import { makeWorkbenchDom, WorkbenchEvent } from './stubs/workbenchDom';
 
 const LEGACY_EXPORT_DIR = 'D:/LegacyExports';
 const LEGACY_CUSTOM_FISHING_DIR = 'D:/LegacyCustomFishing';
@@ -71,8 +73,10 @@ vi.mock('@/services/photoAlbumService', async (importOriginal) => ({
   }),
   loadPhotoPreviewUrl: async () => null,
   getDefaultExportDir: vi.fn(async () => 'C:/Users/Test/Pictures/MaaPetit_Photos'),
+  checkAlbumDestination: vi.fn(),
   checkDirectoryAuthorization: vi.fn(),
   pickAlbumDirectory: vi.fn(),
+  revokeAlbumDirectory: vi.fn(),
   openExportDirectory: vi.fn(),
   savePhotoAlbumPref: vi.fn(),
   exportLocalPhotos: vi.fn(),
@@ -114,7 +118,9 @@ describe('legacy localStorage export directory upgrade compatibility', () => {
         reason: 'reauthorization_required',
       };
     });
+    vi.mocked(checkAlbumDestination).mockResolvedValue(undefined);
     vi.mocked(pickAlbumDirectory).mockResolvedValue(null);
+    vi.mocked(revokeAlbumDirectory).mockResolvedValue(true);
     vi.mocked(openExportDirectory).mockResolvedValue(undefined);
     vi.mocked(exportLocalPhotos).mockResolvedValue(exportResult);
 
@@ -299,5 +305,78 @@ describe('legacy localStorage export directory upgrade compatibility', () => {
       legacyResolved,
       'album:custom:fishing',
     );
+  });
+
+  it('revokes old directory slot when user clears or manually edits FileInput, without double-revoking on picker re-selection', async () => {
+    const slot = 'screenshot:inst-1:task-1:CoastalFishing_RadiantScreenshotDir';
+
+    function ControlledFileInput({ initial }: { initial: string }) {
+      const [val, setVal] = React.useState(initial);
+      return createElement(FileInput, {
+        value: val,
+        onChange: setVal,
+        directory: true,
+        defaultDirectory: 'screenshots/fishing',
+        directorySlot: slot,
+      });
+    }
+
+    await act(async () => root.render(createElement(ControlledFileInput, { initial: 'D:/OldShots' })));
+
+    const input = dom.document.body.elements('input')[0];
+    expect(input).toBeDefined();
+
+    // 1. User manually modifies the path -> revokes slot ONCE (no spam on subsequent keystrokes).
+    const setInputValue = async (next: string) => {
+      await act(async () => {
+        const protoSetter = Object.getOwnPropertyDescriptor(
+          Object.getPrototypeOf(input),
+          'value',
+        )?.set;
+        if (protoSetter) {
+          protoSetter.call(input, next);
+        } else {
+          input.value = next;
+        }
+        input.dispatchEvent(new WorkbenchEvent('input'));
+      });
+    };
+    await setInputValue('D:/OldShot');
+    await setInputValue('D:/OldSho');
+    expect(revokeAlbumDirectory).toHaveBeenCalledTimes(1);
+    expect(revokeAlbumDirectory).toHaveBeenCalledWith({ slot });
+
+    // 2. User re-selects via Browse -> picker replaces slot atomically, NO extra revoke call!
+    vi.mocked(revokeAlbumDirectory).mockClear();
+    const browseBtn = dom.document.body
+      .elements('button')
+      .find((el) => el.getAttribute('aria-label') === i18n.t('action.browse'));
+    expect(browseBtn).toBeDefined();
+    vi.mocked(pickAlbumDirectory).mockResolvedValueOnce('D:/PickedShots');
+    await act(async () => browseBtn!.click());
+    expect(pickAlbumDirectory).toHaveBeenCalledWith(
+      i18n.t('action.browse'),
+      expect.any(String),
+      slot,
+    );
+    expect(revokeAlbumDirectory).not.toHaveBeenCalled();
+
+    // 3. User clears the newly authorized directory -> revokes slot again!
+    await setInputValue('');
+    expect(revokeAlbumDirectory).toHaveBeenCalledTimes(1);
+    expect(revokeAlbumDirectory).toHaveBeenCalledWith({ slot });
+  });
+
+  it('revokes newly picked album:export slot if checkAlbumDestination rejects the destination', async () => {
+    await act(async () => root.render(createElement(Harness, { open: true })));
+
+    vi.mocked(pickAlbumDirectory).mockResolvedValueOnce('C:/Game/PetitPlanet Game/Exports');
+    vi.mocked(checkAlbumDestination).mockRejectedValueOnce(
+      new Error('PHOTO_ALBUM_EXPORT_INSIDE_GAME_DIR'),
+    );
+    await act(async () => album.handlePickExportDir());
+
+    expect(revokeAlbumDirectory).toHaveBeenCalledWith({ slot: 'album:export' });
+    expect(toast.error).toHaveBeenCalledWith(i18n.t('photoAlbum.errorExportInsideGameDir'));
   });
 });

@@ -48,8 +48,18 @@ pub(crate) enum UpdateArtifactKind {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TrustedSourceKind {
     OfficialGitHub,
+    GitHubMirrorVerified,
     MirrorChyan,
     OfficialMicrosoftVcRedist,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecordedIntegritySource {
+    Official,
+    Mirror,
+    Supplied,
+    DirectTls,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +77,10 @@ pub(crate) struct VerifiedArtifact {
     pub(crate) source_url: String,
     pub(crate) kind: UpdateArtifactKind,
     pub(crate) trusted_source: TrustedSourceKind,
+    #[serde(default)]
+    pub(crate) integrity_source: Option<RecordedIntegritySource>,
+    #[serde(default)]
+    pub(crate) mirrorchyan_rid: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -379,7 +393,7 @@ where
         TrustedSourceKind::OfficialMicrosoftVcRedist => None,
         // For official GitHub assets, rely strictly on host-fetched GitHub/SHA256SUMS
         // integrity in `maapetit_update::download_file` rather than trusting frontend input.
-        TrustedSourceKind::OfficialGitHub => None,
+        TrustedSourceKind::OfficialGitHub | TrustedSourceKind::GitHubMirrorVerified => None,
         TrustedSourceKind::MirrorChyan => match host_sha256 {
             Some(digest) => {
                 if let Some(client_digest) = supplied {
@@ -404,6 +418,7 @@ pub(crate) fn prepare_verified_download_request(
     url: &str,
     raw_save_path: &str,
     supplied_sha256: Option<String>,
+    host_mirrorchyan_rid: Option<&str>,
 ) -> Result<PreparedDownloadRequest, String> {
     let data_dir = get_app_data_dir()?;
     prepare_verified_download_request_in(
@@ -411,7 +426,7 @@ pub(crate) fn prepare_verified_download_request(
         raw_save_path,
         supplied_sha256,
         &data_dir,
-        maapetit_update::lookup_trusted_mirrorchyan_url,
+        |candidate| maapetit_update::lookup_trusted_mirrorchyan_url(candidate, host_mirrorchyan_rid),
     )
 }
 
@@ -440,7 +455,29 @@ impl UpdateSessionRegistry {
                 continue;
             }
             if item.trusted_source == TrustedSourceKind::OfficialGitHub
-                && !maapetit_update::is_official_asset(&item.source_url)
+                && (!maapetit_update::is_official_asset(&item.source_url)
+                    || !matches!(
+                        item.integrity_source,
+                        Some(
+                            RecordedIntegritySource::Official | RecordedIntegritySource::DirectTls
+                        )
+                    ))
+            {
+                continue;
+            }
+            if item.trusted_source == TrustedSourceKind::GitHubMirrorVerified
+                && (!maapetit_update::is_official_asset(&item.source_url)
+                    || item.integrity_source != Some(RecordedIntegritySource::Mirror))
+            {
+                continue;
+            }
+            if item.trusted_source == TrustedSourceKind::MirrorChyan
+                && item
+                    .mirrorchyan_rid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
             {
                 continue;
             }
@@ -494,13 +531,17 @@ impl UpdateSessionRegistry {
     }
 
     /// Hash a newly downloaded staging file, re-verify its host-trusted source policy
-    /// (and host-recorded MirrorChyan digest when applicable), and bind it into a
-    /// verified host session.
+    /// (carrying the real `IntegritySource` and host `mirrorchyan_rid` identity),
+    /// and bind it into a verified host session.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn register_download_with<F>(
         &mut self,
         data_dir: &Path,
         source_url: &str,
         actual_save_path: &str,
+        integrity_source: Option<maapetit_update::IntegritySource>,
+        downloaded_from_original: bool,
+        host_mirrorchyan_rid: Option<&str>,
         mirrorchyan_lookup: F,
     ) -> Result<VerifiedArtifact, String>
     where
@@ -515,7 +556,7 @@ impl UpdateSessionRegistry {
             .ok_or_else(|| "更新文件名无效".to_string())?;
         let filename_lower = filename.to_ascii_lowercase();
 
-        let (trusted_source, host_mirrorchyan_sha256) =
+        let (base_source, host_mirrorchyan_sha256) =
             match classify_trusted_source(source_url.trim(), filename, mirrorchyan_lookup) {
                 Ok(found) => found,
                 Err(err) => {
@@ -523,6 +564,61 @@ impl UpdateSessionRegistry {
                     return Err(err);
                 }
             };
+
+        let (trusted_source, recorded_integrity, bound_rid) = match base_source {
+            TrustedSourceKind::OfficialMicrosoftVcRedist => {
+                if !downloaded_from_original {
+                    let _ = std::fs::remove_file(&resolved);
+                    return Err("VC++ 运行库必须从微软官方地址直接下载".into());
+                }
+                (
+                    TrustedSourceKind::OfficialMicrosoftVcRedist,
+                    Some(RecordedIntegritySource::DirectTls),
+                    None,
+                )
+            }
+            TrustedSourceKind::OfficialGitHub => match integrity_source {
+                Some(maapetit_update::IntegritySource::Official) => (
+                    TrustedSourceKind::OfficialGitHub,
+                    Some(RecordedIntegritySource::Official),
+                    None,
+                ),
+                Some(maapetit_update::IntegritySource::Mirror) => (
+                    TrustedSourceKind::GitHubMirrorVerified,
+                    Some(RecordedIntegritySource::Mirror),
+                    None,
+                ),
+                None if downloaded_from_original => (
+                    TrustedSourceKind::OfficialGitHub,
+                    Some(RecordedIntegritySource::DirectTls),
+                    None,
+                ),
+                _ => {
+                    let _ = std::fs::remove_file(&resolved);
+                    return Err("更新包缺少受信任的官方或镜像完整性校验来源，拒绝注册更新会话".into());
+                }
+            },
+            TrustedSourceKind::MirrorChyan => {
+                let Some(rid) = host_mirrorchyan_rid
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    let _ = std::fs::remove_file(&resolved);
+                    return Err("宿主未配置 mirrorchyan_rid，拒绝注册 Mirror酱 更新会话".into());
+                };
+                if !downloaded_from_original {
+                    let _ = std::fs::remove_file(&resolved);
+                    return Err("Mirror酱 更新包必须来自宿主记录的原始下载地址".into());
+                }
+                let rec = if host_mirrorchyan_sha256.is_some() {
+                    Some(RecordedIntegritySource::Supplied)
+                } else {
+                    Some(RecordedIntegritySource::DirectTls)
+                };
+                (TrustedSourceKind::MirrorChyan, rec, Some(rid.to_string()))
+            }
+            TrustedSourceKind::GitHubMirrorVerified => unreachable!(),
+        };
 
         let kind = if ALLOWED_VCREDIST_FILENAMES.contains(&filename_lower.as_str()) {
             if trusted_source != TrustedSourceKind::OfficialMicrosoftVcRedist {
@@ -560,6 +656,8 @@ impl UpdateSessionRegistry {
             source_url: source_url.trim().to_string(),
             kind,
             trusted_source,
+            integrity_source: recorded_integrity,
+            mirrorchyan_rid: bound_rid,
         };
         let key = session_key(&resolved);
         self.artifacts.insert(key, artifact.clone());
@@ -574,24 +672,35 @@ impl UpdateSessionRegistry {
         data_dir: &Path,
         source_url: &str,
         actual_save_path: &str,
+        integrity_source: Option<maapetit_update::IntegritySource>,
+        downloaded_from_original: bool,
+        host_mirrorchyan_rid: Option<&str>,
     ) -> Result<VerifiedArtifact, String> {
         self.register_download_with(
             data_dir,
             source_url,
             actual_save_path,
-            maapetit_update::lookup_trusted_mirrorchyan_url,
+            integrity_source,
+            downloaded_from_original,
+            host_mirrorchyan_rid,
+            |candidate| {
+                maapetit_update::lookup_trusted_mirrorchyan_url(candidate, host_mirrorchyan_rid)
+            },
         )
     }
 
-    fn verify_artifact_with<F>(
+    fn verify_artifact_with<F, G>(
         &mut self,
         data_dir: &Path,
         raw_path: &str,
         expected_kinds: &[UpdateArtifactKind],
+        host_mirrorchyan_rid: Option<&str>,
         mirrorchyan_lookup: F,
+        integrity_cache_lookup: G,
     ) -> Result<(PathBuf, VerifiedArtifact), String>
     where
         F: Fn(&str) -> Option<Option<String>>,
+        G: Fn(&str) -> Option<maapetit_update::AssetIntegrity>,
     {
         self.ensure_loaded(data_dir);
         let resolved = validate_staging_path_in(raw_path, data_dir, false, true)?;
@@ -623,11 +732,59 @@ impl UpdateSessionRegistry {
                 if !maapetit_update::is_official_asset(&entry.source_url) {
                     return Err("更新包来源未通过官方 GitHub 发布校验".into());
                 }
+                if !matches!(
+                    entry.integrity_source,
+                    Some(RecordedIntegritySource::Official | RecordedIntegritySource::DirectTls)
+                ) {
+                    return Err("官方 GitHub 更新会话缺少官方完整性来源记录".into());
+                }
+                if let Some(cached) = integrity_cache_lookup(&entry.source_url) {
+                    if cached.source == maapetit_update::IntegritySource::Official
+                        && cached.sha256 != entry.sha256
+                    {
+                        return Err("更新包摘要与 GitHub 官方发布摘要不一致".into());
+                    }
+                }
+            }
+            (
+                UpdateArtifactKind::UpdateArchive | UpdateArtifactKind::UpdateInstaller,
+                TrustedSourceKind::GitHubMirrorVerified,
+            ) => {
+                if !maapetit_update::is_official_asset(&entry.source_url)
+                    || entry.integrity_source != Some(RecordedIntegritySource::Mirror)
+                {
+                    return Err("镜像校验更新会话的来源记录无效".into());
+                }
+                // If an official GitHub digest was later fetched and disagrees with the
+                // mirror-verified artifact, immediately reject it.
+                if let Some(cached) = integrity_cache_lookup(&entry.source_url) {
+                    if cached.source == maapetit_update::IntegritySource::Official
+                        && cached.sha256 != entry.sha256
+                    {
+                        return Err("镜像下载包摘要与 GitHub 官方发布摘要冲突，拒绝执行".into());
+                    }
+                }
             }
             (
                 UpdateArtifactKind::UpdateArchive | UpdateArtifactKind::UpdateInstaller,
                 TrustedSourceKind::MirrorChyan,
             ) => {
+                let Some(entry_rid) = entry
+                    .mirrorchyan_rid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err("Mirror酱 更新会话缺少绑定的项目标识".into());
+                };
+                if let Some(expected_rid) = host_mirrorchyan_rid
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if entry_rid != expected_rid {
+                        return Err("Mirror酱 更新会话与当前项目 mirrorchyan_rid 不一致".into());
+                    }
+                }
                 // If MirrorChyan live cache contains this URL with a digest, re-check against it.
                 if let Some(Some(expected_hex)) = mirrorchyan_lookup(&entry.source_url) {
                     if entry.sha256 != expected_hex {
@@ -651,12 +808,17 @@ impl UpdateSessionRegistry {
         data_dir: &Path,
         raw_path: &str,
         expected_kinds: &[UpdateArtifactKind],
+        host_mirrorchyan_rid: Option<&str>,
     ) -> Result<(PathBuf, VerifiedArtifact), String> {
         self.verify_artifact_with(
             data_dir,
             raw_path,
             expected_kinds,
-            maapetit_update::lookup_trusted_mirrorchyan_url,
+            host_mirrorchyan_rid,
+            |candidate| {
+                maapetit_update::lookup_trusted_mirrorchyan_url(candidate, host_mirrorchyan_rid)
+            },
+            maapetit_update::cached_asset_integrity,
         )
     }
 
@@ -669,6 +831,7 @@ impl UpdateSessionRegistry {
             data_dir,
             raw_path,
             &[UpdateArtifactKind::VcRedistInstaller],
+            None,
         )?;
         Ok(resolved)
     }
@@ -677,9 +840,14 @@ impl UpdateSessionRegistry {
         &mut self,
         data_dir: &Path,
         raw_path: &str,
+        host_mirrorchyan_rid: Option<&str>,
     ) -> Result<PathBuf, String> {
-        let (resolved, _) =
-            self.verify_artifact(data_dir, raw_path, &[UpdateArtifactKind::UpdateInstaller])?;
+        let (resolved, _) = self.verify_artifact(
+            data_dir,
+            raw_path,
+            &[UpdateArtifactKind::UpdateInstaller],
+            host_mirrorchyan_rid,
+        )?;
         if !is_allowed_installer_extension(&resolved) {
             return Err("仅允许打开受支持的更新安装包".into());
         }
@@ -691,9 +859,14 @@ impl UpdateSessionRegistry {
         data_dir: &Path,
         zip_path: &str,
         dest_dir: &str,
+        host_mirrorchyan_rid: Option<&str>,
     ) -> Result<(PathBuf, PathBuf), String> {
-        let (zip, _) =
-            self.verify_artifact(data_dir, zip_path, &[UpdateArtifactKind::UpdateArchive])?;
+        let (zip, _) = self.verify_artifact(
+            data_dir,
+            zip_path,
+            &[UpdateArtifactKind::UpdateArchive],
+            host_mirrorchyan_rid,
+        )?;
         let dest = validate_staging_path_in(dest_dir, data_dir, false, false)?;
         // Reject extracting directly into a file or outside staging.
         if dest
@@ -754,7 +927,12 @@ impl UpdateSessionRegistry {
         Ok(resolved)
     }
 
-    pub(crate) fn verify_pending(&mut self, data_dir: &Path, raw_path: &str) -> bool {
+    pub(crate) fn verify_pending(
+        &mut self,
+        data_dir: &Path,
+        raw_path: &str,
+        host_mirrorchyan_rid: Option<&str>,
+    ) -> bool {
         self.verify_artifact(
             data_dir,
             raw_path,
@@ -762,29 +940,67 @@ impl UpdateSessionRegistry {
                 UpdateArtifactKind::UpdateArchive,
                 UpdateArtifactKind::UpdateInstaller,
             ],
+            host_mirrorchyan_rid,
         )
         .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_artifact_with_hooks<F, G>(
+        &mut self,
+        data_dir: &Path,
+        raw_path: &str,
+        expected_kinds: &[UpdateArtifactKind],
+        host_mirrorchyan_rid: Option<&str>,
+        mirrorchyan_lookup: F,
+        integrity_cache_lookup: G,
+    ) -> Result<(PathBuf, VerifiedArtifact), String>
+    where
+        F: Fn(&str) -> Option<Option<String>>,
+        G: Fn(&str) -> Option<maapetit_update::AssetIntegrity>,
+    {
+        self.verify_artifact_with(
+            data_dir,
+            raw_path,
+            expected_kinds,
+            host_mirrorchyan_rid,
+            mirrorchyan_lookup,
+            integrity_cache_lookup,
+        )
     }
 }
 
 pub(crate) fn register_downloaded_artifact(
     source_url: &str,
     actual_save_path: &str,
+    integrity_source: Option<maapetit_update::IntegritySource>,
+    downloaded_from_original: bool,
+    host_mirrorchyan_rid: Option<&str>,
 ) -> Result<PathBuf, String> {
     let data_dir = get_app_data_dir()?;
     let mut reg = SESSION_REGISTRY
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let artifact = reg.register_download(&data_dir, source_url, actual_save_path)?;
+    let artifact = reg.register_download(
+        &data_dir,
+        source_url,
+        actual_save_path,
+        integrity_source,
+        downloaded_from_original,
+        host_mirrorchyan_rid,
+    )?;
     Ok(PathBuf::from(artifact.path))
 }
 
-pub(crate) fn verify_pending_update_artifact(raw_path: &str) -> Result<bool, String> {
+pub(crate) fn verify_pending_update_artifact(
+    raw_path: &str,
+    host_mirrorchyan_rid: Option<&str>,
+) -> Result<bool, String> {
     let data_dir = get_app_data_dir()?;
     let mut reg = SESSION_REGISTRY
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    Ok(reg.verify_pending(&data_dir, raw_path))
+    Ok(reg.verify_pending(&data_dir, raw_path, host_mirrorchyan_rid))
 }
 
 pub(crate) fn verify_vcredist_for_execution(raw_path: &str) -> Result<PathBuf, String> {
@@ -795,23 +1011,27 @@ pub(crate) fn verify_vcredist_for_execution(raw_path: &str) -> Result<PathBuf, S
     reg.verify_vcredist(&data_dir, raw_path)
 }
 
-pub(crate) fn verify_installer_for_execution(raw_path: &str) -> Result<PathBuf, String> {
+pub(crate) fn verify_installer_for_execution(
+    raw_path: &str,
+    host_mirrorchyan_rid: Option<&str>,
+) -> Result<PathBuf, String> {
     let data_dir = get_app_data_dir()?;
     let mut reg = SESSION_REGISTRY
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    reg.verify_installer(&data_dir, raw_path)
+    reg.verify_installer(&data_dir, raw_path, host_mirrorchyan_rid)
 }
 
 pub(crate) fn verify_archive_for_extraction(
     zip_path: &str,
     dest_dir: &str,
+    host_mirrorchyan_rid: Option<&str>,
 ) -> Result<(PathBuf, PathBuf), String> {
     let data_dir = get_app_data_dir()?;
     let mut reg = SESSION_REGISTRY
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    reg.verify_archive_and_dest(&data_dir, zip_path, dest_dir)
+    reg.verify_archive_and_dest(&data_dir, zip_path, dest_dir, host_mirrorchyan_rid)
 }
 
 pub(crate) fn record_active_extract_dir(extract_dir: &Path) {

@@ -31,6 +31,7 @@ fn relative_path(name: &str) -> Result<PathBuf, String> {
     }) || [
         "config",
         "cache",
+        "security",
         "logs",
         "recordings",
         "screenshots",

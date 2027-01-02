@@ -46,6 +46,7 @@ pub(crate) trait RuntimeFsScope {
     fn allow_dir(&self, path: &Path, recursive: bool) -> Result<(), String>;
     fn allow_single_file(&self, path: &Path) -> Result<(), String>;
     fn forbid_dir(&self, path: &Path, recursive: bool) -> Result<(), String>;
+    fn forbid_single_file(&self, path: &Path) -> Result<(), String>;
     fn path_is_allowed(&self, path: &Path) -> bool;
     fn path_is_forbidden(&self, path: &Path) -> bool;
 }
@@ -63,6 +64,10 @@ impl RuntimeFsScope for tauri::fs::Scope {
     fn forbid_dir(&self, path: &Path, recursive: bool) -> Result<(), String> {
         self.forbid_directory(path, recursive)
             .map_err(|e| e.to_string())
+    }
+
+    fn forbid_single_file(&self, path: &Path) -> Result<(), String> {
+        self.forbid_file(path).map_err(|e| e.to_string())
     }
 
     fn path_is_allowed(&self, path: &Path) -> bool {
@@ -230,26 +235,120 @@ pub(crate) fn load_authorized_dirs(
     unique
 }
 
-pub(crate) fn can_safely_forbid_runtime(
+fn normalized_protected_dirs(
+    remaining_slots: &BTreeMap<String, PathBuf>,
+    builtin_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    remaining_slots
+        .values()
+        .chain(builtin_dirs.iter())
+        .map(|keep| canonicalize_root(keep).unwrap_or_else(|_| keep.clone()))
+        .collect()
+}
+
+/// Revoke runtime access for `candidate` while preserving every still-active
+/// slot and built-in directory:
+/// - If `candidate` is still covered by (equal to or inside) an active slot or
+///   built-in directory, or matches static game-photo scope, do nothing.
+/// - If `candidate` is disjoint from all active protected directories, call
+///   `scope.forbid_dir(candidate, true)` recursively.
+/// - If `candidate` is a strict ancestor of one or more active protected
+///   directories (e.g. a slot was narrowed from `/parent` to `/parent/child`),
+///   forbid `candidate` itself (`forbid_single_file`) and recursively forbid all
+///   non-protected sibling directories and files along every ancestor layer down
+///   to the protected descendants so sibling paths immediately lose access
+///   without blocking `/parent/child` or any other active slot.
+pub(crate) fn revoke_runtime_scope_dir<S: RuntimeFsScope>(
+    scope: &S,
     candidate: &Path,
     remaining_slots: &BTreeMap<String, PathBuf>,
     builtin_dirs: &[PathBuf],
-) -> bool {
-    if matches_static_game_photo_scope(candidate) {
-        return false;
+) -> Result<bool, String> {
+    let candidate_canon = canonicalize_root(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    if matches_static_game_photo_scope(&candidate_canon) {
+        return Ok(false);
     }
-    let protected = remaining_slots.values().chain(builtin_dirs.iter());
-    for keep in protected {
-        let keep_canon = canonicalize_root(keep).unwrap_or_else(|_| keep.clone());
-        // Never forbid a directory if it equals, is an ancestor of, OR is a descendant of
-        // any still-active authorized slot or built-in runtime directory.
-        if path_starts_with_ci(&keep_canon, candidate)
-            || path_starts_with_ci(candidate, &keep_canon)
-        {
-            return false;
+
+    let protected = normalized_protected_dirs(remaining_slots, builtin_dirs);
+    // Still covered by an active slot or built-in directory -> must remain allowed.
+    if protected
+        .iter()
+        .any(|keep| path_starts_with_ci(&candidate_canon, keep))
+    {
+        return Ok(false);
+    }
+
+    let has_protected_descendant = protected
+        .iter()
+        .any(|keep| path_starts_with_ci(keep, &candidate_canon));
+    if !has_protected_descendant {
+        scope.forbid_dir(&candidate_canon, true)?;
+        return Ok(true);
+    }
+
+    // Narrowing case: `candidate` is a strict ancestor of one or more still-active
+    // protected directories. Walk each strict-ancestor layer down toward the
+    // protected descendants, forbidding each ancestor directory itself and every
+    // non-protected sibling file/directory along the way.
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited: Vec<PathBuf> = Vec::new();
+    queue.push_back(candidate_canon.clone());
+    visited.push(candidate_canon);
+
+    while let Some(anc) = queue.pop_front() {
+        scope.forbid_single_file(&anc)?;
+        let entries = match std::fs::read_dir(&anc) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("无法遍历待收窄目录 {}: {err}", anc.display())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("无法读取目录项: {e}"))?;
+            let entry_path = entry.path();
+            let entry_canon = canonicalize_root(&entry_path).unwrap_or_else(|_| entry_path.clone());
+            if matches_static_game_photo_scope(&entry_path)
+                || matches_static_game_photo_scope(&entry_canon)
+            {
+                continue;
+            }
+            // Protected active slot or built-in dir (check both raw and canonical paths
+            // so a symlink targeting a protected dir cannot forbid the protected target).
+            if protected.iter().any(|keep| {
+                path_starts_with_ci(&entry_canon, keep) || path_starts_with_ci(&entry_path, keep)
+            }) {
+                continue;
+            }
+            // Strict ancestor of a protected descendant -> descend into it instead of
+            // recursively forbidding it.
+            if protected.iter().any(|keep| {
+                path_starts_with_ci(keep, &entry_canon) || path_starts_with_ci(keep, &entry_path)
+            }) {
+                if !visited.iter().any(|seen| path_eq_ci(seen, &entry_canon)) {
+                    visited.push(entry_canon.clone());
+                    queue.push_back(entry_canon);
+                }
+                continue;
+            }
+
+            let is_dir = entry
+                .file_type()
+                .map(|ft| {
+                    if ft.is_symlink() {
+                        std::fs::metadata(&entry_path).is_ok_and(|meta| meta.is_dir())
+                    } else {
+                        ft.is_dir()
+                    }
+                })
+                .unwrap_or(false);
+            if is_dir {
+                scope.forbid_dir(&entry_path, true)?;
+            } else {
+                scope.forbid_single_file(&entry_path)?;
+            }
         }
     }
-    true
+
+    Ok(true)
 }
 
 fn builtin_runtime_dirs(data_dir: &Path, picture_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -326,8 +425,15 @@ pub(crate) fn resolve_legacy_background_file(
 
 /// Core testable logic for authorizing a user-picked directory for a logical slot,
 /// persisting it in `<data_dir>/security/authorized_dirs.json`, granting it on
-/// `scope`, and revoking any displaced unreferenced directory.
-pub(crate) fn authorize_slot_on_scope<S: RuntimeFsScope>(
+/// `scope`, and revoking/narrowing any displaced directory.
+///
+/// Atomicity / rollback invariant:
+/// - Persists the updated slot table BEFORE mutating runtime `scope`, so a disk
+///   persistence failure NEVER leaves a live runtime grant behind.
+/// - If any runtime `scope` operation fails after persistence, rolls back BOTH
+///   the persisted slot table AND any partial runtime grant.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize_slot_on_scope_with_writer<S, W>(
     scope: &S,
     data_dir: &Path,
     slot: Option<&str>,
@@ -335,7 +441,12 @@ pub(crate) fn authorize_slot_on_scope<S: RuntimeFsScope>(
     home_dir: Option<&Path>,
     picture_dir: Option<&Path>,
     webview_data_dir: Option<&Path>,
-) -> Result<PathBuf, String> {
+    write_store: W,
+) -> Result<PathBuf, String>
+where
+    S: RuntimeFsScope,
+    W: Fn(&Path, &BTreeMap<String, PathBuf>) -> Result<(), String>,
+{
     let slot_key = normalize_slot_key(slot)?;
     let forbidden = forbidden_host_paths(data_dir, webview_data_dir);
     let clean = validate_authorized_dir_in(picked, home_dir, &forbidden)?;
@@ -352,30 +463,59 @@ pub(crate) fn authorize_slot_on_scope<S: RuntimeFsScope>(
         return Err("已授权目录数量达到上限，请先撤销不再使用的目录授权".into());
     }
 
-    // Grant runtime scope FIRST and propagate any failure before persisting.
-    scope
-        .allow_dir(&clean, true)
-        .map_err(|e| format!("无法授予目录访问权限: {e}"))?;
-    apply_forbidden_host_scopes(scope, data_dir, webview_data_dir)?;
-    if !scope.path_is_allowed(&clean) {
-        return Err("目录访问授权未生效，请重新选择目录".into());
-    }
-
+    let previous_slots = slots.clone();
+    let builtins = builtin_runtime_dirs(data_dir, picture_dir);
     let displaced = slots.insert(slot_key, clean.clone());
-    write_store_unlocked(data_dir, &slots)?;
 
-    if let Some(old_dir) = displaced {
-        if !path_eq_ci(&old_dir, &clean) {
-            let builtins = builtin_runtime_dirs(data_dir, picture_dir);
-            if can_safely_forbid_runtime(&old_dir, &slots, &builtins) {
-                scope
-                    .forbid_dir(&old_dir, true)
+    // Persist FIRST so a disk write failure never leaves an unpersisted runtime grant behind.
+    write_store(data_dir, &slots)?;
+
+    let runtime_result = (|| -> Result<(), String> {
+        scope
+            .allow_dir(&clean, true)
+            .map_err(|e| format!("无法授予目录访问权限: {e}"))?;
+        apply_forbidden_host_scopes(scope, data_dir, webview_data_dir)?;
+        if !scope.path_is_allowed(&clean) {
+            return Err("目录访问授权未生效，请重新选择目录".into());
+        }
+
+        if let Some(old_dir) = displaced.as_deref() {
+            if !path_eq_ci(old_dir, &clean) {
+                revoke_runtime_scope_dir(scope, old_dir, &slots, &builtins)
                     .map_err(|e| format!("无法撤销已替换的旧目录权限: {e}"))?;
             }
         }
+        Ok(())
+    })();
+
+    if let Err(err) = runtime_result {
+        let _ = write_store(data_dir, &previous_slots);
+        let _ = revoke_runtime_scope_dir(scope, &clean, &previous_slots, &builtins);
+        return Err(err);
     }
 
     Ok(clean)
+}
+
+pub(crate) fn authorize_slot_on_scope<S: RuntimeFsScope>(
+    scope: &S,
+    data_dir: &Path,
+    slot: Option<&str>,
+    picked: &Path,
+    home_dir: Option<&Path>,
+    picture_dir: Option<&Path>,
+    webview_data_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    authorize_slot_on_scope_with_writer(
+        scope,
+        data_dir,
+        slot,
+        picked,
+        home_dir,
+        picture_dir,
+        webview_data_dir,
+        write_store_unlocked,
+    )
 }
 
 /// Core testable logic for revoking a previously authorized directory slot or path.
@@ -430,16 +570,19 @@ pub(crate) fn revoke_on_scope<S: RuntimeFsScope>(
         return Ok(Vec::new());
     }
 
+    let previous_slots = slots.clone();
     write_store_unlocked(data_dir, &slots)?;
 
     let builtins = builtin_runtime_dirs(data_dir, picture_dir);
     let mut forbidden_now = Vec::new();
     for dir in removed {
-        if can_safely_forbid_runtime(&dir, &slots, &builtins) {
-            scope
-                .forbid_dir(&dir, true)
-                .map_err(|e| format!("无法撤销运行时目录权限: {e}"))?;
-            forbidden_now.push(dir);
+        match revoke_runtime_scope_dir(scope, &dir, &slots, &builtins) {
+            Ok(true) => forbidden_now.push(dir),
+            Ok(false) => {}
+            Err(e) => {
+                let _ = write_store_unlocked(data_dir, &previous_slots);
+                return Err(format!("无法撤销运行时目录权限: {e}"));
+            }
         }
     }
     Ok(forbidden_now)
@@ -452,12 +595,34 @@ fn matches_static_game_photo_scope(path: &Path) -> bool {
     })
 }
 
+fn is_path_in_host_grants(
+    resolved: &Path,
+    data_dir: &Path,
+    home_dir: Option<&Path>,
+    picture_dir: Option<&Path>,
+    forbidden: &[PathBuf],
+) -> bool {
+    let builtins = builtin_runtime_dirs(data_dir, picture_dir);
+    if builtins.iter().any(|dir| {
+        let dir_canon = canonicalize_root(dir).unwrap_or_else(|_| dir.clone());
+        path_starts_with_ci(resolved, &dir_canon)
+    }) {
+        return true;
+    }
+    let slots = load_authorized_dirs(data_dir, home_dir, forbidden);
+    slots.iter().any(|dir| path_starts_with_ci(resolved, dir))
+}
+
 /// Pure read-only authorization check (NEVER grants or persists scope).
+/// Requires BOTH runtime `plugin-fs` scope allow AND active host-persisted/built-in
+/// grant coverage so narrowed/revoked sibling paths never appear authorized.
 pub(crate) fn check_directory_authorization_on_scope<S: RuntimeFsScope>(
     scope: &S,
     data_dir: &Path,
     raw_path: &str,
     mode: Option<&str>,
+    home_dir: Option<&Path>,
+    picture_dir: Option<&Path>,
     webview_data_dir: Option<&Path>,
 ) -> Result<DirectoryAuthorizationStatus, String> {
     let trimmed = raw_path.trim();
@@ -492,7 +657,8 @@ pub(crate) fn check_directory_authorization_on_scope<S: RuntimeFsScope>(
         });
     }
 
-    let runtime_allowed = scope.path_is_allowed(&resolved);
+    let runtime_allowed = scope.path_is_allowed(&resolved)
+        && is_path_in_host_grants(&resolved, data_dir, home_dir, picture_dir, &forbidden);
     let game_read_allowed =
         mode == Some("game_read") && matches_static_game_photo_scope(&resolved);
     let authorized = runtime_allowed || game_read_allowed;
@@ -561,12 +727,16 @@ pub(crate) fn check_directory_authorization(
     mode: Option<&str>,
 ) -> Result<DirectoryAuthorizationStatus, String> {
     let data_dir = get_app_data_dir()?;
+    let home_dir = app.path().home_dir().ok();
+    let picture_dir = app.path().picture_dir().ok();
     let scope = app.fs_scope();
     check_directory_authorization_on_scope(
         &scope,
         &data_dir,
         raw_path,
         mode,
+        home_dir.as_deref(),
+        picture_dir.as_deref(),
         current_webview_data_dir(),
     )
 }

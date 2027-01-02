@@ -1,13 +1,13 @@
 use super::fs_scope::{
-    authorize_slot_on_scope, authorized_dirs_store_path, check_directory_authorization_on_scope,
-    configure_scope_on, load_authorized_dirs, resolve_legacy_background_file, revoke_on_scope,
-    RuntimeFsScope,
+    authorize_slot_on_scope, authorize_slot_on_scope_with_writer, authorized_dirs_store_path,
+    check_directory_authorization_on_scope, configure_scope_on, load_authorized_dirs,
+    resolve_legacy_background_file, revoke_on_scope, RuntimeFsScope,
 };
 use super::update_session::{
     is_official_vcredist_url, prepare_staging_download_target_in,
     prepare_verified_download_request_in, staging_dir_for, validate_custom_mirrors,
     validate_download_url, validate_exe_target_dir_in, validate_staging_path_in,
-    TrustedSourceKind, UpdateArtifactKind, UpdateSessionRegistry,
+    RecordedIntegritySource, TrustedSourceKind, UpdateArtifactKind, UpdateSessionRegistry,
 };
 use super::window::{require_allowed_label, require_main_label};
 use super::{
@@ -23,7 +23,9 @@ struct MockFsScope {
     allowed_dirs: Mutex<Vec<PathBuf>>,
     allowed_files: Mutex<Vec<PathBuf>>,
     forbidden_dirs: Mutex<Vec<PathBuf>>,
+    forbidden_files: Mutex<Vec<PathBuf>>,
     fail_allow: bool,
+    fail_forbid: bool,
 }
 
 impl MockFsScope {
@@ -56,7 +58,21 @@ impl RuntimeFsScope for MockFsScope {
     }
 
     fn forbid_dir(&self, path: &Path, _recursive: bool) -> Result<(), String> {
+        if self.fail_forbid {
+            return Err("mock forbid_dir failure".into());
+        }
         self.forbidden_dirs
+            .lock()
+            .unwrap()
+            .push(Self::normalize(path));
+        Ok(())
+    }
+
+    fn forbid_single_file(&self, path: &Path) -> Result<(), String> {
+        if self.fail_forbid {
+            return Err("mock forbid_single_file failure".into());
+        }
+        self.forbidden_files
             .lock()
             .unwrap()
             .push(Self::normalize(path));
@@ -65,11 +81,19 @@ impl RuntimeFsScope for MockFsScope {
 
     fn path_is_forbidden(&self, path: &Path) -> bool {
         let target = Self::normalize(path);
-        self.forbidden_dirs
+        let dir_forb = self
+            .forbidden_dirs
             .lock()
             .unwrap()
             .iter()
-            .any(|forb| path_starts_with_ci(&target, forb))
+            .any(|forb| path_starts_with_ci(&target, forb));
+        let file_forb = self
+            .forbidden_files
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|forb| path_eq_ci(&target, forb));
+        dir_forb || file_forb
     }
 
     fn path_is_allowed(&self, path: &Path) -> bool {
@@ -265,6 +289,8 @@ fn config_import_and_web_config_never_expand_runtime_fs_scope() {
         &data_dir,
         &secret_dir.to_string_lossy(),
         Some("read_write"),
+        Some(&home_dir),
+        Some(&pic_dir),
         None,
     )
     .unwrap();
@@ -342,7 +368,15 @@ fn trusted_auth_store_is_isolated_supports_replacement_revocation_and_propagates
     let reloaded = load_authorized_dirs(&data_dir, Some(&home_dir), &[]);
     assert_eq!(reloaded, vec![saved_b.clone()]);
 
-    // 3. Replacing parent dir_b with child dir_b_sub must NOT forbid dir_b (would block child).
+    // 3. Narrowing parent dir_b to child dir_b_sub keeps child allowed while revoking
+    //    parent itself and sibling paths under dir_b.
+    let dir_b_sibling = dir_b.join("SiblingSecret");
+    std::fs::create_dir_all(&dir_b_sibling).unwrap();
+    let dir_b_sibling_file = dir_b_sibling.join("secret.txt");
+    std::fs::write(&dir_b_sibling_file, b"classified").unwrap();
+    let dir_b_top_file = dir_b.join("root.txt");
+    std::fs::write(&dir_b_top_file, b"root-secret").unwrap();
+
     let saved_sub = authorize_slot_on_scope(
         &scope,
         &data_dir,
@@ -354,6 +388,22 @@ fn trusted_auth_store_is_isolated_supports_replacement_revocation_and_propagates
     )
     .expect("narrowing to subdirectory must succeed");
     assert!(scope.path_is_allowed(&saved_sub));
+    assert!(
+        !scope.path_is_allowed(&saved_b),
+        "narrowed parent directory itself must be denied"
+    );
+    assert!(
+        !scope.path_is_allowed(&dir_b_sibling),
+        "sibling directory under narrowed parent must be denied"
+    );
+    assert!(
+        !scope.path_is_allowed(&dir_b_sibling_file),
+        "files inside sibling directory under narrowed parent must be denied"
+    );
+    assert!(
+        !scope.path_is_allowed(&dir_b_top_file),
+        "top-level files directly under narrowed parent must be denied"
+    );
 
     // 4. Explicit revocation removes from persisted store AND forbids runtime access.
     let revoked = revoke_on_scope(
@@ -546,7 +596,7 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
     let rogue_exe = cache_dir.join("evil.exe");
     std::fs::write(&rogue_exe, b"MZ-rogue").unwrap();
     assert!(reg
-        .verify_installer(&data_dir, &rogue_exe.to_string_lossy())
+        .verify_installer(&data_dir, &rogue_exe.to_string_lossy(), Some("MaaPetit"))
         .is_err());
     assert!(reg
         .verify_vcredist(&data_dir, &rogue_exe.to_string_lossy())
@@ -561,9 +611,17 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
     });
     std::fs::write(&dropped_staging_exe, b"unverified").unwrap();
     assert!(reg
-        .verify_installer(&data_dir, &dropped_staging_exe.to_string_lossy())
+        .verify_installer(
+            &data_dir,
+            &dropped_staging_exe.to_string_lossy(),
+            Some("MaaPetit")
+        )
         .is_err());
-    assert!(!reg.verify_pending(&data_dir, &dropped_staging_exe.to_string_lossy()));
+    assert!(!reg.verify_pending(
+        &data_dir,
+        &dropped_staging_exe.to_string_lossy(),
+        Some("MaaPetit")
+    ));
 
     // 2. Register verified UpdateArchive, verify round-trip + extract session binding + tamper detection.
     std::fs::write(&staged_zip, b"PK\x03\x04valid-archive").unwrap();
@@ -572,10 +630,18 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
             &data_dir,
             "https://github.com/architect9331/MaaPetit/releases/download/v2.8.0/MaaPetit-v2.8.0.zip",
             &staged_zip.to_string_lossy(),
+            Some(maapetit_update::IntegritySource::Official),
+            true,
+            Some("MaaPetit"),
         )
         .expect("verified archive registration must succeed");
     assert_eq!(recorded.kind, UpdateArtifactKind::UpdateArchive);
-    assert!(reg.verify_pending(&data_dir, &recorded.path));
+    assert_eq!(recorded.trusted_source, TrustedSourceKind::OfficialGitHub);
+    assert_eq!(
+        recorded.integrity_source,
+        Some(RecordedIntegritySource::Official)
+    );
+    assert!(reg.verify_pending(&data_dir, &recorded.path, Some("MaaPetit")));
 
     let extract_dir = PathBuf::from(&recorded.path)
         .parent()
@@ -587,7 +653,12 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
         .is_err());
 
     let (verified_zip, verified_dest) = reg
-        .verify_archive_and_dest(&data_dir, &recorded.path, &extract_dir.to_string_lossy())
+        .verify_archive_and_dest(
+            &data_dir,
+            &recorded.path,
+            &extract_dir.to_string_lossy(),
+            Some("MaaPetit"),
+        )
         .expect("verified archive must pass extraction check");
     assert!(!verified_zip.to_string_lossy().starts_with(r"\\?\"));
     assert!(!verified_dest.to_string_lossy().starts_with(r"\\?\"));
@@ -600,13 +671,18 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
 
     // Simulating restart: fresh registry reloads `<data_dir>/security/update_sessions.json` and verifies SHA-256.
     let mut fresh_reg = UpdateSessionRegistry::default();
-    assert!(fresh_reg.verify_pending(&data_dir, &recorded.path));
+    assert!(fresh_reg.verify_pending(&data_dir, &recorded.path, Some("MaaPetit")));
 
     // Tampering with bytes on disk MUST immediately fail SHA-256 re-verification!
     std::fs::write(&staged_zip, b"PK\x03\x04TAMPERED").unwrap();
-    assert!(!fresh_reg.verify_pending(&data_dir, &recorded.path));
+    assert!(!fresh_reg.verify_pending(&data_dir, &recorded.path, Some("MaaPetit")));
     assert!(fresh_reg
-        .verify_archive_and_dest(&data_dir, &recorded.path, &extract_dir.to_string_lossy())
+        .verify_archive_and_dest(
+            &data_dir,
+            &recorded.path,
+            &extract_dir.to_string_lossy(),
+            Some("MaaPetit")
+        )
         .is_err());
 
     // 3. VC++ installer requires official Microsoft source URL + matching filename + intact SHA-256.
@@ -634,6 +710,9 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
             &data_dir,
             "https://evil.example/vc_redist.x64.exe",
             &vc_path.to_string_lossy(),
+            None,
+            true,
+            Some("MaaPetit"),
         )
         .is_err(),
         "non-Microsoft VC++ URL must be rejected even with matching filename"
@@ -645,6 +724,9 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
             &data_dir,
             "https://aka.ms/vc14/vc_redist.x64.exe",
             &vc_path.to_string_lossy(),
+            None,
+            true,
+            Some("MaaPetit"),
         )
         .expect("official Microsoft VC++ download must register");
     assert_eq!(vc_rec.kind, UpdateArtifactKind::VcRedistInstaller);
@@ -676,17 +758,20 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
             &data_dir,
             "https://github.com/architect9331/MaaPetit/releases/download/v2.8.0/MaaPetit-v2.8.0-setup.exe",
             &inst_path.to_string_lossy(),
+            Some(maapetit_update::IntegritySource::Official),
+            true,
+            Some("MaaPetit"),
         )
         .expect("verified installer must register");
     assert_eq!(inst_rec.kind, UpdateArtifactKind::UpdateInstaller);
     let mut restarted_after_installer = UpdateSessionRegistry::default();
     let inst_verified = restarted_after_installer
-        .verify_installer(&data_dir, &inst_rec.path)
+        .verify_installer(&data_dir, &inst_rec.path, Some("MaaPetit"))
         .expect("persisted installer must verify after restart");
     assert!(!inst_verified.to_string_lossy().starts_with(r"\\?\"));
     std::fs::write(&inst_path, b"installer-TAMPERED").unwrap();
     assert!(restarted_after_installer
-        .verify_installer(&data_dir, &inst_rec.path)
+        .verify_installer(&data_dir, &inst_rec.path, Some("MaaPetit"))
         .is_err());
 
     // 5. Strict trusted-source enforcement pre-flight AND at registration/verification:
@@ -715,6 +800,9 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
                 &data_dir,
                 attacker_url,
                 &rogue_staged.to_string_lossy(),
+                Some(maapetit_update::IntegritySource::Official),
+                true,
+                Some("MaaPetit"),
                 |_| None,
             )
             .is_err(),
@@ -776,10 +864,23 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
 
     // Valid MirrorChyan payload registers & verifies; mismatched MirrorChyan payload fails registration!
     let mc_rec = reg
-        .register_download_with(&data_dir, mc_url, &mc_staged.to_string_lossy(), lookup_mc)
+        .register_download_with(
+            &data_dir,
+            mc_url,
+            &mc_staged.to_string_lossy(),
+            Some(maapetit_update::IntegritySource::Supplied),
+            true,
+            Some("MaaPetit"),
+            lookup_mc,
+        )
         .expect("matching MirrorChyan artifact must register");
     assert_eq!(mc_rec.trusted_source, TrustedSourceKind::MirrorChyan);
-    assert!(reg.verify_pending(&data_dir, &mc_rec.path));
+    assert_eq!(mc_rec.mirrorchyan_rid.as_deref(), Some("MaaPetit"));
+    assert!(reg.verify_pending(&data_dir, &mc_rec.path, Some("MaaPetit")));
+    assert!(
+        !reg.verify_pending(&data_dir, &mc_rec.path, Some("OtherProject")),
+        "MirrorChyan session bound to MaaPetit must be rejected under a different mirrorchyan_rid"
+    );
 
     let bad_mc_staged = staging_dir_for(&data_dir).join("MaaPetit-bad-mc.zip");
     std::fs::write(&bad_mc_staged, b"wrong-bytes").unwrap();
@@ -788,7 +889,10 @@ fn update_session_isolates_staging_verifies_sha256_and_enforces_vcredist_source(
             &data_dir,
             mc_url,
             &bad_mc_staged.to_string_lossy(),
-            lookup_mc
+            Some(maapetit_update::IntegritySource::Supplied),
+            true,
+            Some("MaaPetit"),
+            lookup_mc,
         )
         .is_err());
     assert!(!bad_mc_staged.exists());
@@ -927,6 +1031,8 @@ fn upgrade_restart_detects_unauthorized_legacy_dir_without_auto_granting() {
         &data_dir,
         &legacy_export.to_string_lossy(),
         Some("read_write"),
+        Some(&home_dir),
+        Some(&pic_dir),
         None,
     )
     .unwrap();
@@ -942,6 +1048,8 @@ fn upgrade_restart_detects_unauthorized_legacy_dir_without_auto_granting() {
         &data_dir,
         &game_dir.to_string_lossy(),
         Some("game_read"),
+        Some(&home_dir),
+        Some(&pic_dir),
         None,
     )
     .unwrap();
@@ -951,6 +1059,8 @@ fn upgrade_restart_detects_unauthorized_legacy_dir_without_auto_granting() {
         &data_dir,
         &game_dir.to_string_lossy(),
         Some("read_write"),
+        Some(&home_dir),
+        Some(&pic_dir),
         None,
     )
     .unwrap();
@@ -972,6 +1082,8 @@ fn upgrade_restart_detects_unauthorized_legacy_dir_without_auto_granting() {
         &data_dir,
         &legacy_export.to_string_lossy(),
         Some("read_write"),
+        Some(&home_dir),
+        Some(&pic_dir),
         None,
     )
     .unwrap();
@@ -993,12 +1105,434 @@ fn upgrade_restart_detects_unauthorized_legacy_dir_without_auto_granting() {
         &data_dir,
         &legacy_export.to_string_lossy(),
         Some("read_write"),
+        Some(&home_dir),
+        Some(&pic_dir),
         None,
     )
     .unwrap();
     assert!(
         after_restart.authorized,
         "re-authorized export dir must remain authorized across restart"
+    );
+}
+
+#[test]
+fn narrowing_parent_directory_revokes_siblings_on_real_tauri_fs_scope() {
+    use tauri_plugin_fs::FsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("app");
+    let home_dir = temp.path().join("home");
+    let pic_dir = home_dir.join("Pictures");
+    let parent = home_dir.join("ParentAlbum");
+    let child = parent.join("Child");
+    let child_photo = child.join("ok.png");
+    let sibling = parent.join("Sibling");
+    let sibling_secret = sibling.join("secret.txt");
+    let other_active = parent.join("OtherActive");
+    let other_active_photo = other_active.join("keep.png");
+    let deep_target = parent.join("Deep").join("Target");
+    let deep_sibling = parent.join("Deep").join("DeepSibling");
+    let deep_sibling_secret = deep_sibling.join("hidden.txt");
+    let top_secret = parent.join("top_secret.txt");
+
+    for dir in [
+        &data_dir,
+        &pic_dir,
+        &child,
+        &sibling,
+        &other_active,
+        &deep_target,
+        &deep_sibling,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(&child_photo, b"ok").unwrap();
+    std::fs::write(&sibling_secret, b"secret").unwrap();
+    std::fs::write(&other_active_photo, b"keep").unwrap();
+    std::fs::write(&deep_sibling_secret, b"hidden").unwrap();
+    std::fs::write(&top_secret, b"top").unwrap();
+
+    let app = tauri::test::mock_builder()
+        .plugin(tauri_plugin_fs::init())
+        .build(tauri::tauri_build_context!())
+        .unwrap();
+    let scope = app.fs_scope();
+    configure_scope_on(
+        &scope,
+        &data_dir,
+        &serde_json::json!({}),
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    );
+
+    // Grant slot 1 on parent, slot 2 on parent/OtherActive.
+    authorize_slot_on_scope(
+        &scope,
+        &data_dir,
+        Some("album:export"),
+        &parent,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .unwrap();
+    authorize_slot_on_scope(
+        &scope,
+        &data_dir,
+        Some("album:other"),
+        &other_active,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .unwrap();
+    assert!(scope.path_is_allowed(&sibling_secret));
+    assert!(scope.path_is_allowed(&top_secret));
+
+    // Narrow slot 1 from `/parent` -> `/parent/Child`.
+    authorize_slot_on_scope(
+        &scope,
+        &data_dir,
+        Some("album:export"),
+        &child,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .unwrap();
+
+    // Active narrowed child & independent active slot remain accessible!
+    assert!(scope.path_is_allowed(&child));
+    assert!(scope.path_is_allowed(&child_photo));
+    assert!(scope.path_is_allowed(&other_active));
+    assert!(scope.path_is_allowed(&other_active_photo));
+
+    // Narrowed parent itself, sibling dirs/files, and top-level files are immediately DENIED!
+    assert!(!scope.path_is_allowed(&parent));
+    assert!(!scope.path_is_allowed(&sibling));
+    assert!(!scope.path_is_allowed(&sibling_secret));
+    assert!(!scope.path_is_allowed(&top_secret));
+    assert!(!scope.path_is_allowed(&deep_sibling));
+    assert!(!scope.path_is_allowed(&deep_sibling_secret));
+
+    // Read-only authorization check also rejects parent, existing siblings, AND future non-existent siblings.
+    let future_sibling = parent.join("FutureSibling");
+    for denied in [&parent, &sibling, &future_sibling] {
+        let status = check_directory_authorization_on_scope(
+            &scope,
+            &data_dir,
+            &denied.to_string_lossy(),
+            Some("read_write"),
+            Some(&home_dir),
+            Some(&pic_dir),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !status.authorized,
+            "narrowed ancestor/sibling must not report authorized: {}",
+            denied.display()
+        );
+    }
+    for allowed in [&child, &other_active] {
+        let status = check_directory_authorization_on_scope(
+            &scope,
+            &data_dir,
+            &allowed.to_string_lossy(),
+            Some("read_write"),
+            Some(&home_dir),
+            Some(&pic_dir),
+            None,
+        )
+        .unwrap();
+        assert!(
+            status.authorized,
+            "active slot must remain authorized: {}",
+            allowed.display()
+        );
+    }
+
+    // Multi-level narrowing test on a fresh parent: `/parent2` -> `/parent2/Deep/Target`.
+    let parent2 = home_dir.join("Parent2");
+    let p2_deep = parent2.join("Deep");
+    let p2_target = p2_deep.join("Target");
+    let p2_deep_sib = p2_deep.join("DeepSib");
+    std::fs::create_dir_all(&p2_target).unwrap();
+    std::fs::create_dir_all(&p2_deep_sib).unwrap();
+    std::fs::write(p2_target.join("ok.png"), b"ok").unwrap();
+    std::fs::write(p2_deep_sib.join("no.png"), b"no").unwrap();
+
+    authorize_slot_on_scope(
+        &scope,
+        &data_dir,
+        Some("album:deep"),
+        &parent2,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .unwrap();
+    authorize_slot_on_scope(
+        &scope,
+        &data_dir,
+        Some("album:deep"),
+        &p2_target,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .unwrap();
+    assert!(scope.path_is_allowed(&p2_target.join("ok.png")));
+    assert!(!scope.path_is_allowed(&parent2));
+    assert!(!scope.path_is_allowed(&p2_deep));
+    assert!(!scope.path_is_allowed(&p2_deep_sib));
+    assert!(!scope.path_is_allowed(&p2_deep_sib.join("no.png")));
+}
+
+#[test]
+fn authorize_slot_rolls_back_on_persistence_and_runtime_failures() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("app");
+    let home_dir = temp.path().join("home");
+    let pic_dir = home_dir.join("Pictures");
+    let existing_dir = home_dir.join("ExistingAlbum");
+    let candidate_dir = home_dir.join("CandidateAlbum");
+    let candidate_dir2 = home_dir.join("CandidateAlbum2");
+    for dir in [&data_dir, &pic_dir, &existing_dir, &candidate_dir, &candidate_dir2] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let scope = MockFsScope::default();
+    configure_scope_on(
+        &scope,
+        &data_dir,
+        &serde_json::json!({}),
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    );
+    let saved_existing = authorize_slot_on_scope(
+        &scope,
+        &data_dir,
+        Some("album:export"),
+        &existing_dir,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .unwrap();
+
+    // 1. Persistence failure MUST NOT grant runtime access and MUST preserve previous slot.
+    let err = authorize_slot_on_scope_with_writer(
+        &scope,
+        &data_dir,
+        Some("album:export"),
+        &candidate_dir,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+        |_, _| Err("simulated disk full".into()),
+    )
+    .unwrap_err();
+    assert!(err.contains("simulated disk full"), "{err}");
+    assert!(
+        !scope.path_is_allowed(&candidate_dir),
+        "failed disk persistence must never leave a live runtime grant"
+    );
+    assert!(
+        scope.path_is_allowed(&saved_existing),
+        "previous authorized slot must remain accessible after failed replacement"
+    );
+    assert_eq!(
+        load_authorized_dirs(&data_dir, Some(&home_dir), &[]),
+        vec![saved_existing.clone()]
+    );
+
+    // 2. Runtime scope failure after persistence (e.g., apply_forbidden_host_scopes failing)
+    //    MUST roll back BOTH persisted store AND any partial runtime grant.
+    let fail_forbid_scope = MockFsScope {
+        fail_forbid: true,
+        ..Default::default()
+    };
+    assert!(authorize_slot_on_scope(
+        &fail_forbid_scope,
+        &data_dir,
+        Some("album:new"),
+        &candidate_dir2,
+        Some(&home_dir),
+        Some(&pic_dir),
+        None,
+    )
+    .is_err());
+    assert_eq!(
+        load_authorized_dirs(&data_dir, Some(&home_dir), &[]),
+        vec![saved_existing]
+    );
+}
+
+#[test]
+fn update_session_propagates_true_integrity_source_and_blocks_mirror_impersonation() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("app");
+    let staging = staging_dir_for(&data_dir);
+    std::fs::create_dir_all(&staging).unwrap();
+
+    let gh_url =
+        "https://github.com/architect9331/MaaPetit/releases/download/v2.9.0/MaaPetit-v2.9.0-win-x86_64.zip";
+    let zip_path = staging.join("MaaPetit-v2.9.0-win-x86_64.zip");
+    std::fs::write(&zip_path, b"PK\x03\x04mirror-verified-archive").unwrap();
+
+    let mut reg = UpdateSessionRegistry::default();
+
+    // 1. GitHub release asset downloaded via mirror with IntegritySource::Mirror MUST be recorded
+    //    as `GitHubMirrorVerified`, NEVER `OfficialGitHub`!
+    let mirror_rec = reg
+        .register_download_with(
+            &data_dir,
+            gh_url,
+            &zip_path.to_string_lossy(),
+            Some(maapetit_update::IntegritySource::Mirror),
+            false,
+            Some("MaaPetit"),
+            |_| None,
+        )
+        .expect("mirror-verified archive should register with mirror trust level");
+    assert_eq!(
+        mirror_rec.trusted_source,
+        TrustedSourceKind::GitHubMirrorVerified
+    );
+    assert_eq!(
+        mirror_rec.integrity_source,
+        Some(RecordedIntegritySource::Mirror)
+    );
+
+    // 2. If host later learns an Official GitHub digest that conflicts with the mirror artifact,
+    //    verification MUST immediately reject it!
+    let conflict = reg.verify_artifact_with_hooks(
+        &data_dir,
+        &mirror_rec.path,
+        &[UpdateArtifactKind::UpdateArchive],
+        Some("MaaPetit"),
+        |_| None,
+        |_| {
+            Some(maapetit_update::AssetIntegrity {
+                size: mirror_rec.size,
+                sha256: "f".repeat(64),
+                source: maapetit_update::IntegritySource::Official,
+            })
+        },
+    );
+    assert!(
+        conflict.is_err(),
+        "mirror-verified artifact conflicting with official GitHub digest must be rejected"
+    );
+
+    // 3. An unverified mirror download (no integrity source and not from original GitHub TLS)
+    //    MUST be rejected and deleted immediately!
+    let unverified_zip = staging.join("MaaPetit-v2.9.0-unverified.zip");
+    std::fs::write(&unverified_zip, b"PK\x03\x04unverified").unwrap();
+    assert!(reg
+        .register_download_with(
+            &data_dir,
+            gh_url,
+            &unverified_zip.to_string_lossy(),
+            None,
+            false,
+            Some("MaaPetit"),
+            |_| None,
+        )
+        .is_err());
+    assert!(!unverified_zip.exists());
+
+    // 4. Persisted session claiming `OfficialGitHub` with `integrity_source: Mirror` (or None)
+    //    MUST be rejected on reload!
+    let sessions_file = data_dir.join(HOST_SECURITY_DIR).join("update_sessions.json");
+    let spoofed = serde_json::json!({
+        "version": 1,
+        "artifacts": [{
+            "path": mirror_rec.path,
+            "sha256": mirror_rec.sha256,
+            "size": mirror_rec.size,
+            "source_url": gh_url,
+            "kind": "update_archive",
+            "trusted_source": "official_git_hub",
+            "integrity_source": "mirror"
+        }]
+    });
+    std::fs::write(&sessions_file, serde_json::to_vec(&spoofed).unwrap()).unwrap();
+    let mut reloaded = UpdateSessionRegistry::default();
+    assert!(
+        !reloaded.verify_pending(&data_dir, &mirror_rec.path, Some("MaaPetit")),
+        "spoofed OfficialGitHub session with mirror integrity_source must be rejected"
+    );
+}
+
+#[test]
+fn every_tauri_command_has_an_explicit_window_source_guard() {
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    collect_rs_files(&manifest_dir().join("src"), &mut files);
+    let mut checked_commands = 0usize;
+    let mut unguarded = Vec::new();
+
+    for file in files {
+        let content = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if !line.trim_start().starts_with("#[tauri::command") {
+                continue;
+            }
+            checked_commands += 1;
+            let end = (idx + 35).min(lines.len());
+            let snippet = lines[idx..end].join("\n");
+            let has_guard = [
+                "require_main_window",
+                "require_window_label",
+                "require_main_aggregator",
+                "require_main_commit",
+                "require_main(",
+                "require_page_of_ours",
+                "require_weixin_access",
+                "check_weixin(",
+                "check_direct_notification_ipc",
+                "window.label()",
+                "caller.label()",
+                "startup.claim(",
+                "startup.take_claimed(",
+            ]
+            .iter()
+            .any(|needle| snippet.contains(needle));
+            if !has_guard {
+                unguarded.push(format!(
+                    "{}:{} -> {}",
+                    file.display(),
+                    idx + 1,
+                    lines.get(idx + 1).copied().unwrap_or("")
+                ));
+            }
+        }
+    }
+
+    assert!(
+        checked_commands >= 80,
+        "expected to audit all desktop commands, only found {checked_commands}"
+    );
+    assert!(
+        unguarded.is_empty(),
+        "found #[tauri::command] without window-source guard:\n{}",
+        unguarded.join("\n")
     );
 }
 

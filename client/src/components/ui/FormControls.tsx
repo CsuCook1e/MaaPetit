@@ -4,7 +4,7 @@ import { SwitchTrack } from '@/components/ui/SwitchTrack';
  * 通用表单控件组件
  * 可在 ActionItem、OptionEditor 等处复用
  */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink, FolderOpen } from 'lucide-react';
 import { toast } from 'sonner';
@@ -442,6 +442,37 @@ export function FileInput({
       ? normalizeDirectorySlot(`screenshot:${defaultDirectory.replace(/[^a-zA-Z0-9._:-]+/g, ':')}`)
       : 'folder:general';
 
+  const revokedSlotRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (revokedSlotRef.current && revokedSlotRef.current !== folderSlot) {
+      revokedSlotRef.current = null;
+    }
+  }, [folderSlot]);
+
+  const handleTextChange = (nextVal: string) => {
+    const prevTrimmed = value.trim();
+    const nextTrimmed = nextVal.trim();
+    onChange(nextVal);
+    if (
+      isTauri() &&
+      directory &&
+      prevTrimmed &&
+      nextTrimmed !== prevTrimmed &&
+      revokedSlotRef.current !== folderSlot
+    ) {
+      const slotToRevoke = folderSlot;
+      revokedSlotRef.current = slotToRevoke;
+      void import('@/services/photoAlbumService')
+        .then(({ revokeAlbumDirectory }) => revokeAlbumDirectory({ slot: slotToRevoke }))
+        .catch((err) => {
+          if (revokedSlotRef.current === slotToRevoke) {
+            revokedSlotRef.current = null;
+          }
+          console.error('Failed to revoke directory authorization:', err);
+        });
+    }
+  };
+
   const handleOpen = async () => {
     if (!isTauri() || opening || !directory || !defaultDirectory) return;
     setOpening(true);
@@ -463,6 +494,7 @@ export function FileInput({
           toast.info(t('photoAlbum.folderNeedsReauth'));
           return;
         }
+        revokedSlotRef.current = null;
         onChange(picked);
         await flushSaveConfigAsync();
         await openScreenshotFolder(picked, defaultDirectory);
@@ -494,6 +526,7 @@ export function FileInput({
           folderSlot,
         );
         if (selected) {
+          revokedSlotRef.current = null;
           onChange(selected);
         }
         return;
@@ -520,7 +553,7 @@ export function FileInput({
         describedBy={describedBy}
         hasError={hasError}
         value={value}
-        onChange={onChange}
+        onChange={handleTextChange}
         placeholder={placeholder}
         disabled={disabled}
         className="min-w-0 flex-1"

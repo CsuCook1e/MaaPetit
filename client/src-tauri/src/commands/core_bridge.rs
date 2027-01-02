@@ -540,9 +540,16 @@ pub fn open_directory(window: WebviewWindow, path: String) -> Result<(), String>
 
 /// 打开已通过宿主会话与完整性校验的更新安装包（.exe / .dmg）。
 #[tauri::command]
-pub async fn open_update_installer(window: WebviewWindow, path: String) -> Result<(), String> {
+pub async fn open_update_installer(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppConfigState>>,
+    path: String,
+) -> Result<(), String> {
     require_main_window(&window)?;
-    let installer = run_blocking_update(move || verify_installer_for_execution(&path)).await?;
+    let host_rid = maapetit_update::host_mirrorchyan_rid(&state);
+    let installer =
+        run_blocking_update(move || verify_installer_for_execution(&path, host_rid.as_deref()))
+            .await?;
     tauri_plugin_opener::open_path(installer, None::<&str>).map_err(|e| e.to_string())
 }
 
@@ -609,9 +616,14 @@ pub fn check_directory_authorization(
 
 /// 验证待安装更新包是否仍绑定宿主可信会话且完整性未被篡改。
 #[tauri::command]
-pub async fn verify_pending_update(window: WebviewWindow, path: String) -> Result<bool, String> {
+pub async fn verify_pending_update(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppConfigState>>,
+    path: String,
+) -> Result<bool, String> {
     require_main_window(&window)?;
-    run_blocking_update(move || verify_pending_update_artifact(&path)).await
+    let host_rid = maapetit_update::host_mirrorchyan_rid(&state);
+    run_blocking_update(move || verify_pending_update_artifact(&path, host_rid.as_deref())).await
 }
 
 #[tauri::command]
@@ -679,10 +691,15 @@ pub fn check_exe_path(window: WebviewWindow) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-pub async fn set_executable(window: WebviewWindow, file_path: String) -> Result<(), String> {
+pub async fn set_executable(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppConfigState>>,
+    file_path: String,
+) -> Result<(), String> {
     require_main_window(&window)?;
+    let host_rid = maapetit_update::host_mirrorchyan_rid(&state);
     run_blocking_update(move || {
-        let validated = verify_installer_for_execution(&file_path)?;
+        let validated = verify_installer_for_execution(&file_path, host_rid.as_deref())?;
         runtime::set_executable(validated.to_string_lossy().into_owned())
     })
     .await
@@ -880,12 +897,15 @@ where
 #[tauri::command]
 pub async fn extract_zip(
     window: WebviewWindow,
+    state: State<'_, Arc<AppConfigState>>,
     zip_path: String,
     dest_dir: String,
 ) -> Result<(), String> {
     require_main_window(&window)?;
+    let host_rid = maapetit_update::host_mirrorchyan_rid(&state);
     run_blocking_update(move || {
-        let (zip, dest) = verify_archive_for_extraction(&zip_path, &dest_dir)?;
+        let (zip, dest) =
+            verify_archive_for_extraction(&zip_path, &dest_dir, host_rid.as_deref())?;
         maapetit_update::extract_zip(
             zip.to_string_lossy().into_owned(),
             dest.to_string_lossy().into_owned(),
@@ -1109,7 +1129,13 @@ pub async fn download_file(
 ) -> Result<DownloadResult, String> {
     require_main_window(&window)?;
     let custom_mirrors = validate_custom_mirrors(custom_mirrors)?;
-    let prepared = prepare_verified_download_request(&url, &save_path, expected_sha256)?;
+    let host_rid = maapetit_update::host_mirrorchyan_rid(&state);
+    let prepared = prepare_verified_download_request(
+        &url,
+        &save_path,
+        expected_sha256,
+        host_rid.as_deref(),
+    )?;
     let proxy_url = state.desktop_update_proxy(
         proxy_url,
         prepared.trusted_source == TrustedSourceKind::OfficialGitHub,
@@ -1132,9 +1158,18 @@ pub async fn download_file(
     )
     .await?;
     let actual_path = result.actual_save_path.clone();
-    let registered =
-        run_blocking_update(move || register_downloaded_artifact(&source_url, &actual_path))
-            .await?;
+    let integrity_source = result.integrity_source;
+    let downloaded_from_original = result.downloaded_from_original;
+    let registered = run_blocking_update(move || {
+        register_downloaded_artifact(
+            &source_url,
+            &actual_path,
+            integrity_source,
+            downloaded_from_original,
+            host_rid.as_deref(),
+        )
+    })
+    .await?;
     result.actual_save_path = registered.to_string_lossy().into_owned();
     Ok(result)
 }

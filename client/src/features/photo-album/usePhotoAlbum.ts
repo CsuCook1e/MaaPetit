@@ -13,12 +13,9 @@ import {
 } from '@/utils/photoAlbum';
 import {
   autoDetectGameDir,
-  checkAlbumDestination,
-  checkDirectoryAuthorization,
   exportLocalPhotos,
   getDefaultExportDir,
   loadSavedPhotoAlbumPrefs,
-  openExportDirectory,
   pickAlbumDirectory,
   scanPanoramaAlbum,
   scanScreenshotAlbum,
@@ -29,12 +26,13 @@ import {
   type PhotoAlbumAccount,
   type PhotoAlbumExportResult,
 } from '@/services/photoAlbumService';
-
-const SLOT_EXPORT_DIR = 'album:export';
-const SLOT_GAME_DIR = 'album:game';
-const SLOT_CUSTOM_FISHING = 'album:custom:fishing';
-const SLOT_CUSTOM_FEAST = 'album:custom:feast';
 import { getScreenshotFolders, protectedScreenshotDirs, type ScreenshotFolder } from '@/services/screenshotAlbum';
+import {
+  SLOT_CUSTOM_FEAST,
+  SLOT_CUSTOM_FISHING,
+  SLOT_GAME_DIR,
+  usePhotoAlbumAuthorization,
+} from './usePhotoAlbumAuthorization';
 import { usePhotoThumbCache } from './usePhotoThumbCache';
 
 export interface ExportProgressState {
@@ -107,7 +105,6 @@ export function usePhotoAlbum(open: boolean) {
   const [gameDir, setGameDir] = useState(initialPrefs.gameDir);
   const [phDataDir, setPhDataDir] = useState('');
   const [exportDir, setExportDir] = useState(initialPrefs.exportDir);
-  const [exportDirNeedsAuth, setExportDirNeedsAuth] = useState(false);
   const [quality, setQuality] = useState<PhotoExportQuality>(initialPrefs.quality);
   const [incremental, setIncremental] = useState<boolean>(initialPrefs.incremental);
   const [createUidSubfolder, setCreateUidSubfolder] = useState<boolean>(
@@ -193,30 +190,6 @@ export function usePhotoAlbum(open: boolean) {
     };
   }, [tauriRuntime, exportDir]);
 
-  // Verify persisted custom export directory authorization without ever auto-granting localStorage paths.
-  useEffect(() => {
-    const trimmed = exportDir.trim();
-    if (!open || !tauriRuntime || !trimmed) {
-      setExportDirNeedsAuth(false);
-      return;
-    }
-    let cancelled = false;
-    void checkDirectoryAuthorization(trimmed, 'read_write')
-      .then((status) => {
-        if (!cancelled) {
-          setExportDirNeedsAuth(!status.authorized);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setExportDirNeedsAuth(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, tauriRuntime, exportDir]);
-
   const activeAccount = useMemo(
     () => accounts.find((a) => a.uid === activeUid) ?? accounts[0] ?? null,
     [accounts, activeUid],
@@ -275,6 +248,65 @@ export function usePhotoAlbum(open: boolean) {
     lastClickedIdRef.current = null;
   }, [revokeAllThumbs, revokePreviewUrl]);
 
+  // The game gallery can stay mounted while tasks in any instance are edited.
+  const getGuardPaths = useCallback(async () => {
+    const { fishing, feast } = folderPrefs.current;
+    const { instances } = useAppStore.getState();
+    return {
+      phDataDir: phDataDir || gameDir.match(/^(.+[\\/]phdata)(?:[\\/]\d+)?$/i)?.[1],
+      uidDir: activeFolder?.directory ?? '',
+      sourceDir: gameDir,
+      screenshotDirs: await protectedScreenshotDirs(instances, [fishing.custom, feast.custom]),
+    };
+  }, [phDataDir, activeFolder, gameDir]);
+
+  const reportExportError = useCallback((err: unknown) => {
+    const code = err instanceof Error ? err.message : String(err);
+    if (code === 'PHOTO_ALBUM_FOLDER_UNAVAILABLE') {
+      toast.error(t('photoAlbum.folderUnreadable'));
+      return;
+    }
+    toast.error(code === 'PHOTO_ALBUM_EXPORT_INSIDE_GAME_DIR'
+      ? t('photoAlbum.errorExportInsideGameDir')
+      : t('photoAlbum.exportFailedToast', { error: code }));
+  }, [t]);
+
+  const activePickTaskRef = useRef<AlbumExport | null>(null);
+  const beginPick = useCallback(() => {
+    const task = beginExport('picking');
+    if (!task) return false;
+    activePickTaskRef.current = task;
+    return true;
+  }, [beginExport]);
+  const isPickActive = useCallback(
+    () => activePickTaskRef.current !== null && activeExportRef.current === activePickTaskRef.current,
+    [],
+  );
+  const finishPick = useCallback(() => {
+    const task = activePickTaskRef.current;
+    activePickTaskRef.current = null;
+    if (task) finishExport(task);
+  }, [finishExport]);
+
+  const {
+    exportDirNeedsAuth,
+    checkFolderNeedsReauth,
+    revokeSlot,
+    handleOpenExportDir,
+    handlePickExportDir,
+    resolveAuthorizedExportTarget,
+  } = usePhotoAlbumAuthorization({
+    open,
+    tauriRuntime,
+    exportDir,
+    setExportDir,
+    getGuardPaths,
+    beginPick,
+    isPickActive,
+    finishPick,
+    reportExportError,
+  });
+
   function rememberFolder(key: string) {
     if (source === 'game' || source === 'panorama') return;
     folderPrefs.current[source].key = key;
@@ -331,9 +363,9 @@ export function usePhotoAlbum(open: boolean) {
         const { options, active, listing, hasPreference, preferredFolder, preferredListing } = discovery;
         setFolders(options);
         if (preferred && preferredFolder && preferredListing?.status === 'rejected') {
-          const prefAuth = await checkDirectoryAuthorization(preferredFolder.path, 'read_write').catch(() => null);
+          const needsReauth = await checkFolderNeedsReauth(preferredFolder.path, 'read_write');
           if (signal.aborted) return;
-          if (prefAuth && !prefAuth.authorized) {
+          if (needsReauth) {
             setCurrentFolder(preferredFolder);
             setScanError(t('photoAlbum.folderNeedsReauth'));
             return;
@@ -346,9 +378,9 @@ export function usePhotoAlbum(open: boolean) {
           else toast.info(screenshotError(preferredListing?.reason));
         }
         if (listing.status === 'rejected') {
-          const auth = await checkDirectoryAuthorization(active.path, 'read_write').catch(() => null);
+          const needsReauth = await checkFolderNeedsReauth(active.path, 'read_write');
           if (signal.aborted) return;
-          if (auth && !auth.authorized) {
+          if (needsReauth) {
             setScanError(t('photoAlbum.folderNeedsReauth'));
             return;
           }
@@ -367,12 +399,15 @@ export function usePhotoAlbum(open: boolean) {
           if (detect) setScanError(t('photoAlbum.autoDetectNotFound'));
           return;
         }
+        if (detect && gameDir && detected.toLowerCase() !== gameDir.toLowerCase()) {
+          revokeSlot(SLOT_GAME_DIR);
+        }
         directory = detected;
         if (detect) toast.success(t('photoAlbum.autoDetectedToast'));
       }
-      const gameAuth = await checkDirectoryAuthorization(directory, 'game_read').catch(() => null);
+      const gameNeedsReauth = await checkFolderNeedsReauth(directory, 'game_read');
       if (signal.aborted) return;
-      if (gameAuth && !gameAuth.authorized) {
+      if (gameNeedsReauth) {
         setGameDir(directory);
         setScanError(t('photoAlbum.folderNeedsReauth'));
         return;
@@ -546,95 +581,6 @@ export function usePhotoAlbum(open: boolean) {
     }
   }
 
-  // The game gallery can stay mounted while tasks in any instance are edited.
-  const getGuardPaths = useCallback(async () => {
-    const { fishing, feast } = folderPrefs.current;
-    const { instances } = useAppStore.getState();
-    return {
-      phDataDir: phDataDir || gameDir.match(/^(.+[\\/]phdata)(?:[\\/]\d+)?$/i)?.[1],
-      uidDir: activeFolder?.directory ?? '',
-      sourceDir: gameDir,
-      screenshotDirs: await protectedScreenshotDirs(instances, [fishing.custom, feast.custom]),
-    };
-  }, [phDataDir, activeFolder, gameDir]);
-
-  const reportExportError = useCallback((err: unknown) => {
-    const code = err instanceof Error ? err.message : String(err);
-    if (code === 'PHOTO_ALBUM_FOLDER_UNAVAILABLE') {
-      toast.error(t('photoAlbum.folderUnreadable'));
-      return;
-    }
-    toast.error(code === 'PHOTO_ALBUM_EXPORT_INSIDE_GAME_DIR'
-      ? t('photoAlbum.errorExportInsideGameDir')
-      : t('photoAlbum.exportFailedToast', { error: code }));
-  }, [t]);
-
-  async function handleOpenExportDir(existingDir?: string) {
-    try {
-      if (existingDir) {
-        await openExportDirectory(existingDir);
-        return;
-      }
-      const trimmed = exportDir.trim();
-      if (!trimmed) return;
-      const auth = await checkDirectoryAuthorization(trimmed, 'read_write');
-      if (!auth.authorized) {
-        setExportDirNeedsAuth(true);
-        const task = beginExport('picking');
-        if (!task) return;
-        let reauthorized: string | null = null;
-        try {
-          toast.info(t('photoAlbum.reauthorizeExportDirPrompt'));
-          const picked = await pickAlbumDirectory(
-            t('photoAlbum.reauthorizeExportDirTitle'),
-            trimmed,
-            SLOT_EXPORT_DIR,
-          );
-          if (!picked || activeExportRef.current !== task) return;
-          const guards = await getGuardPaths();
-          if (activeExportRef.current !== task) return;
-          await checkAlbumDestination(picked, guards);
-          if (activeExportRef.current !== task) return;
-          setExportDir(picked);
-          setExportDirNeedsAuth(false);
-          savePhotoAlbumPref('exportDir', picked);
-          reauthorized = picked;
-        } finally {
-          finishExport(task);
-        }
-        if (reauthorized) {
-          await openExportDirectory(reauthorized, await getGuardPaths());
-        }
-        return;
-      }
-      await openExportDirectory(trimmed, await getGuardPaths());
-    } catch (err) {
-      reportExportError(err);
-    }
-  }
-
-  const handlePickExportDir = useCallback(async () => {
-    const task = beginExport('picking');
-    if (!task) return;
-    try {
-      const picked = await pickAlbumDirectory(
-        exportDirNeedsAuth ? t('photoAlbum.reauthorizeExportDirTitle') : t('photoAlbum.pickExportDirTitle'),
-        exportDir,
-        SLOT_EXPORT_DIR,
-      );
-      if (!picked || activeExportRef.current !== task) return;
-      await checkAlbumDestination(picked, await getGuardPaths());
-      if (activeExportRef.current !== task) return;
-      setExportDir(picked);
-      setExportDirNeedsAuth(false);
-      savePhotoAlbumPref('exportDir', picked);
-    } catch (err) {
-      if (activeExportRef.current === task) reportExportError(err);
-    } finally {
-      finishExport(task);
-    }
-  }, [beginExport, finishExport, exportDir, exportDirNeedsAuth, getGuardPaths, reportExportError, t]);
-
   const handleQualityChange = useCallback((next: PhotoExportQuality) => {
     setQuality(next);
     savePhotoAlbumPref('quality', next);
@@ -664,56 +610,15 @@ export function usePhotoAlbum(open: boolean) {
       setLastExportResult(null);
 
       try {
-        const configuredDir = exportDir.trim();
-        let targetDir = configuredDir;
-        let shouldPersistExportDir = !configuredDir;
-        if (targetDir) {
-          const auth = await checkDirectoryAuthorization(targetDir, 'read_write');
-          if (activeExportRef.current !== task) return;
-          if (!auth.authorized) {
-            setExportDirNeedsAuth(true);
-            toast.info(t('photoAlbum.reauthorizeExportDirPrompt'));
-            const picked = await pickAlbumDirectory(
-              t('photoAlbum.reauthorizeExportDirTitle'),
-              targetDir,
-              SLOT_EXPORT_DIR,
-            );
-            if (activeExportRef.current !== task || !picked) return;
-            targetDir = picked;
-            shouldPersistExportDir = true;
-          }
-        }
-        if (!targetDir) {
-          targetDir = await getDefaultExportDir();
-          if (activeExportRef.current !== task) return;
-        }
-        if (!targetDir) {
-          const picked = await pickAlbumDirectory(
-            t('photoAlbum.pickExportDirTitle'),
-            undefined,
-            SLOT_EXPORT_DIR,
-          );
-          if (activeExportRef.current !== task || !picked) return;
-          targetDir = picked;
-          shouldPersistExportDir = true;
-        }
-
-        const guards = await getGuardPaths();
-        if (activeExportRef.current !== task) return;
-        if (shouldPersistExportDir) {
-          await checkAlbumDestination(targetDir, guards);
-          if (activeExportRef.current !== task) return;
-          setExportDir(targetDir);
-          setExportDirNeedsAuth(false);
-          savePhotoAlbumPref('exportDir', targetDir);
-        }
+        const resolved = await resolveAuthorizedExportTarget(() => activeExportRef.current === task);
+        if (!resolved || activeExportRef.current !== task) return;
 
         task.running = true;
         const result = await exportLocalPhotos({
-          ...guards,
+          ...resolved.guards,
           uid: activeFolder.uid,
           entries: entriesToExport,
-          outputDir: targetDir,
+          outputDir: resolved.targetDir,
           quality,
           incremental,
           createUidSubfolder,
@@ -749,8 +654,7 @@ export function usePhotoAlbum(open: boolean) {
       beginExport,
       activeFolder,
       finishExport,
-      exportDir,
-      getGuardPaths,
+      resolveAuthorizedExportTarget,
       reportExportError,
       quality,
       incremental,

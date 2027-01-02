@@ -344,6 +344,7 @@ pub async fn download_file(
             session_id,
             expected.clone(),
             official_asset.is_some(),
+            candidate.is_original,
             index + 1 < candidates.len(),
             candidates.get(index + 1).and_then(|source| source.speed),
         )
@@ -499,6 +500,7 @@ async fn download_file_attempt(
     session_id: u64,
     expected: Option<AssetIntegrity>,
     fixed_filename: bool,
+    is_original: bool,
     try_next_if_slow: bool,
     next_source_speed: Option<u64>,
 ) -> Result<DownloadResult, String> {
@@ -773,6 +775,7 @@ async fn download_file_attempt(
     if total > 0 && downloaded != total {
         return Err(format!("下载大小不符: 预期 {total}，实际 {downloaded}"));
     }
+    let integrity_source = expected.as_ref().map(|item| item.source);
     if let Some(expected) = expected {
         let path = temp_path.clone();
         let actual = tokio::task::spawn_blocking(move || -> Result<String, String> {
@@ -837,6 +840,8 @@ async fn download_file_attempt(
         session_id,
         actual_save_path,
         detected_filename,
+        integrity_source,
+        downloaded_from_original: is_original,
     })
 }
 

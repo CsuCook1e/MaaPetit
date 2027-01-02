@@ -15,12 +15,18 @@ pub use download::{
 pub use living_icons::{
     install_living_icon_pack, living_icon_pack, living_icon_pack_bytes, LivingIconPack,
 };
-pub use mirrorchyan::{check_mirrorchyan_update, lookup_trusted_mirrorchyan_url};
+pub use mirrorchyan::{
+    check_mirrorchyan_update, host_mirrorchyan_rid, lookup_trusted_mirrorchyan_url,
+    resolve_host_mirrorchyan_rid, TrustedMirrorChyanDownload,
+};
 pub use project_patch::apply_project_patch;
 pub use types::{ChangesJson, DownloadProgressEvent, DownloadResult, GitHubAsset, GitHubRelease};
 pub use update::{
     apply_full_update, apply_incremental_update, check_changes_json, cleanup_dir_contents,
     cleanup_extract_dir, cleanup_update_artifacts, extract_zip, fallback_update, move_file_to_old,
+};
+pub use update_mirrors::{
+    integrity as cached_asset_integrity, AssetIntegrity, IntegritySource,
 };
 
 /// Host-controlled portable update workflow.

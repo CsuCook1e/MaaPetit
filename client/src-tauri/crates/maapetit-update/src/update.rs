@@ -721,10 +721,28 @@ fn apply_incremental_update_with_old_dir(
     {
         checked_join(&target_root, name)?;
     }
-    let removed: Vec<_> = deleted_files
-        .into_iter()
-        .chain(deleted_dirs.unwrap_or_default())
-        .map(|name| checked_join(&target_root, &name))
+    let to_checked_set = |items: &[String]| -> Result<std::collections::BTreeSet<PathBuf>, String> {
+        let mut set = std::collections::BTreeSet::new();
+        for name in items {
+            set.insert(checked_join(&target_root, name)?);
+        }
+        Ok(set)
+    };
+    let manifest_deleted_files = to_checked_set(&changes.deleted)?;
+    let manifest_deleted_dirs = to_checked_set(&changes.deleted_dir)?;
+    let supplied_deleted_files = to_checked_set(&deleted_files)?;
+    let supplied_deleted_dirs = to_checked_set(&deleted_dirs.unwrap_or_default())?;
+    if supplied_deleted_files != manifest_deleted_files
+        || supplied_deleted_dirs != manifest_deleted_dirs
+    {
+        return Err("增量更新删除清单与已验证更新包的 changes.json 不一致，拒绝执行".to_string());
+    }
+    // Always execute deletions strictly from the host-verified `changes.json` manifest.
+    let removed: Vec<_> = changes
+        .deleted
+        .iter()
+        .chain(&changes.deleted_dir)
+        .map(|name| checked_join(&target_root, name))
         .collect::<Result<_, _>>()?;
     let mut move_errors: Vec<String> = Vec::new();
     let mut backup = BackupSession::new(old_root.to_path_buf(), Some(target_root.clone()));
@@ -1720,5 +1738,100 @@ mod tests {
             .is_err());
             assert_eq!(std::fs::read_to_string(&outside_secret).unwrap(), "safe");
         }
+    }
+
+    #[test]
+    fn incremental_update_rejects_mismatched_or_forged_delete_manifests() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let extract = temp.path().join("extract");
+        let old = temp.path().join("old");
+        std::fs::create_dir_all(target.join("obsolete_dir")).unwrap();
+        std::fs::create_dir_all(target.join("keep_dir")).unwrap();
+        std::fs::create_dir_all(&extract).unwrap();
+        std::fs::write(target.join("del.txt"), b"old-del").unwrap();
+        std::fs::write(target.join("keep.txt"), b"must-keep").unwrap();
+        std::fs::write(target.join("obsolete_dir").join("a.txt"), b"old-dir").unwrap();
+        std::fs::write(target.join("keep_dir").join("b.txt"), b"keep-dir").unwrap();
+        std::fs::write(extract.join("new.txt"), b"new-content").unwrap();
+        std::fs::write(
+            extract.join("changes.json"),
+            r#"{"added":["new.txt"],"deleted":["del.txt"],"modified":[],"added_dir":[],"deleted_dir":["obsolete_dir"]}"#,
+        )
+        .unwrap();
+
+        // 1. Extra forged file in deleted_files -> rejected without mutating target
+        let err = apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["del.txt".into(), "keep.txt".into()],
+            Some(vec!["obsolete_dir".into()]),
+        )
+        .unwrap_err();
+        assert!(err.contains("changes.json"), "{err}");
+        assert!(target.join("keep.txt").exists());
+        assert!(target.join("del.txt").exists());
+        assert!(!target.join("new.txt").exists());
+
+        // 2. Extra forged dir in deleted_dirs -> rejected without mutating target
+        let err = apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["del.txt".into()],
+            Some(vec!["obsolete_dir".into(), "keep_dir".into()]),
+        )
+        .unwrap_err();
+        assert!(err.contains("changes.json"), "{err}");
+        assert!(target.join("keep_dir").join("b.txt").exists());
+
+        // 3. Missing required deleted_dir (None when manifest declares one) -> rejected
+        let err = apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["del.txt".into()],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("changes.json"), "{err}");
+        assert!(target.join("obsolete_dir").exists());
+
+        // 4. Path traversal or protected host security dir -> rejected
+        assert!(apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["../outside.txt".into()],
+            Some(vec!["obsolete_dir".into()]),
+        )
+        .is_err());
+        assert!(apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["security/authorized_dirs.json".into()],
+            Some(vec!["obsolete_dir".into()]),
+        )
+        .is_err());
+
+        // 5. Exact manifest match succeeds and deletes only declared entries
+        apply_incremental_update_with_old_dir(
+            &extract,
+            &target,
+            &old,
+            vec!["del.txt".into()],
+            Some(vec!["obsolete_dir".into()]),
+        )
+        .expect("matching manifest should succeed");
+        assert!(!target.join("del.txt").exists());
+        assert!(!target.join("obsolete_dir").exists());
+        assert_eq!(std::fs::read_to_string(target.join("keep.txt")).unwrap(), "must-keep");
+        assert_eq!(
+            std::fs::read_to_string(target.join("keep_dir").join("b.txt")).unwrap(),
+            "keep-dir"
+        );
+        assert_eq!(std::fs::read_to_string(target.join("new.txt")).unwrap(), "new-content");
     }
 }
