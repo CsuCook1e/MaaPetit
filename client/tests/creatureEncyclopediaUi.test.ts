@@ -149,7 +149,31 @@ describe('CreatureEncyclopediaButton', () => {
     await click(wikiPrimary);
     expect(openUrlSpy).toHaveBeenCalledWith('https://en.wikipedia.org/wiki/Rose_danio');
 
-    // Cross-language Japanese Wikipedia fallback for 44135 雪虫 in en-US and zh-TW
+    // Cross-language English Wikipedia fallback for 41010 in zh-TW
+    await React.act(async () => setLanguage('zh-TW'));
+    await render(
+      React.createElement(CreatureEncyclopediaButton, {
+        creatureId: '41010',
+        zhName: '玫瑰鿕',
+        language: 'zh-TW',
+      }),
+    );
+    expect(byTestId('creature-encyclopedia-primary')!.getAttribute('data-mp-tooltip')).toContain(
+      '英文維基百科',
+    );
+
+    // Cross-language Japanese Wikipedia alternative for 44135 雪虫 in zh-CN popover, and iNaturalist primary in en-US
+    await React.act(async () => setLanguage('zh-CN'));
+    await render(
+      React.createElement(CreatureEncyclopediaButton, {
+        creatureId: '44135',
+        zhName: '雪虫',
+        language: 'zh-CN',
+      }),
+    );
+    await click(byTestId('creature-encyclopedia-menu-toggle')!);
+    expect(byTestId('creature-encyclopedia-menu')!.textContent).toContain('日文维基百科');
+
     await React.act(async () => setLanguage('en-US'));
     await render(
       React.createElement(CreatureEncyclopediaButton, {
@@ -159,19 +183,7 @@ describe('CreatureEncyclopediaButton', () => {
       }),
     );
     expect(byTestId('creature-encyclopedia-primary')!.getAttribute('data-mp-tooltip')).toContain(
-      'Wikipedia (Japanese)',
-    );
-
-    await React.act(async () => setLanguage('zh-TW'));
-    await render(
-      React.createElement(CreatureEncyclopediaButton, {
-        creatureId: '44135',
-        zhName: '雪虫',
-        language: 'zh-TW',
-      }),
-    );
-    expect(byTestId('creature-encyclopedia-primary')!.getAttribute('data-mp-tooltip')).toContain(
-      '日文維基百科',
+      'iNaturalist',
     );
   });
 
@@ -293,11 +305,11 @@ describe('CreatureEncyclopediaButton', () => {
     expect(menu.textContent).toContain('iNaturalist');
   });
 
-  it('renders only inside creature detail hero, resets open popover on linked species switch, and lets Escape dismiss popover first', async () => {
+  it('renders detail hero split button only inside creature detail dialog, resets open popover on linked species switch, and lets Escape dismiss popover first', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 0, 15).getTime());
     const onClose = vi.fn();
 
-    // Grid view: zero encyclopedia buttons on cards
+    // Grid view: zero detail-hero split buttons on cards (cards use compact quick-link icon)
     await render(
       React.createElement(CreatureWorkbenchModal, {
         open: true,

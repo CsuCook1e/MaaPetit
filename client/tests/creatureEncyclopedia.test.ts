@@ -38,7 +38,7 @@ describe('creatureEncyclopedia catalog', () => {
     }
   });
 
-  it('splits zh-CN into 282 domestic no-VPN links (275 baidu + 7 kuaidong) and 35 foreign-only fallbacks', () => {
+  it('splits zh-CN into 264 domestic no-VPN links (259 baidu + 5 kuaidong) and 53 foreign-only fallbacks', () => {
     let baidu = 0;
     let kuaidong = 0;
     let foreignOnly = 0;
@@ -58,9 +58,9 @@ describe('creatureEncyclopedia catalog', () => {
         expect(alt.requiresForeignNetwork).toBe(true);
       }
     }
-    expect(baidu).toBe(275);
-    expect(kuaidong).toBe(7);
-    expect(foreignOnly).toBe(35);
+    expect(baidu).toBe(259);
+    expect(kuaidong).toBe(5);
+    expect(foreignOnly).toBe(53);
   });
 
   it('preserves exact homonym disambiguation and alias mappings in zh-CN', () => {
@@ -113,19 +113,18 @@ describe('creatureEncyclopedia catalog', () => {
     ]);
 
     const firefly = resolveCreatureEncyclopedia('44136', 'zh-CN')!;
-    expect(firefly.scientificName).toBe('Diaphanes');
+    expect(firefly.scientificName).toBe('Diaphanes lampyroides');
     expect(firefly.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('锯角雪萤')}/69366776`);
     expect(firefly.alternatives.map((l) => l.url)).toEqual([
-      'https://en.wikipedia.org/wiki/Diaphanes_(beetle)',
-      'https://www.inaturalist.org/taxa/571081',
+      'https://www.inaturalist.org/taxa/708180',
     ]);
 
     const popillia = resolveCreatureEncyclopedia('44064', 'zh-CN')!;
-    expect(popillia.scientificName).toBe('Popillia');
-    expect(popillia.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('弧丽金龟')}/9483538`);
+    expect(popillia.scientificName).toBe('Popillia mutans');
+    expect(popillia.primary.title).toBe('棉花弧丽金龟');
+    expect(popillia.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('棉花弧丽金龟')}/4647070`);
     expect(popillia.alternatives.map((l) => l.url)).toEqual([
-      `https://zh.wikipedia.org/wiki/${encodeURIComponent('弧丽金龟属')}`,
-      'https://www.inaturalist.org/taxa/67761',
+      'https://www.inaturalist.org/taxa/335495',
     ]);
 
     const opah = resolveCreatureEncyclopedia('41259', 'zh-CN')!;
@@ -156,16 +155,16 @@ describe('creatureEncyclopedia catalog', () => {
     ]);
 
     const tuna = resolveCreatureEncyclopedia('41289', 'zh-CN')!;
-    expect(tuna.scientificName).toBe('Thunnus maccoyii');
-    expect(tuna.primary.title).toBe('马苏金枪鱼');
-    expect(tuna.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('马苏金枪鱼')}/2160141`);
+    expect(tuna.scientificName).toBe('Thunnus thynnus');
+    expect(tuna.primary.title).toBe('大西洋蓝鳍金枪鱼');
+    expect(tuna.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('大西洋蓝鳍金枪鱼')}/56274431`);
     expect(tuna.alternatives.map((l) => l.url)).toEqual([
-      `https://zh.wikipedia.org/wiki/${encodeURIComponent('蓝鳍金枪鱼')}`,
-      'https://www.inaturalist.org/taxa/114124',
+      `https://zh.wikipedia.org/wiki/${encodeURIComponent('北方蓝鳍金枪鱼')}`,
+      'https://www.inaturalist.org/taxa/114126',
     ]);
   });
 
-  it('aligns domestic lemmas and scientific names at exact species level across audited species', () => {
+  it('aligns domestic lemmas and scientific names at exact in-game species level across audited species', () => {
     // 41302 海草龙鱼 -> Novaculoides/Novaculichthys macrolepidotus (大鳞似美鳍鱼), not N. taeniourus (角龙鱼)
     const seagrassWrasse = resolveCreatureEncyclopedia('41302', 'zh-CN')!;
     expect(seagrassWrasse.scientificName).toBe('Novaculoides macrolepidotus');
@@ -174,11 +173,19 @@ describe('creatureEncyclopedia catalog', () => {
       `https://baike.baidu.com/item/${encodeURIComponent('大鳞似美鳍鱼')}/4425976`,
     );
 
-    // 41005 金球鲀 -> Arothron meleagris (黄狗头), not A. stellatus
+    // 41005 金球鲀 -> Auriglobus modestus (秀美金球鲀), not Arothron
     const goldenPuffer = resolveCreatureEncyclopedia('41005', 'zh-CN')!;
-    expect(goldenPuffer.scientificName).toBe('Arothron meleagris');
-    expect(goldenPuffer.primary.title).toBe('黄狗头');
-    expect(goldenPuffer.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('黄狗头')}/1233815`);
+    expect(goldenPuffer.scientificName).toBe('Auriglobus modestus');
+    expect(goldenPuffer.primary.title).toBe('秀美金球鲀');
+    expect(goldenPuffer.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('秀美金球鲀')}/13465574`);
+
+    // 41058 红钻吸鳅 -> Erromyzon kalotaenia (美斑近原吸鳅)
+    const redSpottedLoach = resolveCreatureEncyclopedia('41058', 'zh-CN')!;
+    expect(redSpottedLoach.scientificName).toBe('Erromyzon kalotaenia');
+    expect(redSpottedLoach.primary.title).toBe('美斑近原吸鳅');
+    expect(redSpottedLoach.primary.url).toBe(
+      `https://baike.baidu.com/item/${encodeURIComponent('美斑近原吸鳅')}/68574460`,
+    );
 
     // 43031 蜜蜂虾 (marine Striped Bumblebee Shrimp) -> Gnathophyllum americanum (海蜜蜂虾), not freshwater Caridina
     const bumblebeeShrimp = resolveCreatureEncyclopedia('43031', 'zh-CN')!;
@@ -198,21 +205,27 @@ describe('creatureEncyclopedia catalog', () => {
     expect(pinktail.primary.title).toBe('黑边角鳞鲀');
     expect(pinktail.primary.url).toBe(`https://baike.baidu.com/item/${encodeURIComponent('黑边角鳞鲀')}/10392811`);
 
-    // 43115 皇金鲍 -> Haliotis fulgens (绿鲍); 43061 太阳海星 -> Solaster dawsoni (陶氏太阳海星)
+    // Key in-game species exact domestic alignments
     expect(resolveCreatureEncyclopedia('43115', 'zh-CN')!.primary.title).toBe('绿鲍');
     expect(resolveCreatureEncyclopedia('43061', 'zh-CN')!.primary.title).toBe('陶氏太阳海星');
     expect(resolveCreatureEncyclopedia('41011', 'zh-CN')!.primary.title).toBe('蓝鳃太阳鱼');
     expect(resolveCreatureEncyclopedia('41285', 'zh-CN')!.primary.title).toBe('木瓜鱼');
+    expect(resolveCreatureEncyclopedia('43065', 'zh-CN')!.primary.title).toBe('远海梭子蟹');
+    expect(resolveCreatureEncyclopedia('43054', 'zh-CN')!.primary.title).toBe('紫扇贝');
+    expect(resolveCreatureEncyclopedia('43080', 'zh-CN')!.primary.title).toBe('挪威海螯虾');
+    expect(resolveCreatureEncyclopedia('44116', 'zh-CN')!.primary.title).toBe('乌干达花金龟');
 
-    // Foreign scientific names aligned with exact Chinese species (no wrong Japanese common-name drift)
+    // Foreign scientific names aligned with exact in-game species
     expect(resolveCreatureEncyclopedia('44063', 'zh-CN')!.scientificName).toBe('Rhomborrhina unicolor');
     expect(resolveCreatureEncyclopedia('44081', 'zh-CN')!.scientificName).toBe('Platycorynus parryi');
-    expect(resolveCreatureEncyclopedia('44155', 'zh-CN')!.scientificName).toBe('Cyphochilus');
+    expect(resolveCreatureEncyclopedia('44155', 'zh-CN')!.scientificName).toBe('Cyphochilus crataceus');
     expect(resolveCreatureEncyclopedia('41100', 'zh-CN')!.scientificName).toBe('Aphyosemion celiae');
     expect(resolveCreatureEncyclopedia('44162', 'zh-CN')!.scientificName).toBe('Loepa anthera');
+    expect(resolveCreatureEncyclopedia('43114', 'zh-CN')!.scientificName).toBe('Pseudoboletia maculata');
+    expect(resolveCreatureEncyclopedia('44109', 'zh-CN')!.scientificName).toBe('Ictinogomphus pertinax');
 
     // Species lacking exact domestic pages degrade explicitly to verified foreign pages rather than wrong relatives
-    for (const id of ['41267', '41322', '44121', '44137', '44117', '43117', '44116']) {
+    for (const id of ['41267', '41322', '44121', '44137', '44117', '43117', '43025', '43114', '44065', '41281']) {
       expect(resolveCreatureEncyclopedia(id, 'zh-CN')!.primary.requiresForeignNetwork, id).toBe(true);
     }
   });
@@ -280,13 +293,17 @@ describe('creatureEncyclopedia catalog', () => {
     expect(jaDanio.primary.id).toBe('wiki:en');
     expect(jaDanio.alternatives.map((link) => link.id)).toEqual(['inat']);
 
-    // Falls back to the only available Wikipedia language (ja) when zh/en/inat are absent (44135 雪虫).
+    // Falls back to iNaturalist in en-US when en Wiki is absent, while ja-JP uses ja Wiki and zh-CN keeps both as alternatives (44135 雪虫).
     const yukimushiEn = resolveCreatureEncyclopedia('44135', 'en-US')!;
-    expect(yukimushiEn.primary.id).toBe('wiki:ja');
+    expect(yukimushiEn.primary.id).toBe('inat');
     expect(yukimushiEn.primary.requiresForeignNetwork).toBe(false);
+    expect(yukimushiEn.alternatives).toEqual([]);
+    const yukimushiJa = resolveCreatureEncyclopedia('44135', 'ja-JP')!;
+    expect(yukimushiJa.primary.id).toBe('wiki:ja');
+    expect(yukimushiJa.alternatives.map((link) => link.id)).toEqual(['inat']);
     const yukimushiCn = resolveCreatureEncyclopedia('44135', 'zh-CN')!;
     expect(yukimushiCn.primary.source).toBe('baidu');
-    expect(yukimushiCn.alternatives.map((link) => link.id)).toEqual(['wiki:ja']);
+    expect(yukimushiCn.alternatives.map((link) => link.id)).toEqual(['wiki:ja', 'inat']);
   });
 
   it('returns null for unknown creature IDs', () => {
