@@ -175,11 +175,11 @@ fn narrowing_parent_directory_revokes_siblings_on_real_tauri_fs_scope() {
         None,
     )
     .unwrap();
-    assert!(scope.is_allowed(&p2_target.join("ok.png")));
+    assert!(scope.is_allowed(p2_target.join("ok.png")));
     assert!(!scope.is_allowed(&parent2));
     assert!(!scope.is_allowed(&p2_deep));
     assert!(!scope.is_allowed(&p2_deep_sib));
-    assert!(!scope.is_allowed(&p2_deep_sib.join("no.png")));
+    assert!(!scope.is_allowed(p2_deep_sib.join("no.png")));
 
     // Symlink/junction escape & external-dir poisoning regression test:
     // (a) upward link inside narrowed parent pointing to ancestor above parent
@@ -241,10 +241,10 @@ fn narrowing_parent_directory_revokes_siblings_on_real_tauri_fs_scope() {
     )
     .unwrap();
 
-    assert!(scope.is_allowed(&p3_child.join("ok.png")));
+    assert!(scope.is_allowed(p3_child.join("ok.png")));
     assert!(!scope.is_allowed(&parent3));
     assert!(!scope.is_allowed(&p3_sibling));
-    assert!(!scope.is_allowed(&p3_sibling.join("secret.txt")));
+    assert!(!scope.is_allowed(p3_sibling.join("secret.txt")));
     if created_up {
         assert!(
             !scope.is_forbidden(&unrelated_under_home),
@@ -267,6 +267,6 @@ fn narrowing_parent_directory_revokes_siblings_on_real_tauri_fs_scope() {
             None,
         )
         .expect("unpoisoned external directory must remain authorizable");
-        assert!(scope.is_allowed(&external_docs.join("important.txt")));
+        assert!(scope.is_allowed(external_docs.join("important.txt")));
     }
 }
