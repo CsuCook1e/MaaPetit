@@ -390,6 +390,7 @@ export function usePhotoAlbum(open: boolean) {
         if (!signal.aborted) setScreenshots(result);
         return;
       }
+      let detectedNow = false;
       if (!directory || detect) {
         setDetecting(true);
         const detected = await autoDetectGameDir([directory, ...collectConfiguredGameHints()]);
@@ -403,7 +404,7 @@ export function usePhotoAlbum(open: boolean) {
           revokeSlot(SLOT_GAME_DIR);
         }
         directory = detected;
-        if (detect) toast.success(t('photoAlbum.autoDetectedToast'));
+        detectedNow = detect;
       }
       const gameNeedsReauth = await checkFolderNeedsReauth(directory, 'game_read');
       if (signal.aborted) return;
@@ -412,6 +413,7 @@ export function usePhotoAlbum(open: boolean) {
         setScanError(t('photoAlbum.folderNeedsReauth'));
         return;
       }
+      if (detectedNow) toast.success(t('photoAlbum.autoDetectedToast'));
       setGameDir(directory);
       savePhotoAlbumPref('gameDir', directory);
       const result = await scanLocalPhotoAlbum(directory);

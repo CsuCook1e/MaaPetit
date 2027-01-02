@@ -695,6 +695,72 @@ pub fn run() {
         });
 }
 
+#[doc(hidden)]
+pub mod fs_scope_test_support {
+    use std::path::{Path, PathBuf};
+
+    use crate::commands::ipc_guard::fs_scope;
+
+    pub fn configure_scope(
+        scope: &tauri::fs::Scope,
+        data_dir: &Path,
+        config: &serde_json::Value,
+        home_dir: Option<&Path>,
+        picture_dir: Option<&Path>,
+        webview_data_dir: Option<&Path>,
+    ) {
+        fs_scope::configure_scope_on(
+            scope,
+            data_dir,
+            config,
+            home_dir,
+            picture_dir,
+            webview_data_dir,
+        );
+    }
+
+    pub fn authorize_slot(
+        scope: &tauri::fs::Scope,
+        data_dir: &Path,
+        slot: Option<&str>,
+        picked: &Path,
+        home_dir: Option<&Path>,
+        picture_dir: Option<&Path>,
+        webview_data_dir: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        fs_scope::authorize_slot_on_scope(
+            scope,
+            data_dir,
+            slot,
+            picked,
+            home_dir,
+            picture_dir,
+            webview_data_dir,
+        )
+    }
+
+    pub fn is_directory_authorized(
+        scope: &tauri::fs::Scope,
+        data_dir: &Path,
+        raw_path: &str,
+        mode: Option<&str>,
+        home_dir: Option<&Path>,
+        picture_dir: Option<&Path>,
+        webview_data_dir: Option<&Path>,
+    ) -> Result<bool, String> {
+        fs_scope::check_directory_authorization_on_scope(
+            scope,
+            data_dir,
+            raw_path,
+            mode,
+            home_dir,
+            picture_dir,
+            webview_data_dir,
+        )
+        .map(|status| status.authorized)
+    }
+}
+
 #[cfg(test)]
 mod session_tests {
     use super::*;

@@ -76,7 +76,7 @@ interface TextInputProps {
   describedBy?: string;
   value: string;
   onChange: (value: string) => void;
-  onBlur?: () => void;
+  onBlur?: (e: React.FocusEvent<HTMLInputElement>) => void;
   placeholder?: string;
   disabled?: boolean;
   hasError?: boolean;
@@ -460,6 +460,8 @@ export function FileInput({
 
   const authorizedSlotRef = useRef(folderSlot);
   const authorizedValueRef = useRef(value.trim());
+  const browseBtnRef = useRef<HTMLButtonElement>(null);
+  const skipNextBlurRevokeRef = useRef(false);
   useEffect(() => {
     if (authorizedSlotRef.current !== folderSlot) {
       authorizedSlotRef.current = folderSlot;
@@ -483,6 +485,7 @@ export function FileInput({
   };
 
   const handleTextChange = (nextVal: string) => {
+    skipNextBlurRevokeRef.current = false;
     onChange(nextVal);
     // Revoke immediately when cleared to empty; defer non-empty manual edits until blur
     // so keystrokes while typing a subfolder path do not prematurely forbid the old directory.
@@ -491,7 +494,12 @@ export function FileInput({
     }
   };
 
-  const handleTextBlur = () => {
+  const handleTextBlur = (e: React.FocusEvent<HTMLInputElement>) => {
+    const movingToBrowse =
+      skipNextBlurRevokeRef.current ||
+      (browseBtnRef.current !== null && e.relatedTarget === browseBtnRef.current);
+    skipNextBlurRevokeRef.current = false;
+    if (movingToBrowse) return;
     if (authorizedValueRef.current && value.trim() !== authorizedValueRef.current) {
       revokeFolderSlot();
     }
@@ -535,6 +543,7 @@ export function FileInput({
   };
 
   const handleBrowse = async () => {
+    skipNextBlurRevokeRef.current = false;
     if (!isTauri() || disabled) return;
 
     try {
@@ -554,6 +563,8 @@ export function FileInput({
           authorizedSlotRef.current = folderSlot;
           authorizedValueRef.current = selected.trim();
           onChange(selected);
+        } else if (authorizedValueRef.current && value.trim() !== authorizedValueRef.current) {
+          revokeFolderSlot();
         }
         return;
       }
@@ -587,7 +598,13 @@ export function FileInput({
       />
       {isTauri() && (
         <button
+          ref={browseBtnRef}
           type="button"
+          onMouseDown={() => {
+            if (directory && authorizedValueRef.current && value.trim() !== authorizedValueRef.current) {
+              skipNextBlurRevokeRef.current = true;
+            }
+          }}
           onClick={handleBrowse}
           disabled={disabled}
           className="mp-btn mp-btn-square shrink-0"

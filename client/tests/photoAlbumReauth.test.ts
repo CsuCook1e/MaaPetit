@@ -404,6 +404,76 @@ describe('legacy localStorage export directory upgrade compatibility', () => {
     expect(revokeAlbumDirectory).toHaveBeenCalledWith({ slot });
   });
 
+  it('does not prematurely revoke on blur when clicking Browse right after a manual edit', async () => {
+    const slot = 'screenshot:inst-1:task-1:CoastalFishing_RadiantScreenshotDir';
+
+    function ControlledFileInput({ initial }: { initial: string }) {
+      const [val, setVal] = React.useState(initial);
+      return createElement(FileInput, {
+        value: val,
+        onChange: setVal,
+        directory: true,
+        defaultDirectory: 'screenshots/fishing',
+        directorySlot: slot,
+      });
+    }
+
+    await act(async () => root.render(createElement(ControlledFileInput, { initial: 'D:/OldShots' })));
+
+    const input = dom.document.body.elements('input')[0];
+    const browseBtn = dom.document.body
+      .elements('button')
+      .find((el) => el.getAttribute('aria-label') === i18n.t('action.browse'));
+    expect(input).toBeDefined();
+    expect(browseBtn).toBeDefined();
+
+    const setInputValue = async (next: string) => {
+      await act(async () => {
+        const protoSetter = Object.getOwnPropertyDescriptor(
+          Object.getPrototypeOf(input),
+          'value',
+        )?.set;
+        if (protoSetter) {
+          protoSetter.call(input, next);
+        } else {
+          input.value = next;
+        }
+        input.dispatchEvent(new WorkbenchEvent('input'));
+      });
+    };
+
+    // User makes a typo, then clicks Browse directly (mousedown -> input blur -> button click)
+    // and picks the original directory back: no premature revoke should fire.
+    await setInputValue('D:/OldShotsTypo');
+    await act(async () => {
+      browseBtn!.dispatchEvent(new WorkbenchEvent('mousedown'));
+      input.dispatchEvent(new WorkbenchEvent('focusout'));
+    });
+    expect(revokeAlbumDirectory).not.toHaveBeenCalled();
+
+    vi.mocked(pickAlbumDirectory).mockResolvedValueOnce('D:/OldShots');
+    await act(async () => browseBtn!.click());
+    expect(pickAlbumDirectory).toHaveBeenCalledWith(
+      i18n.t('action.browse'),
+      expect.any(String),
+      slot,
+    );
+    expect(revokeAlbumDirectory).not.toHaveBeenCalled();
+
+    // If the user edits again, clicks Browse, and CANCELS the picker, revoke then.
+    await setInputValue('D:/UnpickedEdit');
+    await act(async () => {
+      browseBtn!.dispatchEvent(new WorkbenchEvent('mousedown'));
+      input.dispatchEvent(new WorkbenchEvent('focusout'));
+    });
+    expect(revokeAlbumDirectory).not.toHaveBeenCalled();
+
+    vi.mocked(pickAlbumDirectory).mockResolvedValueOnce(null);
+    await act(async () => browseBtn!.click());
+    expect(revokeAlbumDirectory).toHaveBeenCalledTimes(1);
+    expect(revokeAlbumDirectory).toHaveBeenCalledWith({ slot });
+  });
+
   it('revokes newly picked album:export slot and marks exportDirNeedsAuth when checkAlbumDestination rejects', async () => {
     vi.mocked(checkDirectoryAuthorization).mockResolvedValue({
       authorized: true,

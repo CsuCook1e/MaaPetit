@@ -718,8 +718,13 @@ pub(crate) fn check_directory_authorization_on_scope<S: RuntimeFsScope>(
 
     let runtime_allowed = scope.path_is_allowed(&resolved)
         && is_path_in_host_grants(&resolved, data_dir, home_dir, picture_dir, &forbidden);
-    let game_read_allowed =
-        mode == Some("game_read") && matches_static_game_photo_scope(&resolved);
+    let game_read_allowed = mode == Some("game_read")
+        && (matches_static_game_photo_scope(&resolved)
+            || resolved
+                .join("PetitPlanet_Data")
+                .join("Persistent")
+                .join("PhData")
+                .is_dir());
     let authorized = runtime_allowed || game_read_allowed;
 
     Ok(DirectoryAuthorizationStatus {
